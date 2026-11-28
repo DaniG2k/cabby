@@ -489,6 +489,51 @@ mod tests {
         assert_eq!(1, default.status);
     }
 
+    /// Pins D-132: every metadata pair is sent as `x-cabby-meta-<key>` and as
+    /// `x-anycable-meta-<key>`, both with the first value of the key; the
+    /// other headers are as before.
+    #[tokio::test]
+    async fn deviation_d132_metadata_is_sent_under_both_prefixes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let head = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("a request");
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.expect("read");
+                assert_ne!(0, n, "the request head ends");
+                seen.extend_from_slice(&buf[..n]);
+            }
+            let body = br#"{"status":1}"#;
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            sock.write_all(&[reply.as_bytes(), body].concat()).await.expect("reply");
+            String::from_utf8(seen).expect("ASCII head")
+        });
+
+        let metadata = vec![("sid".into(), "s1".into()), ("protov".into(), "v1".into()), ("sid".into(), "s2".into())];
+        let ctx = Context { metadata, ..Context::default() };
+        let _: protos::CommandResponse =
+            service(addr, 0).perform(&ctx, "command", b"{}".to_vec()).await.expect("reply");
+
+        let head = head.await.expect("the head").to_ascii_lowercase();
+        let mut meta: Vec<&str> = head.split("\r\n").filter(|l| l.contains("-meta-")).collect();
+        meta.sort_unstable();
+        assert_eq!(
+            vec![
+                "x-anycable-meta-protov: v1",
+                "x-anycable-meta-sid: s1",
+                "x-cabby-meta-protov: v1",
+                "x-cabby-meta-sid: s1"
+            ],
+            meta,
+            "{head}"
+        );
+        assert!(head.contains("\r\ncontent-type: application/json\r\n"), "{head}");
+    }
+
     /// An oversized response is not retried (its code is neither Unavailable
     /// nor ResourceExhausted) and counts as a success for the circuit breaker:
     /// the application answered.
