@@ -178,12 +178,18 @@ impl RequestInfo {
         let headers = extractor.map(|e| e.extract_headers(req)).unwrap_or_default();
 
         // `X-AnyCable-*` headers; the last value of a repeated header wins.
+        // `X-Cabby-<suffix>` is read as `X-AnyCable-<suffix>` and wins over it
+        // unless empty (D-129).
         let mut anycable_headers = HashMap::new();
+        let mut cabby_headers = HashMap::new();
         for (name, value) in &req.headers {
             if name.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("x-anycable-")) {
                 anycable_headers.insert(name.to_ascii_lowercase(), value.clone());
+            } else if name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("x-cabby-")) {
+                cabby_headers.insert(format!("x-anycable-{}", name[8..].to_ascii_lowercase()), value);
             }
         }
+        anycable_headers.extend(cabby_headers.into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k, v.clone())));
 
         let uid = fetch_uid(req).map_err(|_| RequestError("failed to retrieve connection uid".to_owned()))?;
 
@@ -208,7 +214,9 @@ impl RequestInfo {
         self.params.as_ref().and_then(|p| p.get(key)).cloned().unwrap_or_default()
     }
 
-    /// The value of an `X-AnyCable-*` header, case-insensitively (`""` when missing).
+    /// The value of an `X-AnyCable-*` header, case-insensitively (`""` when
+    /// missing): the `X-Cabby-*` header with the same suffix when it is set and
+    /// not empty, else the `X-AnyCable-*` one (D-129).
     pub fn anycable_header(&self, key: &str) -> String {
         self.anycable_headers.as_ref().and_then(|h| h.get(&key.to_ascii_lowercase())).cloned().unwrap_or_default()
     }
