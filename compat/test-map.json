@@ -28684,7 +28684,7 @@
         "ef995afb:pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)"
       ],
       "reference_status": "pass",
-      "rust_status": "pending"
+      "rust_status": "pass"
     },
     {
       "rust_case": "conformance::pusher::deviation_d136_presence_joiner_gets_no_member_added_for_itself_across_servers_over_nats",
@@ -28694,7 +28694,7 @@
         "ef995afb:pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)"
       ],
       "reference_status": "pass",
-      "rust_status": "pending"
+      "rust_status": "pass"
     },
     {
       "rust_case": "conformance::pusher::deviation_d136_presence_joiner_gets_no_member_added_for_itself_across_servers_over_postgres",
@@ -28704,7 +28704,7 @@
         "ef995afb:pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)"
       ],
       "reference_status": "not_observable",
-      "rust_status": "pending"
+      "rust_status": "pass"
     },
     {
       "rust_case": "conformance::pusher::deviation_d136_presence_joiner_gets_no_member_added_for_itself_across_servers_over_redis",
@@ -28714,7 +28714,7 @@
         "ef995afb:pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)"
       ],
       "reference_status": "pass",
-      "rust_status": "pending"
+      "rust_status": "pass"
     },
     {
       "rust_case": "conformance::pusher::deviation_d136_presence_joiner_gets_no_member_added_for_itself_with_the_sqlite_broker",
@@ -28724,7 +28724,7 @@
         "ef995afb:pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)"
       ],
       "reference_status": "not_observable",
-      "rust_status": "pending"
+      "rust_status": "pass"
     },
     {
       "rust_case": "conformance::pusher::presence_subscription",
