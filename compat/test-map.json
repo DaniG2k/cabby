@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 249
+      "cases": 254
     },
     "translation": {
       "reviewed": 919,
@@ -28675,6 +28675,56 @@
       ],
       "reference_status": "pass",
       "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pusher::deviation_d136_presence_joiner_gets_no_member_added_for_itself",
+      "relation": "regression",
+      "links": [
+        "ef995afb:features/pusher-presence.testfile#scenario",
+        "ef995afb:pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::pusher::deviation_d136_presence_joiner_gets_no_member_added_for_itself_across_servers_over_nats",
+      "relation": "regression",
+      "links": [
+        "ef995afb:features/pusher-presence.testfile#scenario",
+        "ef995afb:pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::pusher::deviation_d136_presence_joiner_gets_no_member_added_for_itself_across_servers_over_postgres",
+      "relation": "regression",
+      "links": [
+        "ef995afb:features/pusher-presence.testfile#scenario",
+        "ef995afb:pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::pusher::deviation_d136_presence_joiner_gets_no_member_added_for_itself_across_servers_over_redis",
+      "relation": "regression",
+      "links": [
+        "ef995afb:features/pusher-presence.testfile#scenario",
+        "ef995afb:pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::pusher::deviation_d136_presence_joiner_gets_no_member_added_for_itself_with_the_sqlite_broker",
+      "relation": "regression",
+      "links": [
+        "ef995afb:features/pusher-presence.testfile#scenario",
+        "ef995afb:pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pending"
     },
     {
       "rust_case": "conformance::pusher::presence_subscription",

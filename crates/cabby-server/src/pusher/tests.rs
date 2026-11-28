@@ -292,6 +292,39 @@ impl App {
         let res = request(self.addr, &format!("{method} {target} HTTP/1.1\r\nHost: {}", self.addr), body);
         (res.status, String::from_utf8(res.body).unwrap())
     }
+
+    /// The ids of the presence channel's users, sorted.
+    fn users(&self, channel: &str) -> Vec<String> {
+        let target = signed_target(&self.conf, "GET", &format!("/apps/my-test-id/channels/{channel}/users"), None);
+        let (status, users) = self.api("GET", &target, b"");
+        assert_eq!(200, status, "{users}");
+        let users: Value = serde_json::from_str(&users).unwrap();
+        let mut ids: Vec<String> =
+            users["users"].as_array().unwrap().iter().map(|u| u["id"].as_str().unwrap().to_owned()).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Waits (bounded) until the channel's users are `ids`: presence is recorded
+    /// after the confirmation is sent.
+    fn wait_for_users(&self, channel: &str, ids: &[&str]) {
+        let deadline = std::time::Instant::now() + IO_DEADLINE;
+        loop {
+            let got = self.users(channel);
+            if got == ids {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "users of {channel}: {got:?}, want {ids:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Posts the event `name` to `channel` through the REST API.
+    fn trigger(&self, channel: &str, name: &str) {
+        let body = json!({"name": name, "channel": channel, "data": "{}"}).to_string();
+        let target = signed_target(&self.conf, "POST", "/apps/my-test-id/events", Some(body.as_bytes()));
+        assert_eq!((200, "{}".to_owned()), self.api("POST", &target, body.as_bytes()));
+    }
 }
 
 fn recv(ws: &mut Client) -> String {
@@ -348,11 +381,8 @@ fn serves_the_pusher_protocol_and_rest_api() {
         r#"{"event":"pusher_internal:subscription_succeeded","data":"{\"presence\":{\"count\":1,\"ids\":[\"10\"],\"hash\":{\"10\":{\"name\":\"Mr. Channels\"}}}}","channel":"presence-room"}"#,
         app.subscribe(&mut a, "1234.1234", "presence-room", Some(data_a))
     );
-    // The join is broadcast to every member, the joining one included (as upstream).
-    assert_eq!(
-        r#"{"event":"pusher_internal:member_added","data":"{\"user_id\":\"10\",\"user_info\":{\"name\":\"Mr. Channels\"}}","channel":"presence-room"}"#,
-        recv(&mut a)
-    );
+    // The join goes to the other members only (D-136): a gets none for itself.
+    app.wait_for_users("presence-room", &["10"]);
     let data_b = r#"{"user_id":"42","user_info":{"name":"Lolo"}}"#;
     let confirmed = app.subscribe(&mut b, "1234.4321", "presence-room", Some(data_b));
     assert!(confirmed.contains(r#"\"count\":2"#), "{confirmed}");
@@ -375,6 +405,52 @@ fn serves_the_pusher_protocol_and_rest_api() {
     // Unauthenticated requests and unsupported methods.
     assert_eq!(401, app.api("POST", "/apps/my-test-id/events?auth_timestamp=1", body).0);
     assert_eq!(422, app.api("DELETE", "/apps/my-test-id/events", b"").0);
+}
+
+/// Pins D-136: the socket whose subscription adds a user to a presence channel
+/// gets no `member_added` for that user; the other subscribers get one. A
+/// second socket of the same user adds nobody: no `member_added` at all. A REST
+/// event after each join marks the end of what the join sent.
+#[test]
+fn deviation_d136_presence_joiner_gets_no_member_added_for_itself() {
+    let app = app();
+    let added = |user: &str| {
+        format!(
+            r#"{{"event":"pusher_internal:member_added","data":"{{\"user_id\":\"{user}\",\"user_info\":{{\"name\":\"{user}\"}}}}","channel":"presence-room"}}"#
+        )
+    };
+    let marker = |name: &str| format!(r#"{{"event":"{name}","data":"{{}}","channel":"presence-room"}}"#);
+    let join = |ws: &mut Client, socket: &str, user: &str| {
+        let data = format!(r#"{{"user_id":"{user}","user_info":{{"name":"{user}"}}}}"#);
+        let confirmed = app.subscribe(ws, socket, "presence-room", Some(&data));
+        assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
+    };
+
+    let mut a = app.connect("1.1");
+    join(&mut a, "1.1", "alice");
+    app.wait_for_users("presence-room", &["alice"]);
+    app.trigger("presence-room", "after-alice");
+    assert_eq!(marker("after-alice"), recv(&mut a));
+
+    let mut b = app.connect("2.2");
+    join(&mut b, "2.2", "bob");
+    assert_eq!(added("bob"), recv(&mut a));
+    app.trigger("presence-room", "after-bob");
+    assert_eq!(marker("after-bob"), recv(&mut a));
+    assert_eq!(marker("after-bob"), recv(&mut b));
+
+    let mut a2 = app.connect("3.3");
+    join(&mut a2, "3.3", "alice");
+    // a2's later frames are handled after its subscription and presence join.
+    send(&mut a2, r#"{"event":"client-after-alice-again","channel":"presence-room","data":{}}"#);
+    let client_marker = r#"{"event":"client-after-alice-again","data":{},"channel":"presence-room"}"#;
+    assert_eq!(client_marker, recv(&mut a));
+    assert_eq!(client_marker, recv(&mut b));
+    app.trigger("presence-room", "after-alice-again");
+    for ws in [&mut a, &mut b, &mut a2] {
+        assert_eq!(marker("after-alice-again"), recv(ws));
+    }
+    assert_eq!(vec!["alice", "bob"], app.users("presence-room"));
 }
 
 /// Pins D-057: `POST .../batch_events` broadcasts every event of the batch to its

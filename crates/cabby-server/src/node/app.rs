@@ -1805,6 +1805,131 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5), "the shutdown took {:?}", started.elapsed());
     }
 
+    /// A connection keeping the text of every frame the session writes.
+    #[derive(Default)]
+    struct Frames {
+        frames: Mutex<Vec<String>>,
+        written: Condvar,
+    }
+
+    impl Frames {
+        /// The presence frames written before the first frame containing
+        /// `marker` (waits for it, bounded); takes them and the marker out.
+        fn presence_before(&self, marker: &str) -> Vec<String> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut frames = lock(&self.frames);
+            loop {
+                if let Some(i) = frames.iter().position(|f| f.contains(marker)) {
+                    let taken: Vec<String> = frames.drain(..=i).collect();
+                    return taken.into_iter().filter(|f| f.contains(r#""type":"presence""#)).collect();
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "no {marker} within 5 s: {frames:?}");
+                frames = self.written.wait_timeout(frames, left).unwrap_or_else(PoisonError::into_inner).0;
+            }
+        }
+    }
+
+    struct Recording(Arc<Frames>);
+
+    impl Connection for Recording {
+        fn write(&self, msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
+            lock(&self.0.frames).push(String::from_utf8_lossy(msg).into_owned());
+            self.0.written.notify_all();
+            Ok(())
+        }
+        fn write_binary(&self, _msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
+            Ok(())
+        }
+        fn write_ping(&self, _deadline: Instant) -> Result<(), ConnectionError> {
+            Ok(())
+        }
+        fn read(&self) -> Result<Vec<u8>, ConnectionError> {
+            Err(ConnectionError("websocket: close 1000 (normal)".into()))
+        }
+        fn close(&self, _code: i32, _reason: &str) {}
+    }
+
+    /// A single-node pub/sub: what the broker publishes comes back to the node.
+    #[derive(Default)]
+    struct Loopback(std::sync::OnceLock<Weak<Node>>);
+
+    impl cabby_core::broker::Broadcaster for Loopback {
+        fn broadcast(&self, msg: &StreamMessage) {
+            if let Some(node) = self.0.get().and_then(Weak::upgrade) {
+                node.broadcast(msg);
+            }
+        }
+        fn broadcast_command(&self, _msg: &RemoteCommandMessage) {}
+        fn subscribe(&self, _stream: &str) {}
+        fn unsubscribe(&self, _stream: &str) {}
+    }
+
+    /// Pins D-136 at the node: a presence join is not delivered to the session
+    /// that joined when it is a Pusher session. An Action Cable session gets its
+    /// own join, as in Go, and every other session gets every join. A broadcast
+    /// after each join marks the end of what the join sent.
+    #[test]
+    fn deviation_d136_only_a_pusher_session_misses_its_own_presence_join() {
+        use cabby_core::broker::{Config as BrokerConfig, Memory, SystemClock as BrokerClock};
+
+        let node = Node::new(Config::new(), Vec::new());
+        let loopback = Arc::new(Loopback::default());
+        loopback.0.set(Arc::downgrade(&node)).ok();
+        let presenter: Arc<dyn Presenter> = node.clone();
+        let broker =
+            Arc::new(Memory::new(Some(loopback), Some(presenter), &BrokerConfig::new(), Arc::new(BrokerClock)));
+        node.set_broker(broker);
+        node.start().expect("start");
+
+        let state = StringMap::from([(PRESENCE_STREAM_STATE.to_owned(), "room".to_owned())]);
+        let session = |sid: &str, pusher: bool| {
+            let frames = Arc::new(Frames::default());
+            let s = Session::new(&node, Arc::new(Recording(frames.clone())), "/cable", None, sid, Vec::new());
+            if pusher {
+                s.mark_pusher();
+            }
+            node.authenticated(&s, sid);
+            s.subscriptions().add_channel("chat");
+            s.update_env(&mut |env| env.merge_channel_state("chat", &state));
+            node.hub().subscribe_session(&s, "room", "chat");
+            (s, frames)
+        };
+        let join = |s: &Arc<Session>, user: &str| {
+            let msg =
+                format!(r#"{{"command":"join","identifier":"chat","presence":{{"id":"{user}","info":"{user}"}}}}"#);
+            s.read_message(msg.as_bytes()).expect("handled");
+        };
+        let marker = |text: &str| {
+            node.broadcast(&StreamMessage {
+                stream: "room".into(),
+                data: json!(text).to_string(),
+                ..Default::default()
+            });
+        };
+        let joined = |user: &str| {
+            format!(
+                r#"{{"type":"presence","identifier":"chat","message":{{"id":"{user}","info":"{user}","type":"join"}}}}"#
+            )
+        };
+
+        let (_observer, observer) = session("observer", false);
+        let (cable, cable_frames) = session("cable", false);
+        let (pusher, pusher_frames) = session("pusher", true);
+
+        join(&cable, "cable-user");
+        marker("after-cable");
+        for frames in [&observer, &cable_frames, &pusher_frames] {
+            assert_eq!(vec![joined("cable-user")], frames.presence_before("after-cable"));
+        }
+
+        join(&pusher, "pusher-user");
+        marker("after-pusher");
+        assert_eq!(vec![joined("pusher-user")], observer.presence_before("after-pusher"));
+        assert_eq!(vec![joined("pusher-user")], cable_frames.presence_before("after-pusher"));
+        assert_eq!(Vec::<String>::new(), pusher_frames.presence_before("after-pusher"));
+    }
+
     /// Deviation D-016: `goroutines_num` and `mem_sys_bytes` report the process's
     /// OS threads and resident memory.
     #[test]

@@ -216,3 +216,237 @@ fn rest_api_channel_users() {
     let err = users(&sut, "private-room").expect_err("an error");
     assert!(err.contains("400"), "{err}");
 }
+
+// --- D-136: the joining socket gets no member_added for itself ----------------------
+
+/// Whether the backend is Cabby (the joining socket gets no `member_added` for its own
+/// join) or Go (it gets one, as every subscriber of the channel does).
+fn cabby() -> bool {
+    matches!(cabby_testkit::backend(), cabby_testkit::Backend::Rust)
+}
+
+fn channel_data(user: &str) -> String {
+    json!({"user_id": user, "user_info": {"name": user}}).to_string()
+}
+
+/// Connects `socket` and subscribes it to the presence `channel` as `user`; returns the
+/// socket and its `subscription_succeeded` frame.
+fn join(sut: &Sut, socket: &str, channel: &str, user: &str) -> (TextWs, String) {
+    let mut ws = connect(sut, socket);
+    recv(&mut ws);
+    let data = channel_data(user);
+    let auth = channel_auth(KEY, SECRET, &format!("{socket}:{channel}:{data}"));
+    subscribe(&mut ws, json!({"channel": channel, "auth": auth, "channel_data": data}));
+    let confirmed = recv(&mut ws);
+    assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
+    (ws, confirmed)
+}
+
+fn member_added(channel: &str, user: &str) -> String {
+    let data = serde_json::to_string(&channel_data(user)).unwrap();
+    format!(r#"{{"event":"pusher_internal:member_added","data":{data},"channel":"{channel}"}}"#)
+}
+
+fn member_removed(channel: &str, user: &str) -> String {
+    let data = serde_json::to_string(&json!({"user_id": user}).to_string()).unwrap();
+    format!(r#"{{"event":"pusher_internal:member_removed","data":{data},"channel":"{channel}"}}"#)
+}
+
+/// The frames `ws` receives before the first one that contains `marker` (which is
+/// consumed), server pings left out.
+fn frames_before(ws: &mut TextWs, marker: &str) -> Vec<String> {
+    let mut frames = Vec::new();
+    loop {
+        let frame = recv(ws);
+        if frame.contains(marker) {
+            return frames;
+        }
+        if !frame.contains(r#""event":"pusher:ping""#) {
+            frames.push(frame);
+        }
+    }
+}
+
+/// A client event from `ws` on `channel`. Each socket's frames are handled in order, so
+/// the others receive it after everything `ws`'s earlier frames caused (its
+/// subscription and presence join or leave included).
+fn client_marker(ws: &mut TextWs, channel: &str, marker: &str) {
+    ws.send_text(&json!({"event": "client-marker", "channel": channel, "data": {"marker": marker}}).to_string())
+        .expect("send");
+}
+
+/// A REST API event on `channel`: every subscriber receives it after the broadcasts
+/// made before it.
+fn rest_marker(sut: &Sut, channel: &str, marker: &str) {
+    let payload = json!({"name": "marker", "channel": channel, "data": json!({"marker": marker}).to_string()})
+        .to_string()
+        .into_bytes();
+    let target = signed_target("POST", &events_path(), KEY, SECRET, &now_timestamp(), Some(&payload));
+    assert_eq!(200, api(sut, "POST", &target, &payload).status);
+}
+
+/// Sends `pusher:unsubscribe` for `channel`, then subscribes to a public channel and
+/// waits for its confirmation: the unsubscription (and the presence leave) is then
+/// handled.
+fn leave(ws: &mut TextWs, channel: &str) {
+    ws.send_text(&json!({"event": "pusher:unsubscribe", "data": {"channel": channel}}).to_string()).expect("send");
+    subscribe(ws, json!({"channel": format!("after-leaving-{channel}"), "auth": ""}));
+    let confirmed = recv(ws);
+    assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
+}
+
+/// The channel's users once `done` accepts them (bounded poll: presence is recorded
+/// after the confirmation).
+fn users_when(sut: &Sut, channel: &str, done: impl Fn(&[String]) -> bool) -> Vec<String> {
+    let deadline = Instant::now() + FRAME_DEADLINE;
+    loop {
+        let mut ids = users(sut, channel).expect("no error");
+        ids.sort();
+        if done(&ids) || Instant::now() >= deadline {
+            return ids;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What the joining socket receives for its own join before a later marker: nothing on
+/// Cabby, its `member_added` on Go.
+fn own_join(channel: &str, user: &str) -> Vec<String> {
+    if cabby() { Vec::new() } else { vec![member_added(channel, user)] }
+}
+
+/// The channel's users, sorted.
+fn sorted_users(sut: &Sut, channel: &str) -> Vec<String> {
+    users_when(sut, channel, |_| true)
+}
+
+/// Joins, a second socket of a user, and leaves on one server (see the notes of
+/// `deviation_d136_presence_joiner_gets_no_member_added_for_itself`).
+fn presence_on_one_server(sut: &Sut, channel: &str) {
+    // bob joins an empty channel.
+    let (mut bob, confirmed) = join(sut, "2026.1", channel, "bob");
+    assert!(confirmed.contains(r#"\"count\":1"#), "{confirmed}");
+    assert_eq!(vec!["bob"], users_when(sut, channel, |ids| !ids.is_empty()));
+    rest_marker(sut, channel, "m1-rest");
+    assert_eq!(own_join(channel, "bob"), frames_before(&mut bob, "m1-rest"));
+
+    // alice joins: bob gets one member_added, alice none for herself.
+    let (mut alice, confirmed) = join(sut, "2026.2", channel, "alice");
+    assert!(confirmed.contains(r#"\"count\":2"#), "{confirmed}");
+    client_marker(&mut alice, channel, "m2-client");
+    assert_eq!(vec![member_added(channel, "alice")], frames_before(&mut bob, "m2-client"));
+    rest_marker(sut, channel, "m2-rest");
+    assert_eq!(own_join(channel, "alice"), frames_before(&mut alice, "m2-rest"));
+    assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m2-rest"));
+
+    // A second socket of alice: no member_added for anyone.
+    let (mut alice2, confirmed) = join(sut, "2026.3", channel, "alice");
+    assert!(confirmed.contains(r#"\"count\":2"#), "{confirmed}");
+    client_marker(&mut alice2, channel, "m3-client");
+    assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m3-client"));
+    assert_eq!(Vec::<String>::new(), frames_before(&mut alice, "m3-client"));
+    rest_marker(sut, channel, "m3-rest");
+    for ws in [&mut alice2, &mut alice, &mut bob] {
+        assert_eq!(Vec::<String>::new(), frames_before(ws, "m3-rest"));
+    }
+    assert_eq!(vec!["alice", "bob"], sorted_users(sut, channel));
+
+    // alice's second socket leaves: alice is still there, nothing is sent.
+    leave(&mut alice2, channel);
+    rest_marker(sut, channel, "m4-rest");
+    for ws in [&mut alice, &mut bob] {
+        assert_eq!(Vec::<String>::new(), frames_before(ws, "m4-rest"));
+    }
+    assert_eq!(vec!["alice", "bob"], sorted_users(sut, channel));
+
+    // Her last socket leaves: bob gets member_removed.
+    leave(&mut alice, channel);
+    rest_marker(sut, channel, "m5-rest");
+    assert_eq!(vec![member_removed(channel, "alice")], frames_before(&mut bob, "m5-rest"));
+    assert_eq!(vec!["bob"], users_when(sut, channel, |ids| ids.len() == 1));
+}
+
+/// A join on server `one` with a subscriber on server `two`, the two sharing a
+/// pub/sub (see the notes of
+/// `deviation_d136_presence_joiner_gets_no_member_added_for_itself_across_servers_over_redis`).
+fn presence_across_servers(one: &Sut, two: &Sut) {
+    let channel = &format!("presence-{}", cabby_testkit::services::unique("d136"));
+
+    let (mut bob, _) = join(two, "2026.1", channel, "bob");
+    assert_eq!(vec!["bob"], users_when(two, channel, |ids| !ids.is_empty()));
+    rest_marker(two, channel, "m1-rest");
+    assert_eq!(own_join(channel, "bob"), frames_before(&mut bob, "m1-rest"));
+
+    let (mut alice, confirmed) = join(one, "2026.2", channel, "alice");
+    assert!(confirmed.contains(r#"\"count\":1"#), "{confirmed}");
+    client_marker(&mut alice, channel, "m2-client");
+    assert_eq!(vec![member_added(channel, "alice")], frames_before(&mut bob, "m2-client"));
+    rest_marker(one, channel, "m2-rest");
+    assert_eq!(own_join(channel, "alice"), frames_before(&mut alice, "m2-rest"));
+    assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m2-rest"));
+}
+
+/// regression-for: pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)
+/// regression-for: features/pusher-presence.testfile#scenario
+/// note: Deviation D-136: on Cabby the socket whose subscription adds a user to a presence channel gets `subscription_succeeded` and no `pusher_internal:member_added` for that user; the other subscribers get one `member_added`. On Go the joining socket gets its own `member_added` too. A second socket of the same user causes no `member_added` for anyone, the users endpoint lists each user once, and `member_removed` reaches the others when the user's last socket leaves (`pusher:unsubscribe`), on both. One server, memory broker.
+/// note: ordering: a client event from the joining socket marks the end of its join for the others (a socket's frames are handled in order), and a REST event after it marks it for the joining socket; before the first join's REST event the users endpoint is polled (bounded) until the user is listed
+#[test]
+fn deviation_d136_presence_joiner_gets_no_member_added_for_itself() {
+    let sut = start(&["--broker=memory"]);
+    presence_on_one_server(&sut, "presence-team");
+}
+
+/// regression-for: pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)
+/// regression-for: features/pusher-presence.testfile#scenario
+/// note: Deviation D-136: as `deviation_d136_presence_joiner_gets_no_member_added_for_itself`, with the SQLite broker (`--broker=sqlite`, presence in memory).
+/// note: not_observable on Go: AnyCable rejects --broker=sqlite.
+#[test]
+fn deviation_d136_presence_joiner_gets_no_member_added_for_itself_with_the_sqlite_broker() {
+    cabby_testkit::sqlite_broker::rust_only();
+    let dir = cabby_testkit::sqlite_broker::DataDir::new("d136");
+    let path = format!("--sqlite_path={}", dir.db().display());
+    let sut = start(&["--broker=sqlite", &path]);
+    presence_on_one_server(&sut, "presence-team");
+}
+
+/// regression-for: pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)
+/// regression-for: features/pusher-presence.testfile#scenario
+/// note: Deviation D-136: two servers with the memory broker and Redis pub/sub (`--pubsub=redis`); a join on one server reaches the other server's subscribers through Redis. On Cabby the joining socket gets no `member_added` for itself and the subscriber on the other server gets one; on Go the joining socket gets its own too.
+/// note: ordering: as in `deviation_d136_presence_joiner_gets_no_member_added_for_itself`; presence is per server with the memory broker, so each server lists its own users
+#[test]
+fn deviation_d136_presence_joiner_gets_no_member_added_for_itself_across_servers_over_redis() {
+    let redis = cabby_testkit::services::redis().scope("pusherd136");
+    let url = format!("--redis_url={}", redis.url());
+    let args = ["--broker=memory", "--pubsub=redis", url.as_str()];
+    presence_across_servers(&start(&args), &start(&args));
+}
+
+/// regression-for: pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)
+/// regression-for: features/pusher-presence.testfile#scenario
+/// note: Deviation D-136: as `deviation_d136_presence_joiner_gets_no_member_added_for_itself_across_servers_over_redis`, with NATS pub/sub (`--pubsub=nats`).
+#[test]
+fn deviation_d136_presence_joiner_gets_no_member_added_for_itself_across_servers_over_nats() {
+    let url = format!("--nats_servers={}", cabby_testkit::services::nats().url);
+    let args = ["--broker=memory", "--pubsub=nats", url.as_str()];
+    presence_across_servers(&start(&args), &start(&args));
+}
+
+/// regression-for: pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)
+/// regression-for: features/pusher-presence.testfile#scenario
+/// note: Deviation D-136: as `deviation_d136_presence_joiner_gets_no_member_added_for_itself_across_servers_over_redis`, with Postgres pub/sub (`--pubsub=postgres`, LISTEN/NOTIFY).
+/// note: not_observable on Go: AnyCable rejects --pubsub=postgres.
+#[test]
+fn deviation_d136_presence_joiner_gets_no_member_added_for_itself_across_servers_over_postgres() {
+    cabby_testkit::postgres::rust_only();
+    let scope = cabby_testkit::postgres::PgScope::new("d136");
+    let config = scope.config();
+    let args = [
+        "--broker=memory".to_owned(),
+        "--pubsub=postgres".to_owned(),
+        format!("--postgres_url={}", config.url),
+        format!("--postgres_schema={}", config.schema),
+        format!("--postgres_channel={}", config.channel),
+    ];
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    presence_across_servers(&start(&args), &start(&args));
+}
