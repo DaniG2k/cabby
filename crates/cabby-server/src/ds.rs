@@ -46,8 +46,8 @@ use crate::node::{
     ConnectionError, Node, Session, SessionOption,
 };
 use crate::server::{
-    self, HeadersExtractor, HttpRequest, RequestInfo, ResponseFuture, ResponseWriter, SharedResponseWriter,
-    lock_writer, query_param, query_param_utf8, shared_writer, write_cors_headers,
+    self, AllowedOrigins, HeadersExtractor, HttpRequest, RequestInfo, ResponseFuture, ResponseWriter,
+    SharedResponseWriter, lock_writer, query_param, query_param_utf8, shared_writer, write_cors_headers,
 };
 use crate::sse;
 
@@ -1110,7 +1110,7 @@ pub struct Handler {
     shutdown: CancellationToken,
     extractor: Option<SharedHeadersExtractor>,
     config: Config,
-    allowed_hosts: Vec<String>,
+    allowed_hosts: AllowedOrigins,
 }
 
 /// Builds the endpoint (upstream `DSHandler(n, brk, st, m, shutdownCtx,
@@ -1129,11 +1129,7 @@ pub fn ds_handler(
         return Err(DsError("streams controller is required".to_owned()));
     };
 
-    let allowed_hosts = if config.allowed_origins.is_empty() {
-        Vec::new()
-    } else {
-        config.allowed_origins.split(',').map(str::to_owned).collect()
-    };
+    let allowed_hosts = AllowedOrigins::new(&config.allowed_origins);
 
     if let Some(m) = &metrics {
         m.register_counter(METRICS_REQUESTS_TOTAL, "The total number of durable streams HEAD/GET requests");

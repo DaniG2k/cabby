@@ -269,18 +269,18 @@ use rustls::pki_types::pem::PemObject as _;
 #[test]
 fn writes_cors_headers_like_go() {
     let mut any = ::http::HeaderMap::new();
-    write_cors_headers(&mut any, "http://example.com", &[]);
+    write_cors_headers(&mut any, "http://example.com", &AllowedOrigins::new(""));
     assert_eq!("*", any["access-control-allow-origin"]);
     assert!(any.get("vary").is_none());
 
     let mut listed = ::http::HeaderMap::new();
-    write_cors_headers(&mut listed, "http://App.example.com", &["*.example.com".to_owned()]);
+    write_cors_headers(&mut listed, "http://App.example.com", &AllowedOrigins::new("*.example.com"));
     assert_eq!("http://app.example.com", listed["access-control-allow-origin"]);
     assert_eq!("Origin", listed["vary"]);
     assert_eq!("POST, OPTIONS", listed["access-control-allow-methods"]);
 
     let mut denied = ::http::HeaderMap::new();
-    write_cors_headers(&mut denied, "http://other.com", &["example.com".to_owned()]);
+    write_cors_headers(&mut denied, "http://other.com", &AllowedOrigins::new("example.com"));
     assert!(denied.get("access-control-allow-origin").is_none());
 }
 

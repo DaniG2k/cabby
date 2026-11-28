@@ -11,6 +11,8 @@ use cabby_core::logger::Logger;
 use cabby_core::toml_config::toml_quote;
 use cabby_core::{log_debug, log_error};
 
+use crate::server::{AllowedOrigins, CORS_ALLOW_HEADERS, CORS_ALLOW_METHODS};
+
 /// Upstream `defaultAPIPath`.
 pub const DEFAULT_API_PATH: &str = "/api";
 /// Upstream `defaultMaxBodySize` (1 MB).
@@ -210,8 +212,8 @@ pub struct Server {
     broker: Arc<dyn Broker>,
     handler: Arc<dyn BroadcastHandler>,
     authenticator: Authenticator,
-    /// `Some(hosts)` when CORS headers are enabled; no hosts allow any origin.
-    cors_hosts: Option<Vec<String>>,
+    /// `Some(origins)` when CORS headers are enabled.
+    cors_hosts: Option<AllowedOrigins>,
     started: AtomicBool,
     closed: AtomicBool,
     /// Upstream `l.With("context", "api")`.
@@ -228,13 +230,7 @@ impl Server {
         conf.derive_secret()?;
         let authenticator = Authenticator::new(&conf.secret)
             .map_err(|e| ApiError { message: format!("failed to create authenticator: {e}") })?;
-        let cors_hosts = conf.add_cors_headers.then(|| {
-            if conf.cors_hosts.is_empty() {
-                Vec::new()
-            } else {
-                conf.cors_hosts.split(',').map(str::to_owned).collect()
-            }
-        });
+        let cors_hosts = conf.add_cors_headers.then(|| AllowedOrigins::new(&conf.cors_hosts));
         Ok(Self {
             conf: conf.clone(),
             broker,
@@ -424,23 +420,19 @@ pub fn api_logger() -> Logger {
 }
 
 /// Upstream `server.WriteCORSHeaders`.
-fn write_cors_headers(resp: &mut HttpResponse, req: &HttpRequest, hosts: &[String]) {
-    if hosts.is_empty() {
+fn write_cors_headers(resp: &mut HttpResponse, req: &HttpRequest, origins: &AllowedOrigins) {
+    if origins.allows_any() {
         resp.set_header("Access-Control-Allow-Origin", "*");
     } else {
         resp.add_header("Vary", "Origin");
         let origin = req.header("Origin").unwrap_or_default();
-        let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
-        if crate::server::origin_allowed(origin, &hosts) {
+        if origins.allows(origin) {
             resp.set_header("Access-Control-Allow-Origin", &origin.to_lowercase());
         }
     }
-    resp.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
+    resp.set_header("Access-Control-Allow-Methods", CORS_ALLOW_METHODS);
     resp.set_header("Access-Control-Allow-Credentials", "true");
-    resp.set_header(
-        "Access-Control-Allow-Headers",
-        "Origin, X-Requested-With, X-Request-ID, Content-Type, Accept, X-CSRF-Token, Authorization",
-    );
+    resp.set_header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
 }
 
 /// The stream of a `.../presence/<stream>/users` path (upstream regexp

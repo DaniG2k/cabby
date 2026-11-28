@@ -40,8 +40,8 @@ use tokio_util::sync::CancellationToken;
 use crate::metrics::Instrumenter;
 use crate::node::{self, CLOSE_NORMAL_CLOSURE, ConnectionError, Node, Session, SessionOption};
 use crate::server::{
-    self, ConnInfo, HeadersExtractor, HttpRequest, RequestInfo, ResponseFuture, ResponseWriter, SharedResponseWriter,
-    lock_writer, query_param, query_param_utf8, shared_writer, write_cors_headers,
+    self, AllowedOrigins, ConnInfo, HeadersExtractor, HttpRequest, RequestInfo, ResponseFuture, ResponseWriter,
+    SharedResponseWriter, lock_writer, query_param, query_param_utf8, shared_writer, write_cors_headers,
 };
 
 /// Default ping interval in seconds (upstream `DefaultPingInterval`).
@@ -651,7 +651,7 @@ pub struct Handler {
     shutdown: CancellationToken,
     extractor: Option<SharedHeadersExtractor>,
     config: Config,
-    allowed_hosts: Vec<String>,
+    allowed_hosts: AllowedOrigins,
     /// How long reading a POST body may take ([`BODY_READ_TIMEOUT`]; shorter in tests).
     body_timeout: Duration,
 }
@@ -667,11 +667,7 @@ pub fn sse_handler(
     extractor: Option<SharedHeadersExtractor>,
     config: &Config,
 ) -> Handler {
-    let allowed_hosts = if config.allowed_origins.is_empty() {
-        Vec::new()
-    } else {
-        config.allowed_origins.split(',').map(str::to_owned).collect()
-    };
+    let allowed_hosts = AllowedOrigins::new(&config.allowed_origins);
 
     if let Some(m) = &metrics {
         m.register_gauge(METRICS_CLIENTS_NUM, "The number of active SSE clients");

@@ -9,13 +9,15 @@
 //! `scheme://host[:port]` with `http` or `https`, compared with the origin's
 //! scheme, host and port; a wildcard in the host follows the host pattern rules.
 
+use std::borrow::Cow;
 use std::fmt;
 
 /// The parsed setting. An empty setting allows any origin; otherwise an origin
 /// is allowed when one of the entries matches it.
 #[derive(Debug, Clone, Default)]
 pub struct AllowedOrigins {
-    _entries: Option<Box<[()]>>,
+    /// `None`: the setting is empty.
+    entries: Option<Box<[Entry]>>,
 }
 
 /// An entry of the setting that can never match, left out of the matcher.
@@ -42,33 +44,268 @@ pub enum EntryProblem {
 }
 
 impl fmt::Display for EntryProblem {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        cabby_core::pending!("server::EntryProblem::fmt")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Whitespace => "it contains whitespace",
+            Self::Scheme => "its scheme is not http or https",
+            Self::Path => "it has a path, query or fragment",
+            Self::EmptyHost => "its host is empty",
+            Self::InvalidHost => "its host or port is not valid",
+        })
     }
 }
 
 impl AllowedOrigins {
     /// Parses a comma-separated setting, leaving out the entries that can never
     /// match.
-    pub fn new(_setting: &str) -> Self {
-        cabby_core::pending!("server::AllowedOrigins::new")
+    pub fn new(setting: &str) -> Self {
+        Self::parse(setting).0
     }
 
     /// [`AllowedOrigins::new`], plus the entries left out, in order. Empty
     /// entries are left out without being reported.
-    pub fn parse(_setting: &str) -> (Self, Vec<InvalidEntry>) {
-        cabby_core::pending!("server::AllowedOrigins::parse")
+    pub fn parse(setting: &str) -> (Self, Vec<InvalidEntry>) {
+        if setting.is_empty() {
+            return (Self { entries: None }, Vec::new());
+        }
+        let mut entries = Vec::new();
+        let mut invalid = Vec::new();
+        for entry in setting.split(',').map(str::trim) {
+            match Entry::parse(entry) {
+                Ok(Some(parsed)) => entries.push(parsed),
+                Ok(None) => {}
+                Err(problem) => invalid.push(InvalidEntry { entry: entry.to_owned(), problem }),
+            }
+        }
+        (Self { entries: Some(entries.into()) }, invalid)
     }
 
     /// Whether the setting was empty: every origin, and no origin, is allowed.
     pub fn allows_any(&self) -> bool {
-        cabby_core::pending!("server::AllowedOrigins::allows_any")
+        self.entries.is_none()
     }
 
     /// Whether an `Origin` header value (empty when absent) is allowed.
-    pub fn allows(&self, _origin: &str) -> bool {
-        cabby_core::pending!("server::AllowedOrigins::allows")
+    pub fn allows(&self, origin: &str) -> bool {
+        let Some(entries) = &self.entries else {
+            return true;
+        };
+        if entries.is_empty() {
+            return false;
+        }
+        let origin = lowercase(origin);
+        let Some(origin) = OriginParts::parse(&origin) else {
+            return false;
+        };
+        entries.iter().any(|entry| entry.matches(&origin))
     }
+}
+
+/// Lower-cases as the entries are (`str::to_lowercase`), without copying a
+/// value that is ASCII without upper-case letters.
+fn lowercase(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase() || !b.is_ascii()) {
+        Cow::Owned(s.to_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+/// One entry of the setting, lower-cased.
+#[derive(Debug, Clone)]
+enum Entry {
+    /// Compared with the origin's host and port as written, whatever the
+    /// scheme (AnyCable's `server.OriginAllowed`).
+    Host(HostPattern),
+    /// Compared with the origin's scheme, host name and port, the scheme's
+    /// default port when the origin writes none (D-128).
+    Origin { scheme: Scheme, name: HostPattern, port: u16 },
+}
+
+impl Entry {
+    /// `None` for an empty entry; an error for one that can never match.
+    fn parse(entry: &str) -> Result<Option<Self>, EntryProblem> {
+        if entry.is_empty() {
+            return Ok(None);
+        }
+        // The whitespace Go's `strings.TrimSpace` removes; a URL host has none.
+        if entry.bytes().any(|b| b.is_ascii_whitespace() || b == 0x0b) {
+            return Err(EntryProblem::Whitespace);
+        }
+        let entry = entry.to_lowercase();
+        let Some((scheme, rest)) = entry.split_once("://") else {
+            // A host never contains these, so such a pattern never matched.
+            if entry.contains(['/', '?', '#']) {
+                return Err(EntryProblem::Path);
+            }
+            return Ok(Some(Self::Host(HostPattern::new(&entry))));
+        };
+        let scheme = Scheme::parse(scheme).ok_or(EntryProblem::Scheme)?;
+        let host = rest.strip_suffix('/').unwrap_or(rest);
+        if host.contains(['/', '?', '#']) {
+            return Err(EntryProblem::Path);
+        }
+        let (name, port) = split_host(host).ok_or(EntryProblem::InvalidHost)?;
+        if name.is_empty() {
+            return Err(EntryProblem::EmptyHost);
+        }
+        if !valid_name(name) {
+            return Err(EntryProblem::InvalidHost);
+        }
+        let port = match port {
+            None => scheme.default_port(),
+            Some(port) => port.parse().map_err(|_| EntryProblem::InvalidHost)?,
+        };
+        Ok(Some(Self::Origin { scheme, name: HostPattern::new(name), port }))
+    }
+
+    fn matches(&self, origin: &OriginParts<'_>) -> bool {
+        match self {
+            Self::Host(pattern) => pattern.matches(origin.host),
+            Self::Origin { scheme, name, port } => {
+                origin.scheme == scheme.as_str() && origin.port == Some(*port) && name.matches(origin.name)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scheme {
+    Http,
+    Https,
+}
+
+impl Scheme {
+    fn parse(scheme: &str) -> Option<Self> {
+        match scheme {
+            "http" => Some(Self::Http),
+            "https" => Some(Self::Https),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+
+    fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+        }
+    }
+}
+
+/// A lower-cased host pattern: the host itself, `*` for any host, or a
+/// wildcard. Both `*.example.com` and `*example.com` match subdomains (the
+/// latter also matches the apex), but never a different domain sharing the
+/// suffix.
+#[derive(Debug, Clone)]
+struct HostPattern {
+    exact: Box<str>,
+    wildcard: Wildcard,
+}
+
+#[derive(Debug, Clone)]
+enum Wildcard {
+    None,
+    /// `*`.
+    Any,
+    /// `*.example.com`: hosts ending in `.example.com`.
+    Suffix(Box<str>),
+    /// `*example.com`: `example.com` and hosts ending in `.example.com`.
+    Domain {
+        apex: Box<str>,
+        dotted: Box<str>,
+    },
+}
+
+impl HostPattern {
+    fn new(pattern: &str) -> Self {
+        let wildcard = match pattern.strip_prefix('*') {
+            None => Wildcard::None,
+            Some("") => Wildcard::Any,
+            Some(suffix) if suffix.starts_with('.') => Wildcard::Suffix(suffix.into()),
+            Some(apex) => Wildcard::Domain { apex: apex.into(), dotted: format!(".{apex}").into() },
+        };
+        Self { exact: pattern.into(), wildcard }
+    }
+
+    fn matches(&self, host: &str) -> bool {
+        host == &*self.exact
+            || match &self.wildcard {
+                Wildcard::None => false,
+                Wildcard::Any => true,
+                Wildcard::Suffix(suffix) => host.ends_with(&**suffix),
+                Wildcard::Domain { apex, dotted } => host == &**apex || host.ends_with(&**dotted),
+            }
+    }
+}
+
+/// The parts of a lower-cased `Origin` value.
+struct OriginParts<'a> {
+    scheme: &'a str,
+    /// The host with its port as written (Go's `url.URL.Host`).
+    host: &'a str,
+    /// The host without its port.
+    name: &'a str,
+    /// The port, or the scheme's default when none is written; `None` for
+    /// another scheme without a port, or a port above 65535.
+    port: Option<u16>,
+}
+
+impl<'a> OriginParts<'a> {
+    /// `None` where Go's `url.Parse` fails or yields no host.
+    fn parse(raw: &'a str) -> Option<Self> {
+        let raw = raw.split('#').next().unwrap_or_default();
+        // Scheme: a letter, then letters, digits, `+`, `-` or `.`, then `:`.
+        let colon = raw.find(':')?;
+        let scheme = &raw[..colon];
+        let mut chars = scheme.chars();
+        if !chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        {
+            return None;
+        }
+        let rest = raw[colon + 1..].split('?').next().unwrap_or_default();
+        let authority = rest.strip_prefix("//")?.split('/').next().unwrap_or_default();
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        if host.is_empty() {
+            return None;
+        }
+        let (name, port) = split_host(host)?;
+        if !valid_name(name) {
+            return None;
+        }
+        let port = match port {
+            None => Scheme::parse(scheme).map(Scheme::default_port),
+            Some(port) => port.parse().ok(),
+        };
+        Some(Self { scheme, host, name, port })
+    }
+}
+
+/// Splits a host into its name and its port (Go `parseHost`): `None` when the
+/// port is not numeric or a `[` is not closed. An empty port is no port.
+fn split_host(host: &str) -> Option<(&str, Option<&str>)> {
+    let (name, port) = if host.starts_with('[') {
+        host.split_at(host.find(']')? + 1)
+    } else {
+        host.rfind(':').map_or((host, ""), |i| host.split_at(i))
+    };
+    if port.is_empty() {
+        return Some((name, None));
+    }
+    let port = port.strip_prefix(':')?;
+    port.bytes().all(|b| b.is_ascii_digit()).then_some((name, (!port.is_empty()).then_some(port)))
+}
+
+/// Only characters a URL host may carry unescaped (Go's host-mode unescaping).
+fn valid_name(name: &str) -> bool {
+    name.bytes().all(|b| b >= 0x80 || b.is_ascii_alphanumeric() || b"-_.~!$&'()*+,;=:[]<>\"".contains(&b))
 }
 
 #[cfg(test)]

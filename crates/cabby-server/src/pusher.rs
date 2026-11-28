@@ -1200,8 +1200,8 @@ pub struct RestApi {
     broker: Arc<dyn Broker>,
     conf: Config,
     verifier: Verifier,
-    /// `Some(hosts)` when CORS headers are enabled; no hosts allow any origin.
-    cors_hosts: Option<Vec<String>>,
+    /// `Some(origins)` when CORS headers are enabled.
+    cors_hosts: Option<server::AllowedOrigins>,
     /// How long reading a request body may take ([`server::BODY_READ_TIMEOUT`];
     /// shorter in tests).
     body_timeout: std::time::Duration,
@@ -1211,13 +1211,7 @@ impl RestApi {
     /// Upstream `NewRestAPI(h, b, c, l)`.
     pub fn new(handler: Arc<dyn BroadcastHandler>, broker: Arc<dyn Broker>, conf: Config) -> Self {
         let verifier = Verifier::new(&conf.app_key, &conf.secret);
-        let cors_hosts = conf.add_cors_headers.then(|| {
-            if conf.cors_hosts.is_empty() {
-                Vec::new()
-            } else {
-                conf.cors_hosts.split(',').map(str::to_owned).collect()
-            }
-        });
+        let cors_hosts = conf.add_cors_headers.then(|| server::AllowedOrigins::new(&conf.cors_hosts));
         Self { handler, broker, conf, verifier, cors_hosts, body_timeout: server::BODY_READ_TIMEOUT }
     }
 

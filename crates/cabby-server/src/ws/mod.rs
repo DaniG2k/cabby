@@ -58,23 +58,18 @@ pub use handler::{SessionCallback, SessionHandler, SharedHeadersExtractor, Webso
 /// Origin policy built from the comma-separated `allowed_origins` setting.
 #[derive(Debug, Clone)]
 pub struct OriginCheck {
-    /// `None`: any origin (an empty setting).
-    hosts: Option<Vec<String>>,
+    origins: crate::server::AllowedOrigins,
 }
 
 /// Builds the origin policy (upstream `ws.CheckOrigin`).
 pub fn check_origin(origins: &str) -> OriginCheck {
-    OriginCheck { hosts: (!origins.is_empty()).then(|| origins.split(',').map(str::to_owned).collect()) }
+    OriginCheck { origins: crate::server::AllowedOrigins::new(origins) }
 }
 
 impl OriginCheck {
     /// Decides a handshake given its `Origin` header (`None` when absent).
     pub fn allows(&self, origin: Option<&str>) -> bool {
-        let Some(hosts) = &self.hosts else {
-            return true;
-        };
-        let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
-        crate::server::origin_allowed(origin.unwrap_or(""), &hosts)
+        self.origins.allows(origin.unwrap_or(""))
     }
 }
 

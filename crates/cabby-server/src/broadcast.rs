@@ -125,8 +125,8 @@ impl HttpResponse {
 struct Prepared {
     /// `Bearer <secret>`, or empty when requests are not authenticated.
     auth_header: String,
-    /// `Some(hosts)` when CORS is enabled (no hosts: any origin).
-    cors_hosts: Option<Vec<String>>,
+    /// `Some(origins)` when CORS is enabled.
+    cors_hosts: Option<http_server::AllowedOrigins>,
 }
 
 fn log(level: Level, msg: &str, attrs: &[Attr]) {
@@ -175,13 +175,7 @@ impl HttpBroadcaster {
             log(Level::Info, "auto-generated authorization secret from the application secret", &[]);
         }
         let auth_header = if conf.secret.is_empty() { String::new() } else { format!("Bearer {}", conf.secret) };
-        let cors_hosts = conf.add_cors_headers.then(|| {
-            if conf.cors_hosts.is_empty() {
-                Vec::new()
-            } else {
-                conf.cors_hosts.split(',').map(str::to_owned).collect()
-            }
-        });
+        let cors_hosts = conf.add_cors_headers.then(|| http_server::AllowedOrigins::new(&conf.cors_hosts));
         *self.inner.prepared.write().unwrap_or_else(|e| e.into_inner()) = Prepared { auth_header, cors_hosts };
         Ok(())
     }

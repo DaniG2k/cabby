@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use super::{ConnInfo, origin_allowed};
+use super::{AllowedOrigins, ConnInfo};
 
 /// The parts of an incoming HTTP request the server inspects.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -330,33 +330,34 @@ fn nanoid(size: usize) -> String {
     bytes.iter().map(|b| ALPHABET[usize::from(b & 63)] as char).collect()
 }
 
-/// Upstream `WriteCORSHeaders`: no `origins` allows any origin.
-pub fn write_cors_headers(headers: &mut http::HeaderMap, origin: &str, origins: &[String]) {
+/// `Access-Control-Allow-Methods` of [`write_cors_headers`].
+pub const CORS_ALLOW_METHODS: &str = "POST, OPTIONS";
+
+/// `Access-Control-Allow-Headers` of [`write_cors_headers`].
+pub const CORS_ALLOW_HEADERS: &str =
+    "Origin, X-Requested-With, X-Request-ID, Content-Type, Accept, X-CSRF-Token, Authorization";
+
+/// Upstream `WriteCORSHeaders`: an empty setting allows any origin.
+pub fn write_cors_headers(headers: &mut http::HeaderMap, origin: &str, origins: &AllowedOrigins) {
     use http::HeaderValue;
     use http::header::{
         ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
         ACCESS_CONTROL_ALLOW_ORIGIN, VARY,
     };
 
-    if origins.is_empty() {
+    if origins.allows_any() {
         headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     } else {
         headers.append(VARY, HeaderValue::from_static("Origin"));
-        let hosts: Vec<&str> = origins.iter().map(String::as_str).collect();
-        if origin_allowed(origin, &hosts)
+        if origins.allows(origin)
             && let Ok(value) = HeaderValue::from_str(&origin.to_lowercase())
         {
             headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, value);
         }
     }
-    headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("POST, OPTIONS"));
+    headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static(CORS_ALLOW_METHODS));
     headers.insert(ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
-    headers.insert(
-        ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static(
-            "Origin, X-Requested-With, X-Request-ID, Content-Type, Accept, X-CSRF-Token, Authorization",
-        ),
-    );
+    headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static(CORS_ALLOW_HEADERS));
 }
 
 #[cfg(test)]
