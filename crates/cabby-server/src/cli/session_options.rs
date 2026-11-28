@@ -246,6 +246,33 @@ mod tests {
         assert_eq!(vec!["\u{FFFD}", "\u{FFFD}"], values);
     }
 
+    fn prev_sid(target: &str, headers: &[(&str, &str)]) -> Vec<String> {
+        let headers = headers.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        let req = crate::server::HttpRequest { target: target.into(), headers, ..Default::default() };
+        let info = RequestInfo::new(&req, None).expect("request info");
+        SessionSettings::params_options(&info)
+            .into_iter()
+            .filter_map(|o| match o {
+                SessionOption::PrevSid(sid) => Some(sid),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Pins D-129: the previous session id is read from `X-Cabby-Restore-Sid`,
+    /// then `X-AnyCable-Restore-Sid`, then `?sid=`.
+    #[test]
+    fn deviation_d129_x_cabby_restore_sid_names_the_previous_session() {
+        assert_eq!(vec!["c1"], prev_sid("/cable", &[("X-Cabby-Restore-Sid", "c1")]));
+        assert_eq!(
+            vec!["c1"],
+            prev_sid("/cable?sid=p1", &[("X-AnyCable-Restore-Sid", "a1"), ("X-Cabby-Restore-Sid", "c1")])
+        );
+        assert_eq!(vec!["a1"], prev_sid("/cable?sid=p1", &[("X-AnyCable-Restore-Sid", "a1")]));
+        assert_eq!(vec!["p1"], prev_sid("/cable?sid=p1", &[("X-Cabby-Restore-Sid", "")]));
+        assert!(prev_sid("/cable", &[]).is_empty());
+    }
+
     #[test]
     fn extended_protocol_sets_keepalive_and_pong_timeout() {
         let mut c = Config::new();

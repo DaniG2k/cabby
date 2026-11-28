@@ -432,6 +432,35 @@ mod tests {
         assert_eq!("1", info.param("\u{FFFD}"));
     }
 
+    fn info_with_headers(headers: &[(&str, &str)]) -> RequestInfo {
+        let headers = headers.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        RequestInfo::new(&HttpRequest { target: "/cable".into(), headers, ..Default::default() }, None).unwrap()
+    }
+
+    /// Pins D-129: an `X-AnyCable-<suffix>` header the server reads is read as
+    /// `X-Cabby-<suffix>` first (names compared case-insensitively, the last
+    /// value of a repeated header). The Cabby header wins when both are set; an
+    /// empty or missing one leaves the AnyCable header, which reads as before.
+    #[test]
+    fn deviation_d129_cabby_headers_are_read_before_anycable_headers() {
+        let restore = |headers: &[(&str, &str)]| info_with_headers(headers).anycable_header("X-ANYCABLE-RESTORE-SID");
+        assert_eq!("c1", restore(&[("x-cabby-restore-sid", "c1")]));
+        assert_eq!("c1", restore(&[("X-CABBY-RESTORE-SID", "c1")]));
+        assert_eq!("c2", restore(&[("x-cabby-restore-sid", "c1"), ("X-Cabby-Restore-Sid", "c2")]));
+        assert_eq!("c1", restore(&[("x-anycable-restore-sid", "a1"), ("x-cabby-restore-sid", "c1")]));
+        assert_eq!("c1", restore(&[("x-cabby-restore-sid", "c1"), ("x-anycable-restore-sid", "a1")]));
+        assert_eq!("a1", restore(&[("x-cabby-restore-sid", ""), ("x-anycable-restore-sid", "a1")]));
+        assert_eq!("a1", restore(&[("x-anycable-restore-sid", "a1")]));
+        assert_eq!("", restore(&[("x-cabby-restore-sid", "")]));
+        assert_eq!("", restore(&[("x-cabby-other", "c1")]));
+        // Any suffix, as for `X-AnyCable-*`; a key without the prefix names nothing.
+        let info = info_with_headers(&[("X-Cabby-Sid", "432"), ("x-anycable-ping-interval", "10")]);
+        assert_eq!("432", info.anycable_header("X-ANYCABLE-SID"));
+        assert_eq!("10", info.anycable_header("x-anycable-ping-interval"));
+        assert_eq!("", info.anycable_header("SID"));
+        assert_eq!("", info.anycable_header("X-CABBY-SID"));
+    }
+
     #[test]
     fn generates_21_character_uids() {
         let uid = fetch_uid(&HttpRequest::default()).unwrap();
