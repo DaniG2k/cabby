@@ -500,6 +500,19 @@ mod tests {
         }
     }
 
+    /// An origin with another scheme (the web view of a mobile or desktop app)
+    /// is allowed by a host pattern, which matches any scheme. A full origin is
+    /// `http` or `https`, so an entry with another scheme is reported and left
+    /// out.
+    #[test]
+    fn an_origin_with_another_scheme_is_allowed_by_a_host_pattern() {
+        assert!(allows("localhost", "capacitor://localhost"));
+        assert!(allows("https://app.example.com,localhost", "capacitor://localhost"));
+        assert!(!allows("https://localhost", "capacitor://localhost"));
+        assert!(!allows("capacitor://localhost", "capacitor://localhost"));
+        assert_eq!(invalid("capacitor://localhost"), vec![("capacitor://localhost".to_owned(), EntryProblem::Scheme)]);
+    }
+
     /// An entry without a port matches the scheme's default port, given or
     /// omitted in the origin.
     #[test]

@@ -139,8 +139,10 @@ case-insensitively:
 A host pattern is compared with the origin's host and port as written, whatever the scheme, as in
 AnyCable. A full origin (`http` or `https`) needs the same scheme and host; without a port it
 matches the scheme's default port (443, 80) whether the origin writes it or not, and with a port
-only that port. A trailing slash (`https://app.example.com/`) is ignored. AnyCable compares every
-entry with the host, so a full origin never matches there (deviation D-128).
+only that port. A trailing slash (`https://app.example.com/`) is ignored. For an origin with
+another scheme, such as `capacitor://localhost` from a mobile app, use a host pattern
+(`localhost`). AnyCable compares every entry with the host, so a full origin never matches there
+(deviation D-128).
 
 An entry that can never match is ignored, and Cabby logs one warning for it at startup:
 
