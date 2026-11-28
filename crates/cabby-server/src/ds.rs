@@ -2086,6 +2086,17 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         assert!(resp.starts_with("http/1.1 200") && resp.ends_with(r#"[{"n":1}]"#), "{resp}");
     }
 
+    /// Pins D-131: a Durable Streams response carries `x-cabby-version`
+    /// (Cabby's version) next to `x-anycable-version`, which is unchanged.
+    #[test]
+    fn deviation_d131_responses_carry_the_cabby_version() {
+        let endpoint = Served::new(None);
+        let resp = request(endpoint.addr, "GET", "/ds/s?offset=-1");
+        assert!(resp.starts_with("http/1.1 200"), "{resp}");
+        assert!(resp.contains("\r\nx-anycable-version: 1.6.22\r\n"), "{resp}");
+        assert!(resp.contains(&format!("\r\nx-cabby-version: {}\r\n", env!("CARGO_PKG_VERSION"))), "{resp}");
+    }
+
     #[test]
     fn close_codes_map_to_statuses() {
         assert_eq!(401, ws_code_to_http(CLOSE_NORMAL_CLOSURE, "Auth Failed"));

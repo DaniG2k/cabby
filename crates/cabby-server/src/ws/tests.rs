@@ -184,6 +184,26 @@ fn deviation_d130_cabby_token_subprotocol_upgrades_as_anycable_token() {
     server.shutdown();
 }
 
+/// Pins D-131: the 101 response carries `x-cabby-version` (Cabby's version)
+/// next to `x-anycable-version`, which is unchanged.
+#[test]
+fn deviation_d131_upgrade_carries_the_cabby_version() {
+    let (server, addr, rx) = ws_server(&Config::new());
+    let mut stream = connect(addr);
+    write!(
+        stream,
+        "GET /cable HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    )
+    .unwrap();
+    let resp = read_response(&mut stream);
+    assert_eq!(101, resp.status);
+    assert_eq!(Some("1.6.22"), resp.header("x-anycable-version"));
+    assert_eq!(Some(env!("CARGO_PKG_VERSION")), resp.header("x-cabby-version"));
+    let _ = session(&rx);
+    server.shutdown();
+}
+
 #[test]
 fn rejects_bad_handshakes_like_gorilla() {
     let mut config = Config::new();

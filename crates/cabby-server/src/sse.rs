@@ -1532,6 +1532,18 @@ mod tests {
         endpoint.wait_for_sessions(1);
     }
 
+    /// Pins D-131: an SSE response carries `x-cabby-version` (Cabby's version)
+    /// next to `x-anycable-version`, which is unchanged.
+    #[test]
+    fn deviation_d131_responses_carry_the_cabby_version() {
+        let endpoint = Served::signing_in(true);
+        let (mut stream, _) = endpoint.send("GET /events?stream=s HTTP/1.1");
+        let resp = crate::server::tests::support::read_response(&mut stream);
+        assert_eq!(200, resp.status);
+        assert_eq!(Some("1.6.22"), resp.header("x-anycable-version"));
+        assert_eq!(Some(env!("CARGO_PKG_VERSION")), resp.header("x-cabby-version"));
+    }
+
     /// Pins D-120 over a socket: a GET whose stream is not valid UTF-8 once
     /// decoded is answered 400 before sign-in, as the other GETs whose command
     /// cannot be built are; the encoded U+FFFD subscribes.
