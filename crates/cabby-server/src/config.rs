@@ -74,6 +74,7 @@ cabby_core::toml_section!(MetricsConfig, "metrics.Config" {
     "port" => port,
     "tags" => tags,
     "statsd" => statsd,
+    "namespace" => namespace,
 });
 
 impl MetricsConfig {

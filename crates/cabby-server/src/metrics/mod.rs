@@ -117,13 +117,25 @@ pub(crate) struct Shared {
     pub(crate) counters: Registry<Counter>,
     pub(crate) gauges: Registry<Gauge>,
     pub(crate) tags: RwLock<Option<StringMap>>,
+    /// The prefix of the Prometheus names (D-133).
+    namespace: &'static str,
 }
 
 impl Shared {
     pub(crate) fn prometheus(&self) -> String {
         let tags = self.tags.read().unwrap_or_else(|e| e.into_inner());
-        prometheus::render(&self.counters.load(), &self.gauges.load(), tags.as_ref())
+        prometheus::render(self.namespace, &self.counters.load(), &self.gauges.load(), tags.as_ref())
     }
+}
+
+/// The namespace `metrics.namespace` names (D-133); empty is the default.
+pub(crate) fn namespace(name: &str) -> Result<&'static str, MetricsError> {
+    if name.is_empty() {
+        return Ok(PROMETHEUS_NAMESPACE);
+    }
+    [PROMETHEUS_NAMESPACE, CABBY_NAMESPACE].into_iter().find(|ns| *ns == name).ok_or_else(|| {
+        MetricsError(format!("unknown metrics namespace {name:?}: use {PROMETHEUS_NAMESPACE} or {CABBY_NAMESPACE}"))
+    })
 }
 
 /// The metrics registry (upstream `Metrics`).
@@ -155,11 +167,20 @@ fn sorted<T>(map: &HashMap<String, Arc<T>>) -> Vec<&Arc<T>> {
 impl Metrics {
     /// Upstream `NewMetrics(writers, rotateIntervalSeconds)`.
     pub fn new(writers: Vec<Arc<dyn IntervalWriter>>, rotate_interval_seconds: u64) -> Self {
+        Self::in_namespace(writers, rotate_interval_seconds, PROMETHEUS_NAMESPACE)
+    }
+
+    fn in_namespace(
+        writers: Vec<Arc<dyn IntervalWriter>>,
+        rotate_interval_seconds: u64,
+        namespace: &'static str,
+    ) -> Self {
         Self {
             shared: Arc::new(Shared {
                 counters: ArcSwap::from_pointee(HashMap::new()),
                 gauges: ArcSwap::from_pointee(HashMap::new()),
                 tags: RwLock::new(None),
+                namespace,
             }),
             registering: Mutex::new(()),
             writers: Mutex::new(writers),
@@ -180,6 +201,7 @@ impl Metrics {
     /// [`Metrics::from_config`] with the main server's bind host (upstream
     /// `server.Host`, set from `server.host` by the CLI).
     pub fn from_config_with_server_host(config: &Config, server_host: &str) -> Result<Self, MetricsError> {
+        let namespace = namespace(&config.namespace)?;
         let mut writers: Vec<Arc<dyn IntervalWriter>> = Vec::new();
         if config.log_enabled() {
             if config.log_formatter_enabled() {
@@ -190,7 +212,7 @@ impl Metrics {
         }
 
         let rotate = u64::try_from(config.rotate_interval).unwrap_or(0);
-        let mut instance = Self::new(writers, rotate);
+        let mut instance = Self::in_namespace(writers, rotate, namespace);
         if let Some(tags) = &config.tags {
             instance.default_tags(tags.clone());
         }

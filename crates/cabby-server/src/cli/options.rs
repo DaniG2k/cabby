@@ -65,7 +65,7 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 
 /// The last line of `--help` (D-061). Cabby-only settings (D-065) have no
 /// `ANYCABLE_*` name; a test checks that each one is named here.
-const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_SENTINEL_TLS and CABBY_POSTGRES_*.";
+const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE and CABBY_POSTGRES_*.";
 
 const SERVER: &str = "SERVER:";
 const SSL: &str = "SSL:";
@@ -400,6 +400,15 @@ fn finalize(state: State, emit: &mut dyn FnMut(&str)) -> Config {
 
     if !metrics_filter.is_empty() {
         c.metrics.log_filter = Some(split(&metrics_filter, ','));
+    }
+
+    // Another metrics namespace names the StatsD prefix too, unless that is set
+    // to a value of its own (D-133).
+    if let Ok(namespace) = crate::metrics::namespace(&c.metrics.namespace)
+        && namespace != crate::metrics::PROMETHEUS_NAMESPACE
+        && c.metrics.statsd.prefix == crate::metrics::StatsdConfig::new().prefix
+    {
+        c.metrics.statsd.prefix = format!("{namespace}.");
     }
 
     if !enats_routes.is_empty() {
@@ -1328,6 +1337,16 @@ fn metrics_flags(c: &Config) -> Vec<Flag> {
                 c.app.stats_refresh_interval,
                 "How often to refresh the server stats (in seconds)",
                 |s, v| s.c.app.stats_refresh_interval = v,
+            ),
+            // Cabby only (D-133): no `ANYCABLE_*` alias.
+            with_env(
+                str_flag(
+                    "metrics_namespace",
+                    &c.metrics.namespace,
+                    "Metrics namespace, anycable_go or cabby: the prefix of Prometheus metric names and of the default StatsD prefix (Cabby only)",
+                    |s, v| s.c.metrics.namespace = v,
+                ),
+                &["CABBY_METRICS_NAMESPACE"],
             ),
         ],
     )
@@ -2270,7 +2289,7 @@ mod tests {
     }
 
     /// Pins D-061: the help footer names every Cabby-only variable, the flags
-    /// that have no `ANYCABLE_*` name (D-065, D-069, D-115).
+    /// that have no `ANYCABLE_*` name (D-065, D-069, D-115, D-133).
     #[test]
     fn deviation_d061_cabby_only_variables_are_named_in_help() {
         let cabby_only: Vec<String> = definitions(&Config::new())

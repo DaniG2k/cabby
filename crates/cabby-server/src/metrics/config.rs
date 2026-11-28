@@ -41,6 +41,7 @@ cabby_core::toml_section!(Config, "metrics.Config" {
     "port" => port,
     "tags" => tags,
     "statsd" => statsd,
+    "namespace" => namespace,
 });
 
 impl Config {
@@ -117,6 +118,13 @@ impl Config {
                 }
             }
             None => out.push_str("# tags.key = \"value\"\n"),
+        }
+        // Cabby only (D-133): commented out at its default.
+        out.push_str("# Metrics namespace, anycable_go or cabby (Cabby only)\n");
+        if self.namespace == super::PROMETHEUS_NAMESPACE {
+            out.push_str("# namespace = \"cabby\"\n");
+        } else {
+            out.push_str(&format!("namespace = {}\n", toml_quote(&self.namespace)));
         }
         out.push_str("# StatsD configuration\n");
         let prefix = if statsd.enabled() { "" } else { "# " };

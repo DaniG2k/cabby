@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use cabby_core::common::StringMap;
 
-use super::{Counter, Gauge, PROMETHEUS_NAMESPACE, sorted};
+use super::{Counter, Gauge, sorted};
 
 /// Escapes a Prometheus label value per the text exposition format (`\`, `"`, `\n`).
 fn escape_label_value(v: &str) -> String {
@@ -36,8 +36,10 @@ fn prom_tags(tags: Option<&StringMap>) -> String {
     format!("{{{}}}", parts.join(", "))
 }
 
-/// Upstream `Metrics.Prometheus`: counters, then gauges (each in name order).
+/// Upstream `Metrics.Prometheus`: counters, then gauges (each in name order),
+/// named `<namespace>_<name>`.
 pub(super) fn render(
+    namespace: &str,
     counters: &HashMap<String, Arc<Counter>>,
     gauges: &HashMap<String, Arc<Gauge>>,
     tags: Option<&StringMap>,
@@ -47,8 +49,8 @@ pub(super) fn render(
     let mut metric = |name: &str, desc: &str, kind: &str, value: u64| {
         let _ = write!(
             buf,
-            "\n# HELP {PROMETHEUS_NAMESPACE}_{name} {desc}\n# TYPE {PROMETHEUS_NAMESPACE}_{name} {kind}\n\
-             {PROMETHEUS_NAMESPACE}_{name}{tags} {value}\n"
+            "\n# HELP {namespace}_{name} {desc}\n# TYPE {namespace}_{name} {kind}\n\
+             {namespace}_{name}{tags} {value}\n"
         );
     };
     for c in sorted(counters) {
