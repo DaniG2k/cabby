@@ -78,6 +78,11 @@ pub trait HeadersExtractor {
     fn extract_headers(&self, req: &HttpRequest) -> HashMap<String, String>;
 }
 
+/// The WebSocket subprotocol prefix that carries a token (upstream).
+const ANYCABLE_TOKEN_PROTOCOL: &str = "anycable-token.";
+/// Cabby's name for [`ANYCABLE_TOKEN_PROTOCOL`], read first (D-130).
+const CABBY_TOKEN_PROTOCOL: &str = "cabby-token.";
+
 /// Upstream `remoteAddrHeader`.
 pub const REMOTE_ADDR_HEADER: &str = "REMOTE_ADDR";
 
@@ -106,14 +111,17 @@ impl HeadersExtractor for DefaultHeadersExtractor {
         }
 
         if !self.auth_header.is_empty() {
-            // A token passed as a WebSocket subprotocol (`anycable-token.<token>`).
+            // A token passed as a WebSocket subprotocol: `cabby-token.<token>`
+            // (D-130), else `anycable-token.<token>`; the first protocol with
+            // the prefix gives the token, and an empty one is none.
             let protocols = req.header("sec-websocket-protocol");
-            if protocols.contains("anycable-token.") {
-                let token =
-                    protocols.split(',').map(str::trim).find_map(|p| p.strip_prefix("anycable-token.")).unwrap_or("");
-                if !token.is_empty() {
-                    res.insert(self.auth_header.clone(), token.to_owned());
-                }
+            let token = [CABBY_TOKEN_PROTOCOL, ANYCABLE_TOKEN_PROTOCOL]
+                .into_iter()
+                .filter(|prefix| protocols.contains(prefix))
+                .map(|prefix| protocols.split(',').map(str::trim).find_map(|p| p.strip_prefix(prefix)).unwrap_or(""))
+                .find(|token| !token.is_empty());
+            if let Some(token) = token {
+                res.insert(self.auth_header.clone(), token.to_owned());
             }
 
             let value = req.header(&self.auth_header);
