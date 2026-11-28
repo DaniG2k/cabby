@@ -328,6 +328,9 @@ impl Runner {
         }
 
         let context = || [Attr::new("context", LogValue::String("config".into()))];
+        for warning in allowed_origins_warnings(&self.config) {
+            crate::metrics::log(Level::Warn, &warning, &context());
+        }
         if let Some(warning) = redis_broadcast_warning(&self.config) {
             crate::metrics::log(Level::Warn, &warning, &context());
         }
@@ -1051,9 +1054,19 @@ derived from it. Remove the setting to silence this warning";
 
 /// D-128: one warning for each entry of `allowed_origins` (and of the API's
 /// `cors_hosts`) that can never match, logged at startup.
-#[allow(dead_code)]
-fn allowed_origins_warnings(_c: &Config) -> Vec<String> {
-    cabby_core::pending!("cli::allowed_origins_warnings")
+fn allowed_origins_warnings(c: &Config) -> Vec<String> {
+    [("allowed_origins", &c.server.allowed_origins), ("api.cors_hosts", &c.api.cors_hosts)]
+        .into_iter()
+        .flat_map(|(setting, value)| {
+            server::AllowedOrigins::parse(value).1.into_iter().map(move |invalid| {
+                format!(
+                    "{setting} entry {:?} never matches and is ignored: {}. Fix or remove the entry to silence this \
+warning",
+                    invalid.entry, invalid.problem
+                )
+            })
+        })
+        .collect()
 }
 
 /// The log record of a start-up note (D-060, D-061, D-086). An environment conflict
