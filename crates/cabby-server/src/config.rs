@@ -362,13 +362,12 @@ impl Config {
         Ok(())
     }
 
-    /// Renders the full annotated configuration file (upstream `Config.ToToml`).
+    /// Renders the full annotated configuration file (upstream `Config.ToToml`),
+    /// under Cabby's header (D-135).
     pub fn to_toml(&self) -> String {
         let mut out = String::new();
 
-        out.push_str(
-            "# AnyCable server configuration.\n# Read more at https://docs.anycable.io/anycable-go/configuration\n\n",
-        );
+        out.push_str("# Cabby server configuration.\n# Read more at https://docs.cabbyhq.com/configuration\n\n");
         out.push_str("# General settings\n\n");
 
         out.push_str("# Public mode disables connection authentication, pub/sub streams and broadcasts verification\n");
