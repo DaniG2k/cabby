@@ -2360,6 +2360,65 @@ mod tests {
         assert!(!notes.contains("secret-1") && !notes.contains("secret-2"), "{notes}");
     }
 
+    /// The variables the Docker image sets (`ENV NAME=value` lines of the
+    /// repository's `Dockerfile`, one variable per line).
+    fn image_env() -> Vec<(String, String)> {
+        let dockerfile = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Dockerfile")).unwrap();
+        dockerfile
+            .lines()
+            .filter_map(|l| l.strip_prefix("ENV "))
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').expect("ENV NAME=value");
+                (k.to_owned(), v.trim_matches('"').to_owned())
+            })
+            .collect()
+    }
+
+    /// Pins D-134: the Docker image's `ANYCABLE_HOST` and
+    /// `ANYCABLE_BROADCAST_ADAPTER` defaults, listed in `CABBY_IMAGE_DEFAULTS`,
+    /// do not conflict with a `CABBY_HOST` or `CABBY_BROADCAST_ADAPTER` the user
+    /// sets: the `CABBY_*` value is used, as before, and no conflict is noted.
+    /// An `ANYCABLE_*` value other than the image's is the user's own and still
+    /// conflicts; without the list nothing changes.
+    #[test]
+    fn deviation_d134_image_defaults_do_not_conflict_with_cabby_names() {
+        let conflict = |name: &str| StartupNote::EnvConflict {
+            cabby: format!("CABBY_{name}"),
+            anycable: format!("ANYCABLE_{name}"),
+        };
+        let image = image_env();
+        let names: Vec<&str> = image.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(vec!["ANYCABLE_HOST", "ANYCABLE_BROADCAST_ADAPTER", "CABBY_IMAGE_DEFAULTS"], names);
+        let with = |extra: &[(&str, &str)]| {
+            let mut env: Vec<(&str, &str)> = image.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            for &(k, v) in extra {
+                env.retain(|(name, _)| *name != k);
+                env.push((k, v));
+            }
+            let c = run(&[], &env).0.unwrap().0;
+            (c.server.host, c.broadcast_adapters.join(","), c.startup_notes)
+        };
+
+        assert_eq!(("0.0.0.0".to_owned(), "http".to_owned(), vec![]), with(&[]), "the image's defaults");
+        assert_eq!(
+            ("10.0.0.1".to_owned(), "http,redisx".to_owned(), vec![]),
+            with(&[("CABBY_HOST", "10.0.0.1"), ("CABBY_BROADCAST_ADAPTER", "http,redisx")])
+        );
+        assert_eq!(("10.0.0.2".to_owned(), "http".to_owned(), vec![]), with(&[("ANYCABLE_HOST", "10.0.0.2")]));
+        assert_eq!(
+            ("10.0.0.1".to_owned(), "http".to_owned(), vec![conflict("HOST")]),
+            with(&[("ANYCABLE_HOST", "10.0.0.2"), ("CABBY_HOST", "10.0.0.1")]),
+            "both set by the user"
+        );
+        assert_eq!(
+            ("10.0.0.1".to_owned(), "http".to_owned(), vec![conflict("HOST")]),
+            with(&[("CABBY_IMAGE_DEFAULTS", ""), ("CABBY_HOST", "10.0.0.1")]),
+            "without the list, as before"
+        );
+        let (res, _) = run(&[], &[("ANYCABLE_HOST", "0.0.0.0"), ("CABBY_HOST", "10.0.0.1")]);
+        assert_eq!(vec![conflict("HOST")], res.unwrap().0.startup_notes, "outside the image, as before");
+    }
+
     /// Pins D-061: with only `ANYCABLE_*` variables, nothing changes.
     #[test]
     fn deviation_d061_anycable_env_still_works() {
