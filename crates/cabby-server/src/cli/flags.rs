@@ -160,15 +160,28 @@ pub(crate) fn env_var_names(name: &str) -> Vec<String> {
     vec![cabby, anycable]
 }
 
+/// The variable that lists the Docker image's own defaults as
+/// `NAME=value` entries separated by whitespace (D-134).
+pub(crate) const IMAGE_DEFAULTS_ENV: &str = "CABBY_IMAGE_DEFAULTS";
+
 /// The two prefixed names among `vars` when both are set to different values
 /// in `env` (D-061). The `CABBY_*` value wins; the caller notes the conflict.
+/// An `ANYCABLE_*` value that [`IMAGE_DEFAULTS_ENV`] lists as the image's
+/// default is no conflict (D-134).
 pub(crate) fn env_conflict(vars: &[String], env: &crate::config::EnvMap) -> Option<(String, String)> {
     let cabby = vars.iter().find(|v| v.starts_with(CABBY_PREFIX))?;
     let anycable = vars.iter().find(|v| v.starts_with(ANYCABLE_PREFIX))?;
     match (env.get(cabby), env.get(anycable)) {
-        (Some(a), Some(b)) if a != b => Some((cabby.clone(), anycable.clone())),
+        (Some(a), Some(b)) if a != b && !image_default(env, anycable, b) => Some((cabby.clone(), anycable.clone())),
         _ => None,
     }
+}
+
+/// Whether `name=value` is one of the image's defaults (D-134).
+fn image_default(env: &crate::config::EnvMap, name: &str, value: &str) -> bool {
+    env.get(IMAGE_DEFAULTS_ENV).is_some_and(|defaults| {
+        defaults.split_whitespace().filter_map(|d| d.split_once('=')).any(|(n, v)| n == name && v == value)
+    })
 }
 
 /// The application (urfave `cli.App`) settings that show in help and version output.
