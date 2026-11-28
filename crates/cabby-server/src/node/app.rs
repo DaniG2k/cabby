@@ -188,6 +188,35 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+thread_local! {
+    /// The socket of the Pusher session whose presence join is being added on
+    /// this thread (see [`JoiningPusherSocket`]).
+    static JOINING_PUSHER_SOCKET: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+}
+
+/// While alive, the presence join reported on this thread is broadcast with
+/// `exclude_socket` set to the joining Pusher session's id (D-136): a Pusher
+/// client learns the members from `subscription_succeeded`, and Pusher sends
+/// `member_added` to the other subscribers only. The broker reports a new
+/// member through [`Presenter::handle_join`] before `presence_add` returns, on
+/// the calling thread (the memory broker, and the brokers built on it); the
+/// exclusion then travels with the broadcast, through pub/sub to every node.
+/// Action Cable sessions get their own join, as in AnyCable.
+struct JoiningPusherSocket;
+
+impl JoiningPusherSocket {
+    fn enter(sid: String) -> Self {
+        JOINING_PUSHER_SOCKET.set(Some(sid));
+        Self
+    }
+}
+
+impl Drop for JoiningPusherSocket {
+    fn drop(&mut self) {
+        JOINING_PUSHER_SOCKET.set(None);
+    }
+}
+
 fn broker_error(e: BrokerError) -> NodeError {
     NodeError(e.message)
 }
@@ -1341,23 +1370,26 @@ impl Node {
         self.hub.size()
     }
 
-    /// Upstream `HandleJoin` / `HandleLeave` (also via [`Presenter`]).
+    /// Upstream `HandleJoin` / `HandleLeave` (also via [`Presenter`]). A join
+    /// reported while a Pusher session joins on this thread skips that
+    /// session's socket (D-136, see [`JoiningPusherSocket`]).
     pub fn handle_join(&self, stream: &str, msg: &PresenceEvent) {
-        self.broadcast_presence_event(stream, msg);
+        let exclude_socket = JOINING_PUSHER_SOCKET.take().unwrap_or_default();
+        self.broadcast_presence_event(stream, msg, exclude_socket);
     }
 
     pub fn handle_leave(&self, stream: &str, msg: &PresenceEvent) {
-        self.broadcast_presence_event(stream, msg);
+        self.broadcast_presence_event(stream, msg, String::new());
     }
 
-    fn broadcast_presence_event(&self, stream: &str, msg: &PresenceEvent) {
+    fn broadcast_presence_event(&self, stream: &str, msg: &PresenceEvent, exclude_socket: String) {
         let _ = self.broker().handle_broadcast(&StreamMessage {
             stream: stream.to_owned(),
             data: cabby_core::gojson::to_string(msg),
             meta: Some(StreamMessageMetadata {
+                exclude_socket,
                 broadcast_type: PRESENCE_TYPE.to_owned(),
                 transient: true,
-                ..Default::default()
             }),
             ..Default::default()
         });
@@ -1519,6 +1551,7 @@ impl Node {
                 };
                 // The broker keeps the info beyond this message.
                 let info = presence.info.as_ref().map_or(serde_json::Value::Null, cabby_core::gojson::deep::bounded);
+                let _joining = s.is_pusher().then(|| JoiningPusherSocket::enter(sid.clone()));
                 broker.presence_add(&stream, &sid, &presence.id, info).map(|_| ()).map_err(broker_error)
             }
             PRESENCE_LEAVE_TYPE => broker.presence_remove(&stream, &sid).map(|_| ()).map_err(broker_error),
