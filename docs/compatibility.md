@@ -35,6 +35,9 @@ instead of `1.6.22`, and Cabby sends no telemetry. The `x-anycable-version` head
 `secret = "none"`) is treated as not set, as in AnyCable 1.6.22, and Cabby logs a warning at
 startup; remove the setting, or set a real secret. `none` still turns off a single secret, such
 as `--http_rpc_secret=none` (D-086, [`docs/configuration.md`](configuration.md#secrets-and-none)).
+`--allowed_origins` also accepts full origins such as `https://app.example.com`, which never
+match in AnyCable, and Cabby warns at startup about entries that can never match (D-128,
+[`docs/configuration.md`](configuration.md#allowed-origins)).
 
 ## Supported for compatibility
 

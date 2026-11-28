@@ -116,6 +116,41 @@ treated as not set too, with a similar warning. AnyCable 1.6.22 treats the appli
 `none` and the `[rpc]` and `[http_broadcast]` keys the same way, without a warning; AnyCable
 1.6.21 used `none` as the application secret (deviation D-086).
 
+## Allowed origins
+
+`--allowed_origins` (`CABBY_ALLOWED_ORIGINS`, `allowed_origins` under `[server]`) is a
+comma-separated list of the origins whose pages may open WebSocket connections and get CORS
+headers from SSE, Durable Streams, the HTTP broadcast endpoint (`--http_broadcast_cors`) and the
+Pusher REST API. Empty, the default, allows every origin. `cors_hosts` under `[api]` takes the
+same entries for the API's CORS headers. An entry takes one of two forms, compared
+case-insensitively:
+
+| Entry | Matches | Doesn't match |
+|---|---|---|
+| `example.com` (host pattern) | `http://example.com`, `https://example.com` | `https://example.com:443`, `https://app.example.com` |
+| `localhost:8000` | `http://localhost:8000` | `http://localhost` |
+| `*.example.com` | `https://app.example.com` | `https://example.com` |
+| `*example.com` | `https://example.com`, `https://app.example.com` | `https://otherexample.com` |
+| `*` | any origin | `null`, an empty `Origin` |
+| `https://app.example.com` (full origin) | `https://app.example.com`, `https://app.example.com:443` | `http://app.example.com`, `https://app.example.com:8443` |
+| `http://localhost:8000` | `http://localhost:8000` | `http://localhost`, `https://localhost:8000` |
+| `https://*.example.com` | `https://app.example.com` | `http://app.example.com`, `https://example.com` |
+
+A host pattern is compared with the origin's host and port as written, whatever the scheme, as in
+AnyCable. A full origin (`http` or `https`) needs the same scheme and host; without a port it
+matches the scheme's default port (443, 80) whether the origin writes it or not, and with a port
+only that port. A trailing slash (`https://app.example.com/`) is ignored. AnyCable compares every
+entry with the host, so a full origin never matches there (deviation D-128).
+
+An entry that can never match is ignored, and Cabby logs one warning for it at startup:
+
+```text
+WRN allowed_origins entry "https://app.example.com/path" never matches and is ignored: it has a path, query or fragment. Fix or remove the entry to silence this warning context=config
+```
+
+The other reasons are a scheme other than `http` or `https`, an empty host, whitespace inside the
+entry, and a host or port that no origin has. `cabby --print-config` prints the setting as written.
+
 ## Request body limits
 
 Request bodies of the HTTP broadcast endpoint and of the API are limited to 1 MiB by default;

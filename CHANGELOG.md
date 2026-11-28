@@ -8,6 +8,26 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Added
+
+- `--allowed_origins` (and `cors_hosts` under `[api]`) accepts full origins next to host
+  patterns: `https://app.example.com`, `http://localhost:8000`, `https://*.example.com`. Such an
+  entry needs the origin's scheme and host; without a port it matches the scheme's default port,
+  written or not, and with a port only that port. A trailing slash is ignored. Before, as in
+  AnyCable, an entry with a scheme never matched: the WebSocket upgrade was refused and CORS
+  responses had no `Access-Control-Allow-Origin` (D-128,
+  [`docs/configuration.md`](docs/configuration.md#allowed-origins)).
+
+### Changed
+
+- An `allowed_origins` or `[api]` `cors_hosts` entry that can never match (a path, a scheme other
+  than `http` or `https`, an empty host, whitespace inside it) is named in a warning at startup,
+  `WRN allowed_origins entry "https://app.example.com/path" never matches and is ignored: it has
+  a path, query or fragment. Fix or remove the entry to silence this warning context=config`.
+  The server starts as before, without that entry. Host patterns match as before.
+
 ## [0.5.4] - 2026-11-28
 
 Cabby 0.5.4 is compatible with AnyCable server 1.6.22: the request body limits get flags, TTL
