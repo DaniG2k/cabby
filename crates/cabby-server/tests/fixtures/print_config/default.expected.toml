@@ -318,6 +318,8 @@ rotate_interval = 15
 # log_filter = []
 # Metrics tags
 # tags.key = "value"
+# Metrics namespace, anycable_go or cabby (Cabby only)
+# namespace = "cabby"
 # StatsD configuration
 # statsd.host = ""
 # statsd.prefix = "anycable_go."

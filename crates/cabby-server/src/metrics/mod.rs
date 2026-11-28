@@ -41,8 +41,10 @@ pub const DEDICATED_MAX_CONN: usize = 1024;
 /// How long a dedicated metrics server keeps an idle keep-alive connection
 /// open (D-067).
 pub const DEDICATED_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Prefix of every Prometheus metric name.
+/// Prefix of every Prometheus metric name (the default metrics namespace).
 pub const PROMETHEUS_NAMESPACE: &str = "anycable_go";
+/// The other metrics namespace, `--metrics_namespace=cabby` (D-133).
+pub const CABBY_NAMESPACE: &str = "cabby";
 /// The main HTTP server's default bind host (upstream `server.Host`).
 pub const DEFAULT_SERVER_HOST: &str = "localhost";
 
@@ -589,6 +591,36 @@ mod dedicated_server_tests {
         let limited = ServerDefaults { max_conn: 7, ..ServerDefaults::default() };
         let server = metrics.dedicated_server("127.0.0.1", 0, "/metrics", &limited).unwrap();
         assert_eq!(7, server.max_conn());
+    }
+
+    /// Pins D-133: with the `cabby` namespace, Prometheus names start with
+    /// `cabby_`; the default namespace (also when empty, as in a
+    /// `MetricsConfig::default()`) keeps `anycable_go_`. Another namespace is
+    /// refused.
+    #[test]
+    fn deviation_d133_the_namespace_names_prometheus_metrics() {
+        let cases = [
+            ("anycable_go", "anycable_go_clients_total"),
+            ("", "anycable_go_clients_total"),
+            ("cabby", "cabby_clients_total"),
+        ];
+        for (namespace, name) in cases {
+            let config = Config { namespace: namespace.to_owned(), ..Config::new() };
+            let metrics = Metrics::from_config(&config).unwrap();
+            metrics.register_counter("clients_total", "Total clients");
+            metrics.counter_add("clients_total", 3);
+            let body = metrics.prometheus();
+            assert_eq!(
+                format!("\n# HELP {name} Total clients\n# TYPE {name} counter\n{name} 3\n"),
+                body,
+                "{namespace}"
+            );
+        }
+        let config = Config { namespace: "other".to_owned(), ..Config::new() };
+        assert_eq!(
+            "unknown metrics namespace \"other\": use anycable_go or cabby",
+            Metrics::from_config(&config).unwrap_err().0
+        );
     }
 
     /// The dedicated listener uses the server's TLS settings, as upstream.

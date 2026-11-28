@@ -2187,6 +2187,52 @@ mod tests {
         assert!(out.contains("--redis_sentinel_tls") && out.contains("[$CABBY_REDIS_SENTINEL_TLS]"), "{out}");
     }
 
+    /// Pins D-133: `--metrics_namespace` is Cabby-only (`CABBY_METRICS_NAMESPACE`,
+    /// no `ANYCABLE_*` alias), `anycable_go` by default. Another namespace
+    /// gives the StatsD prefix `<namespace>.` unless `--statsd_prefix` is set to
+    /// something other than its default.
+    #[test]
+    fn deviation_d133_metrics_namespace_flag_and_cabby_env() {
+        let names = |res: Result<(Config, bool), CliError>| {
+            let c = res.unwrap().0;
+            (c.metrics.namespace, c.metrics.statsd.prefix)
+        };
+        let pair = |ns: &str, prefix: &str| (ns.to_owned(), prefix.to_owned());
+
+        assert_eq!(pair("anycable_go", "anycable_go."), names(run(&[], &[]).0));
+        assert_eq!(pair("cabby", "cabby."), names(run(&["--metrics_namespace=cabby"], &[]).0));
+        assert_eq!(pair("cabby", "cabby."), names(run(&[], &[("CABBY_METRICS_NAMESPACE", "cabby")]).0));
+        assert_eq!(
+            pair("anycable_go", "anycable_go."),
+            names(run(&["--metrics_namespace=anycable_go"], &[("CABBY_METRICS_NAMESPACE", "cabby")]).0),
+            "the command line wins"
+        );
+        assert_eq!(
+            pair("anycable_go", "anycable_go."),
+            names(run(&[], &[("ANYCABLE_METRICS_NAMESPACE", "cabby")]).0),
+            "no ANYCABLE_* alias"
+        );
+        assert_eq!(
+            pair("cabby", "app."),
+            names(run(&["--metrics_namespace=cabby", "--statsd_prefix=app."], &[]).0),
+            "a StatsD prefix of its own is kept"
+        );
+        assert_eq!(
+            pair("cabby", "app."),
+            names(run(&[], &[("CABBY_METRICS_NAMESPACE", "cabby"), ("ANYCABLE_STATSD_PREFIX", "app.")]).0)
+        );
+        assert_eq!(pair("anycable_go", "app."), names(run(&["--statsd_prefix=app."], &[]).0));
+
+        let (_, out) = run(&["--help"], &[]);
+        assert!(
+            out.lines().any(|l| l.trim_start().starts_with("--metrics_namespace value")
+                && l.ends_with(
+                    "Metrics namespace, anycable_go or cabby: the prefix of Prometheus metric names and of the default StatsD prefix (Cabby only) (default: \"anycable_go\") [$CABBY_METRICS_NAMESPACE]"
+                )),
+            "{out}"
+        );
+    }
+
     #[test]
     fn redis_broker_flags_show_in_help() {
         let (_, out) = run(&["--help"], &[]);
@@ -2246,7 +2292,7 @@ mod tests {
         let expected: Vec<&str> = ["CABBY_SQLITE_PATH", "CABBY_REDIS_BROKER_KEY_PREFIX", "CABBY_REDIS_BROKER_TIMEOUT"]
             .into_iter()
             .chain(postgres)
-            .chain(["CABBY_REDIS_SENTINEL_TLS"])
+            .chain(["CABBY_REDIS_SENTINEL_TLS", "CABBY_METRICS_NAMESPACE"])
             .collect();
         assert_eq!(cabby_only, expected);
         for v in &cabby_only {

@@ -19,6 +19,9 @@ pub struct Config {
     pub port: i64,
     pub tags: Option<StringMap>,
     pub statsd: StatsdConfig,
+    /// The metrics namespace (D-133): [`super::PROMETHEUS_NAMESPACE`] or
+    /// [`super::CABBY_NAMESPACE`]; empty is the default.
+    pub namespace: String,
 }
 
 impl Default for Config {
@@ -54,6 +57,7 @@ impl Config {
             port: 0,
             tags: None,
             statsd: StatsdConfig::new(),
+            namespace: super::PROMETHEUS_NAMESPACE.to_owned(),
         }
     }
 

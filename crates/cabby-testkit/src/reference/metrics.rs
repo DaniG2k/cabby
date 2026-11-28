@@ -103,6 +103,8 @@ fn config_from_go(g: GoConfig) -> Config {
         port: g.port,
         tags: g.tags,
         statsd: statsd_from_go(g.statsd),
+        // Cabby only (D-133): Go has no namespace setting.
+        namespace: cabby_server::metrics::PROMETHEUS_NAMESPACE.to_owned(),
     }
 }
 

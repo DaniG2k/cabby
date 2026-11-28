@@ -59,6 +59,8 @@ pub struct MetricsConfig {
     pub port: i64,
     pub tags: HashMap<String, String>,
     pub statsd: StatsdConfig,
+    /// The metrics namespace (D-133); empty is the default.
+    pub namespace: String,
 }
 
 cabby_core::toml_section!(MetricsConfig, "metrics.Config" {
@@ -99,6 +101,7 @@ impl From<&crate::metrics::Config> for MetricsConfig {
             port: c.port,
             tags: c.tags.clone().unwrap_or_default(),
             statsd: c.statsd.clone(),
+            namespace: c.namespace.clone(),
         }
     }
 }
@@ -116,6 +119,7 @@ impl From<&MetricsConfig> for crate::metrics::Config {
             port: c.port,
             tags: (!c.tags.is_empty()).then(|| c.tags.clone()),
             statsd: c.statsd.clone(),
+            namespace: c.namespace.clone(),
         }
     }
 }
@@ -752,20 +756,45 @@ mod tests {
         }
 
         /// The default configuration prints what Cabby 0.4.1 printed, plus the
-        /// `[redis]` `sentinel_tls` setting (D-115).
+        /// `[redis]` `sentinel_tls` setting (D-115) and the `[metrics]`
+        /// `namespace` setting (D-133).
         #[test]
         fn the_default_configuration_prints_as_before() {
             assert_eq!(Config::new().to_toml(), fixture("default.expected.toml"));
         }
 
         /// A configuration with plain values in every string setting prints what
-        /// Cabby 0.4.1 printed, plus the `[redis]` `sentinel_tls` setting (D-115).
+        /// Cabby 0.4.1 printed, plus the `[redis]` `sentinel_tls` setting (D-115)
+        /// and the `[metrics]` `namespace` setting (D-133).
         #[test]
         fn plain_values_print_as_before() {
             let mut c = Config::new();
             c.load_from_str(&fixture("plain_values.toml")).unwrap();
             assert!(c.unknown_config_keys.is_empty(), "{:?}", c.unknown_config_keys);
             assert_eq!(c.to_toml(), fixture("plain_values.expected.toml"));
+        }
+
+        /// Pins D-133: `[metrics]` `namespace` prints commented out at its default
+        /// and as set otherwise, and loads back over a default configuration.
+        #[test]
+        fn deviation_d133_metrics_namespace_loads_back() {
+            for (namespace, line) in [
+                ("anycable_go", "\n# Metrics namespace, anycable_go or cabby (Cabby only)\n# namespace = \"cabby\"\n"),
+                ("cabby", "\n# Metrics namespace, anycable_go or cabby (Cabby only)\nnamespace = \"cabby\"\n"),
+            ] {
+                let mut c = Config::new();
+                c.metrics.namespace = namespace.to_owned();
+                let printed = c.to_toml();
+                assert!(printed.contains(line), "{printed}");
+                let mut back = Config::new();
+                back.load_from_str(&printed).unwrap();
+                assert!(back.unknown_config_keys.is_empty(), "{:?}", back.unknown_config_keys);
+                assert_eq!(c.metrics, back.metrics);
+            }
+            let mut c = Config::new();
+            c.load_from_str("[metrics]\nnamespace = \"cabby\"\n").unwrap();
+            assert!(c.unknown_config_keys.is_empty(), "{:?}", c.unknown_config_keys);
+            assert_eq!("cabby", c.metrics.namespace);
         }
 
         /// Pins D-115: `[redis]` `sentinel_tls` prints commented out when off and

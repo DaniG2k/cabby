@@ -319,6 +319,8 @@ log_filter = [ "clients_num", "broadcast_msg_total" ]
 # Metrics tags
 tags.env = "production"
 tags.region-1 = "eu_west"
+# Metrics namespace, anycable_go or cabby (Cabby only)
+# namespace = "cabby"
 # StatsD configuration
 statsd.host = "localhost:8125"
 statsd.prefix = "cabby."
