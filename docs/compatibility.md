@@ -76,3 +76,6 @@ builds contain neither.
   pass, so entries whose handling keeps failing don't hold back the ones after them (D-110).
   A failure that repeats on every attempt (a value of another type at the stream key) is
   retried after a growing delay, up to 8 to 16 s, instead of every 250 ms (D-111).
+- **Pusher presence channels**: the socket that joins gets no `pusher_internal:member_added` for
+  its own user; only the other subscribers do, as with Pusher. The Go server sends it to the
+  joining socket too, so Laravel Echo's `joining` callback runs for the current user (D-136).

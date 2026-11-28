@@ -47,6 +47,12 @@ Differences from the AnyCable Go server are listed by ID in
   the "both CABBY_X and ANYCABLE_X are set" warning. The image lists its defaults in
   `CABBY_IMAGE_DEFAULTS`; the values it uses are unchanged (D-134).
 
+### Fixed
+
+- Pusher presence channels: the socket that joins gets `subscription_succeeded` and no
+  `pusher_internal:member_added` for its own user; the other subscribers still get one, as with
+  Pusher. Laravel Echo's `joining` callback no longer runs for the current user (D-136).
+
 ## [0.5.4] - 2026-11-28
 
 Cabby 0.5.4 is compatible with AnyCable server 1.6.22: the request body limits get flags, TTL
