@@ -4,10 +4,11 @@
 //! `POST <host>/<connect|command|disconnect>`, `Content-Type: application/json`,
 //! body = Go `encoding/json` of the protobuf struct (snake_case keys, empty values
 //! omitted, enums as integers), `Authorization: Bearer <secret>` when configured,
-//! and every metadata pair as an `X-Anycable-Meta-<key>` header. Response
-//! statuses map to gRPC codes: 401 Unauthenticated, 400/422 InvalidArgument,
-//! other non-200 Unknown; transport errors are DeadlineExceeded when the context
-//! is done, Unauthenticated for TLS failures, Unavailable otherwise. A response
+//! and every metadata pair as an `X-Anycable-Meta-<key>` header and as an
+//! `X-Cabby-Meta-<key>` one (D-132). Response statuses map to gRPC codes: 401
+//! Unauthenticated, 400/422 InvalidArgument, other non-200 Unknown; transport
+//! errors are DeadlineExceeded when the context is done, Unauthenticated for
+//! TLS failures, Unavailable otherwise. A response
 //! body over `rpc.max_recv_size` (16 MiB by default) is Unknown, not retried,
 //! and counts as a success for the circuit breaker (D-068). A request cancelled
 //! because its session closed does not count for the circuit breaker (D-075).
@@ -264,7 +265,7 @@ impl HttpService {
         let generation = lock(&self.breaker).allow().map_err(|e| ClientError::Other(e.to_owned()))?;
         let mut cb = CbGuard { breaker: &self.breaker, cancel: &ctx.cancel, generation, success: false };
 
-        let mut headers: Vec<(HeaderName, HeaderValue)> = Vec::with_capacity(ctx.metadata.len() + 2);
+        let mut headers: Vec<(HeaderName, HeaderValue)> = Vec::with_capacity(2 * ctx.metadata.len() + 2);
         headers.push((CONTENT_TYPE, HeaderValue::from_static("application/json")));
         if let Some(secret) = &self.secret {
             headers.push((AUTHORIZATION, secret.clone()));
@@ -277,7 +278,11 @@ impl HttpService {
             if let (Ok(name), Ok(value)) =
                 (HeaderName::try_from(format!("x-anycable-meta-{k}")), HeaderValue::from_str(v))
             {
-                headers.push((name, value));
+                headers.push((name, value.clone()));
+                // And as `x-cabby-meta-<key>` (D-132).
+                if let Ok(cabby) = HeaderName::try_from(format!("x-cabby-meta-{k}")) {
+                    headers.push((cabby, value));
+                }
             }
         }
 

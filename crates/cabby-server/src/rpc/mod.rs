@@ -61,7 +61,7 @@ use metric_names::*;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Request metadata as ordered key/value pairs (gRPC metadata, or the HTTP RPC
-/// `x-anycable-meta-<key>` headers). Keys are lower-case.
+/// `x-anycable-meta-<key>` and `x-cabby-meta-<key>` headers). Keys are lower-case.
 pub type Metadata = Vec<(String, String)>;
 
 /// Per-call context: the Rust counterpart of Go's `context.Context` as the
