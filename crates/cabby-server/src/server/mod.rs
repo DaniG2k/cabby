@@ -7,12 +7,14 @@ use cabby_core::toml_config::toml_quote;
 
 mod http_server;
 mod mounts;
+mod origins;
 mod request;
 mod response_writer;
 #[cfg(test)]
 pub(crate) mod tests;
 
 pub use mounts::{api_handler, metrics_handler};
+pub use origins::{AllowedOrigins, EntryProblem, InvalidEntry};
 
 pub use cabby_core::logger::TomlError;
 pub use http_server::{

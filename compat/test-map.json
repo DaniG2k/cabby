@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 240
+      "cases": 249
     },
     "translation": {
       "reviewed": 919,
@@ -28550,6 +28550,69 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "conformance::origin::deviation_d128_api_cors_for_full_origins",
+      "relation": "regression",
+      "links": [
+        "ef995afb:api/publish_test.go#TestPublishHandler/CORS_with_specific_hosts"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::origin::deviation_d128_ds_cors_for_full_origins",
+      "relation": "regression",
+      "links": [
+        "ef995afb:ds/handler_test.go#TestDSHandler_GET"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::origin::deviation_d128_entries_that_never_match_are_warned_at_startup",
+      "relation": "regression",
+      "links": [
+        "ef995afb:ws/handler_test.go#TestCheckOrigin"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::origin::deviation_d128_http_broadcast_cors_for_full_origins",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broadcast/http_test.go#TestHttpHandler"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::origin::deviation_d128_pusher_cors_for_full_origins",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pusher/http_test.go#TestHttpHandler"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::origin::deviation_d128_sse_cors_for_full_origins",
+      "relation": "regression",
+      "links": [
+        "ef995afb:sse/handler_test.go#TestSSEHandler/headers_+_CORS"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::origin::deviation_d128_websocket_upgrades_from_full_origins",
+      "relation": "regression",
+      "links": [
+        "ef995afb:ws/handler_test.go#TestCheckOrigin"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
+    },
+    {
       "rust_case": "conformance::origin::empty_entries_are_ignored",
       "relation": "external",
       "links": [
@@ -28941,6 +29004,15 @@
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
+    },
+    {
+      "rust_case": "features::file_config::deviation_d128_print_config_writes_allowed_origins_as_given",
+      "relation": "regression",
+      "links": [
+        "ef995afb:features/file_config.testfile#scenario"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
     },
     {
       "rust_case": "features::pusher::pusher_private_frames_are_exact",
@@ -29682,6 +29754,15 @@
       ],
       "reference_status": "pass",
       "rust_status": "pass"
+    },
+    {
+      "rust_case": "ws::handler_test::deviation_d128_full_origin_entries",
+      "relation": "regression",
+      "links": [
+        "ef995afb:ws/handler_test.go#TestCheckOrigin"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
     }
   ],
   "dependencies": [

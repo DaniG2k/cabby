@@ -1049,6 +1049,13 @@ fn live_only_level(adapters_set: bool) -> Level {
 const NONE_SECRET_WARNING: &str = "the application secret is \"none\": treated as not set, and no other secret is \
 derived from it. Remove the setting to silence this warning";
 
+/// D-128: one warning for each entry of `allowed_origins` (and of the API's
+/// `cors_hosts`) that can never match, logged at startup.
+#[allow(dead_code)]
+fn allowed_origins_warnings(_c: &Config) -> Vec<String> {
+    cabby_core::pending!("cli::allowed_origins_warnings")
+}
+
 /// The log record of a start-up note (D-060, D-061, D-086). An environment conflict
 /// names both variables and never their values, which may be secrets.
 fn note_record(note: &StartupNote) -> (Level, String, Vec<Attr>) {
@@ -1295,6 +1302,33 @@ Remove the setting to silence this warning"
             "SecretBase is \"none\" in the [rpc] section of the configuration file: treated as not set. Remove the \
 key to silence this warning"
         );
+    }
+
+    /// Pins D-128: each entry of `allowed_origins` or of the API's `cors_hosts`
+    /// that can never match is named in a warning, with the reason.
+    #[test]
+    fn deviation_d128_entries_that_never_match_are_warnings() {
+        let mut c = Config::new();
+        assert_eq!(allowed_origins_warnings(&c), Vec::<String>::new());
+
+        c.server.allowed_origins =
+            "example.com,https://app.example.com/,https://app.example.com/path, ,FTP://files.example.com".into();
+        c.api.cors_hosts = "https://api.example.com,http://exa mple.com".into();
+        assert_eq!(
+            allowed_origins_warnings(&c),
+            vec![
+                "allowed_origins entry \"https://app.example.com/path\" never matches and is ignored: it has a path, \
+query or fragment. Fix or remove the entry to silence this warning",
+                "allowed_origins entry \"FTP://files.example.com\" never matches and is ignored: its scheme is not \
+http or https. Fix or remove the entry to silence this warning",
+                "api.cors_hosts entry \"http://exa mple.com\" never matches and is ignored: it contains whitespace. \
+Fix or remove the entry to silence this warning",
+            ]
+        );
+
+        c.server.allowed_origins = "*.example.com, http://localhost:3000,https://*.example.com".into();
+        c.api.cors_hosts = String::new();
+        assert_eq!(allowed_origins_warnings(&c), Vec::<String>::new());
     }
 
     /// Pins D-081: TLS without verification, and TLS asked for but not used, are

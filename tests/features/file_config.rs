@@ -157,3 +157,18 @@ fn deviation_d060_cabby_toml_beats_anycable_toml() {
     let config = print_config(&["--print-config"], &[], &dir.0);
     assert_eq!(config.get("secret"), s("from-anycable-toml").as_ref());
 }
+
+/// regression-for: features/file_config.testfile#scenario
+/// note: Deviation D-128: `--print-config` writes `allowed_origins` as given, entries that never match included, and prints only the configuration: the startup warnings about such entries are not part of it (on Go there are none).
+#[test]
+fn deviation_d128_print_config_writes_allowed_origins_as_given() {
+    let dir = TempDir::new("file-config-d128");
+    let origins = "example.com, https://app.example.com/,https://app.example.com/path,ftp://files.example.com, ,";
+    let out = run_sut(&["--print-config", &format!("--allowed_origins={origins}")], &[], &dir.0);
+    assert!(out.stderr.is_empty(), "unexpected stderr:\n{}", out.stderr);
+    assert!(!out.stdout.contains("never matches"), "{}", out.stdout);
+    let config = parse(&out.stdout);
+    let mut errors = Vec::new();
+    check(&mut errors, "server.allowed_origins", s(origins), dig(&config, &["server", "allowed_origins"]));
+    fail_on(&errors);
+}

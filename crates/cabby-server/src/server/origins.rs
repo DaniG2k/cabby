@@ -1,0 +1,489 @@
+//! The `allowed_origins` setting (and the `cors_hosts` of the API) as a matcher
+//! prepared once, when a handler is built: the WebSocket upgrade and the CORS
+//! headers of SSE, Durable Streams, the HTTP broadcast endpoint, the API and the
+//! Pusher REST API check an `Origin` header against it.
+//!
+//! An entry is a host pattern, compared with the host (and port) of the origin
+//! whatever its scheme, as in AnyCable: `example.com`, `localhost:8000`,
+//! `*.example.com`, `*example.com`, `*`. Or it is a full origin (D-128),
+//! `scheme://host[:port]` with `http` or `https`, compared with the origin's
+//! scheme, host and port; a wildcard in the host follows the host pattern rules.
+
+use std::fmt;
+
+/// The parsed setting. An empty setting allows any origin; otherwise an origin
+/// is allowed when one of the entries matches it.
+#[derive(Debug, Clone, Default)]
+pub struct AllowedOrigins {
+    _entries: Option<Box<[()]>>,
+}
+
+/// An entry of the setting that can never match, left out of the matcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidEntry {
+    /// The entry as written, without surrounding whitespace.
+    pub entry: String,
+    pub problem: EntryProblem,
+}
+
+/// Why an entry can never match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryProblem {
+    /// Whitespace inside the entry.
+    Whitespace,
+    /// A scheme other than `http` or `https`.
+    Scheme,
+    /// A path, query or fragment beyond a lone trailing slash.
+    Path,
+    /// Nothing between the scheme and the port.
+    EmptyHost,
+    /// A host or port no origin can have.
+    InvalidHost,
+}
+
+impl fmt::Display for EntryProblem {
+    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        cabby_core::pending!("server::EntryProblem::fmt")
+    }
+}
+
+impl AllowedOrigins {
+    /// Parses a comma-separated setting, leaving out the entries that can never
+    /// match.
+    pub fn new(_setting: &str) -> Self {
+        cabby_core::pending!("server::AllowedOrigins::new")
+    }
+
+    /// [`AllowedOrigins::new`], plus the entries left out, in order. Empty
+    /// entries are left out without being reported.
+    pub fn parse(_setting: &str) -> (Self, Vec<InvalidEntry>) {
+        cabby_core::pending!("server::AllowedOrigins::parse")
+    }
+
+    /// Whether the setting was empty: every origin, and no origin, is allowed.
+    pub fn allows_any(&self) -> bool {
+        cabby_core::pending!("server::AllowedOrigins::allows_any")
+    }
+
+    /// Whether an `Origin` header value (empty when absent) is allowed.
+    pub fn allows(&self, _origin: &str) -> bool {
+        cabby_core::pending!("server::AllowedOrigins::allows")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allows(setting: &str, origin: &str) -> bool {
+        AllowedOrigins::new(setting).allows(origin)
+    }
+
+    fn invalid(setting: &str) -> Vec<(String, EntryProblem)> {
+        AllowedOrigins::parse(setting).1.into_iter().map(|e| (e.entry, e.problem)).collect()
+    }
+
+    /// The matcher before D-128 (as AnyCable's `server.OriginAllowed`), kept
+    /// as the reference for host patterns.
+    fn previous_origin_allowed(origin: &str, hosts: &[&str]) -> bool {
+        let origin = origin.to_lowercase();
+        let Some(host) = previous_url_host(&origin) else {
+            return false;
+        };
+        for pattern in hosts {
+            let pattern = pattern.trim().to_lowercase();
+            if pattern.is_empty() {
+                continue;
+            }
+            if host == pattern {
+                return true;
+            }
+            let Some(suffix) = pattern.strip_prefix('*') else {
+                continue;
+            };
+            if suffix.is_empty() {
+                return true;
+            }
+            if suffix.starts_with('.') {
+                if host.ends_with(suffix) {
+                    return true;
+                }
+            } else if host == suffix || host.ends_with(&format!(".{suffix}")) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn previous_url_host(raw: &str) -> Option<&str> {
+        let raw = raw.split('#').next().unwrap_or_default();
+        let colon = raw.find(':')?;
+        let mut scheme = raw[..colon].chars();
+        if !scheme.next().is_some_and(|c| c.is_ascii_alphabetic())
+            || !scheme.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        {
+            return None;
+        }
+        let rest = raw[colon + 1..].split('?').next().unwrap_or_default();
+        let authority = rest.strip_prefix("//")?.split('/').next().unwrap_or_default();
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        (!host.is_empty() && previous_valid_host(host)).then_some(host)
+    }
+
+    fn previous_valid_host(host: &str) -> bool {
+        let (name, port) = if host.starts_with('[') {
+            match host.find(']') {
+                Some(end) => host.split_at(end + 1),
+                None => return false,
+            }
+        } else {
+            match host.rfind(':') {
+                Some(i) => host.split_at(i),
+                None => (host, ""),
+            }
+        };
+        let port_ok = port.is_empty() || port.strip_prefix(':').is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()));
+        port_ok
+            && name.bytes().all(|b| b >= 0x80 || b.is_ascii_alphanumeric() || b"-_.~!$&'()*+,;=:[]<>\"".contains(&b))
+    }
+
+    /// Host patterns, alone and in pairs, give the answers of the matcher
+    /// before D-128 for every origin.
+    #[test]
+    fn host_patterns_give_the_answers_of_the_previous_matcher() {
+        const ENTRIES: &[&str] = &[
+            "",
+            " ",
+            "example.com",
+            "EXAMPLE.com",
+            " example.com ",
+            "localhost:8000",
+            "my.localhost:8080",
+            "MY.localhost:8080",
+            "*.localhost:8080",
+            "*.example.com",
+            "*example.com",
+            "*",
+            "**",
+            "*.",
+            "*:8080",
+            "secure.origin",
+            "[::1]:3000",
+            "example.com:443",
+            "example.com:",
+            "Bücher.example",
+            "user@example.com",
+            "http:example.com",
+            "example.com/",
+            "exa mple.com",
+        ];
+        const ORIGINS: &[&str] = &[
+            "",
+            "null",
+            "example.com",
+            "http://example.com",
+            "https://EXAMPLE.com",
+            "https://example.com:443",
+            "http://example.com:",
+            "http://localhost:8000",
+            "http://my.localhost:8080",
+            "http://MY.localhost:8080",
+            "http://localhost:8080",
+            "https://app.example.com",
+            "https://a.b.example.com",
+            "https://otherexample.com",
+            "http://secure.origin",
+            "http://[::1]:3000",
+            "file://",
+            "chrome-extension://example.com",
+            "http://user@example.com",
+            "http://example.com/path?q=1#f",
+            "http://example.com:abc",
+            "https://BÜCHER.example",
+            "http://*.example.com",
+            "http://*example.com",
+            "1http://example.com",
+            "//example.com",
+        ];
+        let mut settings: Vec<String> = ENTRIES.iter().map(|e| (*e).to_owned()).collect();
+        for a in ENTRIES {
+            for b in ENTRIES {
+                settings.push(format!("{a},{b}"));
+            }
+        }
+        for setting in &settings {
+            let matcher = AllowedOrigins::new(setting);
+            let hosts: Vec<&str> = setting.split(',').collect();
+            for origin in ORIGINS {
+                let previous = setting.is_empty() || previous_origin_allowed(origin, &hosts);
+                assert_eq!(previous, matcher.allows(origin), "setting {setting:?}, origin {origin:?}");
+            }
+        }
+    }
+
+    /// An empty setting allows any origin, and an absent one; a setting whose
+    /// entries are all empty or never match allows none (as AnyCable's split
+    /// list of empty entries).
+    #[test]
+    fn an_empty_setting_allows_any_origin() {
+        let any = AllowedOrigins::new("");
+        assert!(any.allows_any());
+        for origin in ["", "null", "https://app.example.com", "ftp://files.example.com"] {
+            assert!(any.allows(origin), "{origin:?}");
+        }
+        for setting in [",", " ", " , ", "ftp://files.example.com", "https://app.example.com/path"] {
+            let none = AllowedOrigins::new(setting);
+            assert!(!none.allows_any(), "{setting:?}");
+            for origin in ["", "https://app.example.com", "ftp://files.example.com"] {
+                assert!(!none.allows(origin), "{setting:?} {origin:?}");
+            }
+        }
+    }
+
+    /// Pins D-128: an entry with a scheme is a full origin, compared with the
+    /// origin's scheme and host.
+    #[test]
+    fn deviation_d128_full_origins_match_their_scheme_and_host() {
+        assert!(allows("http://localhost:8000", "http://localhost:8000"));
+        assert!(allows("https://app.example.com", "https://app.example.com"));
+        assert!(!allows("https://app.example.com", "https://other.example.com"));
+        assert!(!allows("https://app.example.com", "https://example.com"));
+        assert!(!allows("https://example.com", "https://app.example.com"));
+        assert!(!allows("https://app.example.com", "https://app.example.com.other.net"));
+    }
+
+    #[test]
+    fn a_full_origin_needs_the_same_scheme() {
+        assert!(!allows("https://app.example.com", "http://app.example.com"));
+        assert!(!allows("http://localhost:8000", "https://localhost:8000"));
+        assert!(!allows("https://app.example.com", "wss://app.example.com"));
+        // A host pattern matches any scheme, as before.
+        for origin in ["http://app.example.com", "https://app.example.com", "chrome-extension://app.example.com"] {
+            assert!(allows("app.example.com", origin), "{origin}");
+        }
+    }
+
+    /// An entry without a port matches the scheme's default port, given or
+    /// omitted in the origin.
+    #[test]
+    fn a_full_origin_without_a_port_matches_the_default_port() {
+        for origin in ["https://app.example.com", "https://app.example.com:443"] {
+            assert!(allows("https://app.example.com", origin), "{origin}");
+        }
+        for origin in ["http://app.example.com", "http://app.example.com:80"] {
+            assert!(allows("http://app.example.com", origin), "{origin}");
+        }
+        for origin in ["https://app.example.com:80", "https://app.example.com:8443"] {
+            assert!(!allows("https://app.example.com", origin), "{origin}");
+        }
+        for origin in ["http://app.example.com:443", "http://app.example.com:8080"] {
+            assert!(!allows("http://app.example.com", origin), "{origin}");
+        }
+        // A host pattern still compares the port as written, as before.
+        assert!(!allows("app.example.com", "https://app.example.com:443"));
+    }
+
+    /// An entry with a port matches that port only; the default port written
+    /// out is the default port.
+    #[test]
+    fn a_full_origin_with_a_port_matches_that_port_only() {
+        assert!(allows("http://localhost:8000", "http://localhost:8000"));
+        for origin in ["http://localhost", "http://localhost:80", "http://localhost:8001", "http://localhost:800"] {
+            assert!(!allows("http://localhost:8000", origin), "{origin}");
+        }
+        for origin in ["https://app.example.com", "https://app.example.com:443"] {
+            assert!(allows("https://app.example.com:443", origin), "{origin}");
+        }
+        assert!(allows("http://app.example.com:80", "http://app.example.com"));
+        assert!(!allows("https://app.example.com:443", "https://app.example.com:8443"));
+        assert!(!allows("https://app.example.com:8443", "https://app.example.com"));
+    }
+
+    /// A wildcard in the host of a full origin follows the host pattern rules;
+    /// the scheme and port still apply.
+    #[test]
+    fn a_full_origin_may_have_a_wildcard_host() {
+        let subdomains = "https://*.example.com";
+        for origin in ["https://app.example.com", "https://a.b.example.com", "https://app.example.com:443"] {
+            assert!(allows(subdomains, origin), "{origin}");
+        }
+        for origin in [
+            "https://example.com",
+            "https://otherexample.com",
+            "http://app.example.com",
+            "https://app.example.com:8443",
+        ] {
+            assert!(!allows(subdomains, origin), "{origin}");
+        }
+
+        let with_apex = "https://*example.com";
+        for origin in ["https://example.com", "https://app.example.com"] {
+            assert!(allows(with_apex, origin), "{origin}");
+        }
+        assert!(!allows(with_apex, "https://otherexample.com"));
+
+        let with_port = "http://*.localhost:3000";
+        assert!(allows(with_port, "http://app.localhost:3000"));
+        assert!(!allows(with_port, "http://app.localhost"));
+
+        let any_host = "https://*";
+        assert!(allows(any_host, "https://anything.example.net"));
+        assert!(!allows(any_host, "http://anything.example.net"));
+        assert!(!allows(any_host, "https://anything.example.net:8443"));
+    }
+
+    #[test]
+    fn full_origins_ignore_case() {
+        assert!(allows("HTTPS://App.Example.COM", "https://app.example.com"));
+        assert!(allows("https://app.example.com", "HTTPS://APP.EXAMPLE.COM"));
+        assert!(allows("https://*.Example.com", "https://APP.example.COM:443"));
+        assert!(allows("Https://Bücher.example", "https://BÜCHER.example"));
+    }
+
+    #[test]
+    fn a_single_trailing_slash_is_ignored() {
+        assert!(allows("https://app.example.com/", "https://app.example.com"));
+        assert!(allows("http://localhost:8000/", "http://localhost:8000"));
+        assert_eq!(
+            invalid("https://app.example.com//"),
+            vec![("https://app.example.com//".into(), EntryProblem::Path)]
+        );
+    }
+
+    #[test]
+    fn lists_mix_both_forms() {
+        let setting = "secure.origin, https://app.example.com ,*.localhost:8080,http://localhost:3000,";
+        for origin in [
+            "https://secure.origin",
+            "http://secure.origin",
+            "https://app.example.com",
+            "http://my.localhost:8080",
+            "http://localhost:3000",
+        ] {
+            assert!(allows(setting, origin), "{origin}");
+        }
+        for origin in [
+            "http://app.example.com",
+            "http://localhost:3001",
+            "https://localhost:3000",
+            "http://localhost:8080",
+            "https://other.example.net",
+        ] {
+            assert!(!allows(setting, origin), "{origin}");
+        }
+    }
+
+    /// An `Origin` that is `null`, empty or not a URL with a host matches no
+    /// entry, as before.
+    #[test]
+    fn origins_that_are_not_urls_never_match() {
+        for setting in ["https://app.example.com", "app.example.com", "*", "https://*", "http://*"] {
+            for origin in ["", "null", "app.example.com", "https://", "http://", "not a url", "//app.example.com"] {
+                assert!(!allows(setting, origin), "{setting:?} {origin:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn full_origins_with_ipv6_hosts() {
+        assert!(allows("http://[::1]:3000", "http://[::1]:3000"));
+        for origin in ["http://[::1]:3001", "http://[::1]", "https://[::1]:3000", "http://[::2]:3000"] {
+            assert!(!allows("http://[::1]:3000", origin), "{origin}");
+        }
+        for origin in ["http://[::1]", "http://[::1]:80"] {
+            assert!(allows("http://[::1]", origin), "{origin}");
+        }
+        assert!(allows("http://[2001:DB8::1]:3000", "http://[2001:db8::1]:3000"));
+        // A host pattern, as before.
+        assert!(allows("[::1]:3000", "http://[::1]:3000"));
+    }
+
+    /// Pins D-128: each entry that can never match is reported once, in order,
+    /// as written, and left out of the matcher.
+    #[test]
+    fn deviation_d128_entries_that_never_match_are_reported() {
+        use EntryProblem::*;
+        let setting = "https://app.example.com/path, https://app.example.com?x=1,https://app.example.com#top,\
+example.com/,localhost:8000/app,FTP://files.example.com,ws://app.example.com,https://,https://:443,\
+http://exa mple.com,exa\tmple.com,https://user@app.example.com,https://app.example.com:http,\
+https://app.example.com:70000,http://[::1,good.example.com, ,https://good.example.com,ftp://files.example.com";
+        let (matcher, reported) = AllowedOrigins::parse(setting);
+        let reported: Vec<(&str, EntryProblem)> = reported.iter().map(|e| (e.entry.as_str(), e.problem)).collect();
+        assert_eq!(
+            reported,
+            vec![
+                ("https://app.example.com/path", Path),
+                ("https://app.example.com?x=1", Path),
+                ("https://app.example.com#top", Path),
+                ("example.com/", Path),
+                ("localhost:8000/app", Path),
+                ("FTP://files.example.com", Scheme),
+                ("ws://app.example.com", Scheme),
+                ("https://", EmptyHost),
+                ("https://:443", EmptyHost),
+                ("http://exa mple.com", Whitespace),
+                ("exa\tmple.com", Whitespace),
+                ("https://user@app.example.com", InvalidHost),
+                ("https://app.example.com:http", InvalidHost),
+                ("https://app.example.com:70000", InvalidHost),
+                ("http://[::1", InvalidHost),
+                ("ftp://files.example.com", Scheme),
+            ]
+        );
+        assert!(!matcher.allows_any());
+        assert!(matcher.allows("https://good.example.com"));
+        assert!(matcher.allows("http://good.example.com"));
+        assert!(!matcher.allows("https://app.example.com"));
+        assert!(!matcher.allows("ftp://files.example.com"));
+    }
+
+    #[test]
+    fn entries_that_can_match_are_not_reported() {
+        for setting in [
+            "",
+            ",,",
+            "example.com, ,",
+            "example.com",
+            "*.example.com",
+            "*example.com",
+            "*",
+            "localhost:8000",
+            "[::1]:3000",
+            "http://localhost:8000",
+            "https://app.example.com",
+            "https://app.example.com/",
+            "HTTPS://APP.EXAMPLE.COM",
+            " https://app.example.com ",
+            "https://*.example.com",
+            "https://*",
+            "http://[::1]:3000",
+            "https://app.example.com:",
+        ] {
+            assert_eq!(invalid(setting), vec![], "{setting:?}");
+        }
+    }
+
+    #[test]
+    fn problems_are_described() {
+        let described: Vec<String> = [
+            EntryProblem::Whitespace,
+            EntryProblem::Scheme,
+            EntryProblem::Path,
+            EntryProblem::EmptyHost,
+            EntryProblem::InvalidHost,
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        assert_eq!(
+            described,
+            [
+                "it contains whitespace",
+                "its scheme is not http or https",
+                "it has a path, query or fragment",
+                "its host is empty",
+                "its host or port is not valid",
+            ]
+        );
+    }
+}

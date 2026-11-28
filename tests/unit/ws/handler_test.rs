@@ -72,3 +72,30 @@ fn test_check_origin_empty_entries() {
     assert!(check_origin("example.com,", req));
     assert!(!check_origin("other.com, ,", req));
 }
+
+/// regression-for: ws/handler_test.go#TestCheckOrigin
+/// note: Deviation D-128: an entry written as a full origin (`https://app.example.com`, `http://localhost:8000`) is compared with the origin's scheme, host and port on Cabby, and a host pattern with the origin's host and port whatever the scheme, as on Go. Go compares every entry with the origin's host, so an entry with a scheme never matches there.
+#[test]
+fn deviation_d128_full_origin_entries() {
+    let full = |origins: &str, origin: &str| check_origin(origins, Some(origin));
+    let cabby = matches!(cabby_testkit::backend(), cabby_testkit::Backend::Rust);
+
+    assert_eq!(cabby, full("https://app.example.com", "https://app.example.com"));
+    assert_eq!(cabby, full("https://app.example.com/", "https://app.example.com:443"));
+    assert_eq!(cabby, full("http://localhost:8000", "http://localhost:8000"));
+    assert_eq!(cabby, full("secure.origin,HTTPS://*.Example.com", "https://APP.example.com"));
+    assert_eq!(cabby, full("http://[::1]:3000", "http://[::1]:3000"));
+
+    // Refused on both.
+    assert!(!full("https://app.example.com", "http://app.example.com"));
+    assert!(!full("http://localhost:8000", "http://localhost:8001"));
+    assert!(!full("https://app.example.com/path", "https://app.example.com"));
+    assert!(!full("ftp://files.example.com", "ftp://files.example.com"));
+    assert!(!check_origin("https://app.example.com", None));
+
+    // Host patterns, as on Go: any scheme, the port as written.
+    assert!(full("app.example.com", "http://app.example.com"));
+    assert!(full("app.example.com", "https://app.example.com"));
+    assert!(!full("app.example.com", "https://app.example.com:443"));
+    assert!(full("localhost:8000,https://app.example.com", "http://localhost:8000"));
+}
