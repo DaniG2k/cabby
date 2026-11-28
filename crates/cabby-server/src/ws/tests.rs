@@ -137,6 +137,53 @@ fn negotiates_no_subprotocol_when_none_matches() {
     server.shutdown();
 }
 
+/// Pins D-130 over a real upgrade: `cabby-token.<jwt>` in the client's
+/// subprotocols reaches the session's headers as the JWT header, and the server
+/// answers the subprotocol it answers for `anycable-token.<jwt>`: the Action
+/// Cable protocol the client offers, or none (a token protocol is never
+/// echoed).
+#[test]
+fn deviation_d130_cabby_token_subprotocol_upgrades_as_anycable_token() {
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let handler: SessionHandler = Arc::new(move |conn, info, _callback| {
+        tx.lock().unwrap().send(Event::Session(conn, info)).map_err(|e| e.to_string())
+    });
+    let protocols = vec!["actioncable-v1-json".to_owned(), "actioncable-v1-ext-json".to_owned()];
+    let extractor = crate::server::DefaultHeadersExtractor { auth_header: "x-jid".into(), ..Default::default() };
+    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+    server.setup_handler("/cable", websocket_handler(protocols, Some(Arc::new(extractor)), &Config::new(), handler));
+    let addr = start(&server);
+
+    let upgrade = |offered: &str| {
+        let mut stream = connect(addr);
+        write!(
+            stream,
+            "GET /cable HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Protocol: {offered}\r\n\r\n"
+        )
+        .unwrap();
+        let resp = read_response(&mut stream);
+        let (conn, info) = session(&rx);
+        let jwt = info.headers.unwrap_or_default().get("x-jid").cloned();
+        let answered = resp.header("sec-websocket-protocol").map(str::to_owned);
+        (resp.status, answered, conn.subprotocol().to_owned(), jwt)
+    };
+
+    for prefix in ["anycable-token.", "cabby-token."] {
+        let with_protocol = upgrade(&format!("actioncable-v1-json, {prefix}t0k3n"));
+        assert_eq!(
+            (101, Some("actioncable-v1-json".to_owned()), "actioncable-v1-json".to_owned(), Some("t0k3n".to_owned())),
+            with_protocol,
+            "{prefix}"
+        );
+        let token_only = upgrade(&format!("{prefix}t0k3n"));
+        assert_eq!((101, None, String::new(), Some("t0k3n".to_owned())), token_only, "{prefix}");
+    }
+    server.shutdown();
+}
+
 #[test]
 fn rejects_bad_handshakes_like_gorilla() {
     let mut config = Config::new();

@@ -469,6 +469,35 @@ mod tests {
         assert_eq!("", info.anycable_header("X-CABBY-SID"));
     }
 
+    fn jwt_from_protocols(protocols: &str, auth_value: &str) -> Option<String> {
+        let mut headers = vec![("Sec-WebSocket-Protocol".to_owned(), protocols.to_owned())];
+        if !auth_value.is_empty() {
+            headers.push(("x-jid".to_owned(), auth_value.to_owned()));
+        }
+        let req = HttpRequest { headers, remote_addr: "192.0.2.1:1234".into(), ..Default::default() };
+        let extractor = DefaultHeadersExtractor { auth_header: "x-jid".into(), ..Default::default() };
+        extractor.extract_headers(&req).remove("x-jid")
+    }
+
+    /// Pins D-130: a token in the WebSocket subprotocols as `cabby-token.<jwt>`
+    /// is read as `anycable-token.<jwt>` is (the first such protocol, trimmed;
+    /// an empty token is none; the auth header itself wins). With both, the
+    /// `cabby-token.` one wins unless it is empty. `anycable-token.` alone
+    /// reads as before.
+    #[test]
+    fn deviation_d130_cabby_token_subprotocol_carries_the_jwt() {
+        let token = |protocols: &str| jwt_from_protocols(protocols, "");
+        assert_eq!(Some("c1".into()), token("actioncable-v1-json,cabby-token.c1"));
+        assert_eq!(Some("c1".into()), token("actioncable-v1-json, cabby-token.c1 ,cabby-token.c2"));
+        assert_eq!(Some("c1".into()), token("anycable-token.a1, cabby-token.c1"));
+        assert_eq!(Some("c1".into()), token("cabby-token.c1, anycable-token.a1"));
+        assert_eq!(Some("a1".into()), token("cabby-token., anycable-token.a1"));
+        assert_eq!(Some("a1".into()), token("actioncable-v1-json,anycable-token.a1"));
+        assert_eq!(None, token("actioncable-v1-json,cabby-token."));
+        assert_eq!(None, token("actioncable-v1-json, xcabby-token.c1"));
+        assert_eq!(Some("hdr".into()), jwt_from_protocols("cabby-token.c1", "hdr"));
+    }
+
     #[test]
     fn generates_21_character_uids() {
         let uid = fetch_uid(&HttpRequest::default()).unwrap();
