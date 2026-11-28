@@ -400,7 +400,8 @@ connects as needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` on them and `USAGE` 
 | `postgres_broadcast_retries_total` | counter | Outbox rows retried after the broker failed to take them |
 | `postgres_dropped_total` | counter | Received messages dropped because the node was not keeping up |
 
-With Prometheus they have the usual `anycable_go_` prefix.
+With Prometheus they have the usual `anycable_go_` prefix (`cabby_` with
+`--metrics_namespace=cabby`).
 
 ## Deploying
 

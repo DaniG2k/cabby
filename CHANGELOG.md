@@ -19,6 +19,22 @@ Differences from the AnyCable Go server are listed by ID in
   AnyCable, an entry with a scheme never matched: the WebSocket upgrade was refused and CORS
   responses had no `Access-Control-Allow-Origin` (D-128,
   [`docs/configuration.md`](docs/configuration.md#allowed-origins)).
+- Cabby names next to the AnyCable ones, so Cabby runs without `anycable` in any name; every
+  AnyCable name works as before:
+  - `X-Cabby-Restore-Sid` is read before `X-AnyCable-Restore-Sid` on the WebSocket upgrade, and
+    any `X-Cabby-<suffix>` request header before `X-AnyCable-<suffix>`; a non-empty Cabby header
+    wins (D-129).
+  - `cabby-token.<jwt>` in `Sec-WebSocket-Protocol` carries the JWT as `anycable-token.<jwt>`
+    does, and wins over it unless empty (D-130).
+  - WebSocket upgrades, SSE and Durable Streams responses carry `x-cabby-version` (Cabby's
+    version) next to `x-anycable-version` (D-131).
+  - HTTP RPC calls send every metadata pair as `x-cabby-meta-<key>` as well as
+    `x-anycable-meta-<key>` (D-132).
+  - `--metrics_namespace=cabby` (`CABBY_METRICS_NAMESPACE`, `namespace` under `[metrics]`) names
+    the Prometheus metrics `cabby_*` and the default StatsD prefix `cabby.`; the default stays
+    `anycable_go` (D-133).
+- `--print-config` starts with `# Cabby server configuration.` and points to
+  https://docs.cabbyhq.com/configuration (D-135).
 
 ### Changed
 
@@ -27,6 +43,9 @@ Differences from the AnyCable Go server are listed by ID in
   `WRN allowed_origins entry "https://app.example.com/path" never matches and is ignored: it has
   a path, query or fragment. Fix or remove the entry to silence this warning context=config`.
   The server starts as before, without that entry. Host patterns match as before.
+- Docker image: `CABBY_HOST` or `CABBY_BROADCAST_ADAPTER` overrides the image's default without
+  the "both CABBY_X and ANYCABLE_X are set" warning. The image lists its defaults in
+  `CABBY_IMAGE_DEFAULTS`; the values it uses are unchanged (D-134).
 
 ## [0.5.4] - 2026-11-28
 

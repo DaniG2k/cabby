@@ -67,9 +67,9 @@ The log has a line like `Accept broadcast requests at http://…:8090/_broadcast
   reads the host and the port from `CABBY_HOST` and `CABBY_PORT`, so change them with those
   variables rather than `--host` and `--port`.
 - The image defaults to `ANYCABLE_HOST=0.0.0.0` and `ANYCABLE_BROADCAST_ADAPTER=http`; the
-  snippet's `CABBY_BROADCAST_ADAPTER: http` repeats the second, so nothing is logged. To
-  broadcast through Redis instead, set it to `http,redisx,redis` and add `CABBY_REDIS_URL`
-  (Cabby then logs that both are set with different values, which is expected).
+  snippet's `CABBY_BROADCAST_ADAPTER: http` repeats the second. To broadcast through Redis
+  instead, set it to `http,redisx,redis` and add `CABBY_REDIS_URL`. A `CABBY_*` override of an
+  image default logs no warning.
 - The image is public: no `docker login` is needed on your hosts.
 - `compat/scripts/release.sh` checks this set-up against every release image: with
   `CABBY_SECRET`, `CABBY_HTTP_BROADCAST_PORT=8090` and a broadcast key, an authorized

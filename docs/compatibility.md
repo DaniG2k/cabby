@@ -31,7 +31,10 @@ Cabby warns at startup when a Redis URL is set but no broadcast adapter uses it 
 to `cabby.toml` and `CABBY_*` when convenient ([`docs/configuration.md`](configuration.md)).
 Two things look different: `cabby --version` prints `cabby 0.5.4 (AnyCable 1.6.22 compatible)`
 instead of `1.6.22`, and Cabby sends no telemetry. The `x-anycable-version` header still says
-`1.6.22`. The application secret set to `none` (`--secret=none`, `ANYCABLE_SECRET=none`,
+`1.6.22`; `x-cabby-version` next to it gives Cabby's version. Cabby also reads `X-Cabby-*` request
+headers and `cabby-token.<jwt>` subprotocols, sends `x-cabby-meta-<key>` RPC headers next to the
+AnyCable ones, and names its metrics `cabby_*` with `--metrics_namespace=cabby`
+([`docs/configuration.md`](configuration.md#cabbys-names-for-request-and-response-headers)). The application secret set to `none` (`--secret=none`, `ANYCABLE_SECRET=none`,
 `secret = "none"`) is treated as not set, as in AnyCable 1.6.22, and Cabby logs a warning at
 startup; remove the setting, or set a real secret. `none` still turns off a single secret, such
 as `--http_rpc_secret=none` (D-086, [`docs/configuration.md`](configuration.md#secrets-and-none)).

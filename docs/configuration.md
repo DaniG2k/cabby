@@ -2,8 +2,8 @@
 
 Cabby takes the AnyCable server's settings, under its own names. Every setting can come from a
 command-line flag, an environment variable or a TOML configuration file. What each setting means
-is described in the [AnyCable server documentation](https://docs.anycable.io/anycable-go/configuration);
-`cabby --help` lists the flags.
+is described in the [AnyCable server documentation](https://docs.anycable.io/anycable-go/configuration)
+and at [docs.cabbyhq.com](https://docs.cabbyhq.com/configuration); `cabby --help` lists the flags.
 
 ## Precedence
 
@@ -30,7 +30,8 @@ A Cabby-named file always wins over an AnyCable-named one, wherever each is. Onl
 loaded; the others are ignored, and with `--debug` Cabby logs each one:
 `DBG configuration file ignored path=./anycable.toml used=/etc/cabby/cabby.toml context=config`.
 `--ignore-config-path` skips the search. The format and keys are the same for every name;
-`cabby --print-config` prints the current configuration in that format.
+`cabby --print-config` prints the current configuration in that format, under a header that
+points to [docs.cabbyhq.com/configuration](https://docs.cabbyhq.com/configuration) (D-135).
 
 The printed file loads back to the same settings. String values are TOML basic strings: `"` and
 `\` are escaped, and so are control characters (`\n`, `\t`, `\u0007`) and other characters
@@ -58,6 +59,7 @@ means `false`.
 | `--sqlite_path` | `CABBY_SQLITE_PATH` only |
 | `--redis_broker_key_prefix`, `--redis_broker_timeout` | `CABBY_REDIS_BROKER_KEY_PREFIX`, `CABBY_REDIS_BROKER_TIMEOUT` only |
 | `--redis_sentinel_tls` | `CABBY_REDIS_SENTINEL_TLS` only |
+| `--metrics_namespace` | `CABBY_METRICS_NAMESPACE` only |
 | `--postgres_url`, `--postgres_*` | `CABBY_POSTGRES_URL`, `CABBY_POSTGRES_*` only |
 
 Two settings aren't flags and follow the same order: `CABBY_FILTER_LOGS` / `ANYCABLE_FILTER_LOGS`
@@ -72,7 +74,9 @@ does nothing. The same goes for the Redis broker's `--redis_broker_key_prefix` a
 `--redis_broker_timeout` (`CABBY_REDIS_BROKER_KEY_PREFIX`, `CABBY_REDIS_BROKER_TIMEOUT`,
 `[redis_broker]`, deviation D-069; see [`redis-broker.md`](redis-broker.md)), and for
 `--redis_sentinel_tls` (`CABBY_REDIS_SENTINEL_TLS`, `sentinel_tls` in `[redis]`, deviation D-115;
-see [Sentinel and TLS](redis-broker.md#sentinel-and-tls)).
+see [Sentinel and TLS](redis-broker.md#sentinel-and-tls)), and for `--metrics_namespace`
+(`CABBY_METRICS_NAMESPACE`, `namespace` in `[metrics]`, deviation D-133; see
+[Metrics names](#metrics-names)).
 So do the `--postgres_*` settings of the PostgreSQL adapters (`CABBY_POSTGRES_URL` and
 the others, the `[postgres]` section, deviations D-070 and D-071; see
 [`postgres.md`](postgres.md)). In a configuration file, their keys work under any of the four file names.
@@ -86,8 +90,9 @@ warning per setting, naming the variables but never their values:
 WRN both CABBY_SECRET and ANYCABLE_SECRET are set; using CABBY_SECRET context=config
 ```
 
-Equal values, unprefixed aliases such as `PORT`, and settings given as a flag on the command line
-(which overrides both variables) never warn. A warning usually means a
+Equal values, unprefixed aliases such as `PORT`, the Docker image's own defaults (see
+[below](#the-docker-images-defaults)), and settings given as a flag on the command line (which
+overrides both variables) never warn. A warning usually means a
 half-finished migration: remove the `ANYCABLE_*` variable.
 
 `--help` lists only the `CABBY_*` names and the unprefixed aliases, and ends with a reminder that
@@ -165,10 +170,33 @@ a larger body is answered `413`. `0` turns the limit off. As in AnyCable 1.6.22:
 
 The Pusher REST API keeps its own `max_body_size` key under `[pusher]` (no flag).
 
+## Cabby's names for request and response headers
+
+Each name AnyCable uses on the wire has a Cabby name next to it. The AnyCable names work as before.
+
+| AnyCable name | Cabby name | Where |
+|---|---|---|
+| `X-AnyCable-Restore-Sid` | `X-Cabby-Restore-Sid` | request header of the WebSocket upgrade: the session to restore (D-129) |
+| `anycable-token.<jwt>` | `cabby-token.<jwt>` | a `Sec-WebSocket-Protocol` entry carrying the JWT (D-130) |
+| `x-anycable-version` (`1.6.22`) | `x-cabby-version` (Cabby's version) | response header of the WebSocket upgrade, SSE and Durable Streams; both are sent (D-131) |
+| `x-anycable-meta-<key>` | `x-cabby-meta-<key>` | HTTP RPC request headers (`sid`, `protov`); both are sent (D-132) |
+
+When a request has both, the Cabby name wins, unless its value (or token) is empty. gRPC RPC
+metadata keys (`sid`, `protov`) have no prefix and are the same for both servers.
+
+## Metrics names
+
+Prometheus metric names start with `anycable_go_`, and the StatsD prefix is `anycable_go.`, as in
+AnyCable. `--metrics_namespace=cabby` (`CABBY_METRICS_NAMESPACE=cabby`, or `namespace = "cabby"`
+under `[metrics]`) names them `cabby_clients_num` and `cabby.clients_num`; a `--statsd_prefix`
+other than the default is kept. `anycable_go` and `cabby` are the only values; another one stops
+the server at startup (deviation D-133).
+
 ## Reserved names
 
 `CABBY_NATS_SERVER_BIN` (or its older spelling `CABBY_NATS_SERVER`) names the `nats-server`
-executable for embedded NATS; it is the only server variable that isn't a flag. Cabby's test
+executable for embedded NATS; it is the only server variable that isn't a flag, apart from
+`CABBY_IMAGE_DEFAULTS`, which the Docker image sets (see below). Cabby's test
 harness uses `CABBY_TEST_*`, `CABBY_BENCH_*`, `CABBY_BACKEND` and `CABBY_GO_*`; no flag reads
 those names.
 
@@ -177,8 +205,11 @@ those names.
 The image (`ghcr.io/danig2k/cabby`) sets two defaults with the `ANYCABLE_*` names:
 `ANYCABLE_HOST=0.0.0.0` (so it can be reached from outside the container) and
 `ANYCABLE_BROADCAST_ADAPTER=http` (so it runs without Redis). Override either with `-e` and
-either name, `CABBY_*` or `ANYCABLE_*`, or with the flag. A `CABBY_*` override also logs the
-conflict warning above, which is expected here. If a Redis URL is set but no broadcast adapter
+either name, `CABBY_*` or `ANYCABLE_*`, or with the flag. The image lists the two defaults in
+`CABBY_IMAGE_DEFAULTS="ANYCABLE_HOST=0.0.0.0 ANYCABLE_BROADCAST_ADAPTER=http"`: an `ANYCABLE_*`
+variable that still holds the value listed there is the image's default, so a `CABBY_*` override
+logs no conflict warning. An `ANYCABLE_*` value you set yourself, next to a different `CABBY_*`
+one, still warns (deviation D-134). If a Redis URL is set but no broadcast adapter
 reads from Redis, Cabby logs `WRN Redis is configured but broadcasts are HTTP only; set
 CABBY_BROADCAST_ADAPTER to add redis or redisx`. With the Redis broker (`--broker=redis`), which
 stores history in Redis but doesn't read broadcasts from it, the warning is `WRN broadcasts are
@@ -195,6 +226,8 @@ default list or a preset's, the same line is logged at debug level.
 ## Migrating from AnyCable
 
 Nothing has to change: an `anycable.toml` and `ANYCABLE_*` variables keep working. When
-convenient, rename the file to `cabby.toml` and the variables to `CABBY_*`. Rename all of a
+convenient, rename the file to `cabby.toml` and the variables to `CABBY_*`; clients and the RPC
+application can move to the Cabby header names above, and `--metrics_namespace=cabby` renames the
+metrics. Rename all of a
 deployment's variables at once, or remove the old ones, so that no stale `ANYCABLE_*` value is
 left behind the warning above.
