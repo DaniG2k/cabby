@@ -3,8 +3,9 @@
 //! * [`websocket_handler`]: the endpoint mounted on the HTTP server. It validates
 //!   the handshake in gorilla/websocket's order and with its status codes (400,
 //!   405, 403 for a rejected origin), negotiates a subprotocol (server preference
-//!   order, as gorilla), answers 101 with `X-AnyCable-Version`, and hands the
-//!   upgraded socket to a session handler.
+//!   order, as gorilla), answers 101 with `X-AnyCable-Version` and
+//!   `X-Cabby-Version` (D-131), and hands the upgraded socket to a session
+//!   handler.
 //! * [`WsConnection`]: the node's [`Connection`](crate::node::Connection) over a
 //!   WebSocket, one Tokio task per connection (see `connection.rs`).
 //!

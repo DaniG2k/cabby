@@ -258,6 +258,7 @@ impl Handler for WebsocketHandler {
         if let Ok(v) = http::HeaderValue::from_str(crate::version::ANYCABLE_COMPAT) {
             headers.insert("x-anycable-version", v);
         }
+        headers.insert("x-cabby-version", http::HeaderValue::from_static(crate::version::CABBY));
 
         tokio::spawn(Arc::clone(&self.inner).serve_upgraded(on_upgrade, request, subprotocol));
         Box::pin(std::future::ready(resp))

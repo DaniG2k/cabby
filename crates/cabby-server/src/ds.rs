@@ -1310,6 +1310,7 @@ impl Handler {
             }
 
             set_header(w.headers_mut(), "x-anycable-version", crate::version::ANYCABLE_COMPAT);
+            set_header(w.headers_mut(), "x-cabby-version", crate::version::CABBY);
         }
         let status = |code: u16| lock_writer(w).write_header(code);
 

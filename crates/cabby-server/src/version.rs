@@ -5,7 +5,8 @@
 /// AnyCable tooling read as a protocol level, so it never drops to Cabby's `0.x`.
 pub const ANYCABLE_COMPAT: &str = "1.6.22";
 
-/// Cabby's own version (the workspace `version`).
+/// Cabby's own version (the workspace `version`). Sent as `x-cabby-version`
+/// next to `x-anycable-version` (D-131).
 pub const CABBY: &str = env!("CARGO_PKG_VERSION");
 
 /// `0.5.4 (AnyCable 1.6.22 compatible)`: the start line (D-035) and, after the
