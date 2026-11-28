@@ -758,7 +758,7 @@ mod tests {
 
         /// The default configuration prints what Cabby 0.4.1 printed, plus the
         /// `[redis]` `sentinel_tls` setting (D-115) and the `[metrics]`
-        /// `namespace` setting (D-133).
+        /// `namespace` setting (D-133), under Cabby's header (D-135).
         #[test]
         fn the_default_configuration_prints_as_before() {
             assert_eq!(Config::new().to_toml(), fixture("default.expected.toml"));
@@ -766,13 +766,27 @@ mod tests {
 
         /// A configuration with plain values in every string setting prints what
         /// Cabby 0.4.1 printed, plus the `[redis]` `sentinel_tls` setting (D-115)
-        /// and the `[metrics]` `namespace` setting (D-133).
+        /// and the `[metrics]` `namespace` setting (D-133), under Cabby's
+        /// header (D-135).
         #[test]
         fn plain_values_print_as_before() {
             let mut c = Config::new();
             c.load_from_str(&fixture("plain_values.toml")).unwrap();
             assert!(c.unknown_config_keys.is_empty(), "{:?}", c.unknown_config_keys);
             assert_eq!(c.to_toml(), fixture("plain_values.expected.toml"));
+        }
+
+        /// Pins D-135: the printed configuration starts with a header naming
+        /// Cabby and its configuration documentation.
+        #[test]
+        fn deviation_d135_the_header_points_to_the_cabby_docs() {
+            assert!(
+                Config::new().to_toml().starts_with(
+                    "# Cabby server configuration.\n# Read more at https://docs.cabbyhq.com/configuration\n\n# General settings\n"
+                ),
+                "{}",
+                Config::new().to_toml()
+            );
         }
 
         /// Pins D-133: `[metrics]` `namespace` prints commented out at its default
