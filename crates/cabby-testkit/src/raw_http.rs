@@ -63,6 +63,22 @@ impl Read for Conn {
     }
 }
 
+/// Connects with a receive buffer of about `rcvbuf` bytes, as a client on a
+/// slow network has: what it does not read stays in the server's buffers.
+fn connect_with_receive_buffer(addr: SocketAddr, rcvbuf: u32) -> io::Result<TcpStream> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    rt.block_on(async {
+        let socket = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
+        socket.set_recv_buffer_size(rcvbuf)?;
+        let stream = tokio::time::timeout(IO_DEADLINE, socket.connect(addr))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
+        let stream = stream.into_std()?;
+        stream.set_nonblocking(false)?;
+        Ok(stream)
+    })
+}
+
 fn send_request(
     addr: SocketAddr,
     method: &str,
@@ -71,6 +87,18 @@ fn send_request(
     body: Option<&[u8]>,
     deadline: Option<Instant>,
 ) -> Result<BufReader<Conn>> {
+    send_request_with(addr, method, target, headers, body, deadline, None)
+}
+
+fn send_request_with(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    deadline: Option<Instant>,
+    rcvbuf: Option<u32>,
+) -> Result<BufReader<Conn>> {
     let mut connect = IO_DEADLINE;
     if let Some(d) = deadline {
         connect = connect.min(d.saturating_duration_since(Instant::now()));
@@ -78,7 +106,11 @@ fn send_request(
             return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline exceeded")).context("connecting");
         }
     }
-    let mut stream = TcpStream::connect_timeout(&addr, connect).context("connecting")?;
+    let mut stream = match rcvbuf {
+        Some(rcvbuf) => connect_with_receive_buffer(addr, rcvbuf),
+        None => TcpStream::connect_timeout(&addr, connect),
+    }
+    .context("connecting")?;
     stream.set_write_timeout(Some(IO_DEADLINE))?;
     let mut req = format!("{method} {target} HTTP/1.1\r\nHost: {addr}\r\n");
     // One request per connection unless the caller chose a Connection header.
@@ -236,6 +268,17 @@ impl EventStream {
         deadline: Instant,
     ) -> Result<Self> {
         Self::open_inner(addr, method, target, headers, body, Some(deadline))
+    }
+
+    /// A GET of `target` from a client that reads the response head and then
+    /// nothing until the test reads events, with a receive buffer of about
+    /// `rcvbuf` bytes: the server's writes to it stop being taken once its
+    /// buffers are full.
+    pub fn open_stalled(addr: SocketAddr, target: &str, rcvbuf: u32) -> Result<Self> {
+        let mut reader = send_request_with(addr, "GET", target, &[], None, None, Some(rcvbuf))?;
+        let (status, headers) = read_head(&mut reader)?;
+        let chunked = is_chunked(&headers);
+        Ok(Self { status, headers, reader, chunked, buf: Vec::new(), ended: false })
     }
 
     fn open_inner(

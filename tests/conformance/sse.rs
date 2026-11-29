@@ -4,7 +4,7 @@
 //! public/signed `$pubsub` streams and Turbo Streams, and HTTP broadcasts. Expected
 //! events are therefore the server's own welcome/confirmation messages.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use cabby_testkit::pusher_auth::hmac_sha256_hex;
@@ -280,4 +280,105 @@ fn post_without_commands_then_server_shutdown() {
         "event: disconnect\n".to_owned() + r#"data: {"type":"disconnect","reason":"server_restart","reconnect":true}"#,
         next(&mut s)
     );
+}
+
+/// The data of one fill broadcast, and how many fill a client that reads
+/// nothing: more than its buffers hold (the kernel's, the HTTP stack's and the
+/// server's queue, about 1 MiB in Cabby).
+const FILL_BYTES: usize = 64 * 1024;
+const FILLS: usize = 64;
+
+/// How long the client of an SSE response may take nothing while data waits
+/// for it (D-031).
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The value of `anycable_go_<name>` on the metrics endpoint (`--metrics_http=/metrics`).
+fn metric(sut: &Sut, name: &str) -> Option<u64> {
+    let r = request(sut, "GET", "/metrics", &[]);
+    let prefix = format!("anycable_go_{name} ");
+    r.text().lines().find_map(|l| l.strip_prefix(&prefix)).and_then(|v| v.trim().parse().ok())
+}
+
+/// Polls `metric` until it equals `want` or `within` passes; returns the last value.
+fn await_metric(sut: &Sut, name: &str, want: u64, within: Duration) -> Option<u64> {
+    let deadline = Instant::now() + within;
+    loop {
+        let got = metric(sut, name);
+        if got == Some(want) || Instant::now() >= deadline {
+            return got;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A client of stream `fill` that reads nothing after the response head, with a
+/// small receive buffer, filled with [`FILLS`] broadcasts once subscribed.
+fn stalled_client(sut: &Sut) -> EventStream {
+    let s = EventStream::open_stalled(sut.addr(), "/events?stream=fill", 4096).unwrap_or_else(|e| {
+        sut.process.propagate_pending();
+        panic!("SSE request failed: {e:#}\nSUT output:\n{}", sut.process.output())
+    });
+    assert_eq!(200, s.status);
+    assert_eq!(Some(1), await_metric(sut, "sse_clients_num", 1, Duration::from_secs(5)), "the client is subscribed");
+    let data = serde_json::json!({"fill": "x".repeat(FILL_BYTES)}).to_string();
+    for _ in 0..FILLS {
+        broadcast(sut, "fill", &data);
+    }
+    s
+}
+
+/// Reads events until the response ends or none comes within 2 s: the number
+/// of fill events, and whether the response ended (an end or a broken body,
+/// not a wait).
+fn read_fills(s: &mut EventStream) -> (usize, bool) {
+    let mut fills = 0;
+    loop {
+        match s.next_event(EVENT_DEADLINE) {
+            Ok(Some(event)) => fills += usize::from(event.contains("\"fill\"")),
+            Ok(None) => return (fills, true),
+            Err(e) => return (fills, !format!("{e:#}").contains("no event within")),
+        }
+    }
+}
+
+/// regression-for: sse/connection_test.go#TestConnection_Write
+/// note: Deviation D-141 (with D-031): an SSE client that reads nothing while the server's writes to it wait is disconnected once it has taken nothing for the write timeout (5 s): the session closes (sse_clients_num 0), counts a write timeout (timeout_server_msg_total 1, as for a WebSocket client), and the connection is closed, so the client gets what was already sent and then the end of the response, without the rest. Go's write waits for the client without a deadline: the session stays open, no timeout is counted, and the client gets every event once it reads.
+#[test]
+fn deviation_d141_a_stalled_client_is_disconnected_and_counted() {
+    let sut = start(&["--noauth", "--public_streams", "--metrics_http=/metrics"]);
+    let filling = Instant::now();
+    let mut s = stalled_client(&sut);
+    match cabby_testkit::backend() {
+        cabby_testkit::Backend::Rust => {
+            let timeouts = await_metric(&sut, "timeout_server_msg_total", 1, WRITE_TIMEOUT * 3);
+            assert_eq!(Some(1), timeouts, "a write timeout is counted");
+            assert!(filling.elapsed() >= WRITE_TIMEOUT, "disconnected after {:?}", filling.elapsed());
+            assert_eq!(Some(0), await_metric(&sut, "sse_clients_num", 0, Duration::from_secs(5)));
+            let (fills, ended) = read_fills(&mut s);
+            assert!(ended, "the response ended");
+            assert!(fills < FILLS, "{fills} of {FILLS} fills: the rest was dropped");
+        }
+        cabby_testkit::Backend::Go => {
+            std::thread::sleep(WRITE_TIMEOUT + Duration::from_secs(2));
+            assert_eq!(Some(0), metric(&sut, "timeout_server_msg_total"));
+            assert_eq!(Some(1), metric(&sut, "sse_clients_num"), "the session is open");
+            let (fills, ended) = read_fills(&mut s);
+            assert_eq!((FILLS, false), (fills, ended), "every fill, and the response goes on");
+        }
+    }
+}
+
+/// regression-for: sse/handler_test.go#TestSSEHandler/POST_request_without_commands_+_server_shutdown
+/// note: Deviation D-141: a graceful shutdown (SIGTERM, --shutdown_timeout=15) with an SSE client that reads nothing does not wait for the shutdown timeout: the client's connection is closed once it has taken nothing for the write timeout (5 s), and the server exits within 10 s. Go waits for the response, whose write waits for the client, until the shutdown timeout.
+#[test]
+fn deviation_d141_shutdown_does_not_wait_for_a_stalled_client() {
+    let mut sut = start(&["--noauth", "--public_streams", "--metrics_http=/metrics", "--shutdown_timeout=15"]);
+    let _stalled = stalled_client(&sut);
+    let stopping = Instant::now();
+    sut.process.stop(Duration::from_secs(40)).expect("the server stops");
+    let took = stopping.elapsed();
+    match cabby_testkit::backend() {
+        cabby_testkit::Backend::Rust => assert!(took < Duration::from_secs(10), "stopped after {took:?}"),
+        cabby_testkit::Backend::Go => assert!(took >= Duration::from_secs(14), "stopped after {took:?}"),
+    }
 }
