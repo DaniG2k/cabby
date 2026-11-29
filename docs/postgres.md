@@ -79,6 +79,14 @@ CONCURRENTLY`), and preparing the tables 60 seconds in all: a server that stops 
 the start with `timed out after 60s: no answer from db.internal:5432/app`. With
 `--postgres_auto_migrate=false` the same limits apply to the checks.
 
+Cabby 0.5.6 adds an index on `<prefix>streams (deadline_sec)`, which expired streams are pruned
+through. On a database whose streams table already exists, the first node to start builds it in
+the background with `CREATE INDEX CONCURRENTLY`, which doesn't block writes, and the start doesn't
+wait for it; a build that fails is logged as a warning (`failed to create an index, ...`) and tried
+again at the next start. With `--postgres_auto_migrate=false`, create it yourself:
+`CREATE INDEX CONCURRENTLY IF NOT EXISTS "cabby_streams_deadline_sec" ON "public"."cabby_streams"
+(deadline_sec);`
+
 ## Settings
 
 Cabby-only settings: they have no `ANYCABLE_*` names.
@@ -358,6 +366,8 @@ CREATE UNLOGGED TABLE IF NOT EXISTS "public"."cabby_streams" (
   deadline_sec BIGINT NOT NULL,
   last_ts_sec  BIGINT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS "cabby_streams_deadline_sec" ON "public"."cabby_streams" (deadline_sec);
 
 CREATE UNLOGGED TABLE IF NOT EXISTS "public"."cabby_history" (
   stream TEXT NOT NULL,

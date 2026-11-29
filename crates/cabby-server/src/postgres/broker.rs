@@ -64,6 +64,24 @@ pub const PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 
 const NOW_S: &str = "EXTRACT(EPOCH FROM clock_timestamp())::bigint";
 const NOW_MS: &str = "(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint";
+/// The pruning transaction's start ([`NOW_S`] and [`NOW_MS`] when it began):
+/// a stable value, which the planner compares with an index when it picks
+/// the rows to delete; `clock_timestamp()` is volatile, and a comparison with
+/// it is planned as a scan of the table. A row that expires during the batch
+/// is deleted by the next pass.
+const TX_NOW_S: &str = "EXTRACT(EPOCH FROM now())::bigint";
+const TX_NOW_MS: &str = "(EXTRACT(EPOCH FROM now()) * 1000)::bigint";
+
+/// The selections of expired rows in the pruning steps, by TTL: history
+/// entries (`$1`: history_ttl), streams, sessions. Each reads through an index.
+fn expired_rows(n: &Names) -> [String; 3] {
+    let (streams, history, sessions) = (n.table(STREAMS), n.table(HISTORY), n.table(SESSIONS));
+    [
+        format!("SELECT ctid FROM {history} WHERE ts_sec < {TX_NOW_S} - $1 LIMIT {PRUNE_BATCH}"),
+        format!("SELECT stream FROM {streams} WHERE deadline_sec < {TX_NOW_S} LIMIT {PRUNE_BATCH}"),
+        format!("SELECT ctid FROM {sessions} WHERE expires_at_ms <= {TX_NOW_MS} LIMIT {PRUNE_BATCH}"),
+    ]
+}
 
 fn err(message: impl Into<String>) -> BrokerError {
     BrokerError { message: message.into() }
@@ -137,6 +155,7 @@ const PRUNE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 impl Sql {
     fn new(n: &Names) -> Self {
         let (meta, streams, history, sessions) = (n.table(META), n.table(STREAMS), n.table(HISTORY), n.table(SESSIONS));
+        let [expired_history, expired_streams, expired_sessions] = expired_rows(n);
         // $1 stream, $2 history_ttl, $3 history_limit; `kept` is the retained history.
         let state = |filter: &str| {
             format!(
@@ -191,21 +210,17 @@ impl Sql {
                     "DELETE FROM {history} WHERE ctid IN (SELECT h.ctid FROM {history} h JOIN {streams} s \
                      ON h.stream = s.stream WHERE h.seq <= s.max_seq - $1 LIMIT {PRUNE_BATCH})"
                 )),
-                Prune::Ttl(format!(
-                    "DELETE FROM {history} WHERE ctid IN (SELECT ctid FROM {history} WHERE ts_sec < {NOW_S} - $1 LIMIT {PRUNE_BATCH})"
-                )),
+                Prune::Ttl(format!("DELETE FROM {history} WHERE ctid IN ({expired_history})")),
                 Prune::Streams {
                     streams: format!(
                         // The outer condition is checked again on the locked row, so a
                         // stream written meanwhile (deadline extended) is kept.
-                        "DELETE FROM {streams} WHERE stream IN (SELECT stream FROM {streams} WHERE deadline_sec < {NOW_S} \
-                         LIMIT {PRUNE_BATCH}) AND deadline_sec < {NOW_S} RETURNING stream"
+                        "DELETE FROM {streams} WHERE stream IN ({expired_streams}) AND deadline_sec < {NOW_S} \
+                         RETURNING stream"
                     ),
                     history: format!("DELETE FROM {history} WHERE stream = ANY($1)"),
                 },
-                Prune::Plain(format!(
-                    "DELETE FROM {sessions} WHERE ctid IN (SELECT ctid FROM {sessions} WHERE expires_at_ms <= {NOW_MS} LIMIT {PRUNE_BATCH})"
-                )),
+                Prune::Plain(format!("DELETE FROM {sessions} WHERE ctid IN ({expired_sessions})")),
             ],
         }
     }
@@ -241,6 +256,10 @@ struct Inner {
     prune_lock_timeout: Duration,
     /// How long `start` waits for another node's migration and for a lock.
     start_waits: schema::LockWaits,
+    /// How often the shared epoch is read ([`EPOCH_INTERVAL`]) and expired
+    /// rows are pruned ([`PRUNE_INTERVAL`]).
+    epoch_interval: Duration,
+    prune_interval: Duration,
 }
 
 /// The shared Postgres broker.
@@ -280,6 +299,8 @@ impl PostgresBroker {
                 maintenance: tokio::sync::Mutex::new(None),
                 prune_lock_timeout: PRUNE_LOCK_TIMEOUT,
                 start_waits: schema::LOCK_WAITS,
+                epoch_interval: EPOCH_INTERVAL,
+                prune_interval: PRUNE_INTERVAL,
             }),
         })
     }
@@ -303,6 +324,24 @@ impl PostgresBroker {
         Arc::get_mut(&mut self.inner).expect("with_start_lock_waits before start").start_waits =
             schema::LockWaits { migration, lock };
         self
+    }
+
+    /// Reads the shared epoch every `epoch` and prunes every `prune`, instead
+    /// of every second and every 30 s (tests). Only before `start`, like
+    /// [`PostgresBroker::with_prune_lock_timeout`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_maintenance_intervals(mut self, epoch: Duration, prune: Duration) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("with_maintenance_intervals before start");
+        (inner.epoch_interval, inner.prune_interval) = (epoch, prune);
+        self
+    }
+
+    /// The selections of expired history entries (`$1`: history_ttl),
+    /// streams and sessions that pruning runs, for `pg` (tests read their plans).
+    #[doc(hidden)]
+    pub fn expired_rows_sql(pg: &PostgresConfig) -> Result<[String; 3], BrokerError> {
+        Names::from_config(pg).map(|n| expired_rows(&n)).map_err(err)
     }
 
     /// The shared epoch as this node last saw it.
@@ -333,6 +372,11 @@ impl Inner {
 
     /// Records the epoch read from the database; returns it.
     fn observe_epoch(&self, epoch: &str) -> String {
+        // Every broadcast and history read observes the epoch, which rarely
+        // changes: only a change takes the write lock.
+        if *self.epoch.read().unwrap_or_else(PoisonError::into_inner) == epoch {
+            return epoch.to_owned();
+        }
         let mut current = self.epoch.write().unwrap_or_else(PoisonError::into_inner);
         if *current != epoch {
             if !current.is_empty() {
@@ -522,23 +566,31 @@ impl Inner {
         Ok(Some(deleted))
     }
 
-    async fn maintain(self: Arc<Self>) {
-        let mut since_prune = Duration::ZERO;
+    /// Reads the shared epoch every [`EPOCH_INTERVAL`]. A task of its own, so
+    /// a pruning pass (which may take its whole budget) does not delay it.
+    async fn watch_epoch(self: Arc<Self>) {
         loop {
             tokio::select! {
                 biased;
                 () = self.stop.cancelled() => return,
-                () = tokio::time::sleep(EPOCH_INTERVAL) => {}
+                () = tokio::time::sleep(self.epoch_interval) => {}
             }
             if let Err(e) = self.refresh_epoch().await {
                 log_warn!(self.log, "failed to read the shared epoch", "error" => e.0);
             }
-            since_prune += EPOCH_INTERVAL;
-            if since_prune >= PRUNE_INTERVAL {
-                since_prune = Duration::ZERO;
-                if let Err(e) = self.prune().await {
-                    log_warn!(self.log, "failed to prune expired history and sessions", "error" => e.0);
-                }
+        }
+    }
+
+    /// Prunes expired rows every [`PRUNE_INTERVAL`].
+    async fn prune_periodically(self: Arc<Self>) {
+        loop {
+            tokio::select! {
+                biased;
+                () = self.stop.cancelled() => return,
+                () = tokio::time::sleep(self.prune_interval) => {}
+            }
+            if let Err(e) = self.prune().await {
+                log_warn!(self.log, "failed to prune expired history and sessions", "error" => e.0);
             }
         }
     }
@@ -579,7 +631,8 @@ impl Broker for PostgresBroker {
         })
         .map_err(|e| decorate("failed to start Postgres broker", &e))?;
         if !self.inner.started.swap(true, Ordering::SeqCst) {
-            connect::runtime().spawn(self.inner.clone().maintain());
+            connect::runtime().spawn(self.inner.clone().watch_epoch());
+            connect::runtime().spawn(self.inner.clone().prune_periodically());
         }
         log_info!(self.inner.log, &format!(
             "Postgres broker is ready (schema: {}, table prefix: {})",
@@ -789,6 +842,30 @@ mod tests {
         };
         let after_limit = streams.split_once("LIMIT").map(|(_, rest)| rest).unwrap();
         assert!(after_limit.contains(&format!("AND deadline_sec < {NOW_S}")), "{streams}");
+    }
+
+    /// Observing the epoch it already has takes only the read lock: it
+    /// completes while another reader holds the epoch.
+    #[test]
+    fn observing_the_same_epoch_takes_the_read_lock() {
+        let mut c = PostgresConfig::new();
+        c.url = "postgres://cabby@127.0.0.1:1/db?sslmode=disable".into();
+        let broker = PostgresBroker::new(None, &BrokerConfig::new(), &c, Metrics::none()).unwrap();
+        let inner = broker.inner.clone();
+        inner.observe_epoch("abcd");
+        let reading = inner.epoch.read().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let inner = inner.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(inner.observe_epoch("abcd"));
+            });
+        }
+        let observed = rx.recv_timeout(Duration::from_secs(5));
+        drop(reading);
+        assert_eq!(Ok("abcd".to_owned()), observed, "observing an unchanged epoch waits for no writer lock");
+        assert_eq!("wxyz", inner.observe_epoch("wxyz"));
+        assert_eq!("wxyz", inner.epoch());
     }
 
     #[test]

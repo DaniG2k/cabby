@@ -861,3 +861,115 @@ fn deviation_d071_postgres_errors_name_the_server_limit_that_ended_a_statement()
     );
     holder.execute("ROLLBACK;");
 }
+
+/// Polls (bounded) until `cond` holds; these waits are for the database and
+/// the broker's background task, which a test cannot drive.
+fn wait_for(what: &str, timeout: Duration, cond: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + timeout;
+    while !cond() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The plans PostgreSQL picks for the pruning steps' selections of expired
+/// rows (history entries by TTL, streams, sessions), with 50000 rows in each
+/// table of which none has expired.
+fn expired_rows_plans(scope: &PgScope) -> Vec<String> {
+    let (streams, history, sessions) = (scope.table("streams"), scope.table("history"), scope.table("sessions"));
+    scope.execute(&format!(
+        "INSERT INTO {streams} (stream, max_seq, deadline_sec, last_ts_sec) \
+         SELECT 's' || i, 1, EXTRACT(EPOCH FROM now())::bigint + 3600 + i, 0 FROM generate_series(1, 50000) i; \
+         INSERT INTO {history} (stream, seq, ts_sec, data) \
+         SELECT 's' || i, 1, EXTRACT(EPOCH FROM now())::bigint + i, 'x' FROM generate_series(1, 50000) i; \
+         INSERT INTO {sessions} (sid, data, expires_at_ms) \
+         SELECT 'sid' || i, '\\x00', (EXTRACT(EPOCH FROM now())::bigint + 3600 + i) * 1000 FROM generate_series(1, 50000) i; \
+         ANALYZE {streams}; ANALYZE {history}; ANALYZE {sessions}"
+    ));
+    PostgresBroker::expired_rows_sql(&scope.config())
+        .expect("names")
+        .iter()
+        .map(|sql| {
+            scope
+                .rows(&format!("EXPLAIN {}", sql.replace("$1", "300")))
+                .into_iter()
+                .filter_map(|r| r.into_iter().next().flatten())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect()
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_Expire
+/// note: Deviation D-071: pruning (every 30 s) reads expired rows through indexes, not by scanning the tables: history entries through ts_sec, streams through a new deadline_sec index, sessions through expires_at_ms. The selections compare with the pruning transaction's start (now()), which the planner can use; clock_timestamp() it cannot.
+#[test]
+fn deviation_d071_postgres_pruning_reads_expired_rows_through_indexes() {
+    let scope = scope();
+    scope.migrate();
+    let plans = expired_rows_plans(&scope);
+    for (plan, index) in
+        plans.iter().zip(["cabby_history_ts_sec", "cabby_streams_deadline_sec", "cabby_sessions_expires_at_ms"])
+    {
+        assert!(plan.contains(index), "{index}: {plan}");
+        assert!(!plan.contains("Seq Scan"), "{plan}");
+    }
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_Expire
+/// note: Deviation D-071: a database whose streams table predates the deadline_sec index (Cabby 0.5.5 and earlier) gets the index when the broker starts, built with CREATE INDEX CONCURRENTLY after the start so that writers are not blocked; a build that was cut short (an invalid index) is replaced.
+#[test]
+fn deviation_d071_postgres_existing_streams_tables_get_the_deadline_index() {
+    let scope = scope();
+    scope.migrate();
+    let index = format!("\"{}\".\"cabby_streams_deadline_sec\"", scope.schema);
+    let valid =
+        || scope.scalar(&format!("SELECT indisvalid::text FROM pg_index WHERE indexrelid = to_regclass('{index}')"));
+    for leftover in [false, true] {
+        scope.execute(&format!("DROP INDEX IF EXISTS {index}"));
+        if leftover {
+            // What an interrupted concurrent build leaves: an index marked invalid.
+            scope.execute(&format!(
+                "CREATE INDEX \"cabby_streams_deadline_sec\" ON {} (deadline_sec); \
+                 UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass('{index}')",
+                scope.table("streams")
+            ));
+            assert_eq!(Some("false".to_owned()), valid());
+        }
+        let broker = broker(&scope, &new_config(), None);
+        wait_for("the deadline_sec index", Duration::from_secs(20), || valid().as_deref() == Some("true"));
+        broker.handle_broadcast(&msg("s", "after")).expect("the broker works");
+    }
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_Epoch
+/// note: Deviation D-071: the shared epoch is checked every second while a pruning pass waits (here for a lock another session holds on the history table), not once the pass is over.
+#[test]
+fn deviation_d071_postgres_epoch_is_checked_while_a_prune_waits() {
+    let scope = scope();
+    scope.migrate();
+    let holder = scope.other_session();
+    holder.execute(&format!("BEGIN; LOCK TABLE {} IN ACCESS EXCLUSIVE MODE;", scope.table("history")));
+    let broker = PostgresBroker::new(None, &new_config(), &scope.config(), Metrics::none())
+        .expect("new")
+        .with_prune_lock_timeout(Duration::from_secs(30))
+        .with_maintenance_intervals(Duration::from_millis(200), Duration::from_millis(200));
+    broker.start().expect("start");
+    assert_eq!(4, broker.epoch().len());
+
+    let app = format!("cabby broker-maintenance {}", scope.channel);
+    wait_for("the pruning pass to wait for the lock", Duration::from_secs(10), || {
+        scope.scalar(&format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = '{app}' AND wait_event_type = 'Lock'"
+        )) == Some("1".to_owned())
+    });
+    scope.execute(&format!("UPDATE {} SET value = 'zzzz' WHERE key = 'epoch'", scope.table("meta")));
+    wait_for("the new epoch while the pass waits", Duration::from_secs(3), || broker.epoch() == "zzzz");
+    assert_eq!(
+        Some("1".to_owned()),
+        scope.scalar(&format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = '{app}' AND wait_event_type = 'Lock'"
+        )),
+        "the pass still waits"
+    );
+    holder.execute("ROLLBACK;");
+}

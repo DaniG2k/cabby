@@ -22,6 +22,12 @@ Differences from the AnyCable Go server are listed by ID in
 - SSE and Durable Streams: closing a connection (at `sse_ttl`, on a disconnect or at shutdown)
   no longer waits up to 5 s behind a write to a client that has stopped reading. That write is
   dropped, and the response ends at once with the events sent before it (D-031).
+- Postgres broker: pruning (every 30 s) reads expired history entries, streams and sessions
+  through indexes instead of scanning the tables, with a new index on `<prefix>streams
+  (deadline_sec)`. On an existing database the first node to start builds it in the background
+  with `CREATE INDEX CONCURRENTLY`; with `--postgres_auto_migrate=false`, create it with the
+  statement in [`docs/postgres.md`](docs/postgres.md). A long pruning pass no longer delays the
+  1 s check of the shared epoch (D-071).
 
 ## [0.5.5] - 2026-11-29
 

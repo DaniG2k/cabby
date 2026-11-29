@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 257
+      "cases": 260
     },
     "translation": {
       "reviewed": 919,
@@ -27737,6 +27737,15 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::postgres_test::deviation_d071_postgres_epoch_is_checked_while_a_prune_waits",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/nats_test.go#TestNATSBroker_Epoch"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::postgres_test::deviation_d071_postgres_epoch_rotates_when_tables_are_emptied",
       "relation": "regression",
       "links": [
@@ -27750,6 +27759,15 @@
       "relation": "regression",
       "links": [
         "ef995afb:broker/nats_test.go#TestNATSBroker_Sessions"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::postgres_test::deviation_d071_postgres_existing_streams_tables_get_the_deadline_index",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Expire"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
@@ -27830,6 +27848,15 @@
     },
     {
       "rust_case": "broker::postgres_test::deviation_d071_postgres_pruning_keeps_a_stream_written_meanwhile",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Expire"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::postgres_test::deviation_d071_postgres_pruning_reads_expired_rows_through_indexes",
       "relation": "regression",
       "links": [
         "ef995afb:broker/memory_test.go#TestMemory_Expire"

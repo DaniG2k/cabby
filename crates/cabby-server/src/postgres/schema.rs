@@ -20,7 +20,12 @@
 //! fails the start with an error instead of hanging it. Existing tables are
 //! not locked: an index that exists is left alone (`CREATE INDEX IF NOT
 //! EXISTS` would take a `SHARE` lock on its table first, waiting for its
-//! writers and making new ones wait behind it).
+//! writers and making new ones wait behind it). An index added to schema
+//! version 1 later ([`ADDED_INDEXES`]) is created with its table when the
+//! table is new; on a table that exists it is built in the background after
+//! the start with `CREATE INDEX CONCURRENTLY`, which does not block writers,
+//! by one node at a time, and a build that fails is logged and tried again at
+//! the next start.
 
 use std::time::Duration;
 
@@ -40,6 +45,13 @@ pub(crate) const SCHEMA_VERSION: i64 = 1;
 pub(crate) const PUBSUB_TABLES: &[&str] = &[OVERFLOW];
 pub(crate) const BROADCAST_TABLES: &[&str] = &[BROADCASTS];
 pub(crate) const BROKER_TABLES: &[&str] = &[META, STREAMS, HISTORY, SESSIONS];
+
+/// Indexes added to schema version 1 after its first release, as `(table,
+/// index name without the prefix)`: older nodes ignore them.
+const ADDED_INDEXES: &[(&str, &str)] = &[(STREAMS, "streams_deadline_sec")];
+
+/// How long a background build of an added index may take.
+const INDEX_BUILD_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The DDL of schema version 1 for `names`, one statement per entry.
 pub(crate) fn ddl(n: &Names) -> Vec<String> {
@@ -70,6 +82,11 @@ pub(crate) fn ddl(n: &Names) -> Vec<String> {
         ),
         format!(
             "CREATE {unlogged}TABLE IF NOT EXISTS {} (\n  stream       TEXT PRIMARY KEY,\n  max_seq      BIGINT NOT NULL,\n  deadline_sec BIGINT NOT NULL,\n  last_ts_sec  BIGINT NOT NULL\n)",
+            n.table(STREAMS)
+        ),
+        format!(
+            "CREATE INDEX IF NOT EXISTS {} ON {} (deadline_sec)",
+            quote(&format!("{p}streams_deadline_sec")),
             n.table(STREAMS)
         ),
         format!(
@@ -221,18 +238,85 @@ async fn prepare_within(
 ) -> Result<(), PgError> {
     let work = async {
         let mut client = spec.connect("cabby migrate").await?;
-        if auto_migrate {
-            migrate(&mut client, names, limits).await
+        let later = if auto_migrate {
+            migrate(&mut client, names, limits).await?
         } else {
-            check(&mut client, names, needed, log, limits).await
-        }
+            check(&mut client, names, needed, log, limits).await?;
+            Vec::new()
+        };
+        Ok::<_, PgError>((client, later))
     };
     match tokio::time::timeout(limits.total, work).await {
-        Ok(result) => result,
+        Ok(Ok((client, later))) => {
+            if !later.is_empty() {
+                super::connect::runtime().spawn(build_added_indexes(client, names.clone(), later, log.clone()));
+            }
+            Ok(())
+        }
+        Ok(Err(e)) => Err(e),
         Err(_) => {
             Err(PgError(format!("timed out after {}s: no answer from {}", limits.total.as_secs(), spec.description)))
         }
     }
+}
+
+/// Builds the [`ADDED_INDEXES`] statements `later` concurrently (see the
+/// module documentation); a failure is logged.
+async fn build_added_indexes(client: tokio_postgres::Client, n: Names, later: Vec<String>, log: Logger) {
+    if let Err(e) = try_build_added_indexes(&client, &n, &later).await {
+        log_warn!(log, &format!("failed to create an index, cause: {} (Cabby tries again at its next start)", e.0));
+    }
+}
+
+async fn try_build_added_indexes(client: &tokio_postgres::Client, n: &Names, later: &[String]) -> Result<(), PgError> {
+    client
+        .batch_execute(&format!(
+            "SET statement_timeout = {}; SET lock_timeout = {}",
+            INDEX_BUILD_TIMEOUT.as_millis(),
+            LIMITS.lock.as_millis()
+        ))
+        .await
+        .map_err(db)?;
+    let locked: bool =
+        client.query_one("SELECT pg_try_advisory_lock($1)", &[&index_lock_key(n)]).await.map_err(db)?.get(0);
+    if !locked {
+        // Another node builds them.
+        return Ok(());
+    }
+    for statement in later {
+        let Some(index) = created_index(statement) else { continue };
+        let name = format!("{}.{}", quote(&n.schema), quote(index));
+        let valid: Option<bool> = client
+            .query_opt("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)", &[&name])
+            .await
+            .map_err(db)?
+            .map(|r| r.get(0));
+        match valid {
+            Some(true) => continue,
+            // Left by a build that did not complete: it is not used, and
+            // `IF NOT EXISTS` would keep it.
+            Some(false) => {
+                let sql = format!("DROP INDEX CONCURRENTLY IF EXISTS {name}");
+                client.batch_execute(&sql).await.map_err(step(&format!("run {sql}"), LIMITS.lock))?;
+            }
+            None => {}
+        }
+        let sql = statement.replacen("CREATE INDEX IF NOT EXISTS", "CREATE INDEX CONCURRENTLY IF NOT EXISTS", 1);
+        client.batch_execute(&sql).await.map_err(step(&format!("run {}", summary(&sql)), LIMITS.lock))?;
+    }
+    client.query_one("SELECT pg_advisory_unlock($1)", &[&index_lock_key(n)]).await.map_err(db)?;
+    Ok(())
+}
+
+/// The advisory lock key of the background index builds of a schema and
+/// prefix (distinct from the migration lock's).
+fn index_lock_key(n: &Names) -> i64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in format!("cabby-index:{}.{}", n.schema, n.prefix).bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    i64::from_ne_bytes(hash.to_ne_bytes())
 }
 
 /// Begins a transaction in which `lock` bounds lock waits.
@@ -273,7 +357,9 @@ fn newer(n: &Names, version: i64) -> PgError {
     ))
 }
 
-async fn migrate(client: &mut tokio_postgres::Client, n: &Names, limits: &Limits) -> Result<(), PgError> {
+/// Runs the migration; returns the [`ADDED_INDEXES`] statements left for a
+/// background build because their table existed.
+async fn migrate(client: &mut tokio_postgres::Client, n: &Names, limits: &Limits) -> Result<Vec<String>, PgError> {
     let tx = begin(client, limits, limits.migration).await?;
     tx.execute("SELECT pg_advisory_xact_lock($1)", &[&lock_key(n)])
         .await
@@ -285,11 +371,22 @@ async fn migrate(client: &mut tokio_postgres::Client, n: &Names, limits: &Limits
         let sql = format!("CREATE SCHEMA IF NOT EXISTS {}", quote(&n.schema));
         tx.batch_execute(&sql).await.map_err(step(&format!("run {sql}"), limits.lock))?;
     }
+    let mut added_on_existing = Vec::new();
+    for (table, index) in ADDED_INDEXES {
+        if relation_exists(&tx, &n.table(table)).await? {
+            added_on_existing.push(format!("{}{index}", n.prefix));
+        }
+    }
+    let mut later = Vec::new();
     for statement in ddl(n) {
-        if let Some(index) = created_index(&statement)
-            && relation_exists(&tx, &format!("{}.{}", quote(&n.schema), quote(index))).await?
-        {
-            continue;
+        if let Some(index) = created_index(&statement) {
+            if added_on_existing.iter().any(|a| a == index) {
+                later.push(statement);
+                continue;
+            }
+            if relation_exists(&tx, &format!("{}.{}", quote(&n.schema), quote(index))).await? {
+                continue;
+            }
         }
         tx.batch_execute(&statement).await.map_err(step(&format!("run {}", summary(&statement)), limits.lock))?;
     }
@@ -303,7 +400,8 @@ async fn migrate(client: &mut tokio_postgres::Client, n: &Names, limits: &Limits
         tx.batch_execute(&sql).await.map_err(step(&format!("run {}", summary(&sql)), limits.lock))?;
     }
     tx.batch_execute(&version_sql(n)).await.map_err(step("store the schema version", limits.lock))?;
-    tx.commit().await.map_err(db)
+    tx.commit().await.map_err(db)?;
+    Ok(later)
 }
 
 /// Whether a relation (a table or an index) of this quoted name exists; takes
@@ -385,7 +483,12 @@ mod tests {
         let all = ddl(&names);
         let found: Vec<&str> = all.iter().filter_map(|s| created_index(s)).collect();
         assert_eq!(
-            vec!["cabby_pubsub_overflow_expires_at", "cabby_history_ts_sec", "cabby_sessions_expires_at_ms"],
+            vec![
+                "cabby_pubsub_overflow_expires_at",
+                "cabby_streams_deadline_sec",
+                "cabby_history_ts_sec",
+                "cabby_sessions_expires_at_ms"
+            ],
             found
         );
         assert_eq!(all.iter().filter(|s| s.contains("INDEX")).count(), found.len());
@@ -503,5 +606,6 @@ mod tests {
         let a = lock_key(&Names::from_config(&c).unwrap());
         c.table_prefix = "other_".into();
         assert_ne!(a, lock_key(&Names::from_config(&c).unwrap()));
+        assert_ne!(a, index_lock_key(&Names::from_config(&PostgresConfig::new()).unwrap()));
     }
 }
