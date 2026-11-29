@@ -1465,6 +1465,44 @@ mod presence {
         assert!(events.leaves().is_empty());
     }
 
+    /// regression-for: broker/memory_test.go#TestMemory_expirePresence
+    /// note: Deviation D-143: a broker cut off from Redis (a proxy that stops forwarding) for longer than the presence TTL (2 s) cannot touch its session: another broker's expiry pass removes it and reports the leave; once Redis is reachable again, the session's next touch adds it back and its broker reports the join again; not_observable on Go: AnyCable rejects --broker=redis.
+    #[test]
+    fn after_an_outage_longer_than_the_ttl_a_session_leaves_and_joins_again() {
+        rb::rust_only();
+        let scope = scope();
+        let proxy = cabby_testkit::fault_proxy::FaultProxy::start(services::redis().addr());
+        let conf = config(2);
+        let options = rb::RedisBrokerConfig { timeout: 1, ..rb::options(&scope) };
+        let (events_a, events_b) = (Events::new(), Events::new());
+        let cut_off = rb::try_new_broker_with_presenter(
+            &scope.url_via(proxy.addr()),
+            &conf,
+            &options,
+            None,
+            Some(events_a.clone()),
+            None,
+        )
+        .expect("broker");
+        cut_off.start().expect("start");
+        let b = broker(&scope, &conf, events_b.clone());
+
+        cut_off.presence_add("room", "s1", "u1", json!("one")).expect("add");
+        assert_eq!(vec!["u1"], ids(&b, "room"));
+        proxy.freeze();
+        touching_until(&cut_off, &["s1"], "the session expires while its broker is cut off", || {
+            !events_b.leaves().is_empty()
+        });
+        assert_eq!(vec![("room".to_owned(), "u1".to_owned())], events_b.leaves());
+        assert!(ids(&b, "room").is_empty());
+
+        proxy.thaw();
+        touching_until(&cut_off, &["s1"], "the session is added back", || ids(&b, "room") == ["u1"]);
+        eventually("its broker reports the join again", || events_a.joins().len() == 2);
+        assert_eq!(vec![("room".to_owned(), "u1".to_owned()); 2], events_a.joins());
+        assert!(events_a.leaves().is_empty(), "the leave was reported by the other broker");
+    }
+
     /// regression-for: broker/nats_test.go#TestNATSBroker_Sessions
     /// note: Deviation D-143: with Redis unreachable, presence calls fail with an error (counted in redis_broker_errors_total) and a touch returns at once; not_observable on Go: AnyCable rejects --broker=redis.
     #[test]
