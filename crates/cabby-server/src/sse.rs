@@ -142,9 +142,12 @@ cabby_core::toml_section!(Config, "sse.Config" {
     "ping_interval" => ping_interval,
 });
 
-fn log(level: Level, msg: &str, sid: &str, attrs: &[Attr]) {
-    let mut all = Vec::with_capacity(attrs.len() + 2);
-    all.push(Attr::new("sid", LogValue::String(sid.to_owned())));
+fn log(level: Level, msg: &str, ids: &LogIds, attrs: &[Attr]) {
+    let mut all = Vec::with_capacity(attrs.len() + 3);
+    all.push(Attr::new("sid", LogValue::String(ids.sid.clone())));
+    if !ids.request_id.is_empty() {
+        all.push(Attr::new("request_id", LogValue::String(ids.request_id.clone())));
+    }
     all.push(Attr::new("transport", LogValue::String("sse".into())));
     all.extend_from_slice(attrs);
     crate::metrics::log(level, msg, &all);
@@ -780,6 +783,7 @@ fn new_sse_session(
     if comment_pings && c.ping_interval > 0 {
         opts.push(SessionOption::PingInterval(crate::node::ping_interval_from_seconds(c.ping_interval)));
     }
+    opts.extend(info.request_id_option());
 
     let session = Session::new(n, conn.clone(), &info.url, info.headers.clone(), &info.uid, opts);
     let res = n.authenticate(&session, &[]).map_err(|e| Error(e.0))?;
@@ -854,7 +858,15 @@ pub fn handler(
 struct Active {
     session: Arc<Session>,
     conn: Arc<Connection>,
+    ids: LogIds,
     metrics: Option<Arc<dyn Instrumenter>>,
+}
+
+/// The ids the records of a request name: `sid`, and `request_id` when the
+/// request's `X-Request-ID` is not the session id (D-137).
+struct LogIds {
+    sid: String,
+    request_id: String,
 }
 
 impl Drop for Active {
@@ -882,7 +894,7 @@ impl Drop for SessionGuard {
 struct Started {
     session: Arc<Session>,
     conn: Arc<Connection>,
-    sid: String,
+    ids: LogIds,
     /// The commands of a GET; `None` for a POST, whose body has them.
     cmds: Option<Vec<Message>>,
     guard: SessionGuard,
@@ -952,7 +964,7 @@ impl Handler {
         let mut started = self.start(req, w)?;
         let cmds = match started.cmds.take() {
             Some(cmds) => cmds,
-            None => self.body_commands(&started.sid, subscribe_commands_from_post_body(req.body()), w)?,
+            None => self.body_commands(&started.ids, subscribe_commands_from_post_body(req.body()), w)?,
         };
         self.subscribe(started, &cmds, w)
     }
@@ -982,7 +994,7 @@ impl Handler {
         };
         // Leaving out the session (answered 400) disconnects it: a blocking call too.
         node_call(move || {
-            let cmds = self.body_commands(&started.sid, cmds, &w)?;
+            let cmds = self.body_commands(&started.ids, cmds, &w)?;
             self.subscribe(started, &cmds, &w)
         })
         .await
@@ -1000,14 +1012,14 @@ impl Handler {
     /// answered (400).
     fn body_commands(
         &self,
-        sid: &str,
+        ids: &LogIds,
         cmds: Result<Vec<Message>, Error>,
         w: &SharedResponseWriter,
     ) -> Option<Vec<Message>> {
         match cmds {
             Ok(cmds) => Some(cmds),
             Err(e) => {
-                log(Level::Error, "failed to build subscribe command", sid, &[error_attr(e)]);
+                log(Level::Error, "failed to build subscribe command", ids, &[error_attr(e)]);
                 lock_writer(w).write_header(400);
                 None
             }
@@ -1060,19 +1072,19 @@ impl Handler {
         let status = |code: u16| lock_writer(w).write_header(code);
 
         let extractor = self.extractor.as_deref().map(|e| e as &dyn HeadersExtractor);
-        let info = match RequestInfo::new(&http_request(req), extractor) {
+        let info = match RequestInfo::for_session(&http_request(req), extractor, self.config.request_id_as_session_id) {
             Ok(info) => info,
             Err(_) => {
                 status(400);
                 return None;
             }
         };
-        let sid = info.uid.clone();
+        let ids = LogIds { sid: info.uid.clone(), request_id: info.request_id.clone() };
 
         let cmds = match subscribe_commands_from_head(req) {
             Ok(cmds) => cmds,
             Err(e) => {
-                log(Level::Error, "failed to build subscribe command", &sid, &[error_attr(e)]);
+                log(Level::Error, "failed to build subscribe command", &ids, &[error_attr(e)]);
                 status(400);
                 return None;
             }
@@ -1082,12 +1094,12 @@ impl Handler {
         let (session, conn) = match new_sse_session(&self.node, &self.config, w, req, &info) {
             Ok(Some(s)) => s,
             Ok(None) => {
-                log(Level::Error, "authentication failed", &sid, &[]);
+                log(Level::Error, "authentication failed", &ids, &[]);
                 status(401);
                 return None;
             }
             Err(e) => {
-                log(Level::Error, "failed to establish sesssion", &sid, &[error_attr(e)]);
+                log(Level::Error, "failed to establish sesssion", &ids, &[error_attr(e)]);
                 status(400);
                 return None;
             }
@@ -1095,20 +1107,20 @@ impl Handler {
 
         // The session leaves the node when done, also when a subscription fails.
         let guard = SessionGuard(Some(session.clone()));
-        Some(Started { session, conn, sid, cmds, guard })
+        Some(Started { session, conn, ids, cmds, guard })
     }
 
     /// Subscribes a started session and starts the response. `None` when the
     /// response is complete.
     fn subscribe(&self, started: Started, cmds: &[Message], w: &SharedResponseWriter) -> Option<Active> {
-        let Started { session, conn, sid, mut guard, .. } = started;
+        let Started { session, conn, ids, mut guard, .. } = started;
         let status = |code: u16| lock_writer(w).write_header(code);
 
         for cmd in cmds {
             match self.node.subscribe(&session, cmd) {
                 Ok(Some(res)) if res.status == Status::Success => {}
                 Ok(Some(_)) => {
-                    log(Level::Debug, "subscription rejected", &sid, &[]);
+                    log(Level::Debug, "subscription rejected", &ids, &[]);
                     status(400);
                     return None;
                 }
@@ -1116,14 +1128,14 @@ impl Handler {
                     log(
                         Level::Error,
                         "failed to subscribe",
-                        &sid,
+                        &ids,
                         &[Attr::new("error", LogValue::String("<nil>".into()))],
                     );
                     status(400);
                     return None;
                 }
                 Err(e) => {
-                    log(Level::Error, "failed to subscribe", &sid, &[error_attr(e)]);
+                    log(Level::Error, "failed to subscribe", &ids, &[error_attr(e)]);
                     status(400);
                     return None;
                 }
@@ -1137,26 +1149,26 @@ impl Handler {
         }
 
         conn.established();
-        log(Level::Debug, "session established", &sid, &[]);
+        log(Level::Debug, "session established", &ids, &[]);
 
         if let Some(m) = &self.metrics {
             m.gauge_increment(METRICS_CLIENTS_NUM);
         }
         guard.0 = None;
-        Some(Active { session, conn, metrics: self.metrics.clone() })
+        Some(Active { session, conn, ids, metrics: self.metrics.clone() })
     }
 
     /// Streams until the request ends or the session closes; on server shutdown
     /// the client gets a `server_restart` disconnect message first.
     async fn wait(&self, active: &Active, request_done: &CancellationToken) {
         let conn_done = active.conn.context();
-        let sid = active.session.get_id();
+        let ids = &active.ids;
         let mut shutdown_received = false;
         loop {
             tokio::select! {
                 () = self.shutdown.cancelled(), if !shutdown_received => {
                     shutdown_received = true;
-                    log(Level::Debug, "server shutdown", &sid, &[]);
+                    log(Level::Debug, "server shutdown", ids, &[]);
                     let session = active.session.clone();
                     blocking(move || {
                         session.disconnect_with_message(
@@ -1167,13 +1179,13 @@ impl Handler {
                     .await;
                 }
                 () = request_done.cancelled() => {
-                    log(Level::Debug, "request terminated", &sid, &[]);
+                    log(Level::Debug, "request terminated", ids, &[]);
                     let session = active.session.clone();
                     blocking(move || session.disconnect_now("Closed", CLOSE_NORMAL_CLOSURE)).await;
                     return;
                 }
                 () = conn_done.cancelled() => {
-                    log(Level::Debug, "session completed", &sid, &[]);
+                    log(Level::Debug, "session completed", ids, &[]);
                     return;
                 }
             }

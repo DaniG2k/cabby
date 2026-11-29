@@ -193,10 +193,12 @@ impl RequestInfo {
 
     /// [`RequestInfo::new`] for a session whose id is a valid `X-Request-ID`
     /// when `request_id_as_session_id` is set (D-137).
+    /// Otherwise the id is generated and a valid `X-Request-ID` becomes
+    /// [`RequestInfo::request_id`].
     pub fn for_session(
         req: &HttpRequest,
         extractor: Option<&dyn HeadersExtractor>,
-        _request_id_as_session_id: bool,
+        request_id_as_session_id: bool,
     ) -> Result<RequestInfo, RequestError> {
         let headers = extractor.map(|e| e.extract_headers(req)).unwrap_or_default();
 
@@ -214,7 +216,14 @@ impl RequestInfo {
         }
         anycable_headers.extend(cabby_headers.into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k, v.clone())));
 
-        let uid = fetch_uid(req).map_err(|_| RequestError("failed to retrieve connection uid".to_owned()))?;
+        let (uid, request_id) = if request_id_as_session_id {
+            let uid = fetch_uid(req).map_err(|_| RequestError("failed to retrieve connection uid".to_owned()))?;
+            (uid, String::new())
+        } else {
+            let header = req.header("X-Request-ID");
+            let request_id = if valid_request_id(header) { header.to_owned() } else { String::new() };
+            (nanoid(21), request_id)
+        };
 
         let url = if url_scheme(&req.target).is_some() {
             req.target.clone()
@@ -225,12 +234,18 @@ impl RequestInfo {
 
         Ok(RequestInfo {
             uid,
-            request_id: String::new(),
+            request_id,
             url,
             headers: Some(headers),
             anycable_headers: Some(anycable_headers),
             params: Some(parse_query(&req.target)),
         })
+    }
+
+    /// The session option that logs [`RequestInfo::request_id`] (D-137), when
+    /// there is one.
+    pub fn request_id_option(&self) -> Option<crate::node::SessionOption> {
+        (!self.request_id.is_empty()).then(|| crate::node::SessionOption::RequestId(self.request_id.clone()))
     }
 
     /// The last value of a URL query parameter (`""` when missing).

@@ -1053,8 +1053,9 @@ impl NodeExecutor for Executor {
 /// Sets up a Pusher session on an upgraded connection (upstream
 /// `pusherWebsocketHandler`'s session callback): the Pusher encoder and executor,
 /// no server pings (Pusher clients ping), presence keepalives every half
-/// `presence_ttl` seconds, the socket ID from `X-Request-ID` when valid, an
-/// immediate `Authenticated` with `{"sid":"<socket id>"}` and the
+/// `presence_ttl` seconds, a generated socket ID (or a valid one from
+/// `X-Request-ID` with `request_id_as_session_id`, D-137), an immediate
+/// `Authenticated` with `{"sid":"<socket id>"}` and the
 /// `pusher:connection_established` welcome.
 pub fn session_handler(node: Arc<Node>, conf: &Config, presence_ttl: i64) -> ws::SessionHandler {
     let executor: Arc<dyn NodeExecutor> =
@@ -1067,7 +1068,7 @@ pub fn session_handler(node: Arc<Node>, conf: &Config, presence_ttl: i64) -> ws:
             return Ok(());
         }
 
-        let opts = vec![
+        let mut opts = vec![
             SessionOption::Encoder(Arc::new(Encoder::new())),
             SessionOption::Executor(executor.clone()),
             // Pusher uses client-to-server pings
@@ -1075,7 +1076,10 @@ pub fn session_handler(node: Arc<Node>, conf: &Config, presence_ttl: i64) -> ws:
             // Enable presence timers
             SessionOption::KeepaliveIntervals { sessions_ttl: Duration::ZERO, presence_ttl: presence_interval },
         ];
+        opts.extend(info.request_id_option());
 
+        // A generated session id never has the socket id format: the socket id
+        // is generated too, unless the request id is the session id (D-137).
         let socket_id = generate_socket_id(&info.uid);
         let session = Session::new(&node, Arc::new(conn.clone()), &info.url, info.headers, &socket_id, opts);
 

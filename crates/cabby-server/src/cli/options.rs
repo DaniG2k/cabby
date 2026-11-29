@@ -65,7 +65,7 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 
 /// The last line of `--help` (D-061). Cabby-only settings (D-065) have no
 /// `ANYCABLE_*` name; a test checks that each one is named here.
-const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE and CABBY_POSTGRES_*.";
+const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE and CABBY_POSTGRES_*.";
 
 const SERVER: &str = "SERVER:";
 const SSL: &str = "SSL:";
@@ -470,6 +470,11 @@ fn finalize(state: State, emit: &mut dyn FnMut(&str)) -> Config {
     c.ds.allowed_origins = c.server.allowed_origins.clone();
     c.http_broadcast.cors_hosts = c.server.allowed_origins.clone();
 
+    // Where session ids come from, for every endpoint that opens sessions (D-137).
+    c.ws.request_id_as_session_id = c.server.request_id_as_session_id;
+    c.sse.request_id_as_session_id = c.server.request_id_as_session_id;
+    c.ds.request_id_as_session_id = c.server.request_id_as_session_id;
+
     c.pusher.add_cors_headers = c.http_broadcast.add_cors_headers;
     c.pusher.cors_hosts = c.http_broadcast.cors_hosts.clone();
 
@@ -721,6 +726,16 @@ fn server_flags(c: &Config) -> Vec<Flag> {
                 "",
                 r#"Accept requests only from specified origins, e.g., "www.example.com,*example.io". No check is performed if empty"#,
                 |s, v| s.c.server.allowed_origins = v,
+            ),
+            // Cabby only (D-137): no `ANYCABLE_*` alias.
+            with_env(
+                bool_flag(
+                    "request_id_as_session_id",
+                    c.server.request_id_as_session_id,
+                    "Use a valid X-Request-ID header as the session id; otherwise the server generates every session id (Cabby only)",
+                    |s, v| s.c.server.request_id_as_session_id = v,
+                ),
+                &["CABBY_REQUEST_ID_AS_SESSION_ID"],
             ),
             str_flag("secret", &c.secret, "A common secret key used by all features by default", |s, v| s.c.secret = v),
             str_flag("broadcast_key", &c.broadcast_key, "An authentication key for broadcast requests", |s, v| {
@@ -2321,8 +2336,9 @@ mod tests {
     #[test]
     fn deviation_d061_help_lists_cabby_names() {
         let (_, out) = run(&["--help"], &[]);
+        // The SERVER column fits `--request_id_as_session_id` (D-137).
         assert!(
-            out.contains("   --port value              Server port (default: 8080) [$CABBY_PORT, $PORT]\n"),
+            out.contains("   --port value                Server port (default: 8080) [$CABBY_PORT, $PORT]\n"),
             "{out}"
         );
         assert!(!out.contains("$ANYCABLE_"), "{out}");

@@ -176,9 +176,12 @@ fn log(level: Level, msg: &str, attrs: &[Attr]) {
 }
 
 /// The session's logger (upstream `session.Log.With("ds", path)`, where
-/// `session.Log` is the node's logger with the session id).
-fn session_logger(sid: &str, path: &str) -> Logger {
-    Logger::default().with("context", "node").with("sid", sid).with("ds", path)
+/// `session.Log` is the node's logger with the session id), with the request id
+/// the server did not take as the session id (D-137).
+fn session_logger(sid: &str, request_id: &str, path: &str) -> Logger {
+    let log = Logger::default().with("context", "node").with("sid", sid);
+    let log = if request_id.is_empty() { log } else { log.with("request_id", request_id) };
+    log.with("ds", path)
 }
 
 fn attr(key: &str, value: impl std::fmt::Display) -> Attr {
@@ -1379,7 +1382,7 @@ impl Handler {
         let mut conn: Arc<dyn Connection> = poll.clone();
         let mut sse_conn = None;
 
-        let opts = match stream.params.live_mode.as_str() {
+        let mut opts = match stream.params.live_mode.as_str() {
             // A one-off session that is not registered for broadcasts; it gives all
             // modes a common interface.
             "" => vec![SessionOption::Encoder(Arc::new(NoopEncoder)), SessionOption::Inactive],
@@ -1405,10 +1408,11 @@ impl Handler {
             other => return (poll, Err(DsError(format!("unsupported live mode: {other}")))),
         };
 
+        opts.extend(info.request_id_option());
         let session = Session::new(&self.node, conn.clone(), &info.url, info.headers.clone(), &info.uid, opts);
 
         if self.config.skip_auth {
-            log_debug!(session_logger(&info.uid, &stream.params.path), "skip authentication");
+            log_debug!(session_logger(&info.uid, &info.request_id, &stream.params.path), "skip authentication");
             self.node.authenticated(&session, &format!("ds::{}", session.get_id()));
         } else {
             match self.node.authenticate(&session, &[]) {
@@ -1459,7 +1463,7 @@ impl Handler {
         }
 
         let extractor = self.extractor.as_deref().map(|e| e as &dyn HeadersExtractor);
-        let Ok(info) = RequestInfo::new(req, extractor) else {
+        let Ok(info) = RequestInfo::for_session(req, extractor, self.config.request_id_as_session_id) else {
             status(400);
             return None;
         };
@@ -1478,7 +1482,7 @@ impl Handler {
         let DsSession { stream, session, poll, sse: sse_conn } = ds;
         let sp = &stream.params;
         let sid = session.get_id();
-        let slog = session_logger(&sid, &sp.path);
+        let slog = session_logger(&sid, &info.request_id, &sp.path);
 
         // Stream access check: the verified stream (e.g. of a signed stream name)
         // must be the requested one, since the data is read by the URL's name.

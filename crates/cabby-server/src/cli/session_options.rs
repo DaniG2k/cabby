@@ -160,6 +160,7 @@ pub(super) fn default_websocket_handler(node: Arc<Node>, c: &Config) -> ws::Webs
         let mut opts = settings.ws_config_options();
         opts.extend(settings.protocol_options(conn.subprotocol()));
         opts.extend(SessionSettings::params_options(&info));
+        opts.extend(info.request_id_option());
 
         let headers = info.headers.clone().unwrap_or_default();
         let session = Session::new(

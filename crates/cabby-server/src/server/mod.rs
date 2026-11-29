@@ -95,6 +95,7 @@ cabby_core::toml_section!(Config, "server.Config" {
     "max_conn" => max_conn,
     "health_path" => health_path,
     "ssl" => ssl,
+    "request_id_as_session_id" => request_id_as_session_id,
 });
 
 impl Config {
@@ -126,6 +127,13 @@ impl Config {
         }
         out.push_str("# Health check endpoint path\n");
         out.push_str(&format!("health_path = {}\n", toml_quote(&self.health_path)));
+        // Cabby only (D-137): commented out when off.
+        out.push_str("# Use a valid X-Request-ID header as the session id (Cabby only)\n");
+        out.push_str(if self.request_id_as_session_id {
+            "request_id_as_session_id = true\n"
+        } else {
+            "# request_id_as_session_id = true\n"
+        });
         out.push_str("# SSL configuration\n");
         if self.ssl.cert_path.is_empty() {
             out.push_str("# ssl.cert_path =\n");

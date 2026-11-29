@@ -37,6 +37,8 @@ struct Inner {
     extractor: Option<SharedHeadersExtractor>,
     origins: OriginCheck,
     ws_config: WebSocketConfig,
+    /// A valid `X-Request-ID` is the session id (D-137).
+    request_id_as_session_id: bool,
     session_handler: SessionHandler,
 }
 
@@ -66,6 +68,7 @@ pub fn websocket_handler(
             extractor,
             origins: check_origin(&config.allowed_origins),
             ws_config: websocket_config(config),
+            request_id_as_session_id: config.request_id_as_session_id,
             session_handler,
         }),
     }
@@ -198,11 +201,16 @@ impl Inner {
         let (conn, io_loop) = connection::connect(stream, subprotocol);
 
         let extractor = self.extractor.as_deref().map(|e| e as &dyn HeadersExtractor);
-        match RequestInfo::new(&request, extractor) {
+        match RequestInfo::for_session(&request, extractor, self.request_id_as_session_id) {
             Err(e) => connection::close_without_waiting(&conn, CLOSE_ABNORMAL_CLOSURE, &e.0),
             Ok(info) => {
-                // Upstream `l.With("sid", info.UID)`: the handler's logger, not `context=ws`.
-                let session_log = Logger::default().with("sid", info.uid.as_str());
+                // Upstream `l.With("sid", info.UID)`: the handler's logger, not
+                // `context=ws`; then the request id the server did not take as
+                // the session id (D-137).
+                let mut session_log = Logger::default().with("sid", info.uid.as_str());
+                if !info.request_id.is_empty() {
+                    session_log = session_log.with("request_id", info.request_id.as_str());
+                }
                 let client_protocols = request.header("Sec-Websocket-Protocol");
                 if conn.subprotocol().is_empty() && !client_protocols.is_empty() {
                     log_debug!(session_log, "no subprotocol negotiated",

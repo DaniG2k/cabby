@@ -700,7 +700,7 @@ impl Session {
                             hot_changed = true;
                         }
                         SessionOption::Inactive => s.inactive = true,
-                        SessionOption::RequestId(_) => {}
+                        SessionOption::RequestId(id) => s.log = s.log.with("request_id", id.as_str()),
                         SessionOption::HandshakeMessageDeadline(_) | SessionOption::MaxPendingSize(_) => {
                             unreachable!()
                         }
