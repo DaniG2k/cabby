@@ -2,3 +2,4 @@
 //! container with hard limits (`docs/stress-testing.md`).
 
 pub mod limits;
+pub mod report;
