@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 296
+      "cases": 305
     },
     "translation": {
       "reviewed": 919,
@@ -28045,6 +28045,16 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::redis_presence_model::random_operations_and_faults_agree_with_the_model",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Presence",
+        "ef995afb:broker/memory_test.go#TestMemory_expirePresence"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::redis_test::a_failover_rotates_the_stream_epoch",
       "relation": "regression",
       "links": [
@@ -28375,6 +28385,33 @@
       "relation": "regression",
       "links": [
         "ef995afb:broker/memory_test.go#TestMemory_Presence"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::presence_edges::a_lost_key_is_repaired_without_a_wrong_leave",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_expirePresence"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::presence_edges::every_broker_cut_off_longer_than_the_ttl_announces_no_leave",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_expirePresence"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::presence_edges::removing_presence_never_joined_needs_no_round_trip",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/node_test.go#TestUnsubscribe"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
@@ -28931,6 +28968,16 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "conformance::presence_cluster::deviation_d143_a_restored_session_keeps_its_presence_across_servers",
+      "relation": "regression",
+      "links": [
+        "ef995afb:etc/anyt/presence_tests/subscribe_test.rb#Presence/Join channel on subscribe with implicit identification and leave on disconnect",
+        "ef995afb:node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "conformance::presence_cluster::deviation_d143_action_cable_members_of_a_killed_server_leave_once",
       "relation": "regression",
       "links": [
@@ -28946,6 +28993,34 @@
       "links": [
         "ef995afb:broker/memory_test.go#TestMemory_Presence",
         "ef995afb:etc/anyt/presence_tests/subscribe_test.rb#Presence/Join channel with explicit presence data and track duplicate sessions"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::presence_cluster::deviation_d143_presence_on_a_three_master_cluster_with_a_restart",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Presence"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::presence_cluster::deviation_d143_presence_survives_a_sentinel_failover",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Presence"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::presence_cluster::deviation_d143_random_steps_on_two_servers_agree_with_the_model",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Presence",
+        "ef995afb:broker/memory_test.go#TestMemory_expirePresence"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
@@ -29078,6 +29153,16 @@
     },
     {
       "rust_case": "conformance::pusher::deviation_d143_pusher_presence_lost_in_redis_comes_back_without_own_member_added",
+      "relation": "regression",
+      "links": [
+        "ef995afb:features/pusher-presence.testfile#scenario",
+        "ef995afb:pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pusher::deviation_d143_pusher_reconnect_on_another_server_keeps_the_member",
       "relation": "regression",
       "links": [
         "ef995afb:features/pusher-presence.testfile#scenario",
