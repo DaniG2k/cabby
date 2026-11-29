@@ -602,3 +602,31 @@ fn replies_read_in_place_encode_as_through_their_json() {
         assert_eq!(slow, fast, "{msg:?}");
     }
 }
+
+/// The REST API's typed broadcast is the node's broadcast of the message's JSON.
+#[test]
+fn a_typed_broadcast_is_the_broadcast_of_its_json() {
+    let typed = Arc::new(RecordedBroadcasts::default());
+    let msgs = [
+        StreamMessage { stream: "c".into(), data: r#"{"event":"e","data":"<&>"}"#.into(), ..Default::default() },
+        StreamMessage {
+            stream: "c\u{e9}\"".into(),
+            data: "x".into(),
+            meta: Some(StreamMessageMetadata { exclude_socket: "1.2".into(), ..Default::default() }),
+            ..Default::default()
+        },
+        StreamMessage { stream: String::new(), data: "x".into(), ..Default::default() },
+    ];
+    for msg in &msgs {
+        typed.handle_stream_message(msg.clone()).unwrap();
+    }
+    let want: Vec<Vec<u8>> = msgs.iter().map(gojson::to_vec).collect();
+    assert_eq!(want, *typed.0.lock().unwrap());
+    for msg in msgs.iter().take(2) {
+        let back = match cabby_core::common::pub_sub_message_from_json(&gojson::to_vec(msg)).unwrap() {
+            cabby_core::common::PubSubMessage::Stream(m) => m,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(*msg, back, "the typed path delivers what the JSON decodes to");
+    }
+}

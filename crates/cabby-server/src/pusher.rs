@@ -423,7 +423,43 @@ struct ReplyFields {
     sid: String,
 }
 
+/// [`ReplyFields`] borrowed from a reply.
+struct ReplyRef<'a> {
+    kind: &'a str,
+    identifier: &'a str,
+    message: Option<&'a Value>,
+    reason: &'a str,
+    reconnect: bool,
+    sid: &'a str,
+}
+
+impl<'a> ReplyRef<'a> {
+    /// The fields the reply's JSON would give ([`ReplyFields::from_object`]:
+    /// absent, `null` and empty values read the same).
+    fn of(r: &'a common::Reply) -> Self {
+        Self {
+            kind: &r.kind,
+            identifier: &r.identifier,
+            message: r.message.as_ref().filter(|v| !v.is_null()),
+            reason: &r.reason,
+            reconnect: r.reconnect,
+            sid: &r.sid,
+        }
+    }
+}
+
 impl ReplyFields {
+    fn borrow(&self) -> ReplyRef<'_> {
+        ReplyRef {
+            kind: &self.kind,
+            identifier: &self.identifier,
+            message: self.message.as_ref(),
+            reason: &self.reason,
+            reconnect: self.reconnect,
+            sid: &self.sid,
+        }
+    }
+
     /// From a reply's JSON (its upstream tags).
     fn from_object(obj: &Map<String, Value>, go_numbers: bool) -> Result<Self, EncodeError> {
         const TY: &str = "common.Reply";
@@ -455,6 +491,12 @@ impl ReplyFields {
 
 /// The stream of a `$pusher` identifier (upstream `identifierToChannel`).
 fn identifier_to_channel(id: &str) -> Result<String, EncodeError> {
+    // The form `channel_to_identifier` writes, with nothing to unescape.
+    if let Some(stream) = id.strip_prefix(IDENTIFIER_PREFIX).and_then(|rest| rest.strip_suffix("\"}"))
+        && stream.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\')
+    {
+        return Ok(stream.to_owned());
+    }
     let [channel, stream] =
         gojson::decode_string_fields(id, "struct { Channel string; Stream string }", &["channel", "stream"])
             .map_err(encode_error)?;
@@ -463,6 +505,9 @@ fn identifier_to_channel(id: &str) -> Result<String, EncodeError> {
     }
     Ok(stream)
 }
+
+/// How a `$pusher` identifier starts ([`channel_to_identifier`]).
+const IDENTIFIER_PREFIX: &str = "{\"channel\":\"$pusher\",\"stream\":\"";
 
 /// The `$pusher` identifier of a Pusher channel (upstream `channelToIdentifier`).
 pub fn channel_to_identifier(channel: &str) -> String {
@@ -499,10 +544,25 @@ impl Encoder {
             return Ok(Some(SentFrame::text(PONG_PAYLOAD.as_bytes().to_vec())));
         }
 
+        // The common messages are read in place; others through their JSON.
+        if let Some(r) = msg.as_reply() {
+            return self.encode_reply(&mtype, &ReplyRef::of(r));
+        }
+        if let Some(d) = msg.as_disconnect() {
+            let r = ReplyRef {
+                kind: &d.kind,
+                identifier: "",
+                message: None,
+                reason: &d.reason,
+                reconnect: d.reconnect,
+                sid: "",
+            };
+            return self.encode_reply(&mtype, &r);
+        }
         let value = msg.to_json_value();
         let obj = value.as_object().ok_or_else(|| encode_error(format!("unknown message type: {value}")))?;
         let reply = ReplyFields::from_object(obj, false)?;
-        self.encode_reply(&mtype, &reply)
+        self.encode_reply(&mtype, &reply.borrow())
     }
 
     /// Upstream `EncodeTransmission`: the raw reply decoded as `common.Reply`.
@@ -512,11 +572,10 @@ impl Encoder {
             Some(obj) => ReplyFields::from_object(obj, true)?,
             None => ReplyFields::default(),
         };
-        let kind = reply.kind.clone();
-        self.encode_reply(&kind, &reply)
+        self.encode_reply(&reply.kind, &reply.borrow())
     }
 
-    fn encode_reply(&self, mtype: &str, r: &ReplyFields) -> Result<Option<SentFrame>, EncodeError> {
+    fn encode_reply(&self, mtype: &str, r: &ReplyRef<'_>) -> Result<Option<SentFrame>, EncodeError> {
         // Transmissions reach this through their `type`, as upstream's `Encode(&msg)`.
         if mtype == common::PING_TYPE {
             return Ok(Some(SentFrame::text(PING_PAYLOAD.as_bytes().to_vec())));
@@ -527,13 +586,13 @@ impl Encoder {
 
         if mtype == common::DISCONNECT_TYPE {
             let code = if r.reconnect { ERROR_GENERIC } else { ERROR_UNAUTHORIZED };
-            return Ok(Some(error_frame(&r.reason, code)));
+            return Ok(Some(error_frame(r.reason, code)));
         }
 
         if r.kind == common::CONFIRMED_TYPE {
-            let channel = identifier_to_channel(&r.identifier)?;
+            let channel = identifier_to_channel(r.identifier)?;
             let empty = Value::String("{}".into());
-            let data = r.message.as_ref().unwrap_or(&empty);
+            let data = r.message.unwrap_or(&empty);
             return Ok(Some(frame(SUBSCRIPTION_SUCCEEDED_TYPE, Some(data), &channel)));
         }
 
@@ -543,15 +602,15 @@ impl Encoder {
 
         if r.kind == common::WELCOME_TYPE {
             let data =
-                gojson::to_string(&PusherConnectionData { socket_id: &r.sid, activity_timeout: self.activity_timeout });
+                gojson::to_string(&PusherConnectionData { socket_id: r.sid, activity_timeout: self.activity_timeout });
             return Ok(Some(frame(CONNECTION_ESTABLISHED_TYPE, Some(data), "")));
         }
 
         if r.kind == common::PRESENCE_TYPE {
             // The event must be an object with a string id and a join or leave
             // type, as in AnyCable 1.6.22; the texts are Go's `%v (%T)`.
-            let Some(event) = r.message.as_ref().and_then(Value::as_object) else {
-                let message = go_value_or_nil(r.message.as_ref());
+            let Some(event) = r.message.and_then(Value::as_object) else {
+                let message = go_value_or_nil(r.message);
                 return Err(encode_error(format!("failed to encode presence event: {message}")));
             };
             let invalid = |what: &str, v: Option<&Value>| {
@@ -572,16 +631,16 @@ impl Encoder {
                 other => return Err(invalid("type", other)),
             };
 
-            let channel = identifier_to_channel(&r.identifier)?;
+            let channel = identifier_to_channel(r.identifier)?;
             return Ok(Some(frame(pusher_event, Some(gojson::to_string(&data)), &channel)));
         }
 
-        let channel = identifier_to_channel(&r.identifier)?;
+        let channel = identifier_to_channel(r.identifier)?;
 
         let mut event_name = "";
-        let mut event_data = r.message.as_ref();
+        let mut event_data = r.message;
 
-        if let Some(Value::Object(m)) = &r.message {
+        if let Some(Value::Object(m)) = r.message {
             if let Some(Value::String(event)) = m.get("event") {
                 event_name = event;
             }
@@ -1397,23 +1456,26 @@ impl RestApi {
 
     /// Broadcasts one decoded event to its channels (upstream `handleEvents` body).
     fn broadcast_event(&self, event: &PusherEvent) {
-        let channels = if event.channel.is_empty() { event.channels.clone() } else { vec![event.channel.clone()] };
+        let channels =
+            if event.channel.is_empty() { &event.channels[..] } else { std::slice::from_ref(&event.channel) };
 
-        log(
-            Level::Debug,
-            "event received",
-            &[
-                Attr::new("event", LogValue::String(event.name.clone())),
-                Attr::new("channels", LogValue::List(channels.iter().cloned().map(LogValue::String).collect())),
-                Attr::new("info", LogValue::String(event.info.clone())),
-            ],
-        );
+        if cabby_core::logger::enabled(Level::Debug) {
+            log(
+                Level::Debug,
+                "event received",
+                &[
+                    Attr::new("event", LogValue::String(event.name.clone())),
+                    Attr::new("channels", LogValue::List(channels.iter().cloned().map(LogValue::String).collect())),
+                    Attr::new("info", LogValue::String(event.info.clone())),
+                ],
+            );
+        }
 
         let data = gojson::to_string(&PusherBroadcast { event: &event.name, data: &event.data });
 
         for channel in channels {
             let msg = StreamMessage {
-                stream: channel,
+                stream: channel.clone(),
                 data: data.clone(),
                 meta: (!event.socket_id.is_empty())
                     .then(|| StreamMessageMetadata { exclude_socket: event.socket_id.clone(), ..Default::default() }),
@@ -1421,7 +1483,7 @@ impl RestApi {
             };
 
             // Upstream ignores the result.
-            let _ = self.handler.handle_broadcast(&gojson::to_vec(&msg));
+            let _ = self.handler.handle_stream_message(msg);
         }
     }
 
@@ -1547,6 +1609,10 @@ pub struct NodeBroadcastHandler(pub Arc<Node>);
 impl BroadcastHandler for NodeBroadcastHandler {
     fn handle_broadcast(&self, json: &[u8]) -> Result<(), BroadcastError> {
         self.0.handle_broadcast(json).map_err(|e| BroadcastError(e.0))
+    }
+
+    fn handle_stream_message(&self, msg: StreamMessage) -> Result<(), BroadcastError> {
+        self.0.handle_stream_message(msg).map_err(|e| BroadcastError(e.0))
     }
 
     fn handle_pubsub(&self, json: &[u8]) {

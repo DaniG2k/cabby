@@ -13,6 +13,12 @@ pub struct BroadcastError(pub String);
 pub trait Handler: Send + Sync {
     /// A broadcast delivered only to this node (single-node broadcasters).
     fn handle_broadcast(&self, json: &[u8]) -> Result<(), BroadcastError>;
+    /// [`Handler::handle_broadcast`] of the JSON of `msg` (`gojson::to_vec`),
+    /// for a caller that holds the message already: a handler may take it as
+    /// it is, with the same outcome.
+    fn handle_stream_message(&self, msg: crate::common::StreamMessage) -> Result<(), BroadcastError> {
+        self.handle_broadcast(&crate::gojson::to_vec(&msg))
+    }
     /// A broadcast delivered to all nodes (fan-out broadcasters).
     fn handle_pubsub(&self, json: &[u8]);
 }

@@ -31,6 +31,15 @@ Differences from the AnyCable Go server are listed by ID in
   CPU time under the load from 4.43 s to 4.00 s. With 20,000 streams, p99.9 goes from 1.78 ms to
   0.99 ms. The queue costs about 46 bytes per stream (8.8 MiB with 200,000 streams). Expiry times
   and results are unchanged.
+- Pusher: the encoder reads replies and disconnects in place instead of through a JSON copy of
+  each message, and turns a `$pusher` identifier into its channel without parsing it when it has
+  nothing to unescape; a REST API event goes to the node as a message instead of JSON that is
+  written and parsed again for each channel, and its debug log line is built only when debug
+  logging is on. With 5,000 events a second to 100 channels of one subscriber each (`cargo xtask
+  stress pusher --clients 100 --subscriptions 1 --rate 5000`, medians of 3 runs on an 8-CPU
+  machine) the server's CPU time goes from 9.61 s to 8.70 s (-9.5%); at the default fan-out (1000
+  clients, 5 of 100 channels, 1,000 events/s) it goes from 15.66 s to 15.22 s (-2.8%). Frames are
+  unchanged.
 
 ## [0.5.7] - 2026-11-29
 

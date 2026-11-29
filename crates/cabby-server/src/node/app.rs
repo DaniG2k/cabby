@@ -659,6 +659,18 @@ impl Node {
 
     /// Parses an application broadcast and passes it to the broker (upstream
     /// `HandleBroadcast`). Unparseable payloads are counted and ignored.
+    /// [`Node::handle_broadcast`] of the JSON of `msg`, without writing and
+    /// parsing it: a message with a stream is what that JSON decodes to; one
+    /// without goes the JSON way (it is not a stream message).
+    pub fn handle_stream_message(&self, msg: StreamMessage) -> Result<(), NodeError> {
+        if msg.stream.is_empty() {
+            return self.handle_broadcast(&cabby_core::gojson::to_vec(&msg));
+        }
+        self.metrics.counter_increment(METRICS_PUBLICATIONS);
+        log_debug!(self.log, "handle broadcast message", "payload" => msg.log_value());
+        self.broker().handle_broadcast(&msg).map_err(broker_error)
+    }
+
     pub fn handle_broadcast(&self, raw: &[u8]) -> Result<(), NodeError> {
         let msg = match pub_sub_message_from_json(raw) {
             Ok(msg) => msg,
