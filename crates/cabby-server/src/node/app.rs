@@ -657,8 +657,6 @@ impl Node {
         true
     }
 
-    /// Parses an application broadcast and passes it to the broker (upstream
-    /// `HandleBroadcast`). Unparseable payloads are counted and ignored.
     /// [`Node::handle_broadcast`] of the JSON of `msg`, without writing and
     /// parsing it: a message with a stream is what that JSON decodes to; one
     /// without goes the JSON way (it is not a stream message).
@@ -671,6 +669,8 @@ impl Node {
         self.broker().handle_broadcast(&msg).map_err(broker_error)
     }
 
+    /// Parses an application broadcast and passes it to the broker (upstream
+    /// `HandleBroadcast`). Unparseable payloads are counted and ignored.
     pub fn handle_broadcast(&self, raw: &[u8]) -> Result<(), NodeError> {
         let msg = match pub_sub_message_from_json(raw) {
             Ok(msg) => msg,
