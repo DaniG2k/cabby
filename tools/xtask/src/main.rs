@@ -60,6 +60,12 @@ enum Cmd {
         #[arg(long)]
         except: Vec<String>,
     },
+    /// Stress and worst-case scenarios, run only inside a Linux container with hard
+    /// limits (docs/stress-testing.md).
+    Stress {
+        #[command(subcommand)]
+        cmd: stress::StressCmd,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum, PartialEq, Eq, Debug)]
@@ -92,5 +98,6 @@ fn main() -> Result<()> {
         Cmd::Asan => asan::run(),
         Cmd::Report { by_package } => manifest::report_with(by_package),
         Cmd::MarkReviewed { patterns, except } => manifest::mark_reviewed(&patterns, &except),
+        Cmd::Stress { cmd } => stress::main(cmd),
     }
 }
