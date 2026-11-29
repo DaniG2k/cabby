@@ -5,6 +5,7 @@ mod inventory;
 mod manifest;
 mod reference;
 mod runner;
+mod stress;
 
 use std::path::{Path, PathBuf};
 
