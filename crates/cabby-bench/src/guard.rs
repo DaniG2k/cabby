@@ -201,8 +201,11 @@ pub fn parse_args(args: &[String], stderr: &mut dyn Write) -> Result<GuardConfig
 /// A cgroup limit file's value: `None` for `max` (no limit), a missing file, or
 /// a value of 2^62 or more (cgroup v1 writes "no limit" as a huge number).
 pub fn cgroup_limit(text: Option<&str>) -> Option<u64> {
-    let _ = text;
-    None
+    let v = text?.trim();
+    if v == "max" {
+        return None;
+    }
+    v.parse::<u64>().ok().filter(|v| *v < (1u64 << 62))
 }
 
 /// The guard starts only with a pids limit and a memory limit on its cgroup, and
@@ -210,8 +213,20 @@ pub fn cgroup_limit(text: Option<&str>) -> Option<u64> {
 /// limit), so it stops a run before the container's own limits do. Returns the
 /// limits.
 pub fn check_limits(pids_max: Option<u64>, memory_max: Option<u64>, cfg: &GuardConfig) -> Result<(u64, u64), String> {
-    let _ = cfg;
-    Ok((pids_max.unwrap_or(0), memory_max.unwrap_or(0)))
+    let hint = "run stress scenarios with `cargo xtask stress`, which starts them in a container with limits";
+    let pids = pids_max.ok_or_else(|| format!("no pids limit on this process's cgroup: {hint}"))?;
+    let memory = memory_max.ok_or_else(|| format!("no memory limit on this process's cgroup: {hint}"))?;
+    if cfg.max_threads >= pids {
+        return Err(format!("--max-threads {} must be below the container's pids limit {pids}", cfg.max_threads));
+    }
+    if cfg.max_rss_bytes >= memory {
+        return Err(format!(
+            "--max-rss-mb {} must be below the container's memory limit ({} MiB)",
+            cfg.max_rss_bytes >> 20,
+            memory >> 20
+        ));
+    }
+    Ok((pids, memory))
 }
 
 /// A sample from `/proc/<pid>/status` and `/proc/<pid>/stat` text and an fd count.
@@ -226,7 +241,18 @@ pub fn parse_sample(status: &str, stat: &str, fds: u64) -> Sample {
 
 /// The first ceiling `sample` passes, if any.
 pub fn ceiling(sample: &Sample, cfg: &GuardConfig, at: Duration) -> Option<Stop> {
-    let _ = (sample, cfg, at);
+    let stop = |reason: &str, value: u64, limit: u64| Stop {
+        reason: reason.to_owned(),
+        value: value as f64,
+        limit: limit as f64,
+        at_seconds: at.as_secs_f64(),
+    };
+    if sample.threads > cfg.max_threads {
+        return Some(stop("threads", sample.threads, cfg.max_threads));
+    }
+    if sample.rss_bytes > cfg.max_rss_bytes {
+        return Some(stop("rss_bytes", sample.rss_bytes, cfg.max_rss_bytes));
+    }
     None
 }
 
@@ -238,8 +264,16 @@ pub const CONTAINER_SHARE: f64 = 0.9;
 /// The container ceiling `pids_now` or `memory_now` passes, if any
 /// ([`CONTAINER_SHARE`] of the limits).
 pub fn container_ceiling(pids_now: u64, memory_now: u64, (pids, memory): (u64, u64), at: Duration) -> Option<Stop> {
-    let _ = (pids_now, memory_now, pids, memory, at);
-    None
+    let check = |reason: &str, now: u64, limit: u64| {
+        let ceiling = (limit as f64 * CONTAINER_SHARE).floor();
+        (now as f64 > ceiling).then(|| Stop {
+            reason: reason.to_owned(),
+            value: now as f64,
+            limit: ceiling,
+            at_seconds: at.as_secs_f64(),
+        })
+    };
+    check("container_pids", pids_now, pids).or_else(|| check("container_memory_bytes", memory_now, memory))
 }
 
 /// `oom_kill <n>` of a cgroup `memory.events` text.

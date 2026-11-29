@@ -1,6 +1,7 @@
 //! `cabby-bench` executable: `cabby-bench <scenario> [flags]`, where scenario is
 //! `stress_publications`, `reconnect_floods` (upstream: one binary per scenario) or
-//! `soak` (Cabby's memory-stability run).
+//! `soak` (Cabby's memory-stability run). `cabby-bench guard [flags] -- <command>`
+//! is the watchdog `cargo xtask stress` runs scenarios under (`guard`).
 //! Exit codes and the key=value stdout contract follow the upstream scenarios.
 
 fn main() {
@@ -18,8 +19,9 @@ fn main() {
         ),
         "reconnect_floods" => cabby_bench::scenarios::reconnect_floods::run(&rest, &mut stdout, &mut stderr),
         "soak" => cabby_bench::scenarios::soak::run(&rest, &mut stdout, &mut stderr),
+        "guard" => cabby_bench::guard::run(&rest, &mut stderr),
         _ => {
-            eprintln!("usage: cabby-bench <stress_publications|reconnect_floods|soak> [flags]  (-h: scenario flags)");
+            eprintln!("usage: cabby-bench <stress_publications|reconnect_floods|soak|guard> [flags]  (-h: flags)");
             2
         }
     };
