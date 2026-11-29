@@ -229,6 +229,8 @@ With Sentinel, the master's certificate is accepted when it is valid for the add
 Sentinel gives for the master, or for the host of the first `--redis_sentinels` address; see
 [Sentinel and TLS](redis-broker.md#sentinel-and-tls). The client certificate is presented whether
 verification is on or off.
+Turn on `--redis_sentinel_tls` as well when the Sentinel nodes support TLS: the master's address
+then comes over a verified connection too.
 
 AnyCable does not verify Redis certificates unless `--redis_tls_verify` is set; Cabby verifies
 them unless it is set to `false` (deviation D-138). `cabby --print-config` writes
