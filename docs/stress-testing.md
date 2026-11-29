@@ -79,7 +79,7 @@ killer stops a process inside it; the report shows `OOM killed` and the containe
 | `idle` | 2000 connections for 10 s | 20000 | memory per idle WebSocket connection (one subscription each) |
 | `fanout` | 1000 clients, 5 of 100 streams each, 1000 broadcasts/s, 20 s | 5000 clients, 5000/s, 120 s | the benchmarks' `fanout-50k` workload: delivery latency, CPU |
 | `reconnect` | 1000 RPC-backed clients, waves of 250 and 500, 10 s apart | 5000 clients | a reconnect flood: time to healthy again, threads during the storm |
-| `timers` | 300 stalled SSE clients, 10 readers, 20 s | 800 stalled, 100 readers, 120 s | writes and ping timers of stalled sessions waiting at once, on the task pool |
+| `timers` | 300 stalled SSE clients, 10 readers, 20 s | 800 stalled, 100 readers, 120 s | writes and ping timers of stalled sessions due at once (up to 0.5.6 they waited on the task pool) |
 | `disconnect` | 300 stalled SSE clients and 50 readers; the server stops (SIGTERM) | 800 stalled, 500 readers | every session disconnected at once |
 
 `idle`, `fanout` and `reconnect` run `cabby-bench stress_publications` and `reconnect_floods` (see
@@ -88,14 +88,17 @@ killer stops a process inside it; the report shows `OOM killed` and the containe
 
 - **`timers`.** The stalled clients connect in one burst, so their ping timers come due in the same
   window, and never read. Forty broadcasts of 64 KiB fill each stalled connection (`--fill`,
-  `--fill-kib`): about 2 MiB per SSE response before the server's writes wait, so each stalled
-  session holds about 2 MiB of server memory. Every write to it then waits for the 5 s write
-  timeout, and its ping callback waits behind the write; both run on the node's task pool
-  (`crates/cabby-server/src/node/tasks.rs`), which starts a thread for each task that waits, so
-  the server's threads grow with the stalled clients: about two per stalled session. The guard's
-  thread ceiling stops the run when they pass it. The readers time stamped broadcasts sent 20
-  times a second, whose writes run on the same pool. The report shows the task pool's peak
-  threads (`peak task pool threads`) and the readers' latency.
+  `--fill-kib`): about 2 MiB per SSE response (1 MiB in Cabby's queue, the rest in the HTTP stack)
+  before the server's writes to it are refused. After 0.5.6 a refused write waits for nothing: the
+  session keeps the event, its ping is queued behind it, and no thread waits; the queues hold the
+  broadcasts' shared payloads, not copies. Each stalled session is closed once its client has taken
+  nothing for 5 s, and counts in `timeout_server_msg_total` (`server_write_timeouts` in the
+  summary). Up to 0.5.6 every write to a stalled session waited for that write timeout on the
+  node's task pool (`crates/cabby-server/src/node/tasks.rs`), and its ping callback waited behind
+  it: about two threads and 2 MiB of copies per stalled session, so the guard's thread ceiling
+  stopped the run at 800 stalled clients. The readers time stamped broadcasts sent 20 times a
+  second. The report shows the task pool's peak threads (`peak task pool threads`) and the
+  readers' latency.
 - **`disconnect`.** Stalled and reading clients over `--transport sse` (default) or `ws`, filled as
   for `timers`; then `--by server` (default) stops the server, or `--by client` closes every
   client's socket at the same moment. `disconnect_seconds` in the load generator's output is the

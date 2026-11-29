@@ -1,18 +1,18 @@
-//! `timers`: many sessions whose writes wait at the same time, the case in
-//! which the server's task pool (`crates/cabby-server/src/node/tasks.rs`) starts
-//! the most threads. A Cabby scenario without an upstream counterpart; run it
-//! through `cargo xtask stress timers` (`docs/stress-testing.md`).
+//! `timers`: many sessions whose writes and ping timers come due at the same
+//! time. Up to Cabby 0.5.6 their writes waited, and the server's task pool
+//! (`crates/cabby-server/src/node/tasks.rs`) started a thread for each; now they
+//! are refused without waiting. A Cabby scenario without an upstream
+//! counterpart; run it through `cargo xtask stress timers`
+//! (`docs/stress-testing.md`).
 //!
 //! 1. The server starts with SSE on and a short ping interval (`--ping-interval`).
 //! 2. `--readers` SSE clients connect and read everything.
 //! 3. `--stalled` SSE clients connect in one burst with a small receive buffer
-//!    (`--rcvbuf`) and never read: their ping timers come due in the same window,
-//!    and every write to them waits for the write deadline.
+//!    (`--rcvbuf`) and never read: their ping timers come due in the same window.
 //! 4. `--fill` broadcasts of `--payload-bytes` fill the stalled connections, so the
-//!    session writers of all stalled sessions wait at once.
+//!    server's writes to all stalled sessions stop being taken at once.
 //! 5. For `-d`, stamped broadcasts go out at `--rate` per second; the readers record
-//!    their delivery latency. Their writes run on the same task pool as the waiting
-//!    ones.
+//!    their delivery latency.
 //!
 //! The summary has the server's peak threads, RSS and descriptors, the readers'
 //! latency and delivered/expected counts, and how many stalled sessions the

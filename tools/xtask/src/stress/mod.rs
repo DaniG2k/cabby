@@ -97,12 +97,11 @@ pub enum StressCmd {
         #[command(flatten)]
         run: RunArgs,
     },
-    /// Stalled SSE sessions whose writes and ping timers wait at the same time
-    /// (the task pool cap's case), plus reading clients that time their
-    /// deliveries. Default 300 stalled and 10 readers for 20 s, each stalled
-    /// connection filled with 40 broadcasts of 64 KiB; at most 800 stalled, 100
-    /// readers and 120 s without --i-know. A filled stalled SSE session holds
-    /// about 2 MiB of server memory.
+    /// Stalled SSE sessions whose writes and ping timers come due at the same
+    /// time (up to Cabby 0.5.6 they waited on the task pool), plus reading
+    /// clients that time their deliveries. Default 300 stalled and 10 readers
+    /// for 20 s, each stalled connection filled with 40 broadcasts of 64 KiB;
+    /// at most 800 stalled, 100 readers and 120 s without --i-know.
     Timers {
         /// SSE clients that never read (default 300, maximum 800).
         #[arg(long, default_value_t = 300, allow_negative_numbers = true)]
@@ -159,7 +158,8 @@ pub enum StressCmd {
 pub struct FillArgs {
     /// Fill broadcasts (default 40, maximum 128 without --i-know). An SSE
     /// response queues about 2 MiB (1 MiB in Cabby's queue, the rest in the HTTP
-    /// stack and the kernel) before its writes wait.
+    /// stack and the kernel) before its writes are refused (up to Cabby 0.5.6:
+    /// wait).
     #[arg(long, default_value_t = 40, allow_negative_numbers = true)]
     pub fill: i64,
     /// Size of a fill broadcast in KiB (default 64, maximum 64 without --i-know).
