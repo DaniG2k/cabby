@@ -36,7 +36,9 @@ pub struct ProcessResources {
     pub cpu_time: Duration,
 }
 
-fn status_kb(status: &str, key: &str) -> u64 {
+/// The number after `key:` in `/proc/<pid>/status` text (kB for memory keys); 0
+/// when the key is missing.
+pub(crate) fn status_kb(status: &str, key: &str) -> u64 {
     status
         .lines()
         .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
@@ -49,9 +51,14 @@ fn status_kb(status: &str, key: &str) -> u64 {
 /// Linux `USER_HZ` (100 Hz on every supported architecture), so 10 ms resolution.
 pub fn cpu_time(pid: &str) -> Option<Duration> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat_cpu_time(&stat)
+}
+
+/// `utime + stime` of `/proc/<pid>/stat` text (see [`cpu_time`]).
+pub(crate) fn stat_cpu_time(stat: &str) -> Option<Duration> {
     // Fields after the parenthesized command name; utime and stime are fields 14
     // and 15 (indexes 11 and 12 after the name).
-    let rest = &stat[stat.rfind(')')? + 2..];
+    let rest = stat.get(stat.rfind(')')? + 2..)?;
     let f: Vec<&str> = rest.split_whitespace().collect();
     let ticks = f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?;
     Some(Duration::from_millis(ticks * 10))

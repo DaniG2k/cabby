@@ -96,6 +96,7 @@ pub mod cancel;
 pub mod client;
 pub mod counter;
 mod gojson;
+pub mod guard;
 pub mod histogram;
 pub mod ledger;
 mod net;
