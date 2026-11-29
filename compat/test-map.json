@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 262
+      "cases": 264
     },
     "translation": {
       "reviewed": 919,
@@ -28928,6 +28928,24 @@
       "relation": "external",
       "links": [
         "ef995afb:sse/handler_test.go#TestSSEHandler/headers_+_CORS"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::sse::deviation_d141_a_stalled_client_is_disconnected_and_counted",
+      "relation": "regression",
+      "links": [
+        "ef995afb:sse/connection_test.go#TestConnection_Write"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::sse::deviation_d141_shutdown_does_not_wait_for_a_stalled_client",
+      "relation": "regression",
+      "links": [
+        "ef995afb:sse/handler_test.go#TestSSEHandler/POST_request_without_commands_+_server_shutdown"
       ],
       "reference_status": "pass",
       "rust_status": "pass"
