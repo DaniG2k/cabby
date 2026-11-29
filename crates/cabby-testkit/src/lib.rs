@@ -16,6 +16,7 @@
 //! * [`sqlite_broker`]: the SQLite broker through the binary (Cabby only, D-065).
 //! * [`redis_broker`]: the Redis broker, in-process and through the binary (Cabby only, D-069).
 //! * [`delivery_order`]: concurrent broadcasts to one stream and the order subscribers get them in (D-144).
+//! * [`tls_redis`]: Redis (and a Sentinel) over TLS with certificates made per test (D-138).
 //! * [`fake_rpc`]: scriptable fake AnyCable RPC application (gRPC and HTTP RPC).
 //! * [`fake_http`], [`udp`]: recording HTTP/UDP endpoints (telemetry, StatsD).
 //! * [`rpc_doubles`]: client/service/helper doubles for the Rust RPC controller.
@@ -47,6 +48,7 @@ pub mod sqlite_broker;
 pub mod sut;
 pub mod sync;
 pub mod timers;
+pub mod tls_redis;
 pub mod udp;
 
 pub use backend::{Backend, backend};

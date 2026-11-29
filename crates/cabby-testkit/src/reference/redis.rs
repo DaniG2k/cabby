@@ -102,9 +102,17 @@ impl From<GoOptions> for ClientOptions {
 
 impl Config {
     /// Upstream `NewRedisConfig()`.
+    ///
+    /// The Rust arm starts from AnyCable's defaults: Cabby verifies TLS
+    /// certificates by default (D-138), the translated tests assume they are
+    /// not verified until `tls_verify` is set.
     pub fn new() -> Self {
         match backend() {
-            Backend::Rust => Self { cfg: RedisConfig::new(), go: None },
+            Backend::Rust => {
+                let mut cfg = RedisConfig::new();
+                cfg.tls_verify = false;
+                Self { cfg, go: None }
+            }
             Backend::Go => {
                 let g: GoNewConfig = bridge::call("redis.NewRedisConfig", json!({}));
                 Self { cfg: g.config.into(), go: Some(g.handle) }

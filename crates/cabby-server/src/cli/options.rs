@@ -2221,6 +2221,62 @@ mod tests {
         assert!(out.contains("--redis_sentinel_tls") && out.contains("[$CABBY_REDIS_SENTINEL_TLS]"), "{out}");
     }
 
+    /// Pins D-138: Redis TLS connections verify the server's certificate by
+    /// default, in every adapter's copy of the Redis settings (the Redis broker
+    /// reads `[redis]` itself); `--redis_tls_verify=false`
+    /// (`CABBY_REDIS_TLS_VERIFY`, `ANYCABLE_REDIS_TLS_VERIFY`, `[redis]`
+    /// `tls_verify`) turns verification off. `--help` gives the new default.
+    #[test]
+    fn deviation_d138_redis_tls_verify_is_on_by_default() {
+        let copies = |c: &Config| {
+            [
+                Some(c.redis.clone()),
+                c.redis_pubsub.redis.clone(),
+                c.redis_broadcast.redis.clone(),
+                c.legacy_redis_broadcast.redis.clone(),
+            ]
+            .map(|r| r.expect("Redis settings"))
+        };
+        let verify = |res: Result<(Config, bool), CliError>| copies(&res.unwrap().0).map(|r| r.tls_verify);
+
+        assert_eq!([true; 4], verify(run(&[], &[]).0));
+        assert_eq!([false; 4], verify(run(&["--redis_tls_verify=false"], &[]).0));
+        assert_eq!([false; 4], verify(run(&[], &[("CABBY_REDIS_TLS_VERIFY", "false")]).0));
+        assert_eq!([false; 4], verify(run(&[], &[("ANYCABLE_REDIS_TLS_VERIFY", "false")]).0));
+        assert_eq!(
+            [true; 4],
+            verify(run(&["--redis_tls_verify=true"], &[("CABBY_REDIS_TLS_VERIFY", "false")]).0),
+            "the command line wins"
+        );
+
+        let file = config_file("d138", "[redis]\ntls_verify = false\n");
+        assert_eq!([false; 4], verify(run_file(&file, &[], &[])));
+        assert_eq!([true; 4], verify(run_file(&file, &["--redis_tls_verify"], &[])));
+        std::fs::remove_file(&file).unwrap();
+
+        // The connections they make verify: one server, a cluster, a Sentinel master.
+        for url in ["--redis_url=rediss://redis:6380", "--redis_url=rediss://a:7000,rediss://b:7001"] {
+            let (res, _) = run(&[url], &[]);
+            for r in copies(&res.unwrap().0) {
+                let spec = r.connect_spec().unwrap();
+                assert_eq!(Some(false), spec.tls.as_ref().map(|t| t.insecure), "{url}");
+            }
+        }
+        let (res, _) = run(&["--redis_sentinels=rediss://s1:26379", "--redis_url=redis://mymaster"], &[]);
+        for r in copies(&res.unwrap().0) {
+            assert_eq!(Some(false), r.connect_spec().unwrap().tls.as_ref().map(|t| t.insecure));
+        }
+
+        let (_, out) = run(&["--help"], &[]);
+        assert!(
+            out.lines().any(|l| l.trim_start().starts_with("--redis_tls_verify ")
+                && l.ends_with(
+                    "Verify Redis server TLS certificate (only if URL protocol is rediss://) (default: true) [$CABBY_REDIS_TLS_VERIFY]"
+                )),
+            "{out}"
+        );
+    }
+
     /// Pins D-133: `--metrics_namespace` is Cabby-only (`CABBY_METRICS_NAMESPACE`,
     /// no `ANYCABLE_*` alias), `anycable_go` by default. Another namespace
     /// gives the StatsD prefix `<namespace>.` unless `--statsd_prefix` is set to

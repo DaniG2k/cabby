@@ -902,6 +902,40 @@ mod tests {
             assert!(c.server.request_id_as_session_id);
         }
 
+        /// Pins D-138: `[redis]` `tls_verify` is on by default and prints as set
+        /// (`tls_verify = true` or `tls_verify = false`), so that either value
+        /// loads back over a default configuration. An adapter's own Redis
+        /// section verifies unless it says `tls_verify = false`.
+        #[test]
+        fn deviation_d138_redis_tls_verify_loads_back() {
+            assert!(Config::new().redis.tls_verify);
+            for (value, line) in [(true, "tls_verify = true\n"), (false, "tls_verify = false\n")] {
+                let mut c = Config::new();
+                c.redis.tls_verify = value;
+                let printed = c.to_toml();
+                let redis = &printed[printed.find("\n[redis]\n").expect("a [redis] section")..];
+                assert!(redis.contains(&format!("\n# Enable TLS Verify\n{line}")), "{printed}");
+                let mut back = Config::new();
+                back.load_from_str(&printed).unwrap();
+                assert!(back.unknown_config_keys.is_empty(), "{:?}", back.unknown_config_keys);
+                assert_eq!(c.redis, back.redis);
+            }
+
+            let mut c = Config::new();
+            c.load_from_str(
+                "[redis_pubsub.Redis]\nurl = \"rediss://a:6380\"\n\
+                 [redis_stream_broadcast.redis]\nurl = \"rediss://b:6380\"\n\
+                 [redis_pubsub_broadcast.redis]\nurl = \"rediss://c:6380\"\ntls_verify = false\n",
+            )
+            .unwrap();
+            assert!(c.unknown_config_keys.is_empty(), "{:?}", c.unknown_config_keys);
+            let adapters = [&c.redis_pubsub.redis, &c.redis_broadcast.redis, &c.legacy_redis_broadcast.redis];
+            assert_eq!(
+                [true, true, false],
+                adapters.map(|r| r.as_ref().expect("an adapter's Redis section").tls_verify)
+            );
+        }
+
         /// Pins D-133: `[metrics]` `namespace` prints commented out at its default
         /// and as set otherwise, and loads back over a default configuration.
         #[test]

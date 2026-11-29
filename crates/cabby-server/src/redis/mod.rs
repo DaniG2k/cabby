@@ -510,9 +510,49 @@ pub(crate) fn log(level: cabby_core::logger::Level, context: &str, msg: &str, at
 #[cfg(test)]
 mod tls_warning_tests {
     use super::RedisConfig;
+    use super::connect::{TlsSpec, Topology};
 
+    /// A configuration with verification off, which the D-081 warnings are
+    /// about (D-138: it is on by default).
     fn config(url: &str, sentinels: &str) -> RedisConfig {
-        RedisConfig { url: url.to_owned(), sentinels: sentinels.to_owned(), ..RedisConfig::new() }
+        RedisConfig { url: url.to_owned(), sentinels: sentinels.to_owned(), tls_verify: false, ..RedisConfig::new() }
+    }
+
+    /// Pins D-138: connections to Redis over TLS verify the server's
+    /// certificate by default, with the defaults (`RedisConfig::new`) and with
+    /// an adapter's own section in a configuration file (decoded over
+    /// `RedisConfig::default`): one server, a cluster, a Sentinel master and,
+    /// with `sentinel_tls`, the Sentinel nodes. Nothing is reported as
+    /// unverified.
+    #[test]
+    fn deviation_d138_tls_is_verified_by_default() {
+        assert!(RedisConfig::new().tls_verify);
+        assert!(RedisConfig::default().tls_verify);
+        for base in [RedisConfig::new(), RedisConfig::default()] {
+            for (url, sentinels) in [
+                ("rediss://h:6380", ""),
+                ("valkeys://h", ""),
+                ("rediss://a:7000,rediss://b:7001", ""),
+                ("redis://mymaster", "rediss://s1:26379"),
+                ("rediss://s1:26379?master_set=mymaster", ""),
+            ] {
+                let mut c = RedisConfig { url: url.to_owned(), sentinels: sentinels.to_owned(), ..base.clone() };
+                let spec = c.connect_spec().unwrap();
+                assert_eq!(Some(false), spec.tls.as_ref().map(|t| t.insecure), "{url} {sentinels}");
+                assert!(!c.tls_verification_skipped(), "{url} {sentinels}");
+                let options = c.to_client_options().unwrap();
+                assert_eq!(Some(false), options.tls.map(|t| t.insecure_skip_verify), "{url} {sentinels}");
+            }
+        }
+        let c = RedisConfig {
+            url: "redis://mymaster".to_owned(),
+            sentinels: "redis://s1:26379".to_owned(),
+            sentinel_tls: true,
+            ..RedisConfig::new()
+        };
+        let spec = c.connect_spec().unwrap();
+        assert!(matches!(spec.topology, Topology::Sentinel { tls: Some(TlsSpec { insecure: false, .. }), .. }));
+        assert!(!c.tls_verification_skipped());
     }
 
     /// Pins D-081: the warnings follow the TLS setting connections have.

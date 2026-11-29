@@ -362,8 +362,8 @@ impl Runner {
             crate::metrics::log(Level::Warn, "Server is running in the public mode", &[]);
         }
 
-        if let Some(warning) = redis_tls_warning(&self.config) {
-            crate::metrics::log(Level::Warn, warning, &[]);
+        for warning in redis_tls_warnings(&self.config) {
+            crate::metrics::log(Level::Warn, &warning, &[]);
         }
         if let Some((level, note)) = redis_sentinel_tls_note(&self.config) {
             crate::metrics::log(level, note, &[]);
@@ -992,8 +992,14 @@ fn default_rpc_controller() -> ControllerFactory {
     })
 }
 
-/// A warning when connections to Redis use TLS without verification, or do not
+/// The warnings about Redis TLS settings at startup: connections that use TLS
+/// without verification (`--redis_tls_verify=false`, D-138), or that do not
 /// use TLS although a URL asks for it (D-081).
+fn redis_tls_warnings(c: &Config) -> Vec<String> {
+    redis_tls_warning(c).into_iter().map(str::to_owned).collect()
+}
+
+/// The warning for `[redis]` (D-081).
 fn redis_tls_warning(c: &Config) -> Option<&'static str> {
     if c.redis.tls_verification_skipped() {
         Some("Redis server TLS certificate is not verified; set --redis_tls_verify=true to enable verification")
@@ -1374,21 +1380,89 @@ Fix or remove the entry to silence this warning",
         assert_eq!(allowed_origins_warnings(&c), Vec::<String>::new());
     }
 
-    /// Pins D-081: TLS without verification, and TLS asked for but not used, are
-    /// reported.
+    /// Pins D-081: TLS without verification (turned off, D-138), and TLS asked
+    /// for but not used, are reported.
     #[test]
     fn deviation_d081_redis_tls_settings_are_reported() {
         let warning = |url: &str, sentinels: &str| {
             let mut c = Config::new();
             c.redis.url = url.to_owned();
             c.redis.sentinels = sentinels.to_owned();
-            redis_tls_warning(&c).unwrap_or_default()
+            c.redis.tls_verify = false;
+            redis_tls_warnings(&c).join("\n")
         };
         assert_eq!("", warning("redis://redis", ""));
         assert!(warning("valkeys://redis", "").contains("set --redis_tls_verify=true"));
         assert!(warning("REDISS://redis", "").contains("set --redis_tls_verify=true"));
         assert!(warning("rediss://master", "redis://sentinel").contains("first of --redis_sentinels"));
         assert!(warning("redis://a,rediss://b", "").contains("first URL of --redis_url"));
+    }
+
+    /// Pins D-138: TLS connections verify by default, so the warning that a
+    /// certificate is not verified appears only when verification is turned
+    /// off, in `[redis]` (`--redis_tls_verify=false`) or in the Redis section
+    /// of an adapter in use (`[redis_pubsub.Redis]`, `[redis_stream_broadcast.redis]`,
+    /// `[redis_pubsub_broadcast.redis]` in a configuration file), which names it.
+    #[test]
+    fn deviation_d138_unverified_tls_is_reported_when_turned_off() {
+        const MAIN: &str =
+            "Redis server TLS certificate is not verified; set --redis_tls_verify=true to enable verification";
+        let config = |url: &str, sentinels: &str| {
+            let mut c = Config::new();
+            c.redis.url = url.to_owned();
+            c.redis.sentinels = sentinels.to_owned();
+            c
+        };
+        for (url, sentinels) in
+            [("rediss://redis:6380", ""), ("valkeys://a,valkeys://b", ""), ("redis://m", "rediss://s")]
+        {
+            let mut c = config(url, sentinels);
+            assert_eq!(Vec::<String>::new(), redis_tls_warnings(&c), "{url} {sentinels}");
+            c.redis.tls_verify = false;
+            assert_eq!(vec![MAIN.to_owned()], redis_tls_warnings(&c), "{url} {sentinels}");
+        }
+
+        // An adapter's own section (read from a file) is reported when that
+        // adapter is in use and its section turns verification off.
+        let adapter = |pubsub: &str, broadcast: &[&str], file: &str| {
+            let mut c = config("rediss://redis:6380", "");
+            let unknown = cabby_core::toml_config::decode(&mut c, file).unwrap();
+            assert!(unknown.is_empty(), "{unknown:?}");
+            c.pubsub_adapter = pubsub.to_owned();
+            c.broadcast_adapters = broadcast.iter().map(|a| (*a).to_owned()).collect();
+            redis_tls_warnings(&c)
+        };
+        let off = "url = \"rediss://other:6380\"\ntls_verify = false\n";
+        assert_eq!(
+            vec![
+                "Redis server TLS certificate is not verified for Redis pub/sub; set tls_verify = true in [redis_pubsub.Redis] to enable verification"
+                    .to_owned()
+            ],
+            adapter("redis", &["http"], &format!("[redis_pubsub.Redis]\n{off}"))
+        );
+        assert_eq!(
+            vec![
+                "Redis server TLS certificate is not verified for the redisx broadcaster; set tls_verify = true in [redis_stream_broadcast.redis] to enable verification"
+                    .to_owned()
+            ],
+            adapter("", &["redisx"], &format!("[redis_stream_broadcast.redis]\n{off}"))
+        );
+        assert_eq!(
+            vec![
+                "Redis server TLS certificate is not verified for the redis broadcaster; set tls_verify = true in [redis_pubsub_broadcast.redis] to enable verification"
+                    .to_owned()
+            ],
+            adapter("", &["redis"], &format!("[redis_pubsub_broadcast.redis]\n{off}"))
+        );
+        // Not in use, plain, or verified: nothing.
+        assert!(adapter("", &["http"], &format!("[redis_pubsub.Redis]\n{off}")).is_empty());
+        assert!(
+            adapter("redis", &["http"], "[redis_pubsub.Redis]\nurl = \"redis://other:6379\"\ntls_verify = false\n")
+                .is_empty()
+        );
+        assert!(
+            adapter("redis", &["redis", "redisx"], "[redis_pubsub.Redis]\nurl = \"rediss://other:6380\"\n").is_empty()
+        );
     }
 
     /// Pins D-115: a master over TLS with plain Sentinel connections is

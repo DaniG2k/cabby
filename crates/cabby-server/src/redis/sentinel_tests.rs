@@ -17,8 +17,10 @@ use super::connect::{self, TlsSpec, Topology};
 const SERVER_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 const CLIENT_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/unit/redis/fixtures");
 
+/// A configuration with verification off unless a test turns it on: these
+/// tests were written when that was the default (D-138: it is on now).
 fn config(url: &str, sentinels: &str) -> RedisConfig {
-    RedisConfig { url: url.to_owned(), sentinels: sentinels.to_owned(), ..RedisConfig::new() }
+    RedisConfig { url: url.to_owned(), sentinels: sentinels.to_owned(), tls_verify: false, ..RedisConfig::new() }
 }
 
 /// The TLS mode of a connection kind: `None` (plain), `Some(true)` (TLS without
@@ -414,4 +416,24 @@ fn deviation_d115_connections_to_sentinels_and_master() {
     c.tls_client_cert_path = format!("{CLIENT_FIXTURES}/client.crt");
     c.tls_client_key_path = format!("{CLIENT_FIXTURES}/client.key");
     assert_eq!(Ok("PONG".to_owned()), ping(&c));
+}
+
+/// Pins D-138: the client certificate is presented to a master reached through
+/// a Sentinel with verification off, as with verification on (the master
+/// requires it); without one the master refuses the connection.
+#[test]
+fn deviation_d138_client_certificate_to_the_master_with_verification_off() {
+    let client_ca = format!("{CLIENT_FIXTURES}/client.crt");
+    let mtls_master = Terminator::start(Fake::start(None).addr, Some(&client_ca));
+    let sentinel = Fake::start(Some(mtls_master.addr));
+
+    let mut c = sentinel_config("rediss", sentinel.addr, false);
+    assert!(ping(&c).is_err(), "a client certificate is required");
+    c.tls_client_cert_path = format!("{CLIENT_FIXTURES}/client.crt");
+    c.tls_client_key_path = format!("{CLIENT_FIXTURES}/client.key");
+    assert_eq!(Ok("PONG".to_owned()), ping(&c), "verification off");
+
+    c.tls_verify = true;
+    c.tls_ca_cert_path = format!("{SERVER_FIXTURES}/server.crt");
+    assert_eq!(Ok("PONG".to_owned()), ping(&c), "verification on");
 }
