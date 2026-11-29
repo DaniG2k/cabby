@@ -1,12 +1,17 @@
 # Deploying Cabby with Kamal
 
 Cabby runs as a [Kamal](https://kamal-deploy.org) accessory next to your Rails app. This guide
-assumes HTTP RPC (the app mounts `/_anycable`, as in the README's quick start) and a Kamal
-service called `myapp`.
+assumes HTTP RPC through the [`cabby-rails`](https://github.com/DaniG2k/cabby-rails) gem (the app
+mounts `/_cabby`, as in the README's quick start) and a Kamal service called `myapp`. An app on
+`anycable-rails` works the same way: see [With anycable-rails](#with-anycable-rails).
 
 ## config/deploy.yml
 
 ```yaml
+env:
+  secret:
+    - CABBY_SECRET                     # the same name for the app and Cabby
+
 accessories:
   cabby:
     image: ghcr.io/danig2k/cabby:0.5.6
@@ -14,7 +19,7 @@ accessories:
     port: "8080:8080"                  # WebSocket /cable; terminate TLS in front of it
     env:
       clear:
-        CABBY_RPC_HOST: "https://app.example.com/_anycable"   # your app's public URL
+        CABBY_RPC_HOST: "https://app.example.com/_cabby"      # your app's public URL
         CABBY_ALLOWED_ORIGINS: "app.example.com"              # restrict WebSocket origins
         CABBY_BROADCAST_ADAPTER: http
         CABBY_HTTP_BROADCAST_PORT: 8090  # broadcasts on 8090, kept inside the Docker network
@@ -30,20 +35,22 @@ broadcasts off the public port, where the app below expects them.
 
 ```sh
 CABBY_SECRET=$CABBY_SECRET
-ANYCABLE_SECRET=$CABBY_SECRET          # the anycable-rails gem reads ANYCABLE_*
 ```
 
-## config/anycable.yml (Rails, production)
+The top-level `env:` passes `CABBY_SECRET` to the Rails containers, and the accessory's `env:`
+passes the same value to Cabby.
+
+## config/cabby.yml (Rails, production)
 
 ```yaml
 production:
-  broadcast_adapter: http
-  http_broadcast_url: "http://myapp-cabby:8090/_broadcast"   # accessory container: <service>-<accessory>
-  websocket_url: "wss://ws.example.com/cable"
+  <<: *default
+  url: wss://ws.example.com/cable
+  broadcast_url: http://myapp-cabby:8090/_broadcast   # accessory container: <service>-<accessory>
 ```
 
-Recent `anycable-rails` versions (1.5 and later) derive the broadcast key from the shared secret,
-as Cabby does, so broadcasts are authorized without extra settings.
+The gem derives the broadcast key from the shared secret, as Cabby does, so broadcasts are
+authorized without extra settings.
 
 ## Boot
 
@@ -59,7 +66,7 @@ The log has a line like `Accept broadcast requests at http://…:8090/_broadcast
 - Kamal connects accessories to its Docker network, so the app reaches Cabby at
   `myapp-cabby:8090`, and port 8090 is never published.
 - RPC goes through the app's public URL, because Kamal app containers have no fixed name. If your
-  Kamal version gives the web role a network alias, `http://<alias>/_anycable` avoids the round
+  Kamal version gives the web role a network alias, `http://<alias>/_cabby` avoids the round
   trip.
 - TLS for `wss://`: put a TLS proxy in front of port 8080. Recent Kamal versions can route an
   accessory through `kamal-proxy` with a `proxy:` block; check yours.
@@ -74,6 +81,24 @@ The log has a line like `Accept broadcast requests at http://…:8090/_broadcast
 - `compat/scripts/release.sh` checks this set-up against every release image: with
   `CABBY_SECRET`, `CABBY_HTTP_BROADCAST_PORT=8090` and a broadcast key, an authorized
   `POST /_broadcast` answers 201 on 8090 and 404 on 8080.
+
+## With anycable-rails
+
+An app that uses `anycable-rails` deploys the same way, with three differences:
+
+- the app mounts `/_anycable`, so `CABBY_RPC_HOST` is `https://app.example.com/_anycable`;
+- the gem reads `ANYCABLE_*` variables: add `ANYCABLE_SECRET=$CABBY_SECRET` to `.kamal/secrets`
+  and list `ANYCABLE_SECRET` under the top-level `env: secret:`;
+- the app's settings are in `config/anycable.yml`:
+
+```yaml
+production:
+  broadcast_adapter: http
+  http_broadcast_url: "http://myapp-cabby:8090/_broadcast"
+  websocket_url: "wss://ws.example.com/cable"
+```
+
+`anycable-rails` 1.5 and later derive the broadcast key from the shared secret, as Cabby does.
 
 ## Several nodes on the app's Postgres
 
@@ -94,7 +119,7 @@ accessories:
       - config/postgres-ca.pem:/etc/cabby/postgres-ca.pem   # the database server's CA
     env:
       clear:
-        CABBY_RPC_HOST: "https://app.example.com/_anycable"
+        CABBY_RPC_HOST: "https://app.example.com/_cabby"
         CABBY_ALLOWED_ORIGINS: "app.example.com"
         CABBY_BROADCAST_ADAPTER: http,postgres   # HTTP broadcasts and the outbox table
         CABBY_HTTP_BROADCAST_PORT: 8090
@@ -110,7 +135,6 @@ accessories:
 
 ```sh
 CABBY_SECRET=$CABBY_SECRET
-ANYCABLE_SECRET=$CABBY_SECRET
 # The database host's private address; verify-full checks its certificate against the CA above.
 CABBY_POSTGRES_URL=postgres://myapp:$POSTGRES_PASSWORD@10.0.0.20:5432/myapp_production?sslmode=verify-full
 ```

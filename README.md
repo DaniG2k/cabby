@@ -59,8 +59,12 @@ curl -X POST localhost:8090/_broadcast -H 'Content-Type: application/json' \
 ```
 
 Clients connect to `ws://localhost:8080/cable`. `--public` skips authentication, so use it only
-locally. For a Rails app, add `anycable-rails`, run `bin/rails g anycable:setup` and start
-`cabby --rpc_host=http://localhost:3000/_anycable --secret=…`.
+locally. For a Rails app, add the [`cabby-rails`](https://github.com/DaniG2k/cabby-rails) gem
+(`bundle add cabby-rails`, then `bin/rails g cabby:setup`) and start
+`cabby --rpc_host=http://localhost:3000/_cabby --secret=…`; apps on `anycable-rails` keep working
+unchanged. In the browser, `@rails/actioncable` works as it is, and
+[`@cabby/web`](https://github.com/DaniG2k/cabby-web) adds missed messages after a reconnect,
+presence and whispers.
 
 Prebuilt binaries for Linux and macOS are on the
 [releases page](https://github.com/DaniG2k/cabby-releases/releases); there are guides for
@@ -71,6 +75,8 @@ and [building from source](docs/development.md#build-from-source).
 
 - **Protocols:** Action Cable, Pusher, Server-Sent Events, Durable Streams
 - **Your app:** RPC over HTTP or gRPC; broadcasts over HTTP, Redis, NATS or PostgreSQL
+- **Rails and browsers:** the `cabby-rails` gem and the `@cabby/web` client; AnyCable's and
+  Pusher's libraries work too
 - **History and session recovery:** in memory, SQLite, [Redis](docs/redis-broker.md),
   [PostgreSQL](docs/postgres.md) or NATS
 - **Several nodes:** Redis, PostgreSQL or NATS pub/sub

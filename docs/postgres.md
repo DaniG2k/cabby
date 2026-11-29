@@ -47,7 +47,7 @@ value; at most 63 bytes are kept).
 ```sh
 cabby --pubsub=postgres --broadcast_adapter=http,postgres --broker=postgres \
   --postgres_url="postgres://cabby:secret@db.internal:5432/app?sslmode=verify-full" \
-  --rpc_host=http://localhost:3000/_anycable --secret=…
+  --rpc_host=http://localhost:3000/_cabby --secret=…
 ```
 
 At startup each adapter logs a line without credentials:
@@ -241,6 +241,11 @@ GRANT USAGE ON SEQUENCE public.cabby_broadcasts_id_seq TO app;
 ```
 
 ### From Rails (ActiveRecord)
+
+With the [`cabby-rails`](https://github.com/DaniG2k/cabby-rails) gem, set
+`broadcast_adapter: postgres` in `config/cabby.yml`: `ActionCable.server.broadcast`, `broadcast_to`
+and Turbo's broadcasts then insert the rows for you, and one made in a transaction goes out only
+if it commits. Without the gem, a small model does the same:
 
 ```ruby
 class CabbyBroadcast < ApplicationRecord
