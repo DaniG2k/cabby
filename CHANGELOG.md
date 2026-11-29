@@ -8,7 +8,13 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [0.5.5] - 2026-11-29
+
+Cabby 0.5.5 accepts full origins such as `https://app.example.com` in `--allowed_origins`, adds
+Cabby names next to the AnyCable ones (request headers, the token subprotocol, response and RPC
+headers, and an optional `cabby` metrics namespace), and no longer sends the socket that joins a
+Pusher presence channel a `member_added` for itself. One setting is new, `--metrics_namespace`;
+every AnyCable name and default works as before. It stays compatible with AnyCable server 1.6.22.
 
 ### Added
 
