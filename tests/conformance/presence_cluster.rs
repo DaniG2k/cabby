@@ -91,13 +91,22 @@ fn members(client: &mut CableClient, id: &str) -> (Vec<(String, String)>, Vec<Va
         if m["type"] != "presence" {
             continue;
         }
+        if m["message"]["type"] == "error" {
+            // The broker failed (a fault being injected): ask again.
+            assert!(Instant::now() < until, "presence keeps failing: {m}");
+            std::thread::sleep(Duration::from_millis(200));
+            client.send(&json!({"command": "presence", "identifier": id}));
+            continue;
+        }
         if m["message"]["type"] != "info" {
             events.push(m);
             continue;
         }
+        // No records when nobody is there.
         let mut list: Vec<(String, String)> = m["message"]["records"]
             .as_array()
-            .expect("records")
+            .map(Vec::as_slice)
+            .unwrap_or_default()
             .iter()
             .map(|r| (r["id"].as_str().unwrap_or("").to_owned(), r["info"]["name"].as_str().unwrap_or("").to_owned()))
             .collect();
@@ -245,4 +254,335 @@ fn deviation_d143_action_cable_members_of_a_killed_server_leave_once() {
         assert_eq!(Vec::<Value>::new(), events_before(client, "after"), "one leave, no leave for bob or cleo");
     }
     assert_eq!(vec![member("bob", "Bob"), member("cleo", "Cleo")], members(&mut bob, &id).0);
+}
+
+/// The presence events a client receives within `d` (bounded wait).
+fn events_within(client: &mut CableClient, d: Duration) -> Vec<Value> {
+    let until = Instant::now() + d;
+    let mut events = Vec::new();
+    while let Ok(m) = client.receive_within(until.saturating_duration_since(Instant::now())) {
+        if m["type"] == "presence" && m["message"]["type"] != "info" {
+            events.push(m);
+        }
+    }
+    events
+}
+
+/// The members from replaying `events` (joins add, leaves remove).
+fn replay(events: &[Value]) -> Vec<String> {
+    let mut members = std::collections::BTreeSet::new();
+    for e in events {
+        let id = e["message"]["id"].as_str().unwrap_or_default().to_owned();
+        if e["message"]["type"] == "leave" {
+            members.remove(&id);
+        } else {
+            members.insert(id);
+        }
+    }
+    members.into_iter().collect()
+}
+
+/// regression-for: node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state
+/// regression-for: etc/anyt/presence_tests/subscribe_test.rb#Presence/Join channel on subscribe with implicit identification and leave on disconnect
+/// note: Deviation D-143: an Action Cable client (extended protocol) that joined presence on server one reconnects to server two and restores its session (X-ANYCABLE-RESTORE-SID): its presence moves to the restored session, so a subscriber sees no leave and no join over two TTLs (3 s each), both servers list it, the previous session's entry is gone at once, and a later `leave` of the restored session is announced.
+/// note: inherent window: 7 s of listening after the restore (two TTLs and a pass). not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d143_a_restored_session_keeps_its_presence_across_servers() {
+    rb::rust_only();
+    let scope = services::redis().scope("d143rs");
+    let fake = ext::session_app();
+    let rpc = format!("--rpc_host={}", fake.http_url());
+    let extra =
+        [rpc.as_str(), "--public_streams", "--disconnect_mode=never", "--presence_ttl=3", "--redis_broker_timeout=1"];
+    let one = rb::start(&scope, &extra);
+    let two = rb::start(&scope, &extra);
+    let stream = scope.name("room");
+
+    let (mut watcher, _) = ext::connect(&two, None);
+    let id = ext::subscribe(&mut watcher, &stream);
+    let (mut alice, welcome) = ext::connect(&one, None);
+    let old_sid = welcome["sid"].as_str().expect("sid").to_owned();
+    ext::subscribe(&mut alice, &stream);
+    scope.wait_numsub(&stream, 2, DEADLINE).unwrap_or_else(|e| panic!("{e:#}"));
+    join(&mut alice, &id, "alice", "Alice");
+    assert_eq!(joined(&id, "alice", "Alice"), next_event(&mut watcher, DEADLINE));
+    let session_key = format!("{}:sess:{old_sid}", scope.prefix);
+    services::wait_until("the session is cached", DEADLINE, || {
+        (scope.command(&["EXISTS", &session_key]).ok()?.as_int() == Some(1)).then_some(())
+    })
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    alice.close(true);
+
+    let (mut restored, welcome) = ext::connect(&two, Some(&old_sid));
+    assert_eq!(Some(true), welcome["restored"].as_bool(), "{welcome}");
+    let new_sid = welcome["sid"].as_str().expect("sid").to_owned();
+    assert!(!holds_session(&scope, &stream, &old_sid), "the previous session's entry moved");
+    assert!(holds_session(&scope, &stream, &new_sid), "to the restored session");
+    assert_eq!(Vec::<Value>::new(), events_within(&mut watcher, Duration::from_secs(7)), "no leave, no join");
+    assert_eq!(vec![member("alice", "Alice")], members(&mut watcher, &id).0);
+    assert!(holds_session(&scope, &stream, &new_sid));
+
+    restored.send(&json!({"command": "leave", "identifier": id}));
+    assert_eq!(left(&id, "alice"), next_event(&mut watcher, DEADLINE));
+}
+
+/// The arguments of a server on a Redis topology (not the shared Redis).
+fn topology_server(redis: &[String], prefix: &str) -> Sut {
+    let mut args = vec![
+        "--broadcast_adapter=http".to_owned(),
+        "--broker=redis".to_owned(),
+        format!("--redis_broker_key_prefix={prefix}"),
+        "--public".to_owned(),
+        "--norpc".to_owned(),
+        "--presence_ttl=3".to_owned(),
+        "--redis_broker_timeout=1".to_owned(),
+    ];
+    args.extend(redis.iter().cloned());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    Sut::try_start(&args, &[]).unwrap_or_else(|e| panic!("{e:#}"))
+}
+
+/// Waits (bounded) until both clients' servers list `expected` in the stream.
+fn wait_listed(
+    clients: &mut [&mut CableClient],
+    id: &str,
+    expected: &[&str],
+    events: &mut [Vec<Value>],
+    within: Duration,
+) {
+    let deadline = Instant::now() + within;
+    loop {
+        let mut all = true;
+        for (c, ev) in clients.iter_mut().zip(events.iter_mut()) {
+            let (list, seen) = members(c, id);
+            ev.extend(seen);
+            all &= list.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>() == expected;
+        }
+        if all {
+            return;
+        }
+        assert!(Instant::now() < deadline, "not {expected:?} within {within:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_Presence
+/// note: Deviation D-143: two servers on a Redis Sentinel group (a master, a replica, one Sentinel, in a container `cabby-presence-*`) keep one list; the master is stopped and the Sentinel promotes the replica: within 30 s both servers list both members again, a leave after the failover reaches the other server, and the announcements each client received, replayed, give the list.
+/// note: about 20 s with the container's start. not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d143_presence_survives_a_sentinel_failover() {
+    rb::rust_only();
+    let t = cabby_testkit::redis_topology::Topology::sentinel("sentinel").unwrap_or_else(|e| panic!("{e:#}"));
+    let redis = [
+        format!("--redis_sentinels={}", t.sentinels()),
+        format!("--redis_url=redis://{}", cabby_testkit::redis_topology::MASTER_NAME),
+    ];
+    let prefix = services::unique("d143s");
+    let (one, two) = (topology_server(&redis, &prefix), topology_server(&redis, &prefix));
+    let stream = format!("{prefix}-room");
+    let (mut alice, _) = connect(&one);
+    let id = ext::subscribe(&mut alice, &stream);
+    let (mut bob, _) = connect(&two);
+    ext::subscribe(&mut bob, &stream);
+    let mut events = vec![Vec::new(), Vec::new()];
+    join(&mut alice, &id, "alice", "Alice");
+    join(&mut bob, &id, "bob", "Bob");
+    wait_listed(&mut [&mut alice, &mut bob], &id, &["alice", "bob"], &mut events, Duration::from_secs(10));
+
+    t.fail_over().unwrap_or_else(|e| panic!("{e:#}"));
+    wait_listed(&mut [&mut alice, &mut bob], &id, &["alice", "bob"], &mut events, Duration::from_secs(30));
+    for (c, ev) in [&mut alice, &mut bob].into_iter().zip(events.iter_mut()) {
+        ev.extend(events_within(c, Duration::from_secs(1)));
+    }
+    for ev in &events {
+        assert_eq!(vec!["alice", "bob"], replay(ev), "{ev:?}");
+    }
+    alice.send(&json!({"command": "leave", "identifier": id}));
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let e = next_event(&mut bob, until.saturating_duration_since(Instant::now()));
+        if e == left(&id, "alice") {
+            break;
+        }
+    }
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_Presence
+/// note: Deviation D-143: two servers on a Redis Cluster of three masters (a container `cabby-presence-*`), with two streams whose keys are on two different masters and the presence index on the third: both servers list both members in both streams; the master of the first stream is restarted without its data: within 30 s both servers list both members there again (the sessions' touches add them back), the other stream is unchanged, and the announcements each client received, replayed, give the lists.
+/// note: about 20 s with the container's start. not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d143_presence_on_a_three_master_cluster_with_a_restart() {
+    rb::rust_only();
+    let t = cabby_testkit::redis_topology::Topology::cluster("cluster").unwrap_or_else(|e| panic!("{e:#}"));
+    let prefix = services::unique("d143c");
+    let index = t.master_of(&format!("{prefix}:{{presence}}:due")).expect("index master");
+    let mut streams: Vec<(String, u16)> = Vec::new();
+    for i in 0..200 {
+        let s = format!("{prefix}-room{i}");
+        let m = t.master_of(&format!("{prefix}:{{s:{s}}}:pinfo")).expect("master");
+        if m != index && streams.iter().all(|(_, o)| *o != m) {
+            streams.push((s, m));
+        }
+        if streams.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(2, streams.len(), "streams on two masters other than the index's");
+    let redis = [format!("--redis_url={}", t.cluster_url())];
+    let (one, two) = (topology_server(&redis, &prefix), topology_server(&redis, &prefix));
+    let (mut alice, _) = connect(&one);
+    let (mut bob, _) = connect(&two);
+    let ids: Vec<String> = streams
+        .iter()
+        .map(|(s, _)| {
+            let id = ext::subscribe(&mut alice, s);
+            ext::subscribe(&mut bob, s);
+            id
+        })
+        .collect();
+    let mut events = vec![Vec::new(), Vec::new()];
+    for id in &ids {
+        join(&mut alice, id, "alice", "Alice");
+        join(&mut bob, id, "bob", "Bob");
+    }
+    for id in &ids {
+        wait_listed(&mut [&mut alice, &mut bob], id, &["alice", "bob"], &mut events, Duration::from_secs(10));
+    }
+
+    t.restart(streams[0].1).unwrap_or_else(|e| panic!("{e:#}"));
+    for id in &ids {
+        wait_listed(&mut [&mut alice, &mut bob], id, &["alice", "bob"], &mut events, Duration::from_secs(30));
+    }
+    for (c, ev) in [&mut alice, &mut bob].into_iter().zip(events.iter_mut()) {
+        ev.extend(events_within(c, Duration::from_secs(1)));
+    }
+    for (ev, who) in events.iter().zip(["alice", "bob"]) {
+        for id in &ids {
+            let of: Vec<Value> = ev.iter().filter(|e| e["identifier"] == id.as_str()).cloned().collect();
+            assert_eq!(vec!["alice", "bob"], replay(&of), "{who}'s view of {id}: {of:?}");
+        }
+    }
+}
+
+/// A server on the scope's Redis through `proxy`.
+fn proxied(scope: &RedisScope, proxy: &cabby_testkit::fault_proxy::FaultProxy) -> Sut {
+    let redis = [format!("--redis_url={}", scope.url_via(proxy.addr()))];
+    topology_server(&redis, &scope.prefix)
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_Presence
+/// regression-for: broker/memory_test.go#TestMemory_expirePresence
+/// note: Deviation D-143: the model check of `broker::redis_presence_model` with real servers: two cabby processes (each through a fault proxy to the shared Redis) and random steps with fixed seeds: clients join (some with the reply of their join lost), a second socket of a member on the other server, leaves, closed sockets (their presence expires after the 3 s TTL), server two killed (SIGKILL) and started again. After each step (bounded polls) both servers list the model's members, and the announcements a client on server one received since the start, replayed, give them; no member with an open socket is announced as leaving. CABBY_PRESENCE_MODEL_SEEDS and CABBY_PRESENCE_MODEL_STEPS run it longer.
+/// note: not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d143_random_steps_on_two_servers_agree_with_the_model() {
+    rb::rust_only();
+    let env = |n: &str, d: u64| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (seeds, steps) = (env("CABBY_PRESENCE_MODEL_SEEDS", 1), env("CABBY_PRESENCE_MODEL_STEPS", 8));
+    for seed in 1..=seeds {
+        model_run(seed, steps);
+    }
+}
+
+fn model_run(seed: u64, steps: u64) {
+    use cabby_testkit::fault_proxy::FaultProxy;
+    let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut below = |n: u64| {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        (rng.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % n.max(1)
+    };
+    let scope = services::redis().scope("d143m");
+    let proxies = [FaultProxy::start(services::redis().addr()), FaultProxy::start(services::redis().addr())];
+    let mut servers = [proxied(&scope, &proxies[0]), proxied(&scope, &proxies[1])];
+    let stream = scope.name("room");
+    let (mut w0, _) = connect(&servers[0]);
+    let id = ext::subscribe(&mut w0, &stream);
+    let (mut w1, _) = connect(&servers[1]);
+    ext::subscribe(&mut w1, &stream);
+    scope.wait_numsub(&stream, 2, DEADLINE).unwrap_or_else(|e| panic!("{e:#}"));
+    // (client, server, user)
+    let mut sockets: Vec<(CableClient, usize, String)> = Vec::new();
+    let mut seen: Vec<Value> = Vec::new();
+    let mut trace = Vec::new();
+    for n in 0..steps {
+        let mut allowed: Vec<String> = Vec::new();
+        let what = match below(6) {
+            0..=1 => {
+                let (s, user) = (below(2) as usize, format!("u{}", below(4)));
+                let (mut c, sid) = connect(&servers[s]);
+                ext::subscribe(&mut c, &stream);
+                let lost = below(3) == 0;
+                if lost {
+                    proxies[s].cut_after(sid.as_bytes());
+                }
+                join(&mut c, &id, &user, &user);
+                sockets.push((c, s, user.clone()));
+                format!("{user} joins on server {s}{}", if lost { " (reply lost)" } else { "" })
+            }
+            2 if !sockets.is_empty() => {
+                let user = sockets[below(sockets.len() as u64) as usize].2.clone();
+                let s = below(2) as usize;
+                let (mut c, _) = connect(&servers[s]);
+                ext::subscribe(&mut c, &stream);
+                join(&mut c, &id, &user, &user);
+                sockets.push((c, s, user.clone()));
+                format!("another socket of {user} on server {s}")
+            }
+            3 if !sockets.is_empty() => {
+                let (mut c, s, user) = sockets.swap_remove(below(sockets.len() as u64) as usize);
+                c.send(&json!({"command": "leave", "identifier": id}));
+                members(&mut c, &id);
+                format!("a socket of {user} on server {s} leaves")
+            }
+            4 if !sockets.is_empty() => {
+                let (c, s, user) = sockets.swap_remove(below(sockets.len() as u64) as usize);
+                c.close(true);
+                format!("a socket of {user} on server {s} closes")
+            }
+            5 => {
+                allowed = sockets.iter().filter(|m| m.1 == 1).map(|m| m.2.clone()).collect();
+                ext::kill_hard(&mut servers[1]);
+                sockets.retain(|m| m.1 != 1);
+                servers[1] = proxied(&scope, &proxies[1]);
+                let (c, _) = connect(&servers[1]);
+                w1 = c;
+                ext::subscribe(&mut w1, &stream);
+                "server two is killed and started again".to_owned()
+            }
+            _ => "nothing".to_owned(),
+        };
+        trace.push(format!("{n}: {what}"));
+        let expected: Vec<String> = {
+            let set: std::collections::BTreeSet<String> = sockets.iter().map(|m| m.2.clone()).collect();
+            set.into_iter().collect()
+        };
+        let from = seen.len();
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            let (l0, e0) = members(&mut w0, &id);
+            seen.extend(e0);
+            let (l1, _) = members(&mut w1, &id);
+            let ids = |l: &[(String, String)]| l.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>();
+            if ids(&l0) == expected && ids(&l1) == expected && replay(&seen) == expected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "seed {seed}: lists {:?} / {:?}, announcements {:?}, model {expected:?}\nsteps:\n{}",
+                ids(&l0),
+                ids(&l1),
+                replay(&seen),
+                trace.join("\n")
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        for e in &seen[from..] {
+            let user = e["message"]["id"].as_str().unwrap_or_default().to_owned();
+            if e["message"]["type"] == "leave" && expected.contains(&user) && !allowed.contains(&user) {
+                panic!("seed {seed}: {user} announced as leaving with an open socket\nsteps:\n{}", trace.join("\n"));
+            }
+        }
+    }
 }

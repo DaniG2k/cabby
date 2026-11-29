@@ -1203,7 +1203,10 @@ mod presence {
 
     /// The keys a stream's presence uses (see the module docs of the broker).
     fn presence_keys(scope: &RedisScope, stream: &str) -> Vec<String> {
-        ["pinfo", "prefs", "psids", "pdl"].iter().map(|k| format!("{}:{{s:{stream}}}:{k}", scope.prefix)).collect()
+        ["pinfo", "prefs", "psids", "pdl", "pout", "pdue"]
+            .iter()
+            .map(|k| format!("{}:{{s:{stream}}}:{k}", scope.prefix))
+            .collect()
     }
 
     fn exists(scope: &RedisScope, keys: &[String]) -> i64 {
@@ -1286,7 +1289,7 @@ mod presence {
     }
 
     /// regression-for: broker/memory_test.go#TestMemory_Presence
-    /// note: Deviation D-143: removing presence that is not there answers as the memory broker: `stream not found` (nobody in the stream), `presence info not found` (the session has presence in other streams only), `presence record not found` (the session has none); a JSON null info is listed and announced without info; not_observable on Go: AnyCable rejects --broker=redis.
+    /// note: Deviation D-143: removing presence that is not there answers with the memory broker's errors. A session that holds no presence in the stream on its broker gets `presence info not found` (it holds some in other streams) or `presence record not found` (none) without a round trip to Redis; `stream not found` comes from Redis, when the session holds presence there on its broker but nobody is in the stream any more. A JSON null info is listed and announced without info; not_observable on Go: AnyCable rejects --broker=redis.
     #[test]
     fn removing_missing_presence_fails_as_with_the_memory_broker() {
         rb::rust_only();
@@ -1294,7 +1297,7 @@ mod presence {
         let events = Events::new();
         let broker = broker(&scope, &Config::new(), events.clone());
 
-        assert_eq!("stream not found", broker.presence_remove("a", "s1").unwrap_err().message);
+        assert_eq!("presence record not found", broker.presence_remove("a", "s1").unwrap_err().message);
         let ev = broker.presence_add("a", "s1", "user_1", serde_json::Value::Null).expect("presence add");
         assert_eq!(Some(event(PRESENCE_JOIN_TYPE, "user_1", None)), ev);
         assert_eq!(vec![event("", "user_1", None)], broker.presence_info("a", None).expect("info").records);
@@ -1303,9 +1306,17 @@ mod presence {
         assert_eq!("presence info not found", broker.presence_remove("b", "s1").unwrap_err().message);
         assert_eq!("presence record not found", broker.presence_remove("a", "s9").unwrap_err().message);
         assert_eq!(Ok(Some(event(PRESENCE_LEAVE_TYPE, "user_1", None))), broker.presence_remove("a", "s1"));
-        assert_eq!("stream not found", broker.presence_remove("a", "s1").unwrap_err().message);
+        assert_eq!("presence record not found", broker.presence_remove("a", "s1").unwrap_err().message);
         assert_eq!(vec![("a".to_owned(), "user_1".to_owned())], events.leaves());
         assert_eq!(0, broker.presence_info("a", None).expect("info").total);
+
+        // The session holds presence on its broker, Redis holds nobody in the stream.
+        broker.presence_add("c", "s3", "user_3", json!(3)).expect("presence add");
+        let mut del = vec!["DEL"];
+        let keys = presence_keys(&scope, "c");
+        del.extend(keys.iter().map(String::as_str));
+        scope.command(&del).expect("DEL");
+        assert_eq!("stream not found", broker.presence_remove("c", "s3").unwrap_err().message);
     }
 
     /// regression-for: broker/memory_test.go#TestMemory_expirePresence
@@ -1416,7 +1427,7 @@ mod presence {
     }
 
     /// regression-for: broker/memory_test.go#TestMemory_Presence
-    /// note: Deviation D-143: when the last member leaves, the stream's presence keys are gone, and the expiry index forgets the stream at its next pass; every presence key has a TTL (2 x presence_ttl + 60 s), so nothing outlives the nodes that wrote it; not_observable on Go: AnyCable rejects --broker=redis.
+    /// note: Deviation D-143: when the last member leaves, the stream's presence keys are gone (its announcement once acknowledged), and the expiry index forgets the stream at its next pass; every presence key has a TTL (2 x presence_ttl + 60 s), so nothing outlives the nodes that wrote it; not_observable on Go: AnyCable rejects --broker=redis.
     #[test]
     fn presence_keys_go_away_and_expire() {
         rb::rust_only();
@@ -1425,8 +1436,8 @@ mod presence {
         let keys = presence_keys(&scope, "chat/1");
 
         broker.presence_add("chat/1", "s1", "u1", json!({"a": 1})).expect("add");
-        assert_eq!(4, exists(&scope, &keys));
-        for key in keys.iter().chain(&index_keys(&scope)) {
+        assert_eq!(4, exists(&scope, &keys[..4]));
+        for key in keys[..4].iter().chain(&index_keys(&scope)) {
             let ttl = scope.command(&["PTTL", key]).expect("PTTL").as_int().expect("PTTL reply");
             assert!((60_000..=64_000).contains(&ttl), "{key}: PTTL {ttl}");
         }
@@ -1434,7 +1445,8 @@ mod presence {
         assert!(scope.command(&["ZSCORE", &due, "chat/1"]).expect("ZSCORE").as_text().is_some(), "indexed");
 
         broker.presence_remove("chat/1", "s1").expect("remove");
-        assert_eq!(0, exists(&scope, &keys));
+        assert_eq!(0, exists(&scope, &keys[..4]));
+        eventually("the leave's announcement is acknowledged", || exists(&scope, &keys[4..]) == 0);
         eventually("the index forgets the stream", || {
             scope.command(&["ZSCORE", &due, "chat/1"]).ok().and_then(|r| r.as_text()).is_none()
         });
@@ -1529,5 +1541,178 @@ mod presence {
         assert_eq!(Ok(()), broker.touch_presence("sid"));
         assert!(touched.elapsed() < Duration::from_millis(100), "a touch does not wait for Redis");
         assert_eq!(3, metrics.counter("redis_broker_errors_total").unwrap().value());
+    }
+}
+
+/// Deviation D-143, the second round: what a stream's keys lost one by one,
+/// every broker cut off at once, and a removal of presence never joined do.
+mod presence_edges {
+    use std::sync::Mutex;
+
+    use cabby_core::broker::Presenter;
+    use cabby_core::common::{PRESENCE_LEAVE_TYPE, PresenceEvent};
+    use cabby_testkit::fault_proxy::FaultProxy;
+    use serde_json::json;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Events(Mutex<Vec<(String, PresenceEvent)>>);
+
+    impl Events {
+        fn all(&self) -> Vec<(String, String, String)> {
+            let calls = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            calls.iter().map(|(s, e)| (e.kind.clone(), s.clone(), e.id.clone())).collect()
+        }
+        fn leaves(&self) -> usize {
+            self.all().iter().filter(|(k, ..)| k == PRESENCE_LEAVE_TYPE).count()
+        }
+    }
+
+    impl Presenter for Events {
+        fn handle_join(&self, stream: &str, msg: &PresenceEvent) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push((stream.to_owned(), msg.clone()));
+        }
+        fn handle_leave(&self, stream: &str, msg: &PresenceEvent) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push((stream.to_owned(), msg.clone()));
+        }
+    }
+
+    fn config(ttl: i64) -> Config {
+        let mut c = Config::new();
+        c.presence_ttl = ttl;
+        c
+    }
+
+    fn through(scope: &RedisScope, proxy: &FaultProxy, ttl: i64, events: Arc<Events>) -> RedisBroker {
+        let options = rb::RedisBrokerConfig { timeout: 1, ..rb::options(scope) };
+        let url = scope.url_via(proxy.addr());
+        let b =
+            rb::try_new_broker_with_presenter(&url, &config(ttl), &options, None, Some(events), None).expect("broker");
+        b.start().expect("start");
+        b
+    }
+
+    fn ids(b: &RedisBroker, stream: &str) -> Vec<String> {
+        let mut ids: Vec<String> =
+            b.presence_info(stream, None).expect("info").records.into_iter().map(|r| r.id).collect();
+        ids.sort();
+        ids
+    }
+
+    fn touching(b: &RedisBroker, sids: &[&str], d: Duration) {
+        let until = Instant::now() + d;
+        while Instant::now() < until {
+            for s in sids {
+                let _ = b.touch_presence(s);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn key(scope: &RedisScope, stream: &str, k: &str) -> String {
+        format!("{}:{{s:{stream}}}:{k}", scope.prefix)
+    }
+
+    /// regression-for: broker/memory_test.go#TestMemory_expirePresence
+    /// note: Deviation D-143: one key of a stream's presence lost on its own (as an eviction would): the counts are rebuilt from the sessions (`prefs`), lost deadlines get one TTL (`pdl`), a lost info is written again at the session's next touch (`pinfo`), all without an announcement; when the session map itself (`psids`) is lost, a leave is recorded for every listed member and the sessions still touched join again (a join replaces the leave not yet delivered), so the announcements give the list again. not_observable on Go: AnyCable rejects --broker=redis.
+    #[test]
+    fn a_lost_key_is_repaired_without_a_wrong_leave() {
+        rb::rust_only();
+        let scope = scope();
+        let proxy = FaultProxy::start(services::redis().addr());
+        let events = Arc::new(Events::default());
+        let b = through(&scope, &proxy, 3, events.clone());
+        b.presence_add("room", "s1", "u1", json!("one")).expect("add");
+        b.presence_add("room", "s2", "u1", json!("one")).expect("add");
+        b.presence_add("room", "s3", "u2", json!("two")).expect("add");
+        let sids = ["s1", "s2", "s3"];
+        for k in ["prefs", "pdl", "pinfo"] {
+            scope.command(&["DEL", &key(&scope, "room", k)]).expect("DEL");
+            touching(&b, &sids, Duration::from_secs(5));
+            assert_eq!(vec!["u1", "u2"], ids(&b, "room"), "after losing {k}");
+            assert_eq!(2, events.all().len(), "no announcement after losing {k}: {:?}", events.all());
+        }
+        // The counts were rebuilt: u1 stays until its last session leaves.
+        assert_eq!(Ok(None), b.presence_remove("room", "s1"));
+        assert_eq!(vec!["u1", "u2"], ids(&b, "room"));
+        b.presence_add("room", "s1", "u1", json!("one")).expect("add");
+
+        scope.command(&["DEL", &key(&scope, "room", "psids")]).expect("DEL");
+        let replayed = |events: &Events| {
+            let mut m = std::collections::BTreeSet::new();
+            for (kind, _, id) in events.all() {
+                if kind == PRESENCE_LEAVE_TYPE {
+                    m.remove(&id);
+                } else {
+                    m.insert(id);
+                }
+            }
+            m.into_iter().collect::<Vec<_>>()
+        };
+        let deadline = Instant::now() + EXPIRY_DEADLINE;
+        while ids(&b, "room") != ["u1", "u2"] || events.all().len() < 4 {
+            assert!(Instant::now() < deadline, "{:?}", events.all());
+            touching(&b, &sids, Duration::from_millis(200));
+        }
+        // A leave recorded for each listed member is replaced by its join
+        // again, or delivered before it: either way the announcements give
+        // the list.
+        touching(&b, &sids, Duration::from_secs(5));
+        assert_eq!(vec!["u1", "u2"], replayed(&events), "{:?}", events.all());
+        assert_eq!(vec!["u1", "u2"], ids(&b, "room"));
+    }
+
+    /// regression-for: broker/memory_test.go#TestMemory_expirePresence
+    /// note: Deviation D-143: when every broker is cut off from Redis for longer than the presence TTL (3 s) and Redis comes back, the first pass to claim sees that no pass ran for 2.5 s and expiry holds off for a TTL: the brokers' touches come first, and nobody is announced as leaving; a broker cut off alone still has its members expire (see `after_an_outage_longer_than_the_ttl_a_session_leaves_and_joins_again`). not_observable on Go: AnyCable rejects --broker=redis.
+    #[test]
+    fn every_broker_cut_off_longer_than_the_ttl_announces_no_leave() {
+        rb::rust_only();
+        let scope = scope();
+        let proxies = [FaultProxy::start(services::redis().addr()), FaultProxy::start(services::redis().addr())];
+        let events = Arc::new(Events::default());
+        let a = through(&scope, &proxies[0], 3, events.clone());
+        let b = through(&scope, &proxies[1], 3, events.clone());
+        a.presence_add("room", "a1", "alice", json!("a")).expect("add");
+        b.presence_add("room", "b1", "bob", json!("b")).expect("add");
+        touching(&a, &["a1"], Duration::from_millis(500));
+        for p in &proxies {
+            p.freeze();
+        }
+        let until = Instant::now() + Duration::from_millis(4500);
+        while Instant::now() < until {
+            let _ = a.touch_presence("a1");
+            let _ = b.touch_presence("b1");
+            thread::sleep(Duration::from_millis(100));
+        }
+        for p in &proxies {
+            p.thaw();
+        }
+        // The hold (a TTL) and a pass after it.
+        let until = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < until {
+            let _ = a.touch_presence("a1");
+            let _ = b.touch_presence("b1");
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(0, events.leaves(), "{:?}", events.all());
+        assert_eq!(vec!["alice", "bob"], ids(&a, "room"));
+    }
+
+    /// regression-for: node/node_test.go#TestUnsubscribe
+    /// note: Deviation D-143: removing presence a session never joined in that stream on its broker needs no round trip: it answers at once, here while Redis does not answer at all. not_observable on Go: AnyCable rejects --broker=redis.
+    #[test]
+    fn removing_presence_never_joined_needs_no_round_trip() {
+        rb::rust_only();
+        let scope = scope();
+        let proxy = FaultProxy::start(services::redis().addr());
+        let b = through(&scope, &proxy, 3, Arc::new(Events::default()));
+        b.presence_add("room", "s1", "u1", json!(1)).expect("add");
+        proxy.freeze();
+        let started = Instant::now();
+        assert_eq!("presence info not found", b.presence_remove("other", "s1").unwrap_err().message);
+        assert_eq!("presence record not found", b.presence_remove("room", "s9").unwrap_err().message);
+        assert!(started.elapsed() < Duration::from_millis(200), "{:?}", started.elapsed());
+        proxy.thaw();
     }
 }

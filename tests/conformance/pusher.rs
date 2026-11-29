@@ -628,8 +628,10 @@ fn deviation_d143_pusher_presence_lost_in_redis_comes_back_without_own_member_ad
     assert_eq!(Vec::<String>::new(), frames_before(&mut alice, "m1-rest"));
     assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m1-rest"));
 
-    let keys: Vec<String> =
-        ["pinfo", "prefs", "psids", "pdl"].iter().map(|k| format!("{}:{{s:{channel}}}:{k}", scope.prefix)).collect();
+    let keys: Vec<String> = ["pinfo", "prefs", "psids", "pdl", "pout", "pdue"]
+        .iter()
+        .map(|k| format!("{}:{{s:{channel}}}:{k}", scope.prefix))
+        .collect();
     let mut del = vec!["DEL"];
     del.extend(keys.iter().map(String::as_str));
     scope.command(&del).expect("DEL");
@@ -641,4 +643,38 @@ fn deviation_d143_pusher_presence_lost_in_redis_comes_back_without_own_member_ad
     assert_eq!(Vec::<String>::new(), frames_before(&mut alice, "m2-rest"), "no member_added for herself");
     assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m2-rest"), "no member_added for himself");
     assert_eq!(vec!["alice", "bob"], sorted_users(&one, channel));
+}
+
+/// regression-for: pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)
+/// regression-for: features/pusher-presence.testfile#scenario
+/// note: Deviation D-143: a Pusher client that loses its socket on server one and subscribes again from a new socket on server two within the presence TTL (2 s) stays a member throughout: bob gets neither `member_removed` nor `member_added` for alice over two TTLs, and both servers list alice.
+/// note: inherent window: 5 s of listening after the reconnect. not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d143_pusher_reconnect_on_another_server_keeps_the_member() {
+    cabby_testkit::redis_broker::rust_only();
+    let scope = cabby_testkit::services::redis().scope("d143pr");
+    let one = start_on(&scope);
+    let two = start_on(&scope);
+    let channel = &format!("presence-{}", cabby_testkit::services::unique("d143"));
+
+    let (mut bob, _) = join(&two, "2026.1", channel, "bob");
+    assert_eq!(vec!["bob"], users_when(&two, channel, |ids| !ids.is_empty()));
+    rest_marker(&two, channel, "m0-rest");
+    assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m0-rest"));
+    let (mut alice, _) = join(&one, "2026.2", channel, "alice");
+    client_marker(&mut alice, channel, "m1-client");
+    assert_eq!(vec![member_added(channel, "alice")], frames_before(&mut bob, "m1-client"));
+
+    drop(alice);
+    let (_alice2, confirmed) = join(&two, "2026.3", channel, "alice");
+    assert!(confirmed.contains(r#"\"count\":2"#), "{confirmed}");
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        if let Ok(frame) = bob.recv_text(until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))
+        {
+            assert!(!frame.contains("member_"), "{frame}");
+        }
+    }
+    assert_eq!(vec!["alice", "bob"], sorted_users(&one, channel));
+    assert_eq!(vec!["alice", "bob"], sorted_users(&two, channel));
 }
