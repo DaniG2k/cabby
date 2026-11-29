@@ -368,6 +368,35 @@ fn configured_server_binary(get: impl Fn(&str) -> Option<std::ffi::OsString>) ->
     SERVER_BINARY_ENV.iter().find_map(|k| get(k).filter(|p| !p.is_empty())).map(PathBuf::from)
 }
 
+/// Whether [`Service::start`] has a `nats-server` to run: a variable of
+/// [`SERVER_BINARY_ENV`] names one (taken as given: a wrong path is reported
+/// when the server starts), or one is next to the running executable or on
+/// `PATH` (D-139).
+pub fn server_binary_found() -> bool {
+    if configured_server_binary(|k| std::env::var_os(k)).is_some() {
+        return true;
+    }
+    let bin = server_binary();
+    bin.is_absolute() || find_executable(&bin, std::env::var_os("PATH").as_deref()).is_some()
+}
+
+/// The first executable file named `name` in the directories of `path` (a
+/// `PATH` value), as a command without a slash is looked up.
+fn find_executable(name: &Path, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    std::env::split_paths(path?).map(|dir| dir.join(name)).find(|p| is_executable(p))
+}
+
+#[cfg(unix)]
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(p: &Path) -> bool {
+    p.is_file()
+}
+
 struct Running {
     child: Child,
     /// Stops the server if this process ends without stopping it (see
@@ -882,6 +911,34 @@ mod tests {
         let old = env(&[("CABBY_NATS_SERVER_BIN", ""), ("CABBY_NATS_SERVER", "/b/nats-server")]);
         assert_eq!(configured_server_binary(old), Some(PathBuf::from("/b/nats-server")));
         assert_eq!(configured_server_binary(env(&[])), None);
+    }
+
+    /// D-139: the `PATH` lookup finds the first executable `nats-server` and
+    /// skips a file of that name that can't be run.
+    #[test]
+    fn path_lookup_finds_an_executable_nats_server() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("cabby-path-lookup-{}-{}", std::process::id(), random_suffix(6)));
+        let (plain, runnable, empty) = (root.join("plain"), root.join("runnable"), root.join("empty"));
+        for dir in [&plain, &runnable, &empty] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(plain.join("nats-server"), "").unwrap();
+        std::fs::set_permissions(plain.join("nats-server"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(runnable.join("nats-server"), "").unwrap();
+        std::fs::set_permissions(runnable.join("nats-server"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = |dirs: &[&PathBuf]| std::env::join_paths(dirs).unwrap();
+        let name = Path::new("nats-server");
+        assert_eq!(
+            find_executable(name, Some(&path(&[&empty, &plain, &runnable]))),
+            Some(runnable.join("nats-server"))
+        );
+        assert_eq!(find_executable(name, Some(&path(&[&empty, &plain]))), None);
+        assert_eq!(find_executable(name, Some(&path(&[&root.join("missing")]))), None);
+        assert_eq!(find_executable(name, None), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

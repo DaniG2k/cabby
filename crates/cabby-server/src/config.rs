@@ -490,27 +490,42 @@ impl Config {
 
     /// Applies the presets (upstream `LoadPresets`).
     pub fn load_presets(&mut self, env: &EnvMap) -> Result<(), ConfigError> {
+        self.load_presets_with(env, true).map(drop)
+    }
+
+    /// [`Config::load_presets`], told whether a `nats-server` executable was
+    /// found (D-139). When the presets were detected from the environment (not
+    /// set with `presets`) and none was found, the Fly preset does not turn
+    /// embedded NATS on, nor the NATS pub/sub and broadcast adapter that use
+    /// it: the node runs alone, with the preset's other settings. Embedded NATS
+    /// that was turned on otherwise is left on. Returns whether the Fly preset
+    /// left embedded NATS off for that reason.
+    pub fn load_presets_with(&mut self, env: &EnvMap, nats_server_found: bool) -> Result<bool, ConfigError> {
         let presets = self.presets(env);
 
         if presets.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         let defaults = Config::new();
+        let may_embed_nats = nats_server_found || self.user_presets.is_some();
+        let mut embedding_skipped = false;
 
         for preset in &presets {
             match preset.as_str() {
-                "fly" => self.load_fly_preset(&defaults, env)?,
+                "fly" => embedding_skipped |= self.load_fly_preset(&defaults, env, may_embed_nats)?,
                 "heroku" => self.load_heroku_preset(&defaults, env)?,
                 "broker" => self.load_broker_preset(&defaults),
                 _ => {}
             }
         }
 
-        Ok(())
+        Ok(embedding_skipped)
     }
 
-    fn load_fly_preset(&mut self, defaults: &Config, env: &EnvMap) -> Result<(), ConfigError> {
+    /// Returns whether embedded NATS was left off because `may_embed_nats` is
+    /// false (D-139).
+    fn load_fly_preset(&mut self, defaults: &Config, env: &EnvMap, may_embed_nats: bool) -> Result<bool, ConfigError> {
         if self.server.host == defaults.server.host {
             self.server.host = "0.0.0.0".to_owned();
         }
@@ -554,9 +569,14 @@ impl Config {
 
         // Enable embedded NATS by default unless another adapter is set for pub/sub
         // or a Redis URL is provided
+        let mut embedding_skipped = false;
         if self.pubsub_adapter == defaults.pubsub_adapter {
             if redis_enabled {
                 self.pubsub_adapter = "redis".to_owned();
+            } else if !may_embed_nats && !self.embedded_nats.enabled {
+                // No nats-server to run (D-139): no pub/sub, HTTP broadcasts
+                // only (below), as for a single node.
+                embedding_skipped = true;
             } else {
                 self.pubsub_adapter = "nats".to_owned();
 
@@ -579,7 +599,7 @@ impl Config {
             self.rpc.host = format!("dns:///{region}.{rpc_name}.internal:50051");
         }
 
-        Ok(())
+        Ok(embedding_skipped)
     }
 
     fn load_heroku_preset(&mut self, defaults: &Config, env: &EnvMap) -> Result<(), ConfigError> {
@@ -662,6 +682,73 @@ mod tests {
         let both = [("CABBY_FLY_RPC_APP_NAME", "rpc-a"), ("ANYCABLE_FLY_RPC_APP_NAME", "rpc-b")];
         assert_eq!(rpc_host(&both), "dns:///ams.rpc-a.internal:50051");
         assert_eq!(rpc_host(&[("ANYCABLE_FLY_RPC_APP_NAME", "rpc-b")]), "dns:///ams.rpc-b.internal:50051");
+    }
+
+    fn fly_env() -> EnvMap {
+        [("FLY_APP_NAME", "demo"), ("FLY_ALLOC_ID", "abc123"), ("FLY_REGION", "iad")]
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    /// Pins D-139: the detected Fly preset without a `nats-server` executable
+    /// leaves embedded NATS off, and with it the NATS pub/sub and broadcast
+    /// adapter; the rest of the preset applies.
+    #[test]
+    fn deviation_d139_detected_fly_preset_without_nats_server_runs_alone() {
+        let mut c = Config::new();
+        c.server.port = 8989;
+        assert!(c.load_presets_with(&fly_env(), false).unwrap(), "embedding is reported as skipped");
+        let defaults = Config::new();
+        assert!(!c.embedded_nats.enabled);
+        assert_eq!(defaults.pubsub_adapter, c.pubsub_adapter);
+        assert_eq!(defaults.nats.servers, c.nats.servers);
+        assert_eq!(vec!["http".to_owned()], c.broadcast_adapters);
+        assert_eq!(defaults.broker.adapter, c.broker.adapter);
+        assert_eq!("0.0.0.0", c.server.host);
+        assert_eq!(8989, c.http_broadcast.port);
+    }
+
+    /// Pins D-139: with a `nats-server`, or with the preset set explicitly,
+    /// the Fly preset is applied as upstream's.
+    #[test]
+    fn deviation_d139_fly_preset_embeds_nats_when_it_can_or_was_asked_to() {
+        let check = |mut c: Config, found: bool| {
+            assert!(!c.load_presets_with(&fly_env(), found).unwrap());
+            assert!(c.embedded_nats.enabled);
+            assert_eq!("nats", c.pubsub_adapter);
+            assert_eq!("nats://0.0.0.0:4222", c.nats.servers);
+            assert_eq!(vec!["http".to_owned(), "nats".to_owned()], c.broadcast_adapters);
+        };
+        check(Config::new(), true);
+
+        let mut explicit = Config::new();
+        explicit.user_presets = Some(vec!["fly".to_owned()]);
+        check(explicit, false);
+
+        let mut enabled = Config::new();
+        enabled.embedded_nats.enabled = true;
+        check(enabled, false);
+    }
+
+    /// Pins D-139: settings that keep the Fly preset from embedding NATS keep
+    /// it off without the skip being reported.
+    #[test]
+    fn deviation_d139_no_skip_when_the_preset_would_not_embed_nats() {
+        let mut redis = Config::new();
+        redis.redis.url = "redis://cache:6379/0".to_owned();
+        assert!(!redis.load_presets_with(&fly_env(), false).unwrap());
+        assert_eq!(("redis", false), (redis.pubsub_adapter.as_str(), redis.embedded_nats.enabled));
+
+        let mut none = Config::new();
+        none.pubsub_adapter = "none".to_owned();
+        assert!(!none.load_presets_with(&fly_env(), false).unwrap());
+        assert_eq!(("none", false), (none.pubsub_adapter.as_str(), none.embedded_nats.enabled));
+        assert_eq!("0.0.0.0", none.server.host);
+
+        let mut no_fly = Config::new();
+        assert!(!no_fly.load_presets_with(&EnvMap::new(), false).unwrap());
+        assert_eq!(Config { id: no_fly.id.clone(), ..Config::new() }, no_fly);
     }
 
     #[test]

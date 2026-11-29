@@ -58,6 +58,13 @@ fn log_info(msg: &str) {
     crate::metrics::log(Level::Info, msg, &[]);
 }
 
+/// Logged when the detected Fly preset leaves embedded NATS off because no
+/// `nats-server` executable was found (D-139).
+const EMBEDDED_NATS_SKIPPED: &str = "embedded NATS is off: the fly preset turns it on, but no nats-server \
+    executable was found. This node runs without the NATS cluster the preset forms: broadcasts are not shared \
+    with other Machines. Install nats-server or set CABBY_NATS_SERVER_BIN to its path to form the cluster, or \
+    set --pubsub=none to run this node alone without this warning";
+
 enum SubscriberSource {
     Custom(SubscriberFactory),
     Default,
@@ -201,7 +208,18 @@ impl Runner {
         self.broadcast_adapters_set = broadcast_adapters_set(&self.config);
         let c = &mut self.config;
         let (redis, nats) = (c.redis.clone(), c.nats.clone());
-        c.load_presets(&env).map_err(|e| decorate(e, "failed to load configuration presets"))?;
+        // Only detected presets depend on it (D-139): skip the lookup otherwise.
+        let nats_server_found = presets.is_empty() || c.user_presets.is_some() || crate::enats::server_binary_found();
+        let embedding_skipped = c
+            .load_presets_with(&env, nats_server_found)
+            .map_err(|e| decorate(e, "failed to load configuration presets"))?;
+        if embedding_skipped {
+            crate::metrics::log(
+                Level::Warn,
+                EMBEDDED_NATS_SKIPPED,
+                &[Attr::new("context", LogValue::String("config".into()))],
+            );
+        }
         refresh_copy(&mut c.redis_broadcast.redis, &redis, &c.redis);
         refresh_copy(&mut c.legacy_redis_broadcast.redis, &redis, &c.redis);
         refresh_copy(&mut c.redis_pubsub.redis, &redis, &c.redis);

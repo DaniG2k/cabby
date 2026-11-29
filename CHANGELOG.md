@@ -8,6 +8,18 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Fixed
+
+- On Fly.io, a server without a `nats-server` executable (the Docker image has none) no longer
+  exits at startup when the detected `fly` preset turns on embedded NATS. It starts without
+  embedded NATS, NATS pub/sub or NATS broadcasts, so this node does not share broadcasts with
+  other Machines, and logs one warning that says so. Install `nats-server` (or set
+  `CABBY_NATS_SERVER_BIN`) to form the cluster, or set `--pubsub=none` to silence the warning.
+  `--embed_nats` or an explicit `--presets=fly` still stops the server without `nats-server`
+  (D-139).
+
 ## [0.5.5] - 2026-11-29
 
 Cabby 0.5.5 accepts full origins such as `https://app.example.com` in `--allowed_origins`, adds

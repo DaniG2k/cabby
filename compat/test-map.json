@@ -28683,7 +28683,7 @@
         "ef995afb:config/presets_test.go#TestFlyPresets"
       ],
       "reference_status": "pass",
-      "rust_status": "pending"
+      "rust_status": "pass"
     },
     {
       "rust_case": "conformance::pubsub_subscribe::deviation_d105_postgres_messages_published_right_after_a_confirmation_are_delivered",

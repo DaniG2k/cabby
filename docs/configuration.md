@@ -16,6 +16,17 @@ From lowest to highest:
 
 Presets (`--presets`, or detected on Fly.io and Heroku) fill in settings that are still at their
 defaults after that.
+`--print-config` prints the configuration before presets apply, so it does not show what
+they change (as in AnyCable).
+
+**Fly.io.** With `FLY_APP_NAME`, `FLY_ALLOC_ID` and `FLY_REGION` set, the `fly` preset is
+detected: it listens on `0.0.0.0`, takes HTTP broadcasts on the server port, and turns on
+embedded NATS to cluster the Machines. Embedded NATS runs a `nats-server` executable, which the
+Docker image does not include. Without one, the detected preset leaves embedded NATS (and NATS
+pub/sub and broadcasts) off, logs a warning and starts: each Machine then runs alone. Install
+`nats-server` or set `CABBY_NATS_SERVER_BIN` to form the cluster, set `--pubsub=none` to run
+alone without the warning, or `--presets=none` to turn the preset off. `--presets=fly` or
+`--embed_nats` without `nats-server` stops the server (deviation D-139).
 
 ## Configuration file
 
