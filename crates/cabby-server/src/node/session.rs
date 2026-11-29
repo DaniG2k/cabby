@@ -564,7 +564,7 @@ impl Session {
             connected: AtomicBool::new(false),
             registration: Mutex::new(()),
             write_lock: Mutex::new(()),
-            write_queue: Queue::new(WRITE_QUEUE_CAPACITY),
+            write_queue: Queue::lazy(WRITE_QUEUE_CAPACITY),
             writer: AtomicU8::new(WRITER_DETACHED),
             max_pending_size: AtomicU64::new(0),
             timers: Mutex::new(Timers::default()),

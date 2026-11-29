@@ -14,6 +14,12 @@
 //!   callers observe the same thing either way).
 //! * Slots are `Option`s: a removed item is moved out and its slot cleared, so payloads
 //!   are released as soon as they leave the queue.
+//!
+//! [`Queue::lazy`] is a Cabby variant for queues that are mostly empty (a session's
+//! write queue): it allocates its buffer at the first item, not when created, and
+//! halves the buffer only when at most a quarter of it is used, so a queue that
+//! fills and drains around a power of two keeps its buffer instead of reallocating it
+//! on every few items. [`Queue::new`] keeps upstream's layout and policy.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -45,6 +51,9 @@ struct Ring<T> {
     size: u64,
     closed: bool,
     waiters: usize,
+    /// [`Queue::lazy`]: the buffer is allocated at the first item and shrinks
+    /// with hysteresis.
+    lazy: bool,
 }
 
 impl<T> Ring<T> {
@@ -66,10 +75,12 @@ impl<T> Ring<T> {
     }
 
     /// Appends; the caller checked that the queue is open.
-    fn append(&mut self, item: Item<T>) {
+    fn append(&mut self, item: Item<T>, init_cap: usize) {
         if self.cnt == self.nodes.len() {
             // Upstream doubles; an empty buffer (initial capacity 0) grows to one slot.
-            self.resize((self.cnt * 2).max(1));
+            // A lazy queue's first buffer has the initial capacity.
+            let floor = if self.lazy { init_cap } else { 1 };
+            self.resize((self.cnt * 2).max(floor).max(1));
         }
         self.size += item.size;
         self.nodes[self.tail] = Some(item);
@@ -80,7 +91,7 @@ impl<T> Ring<T> {
     fn clear(&mut self, init_cap: usize) {
         self.closed = false;
         self.cnt = 0;
-        self.nodes = Self::slots(init_cap);
+        self.nodes = Self::slots(if self.lazy { 0 } else { init_cap });
         self.size = 0;
         self.head = 0;
         self.tail = 0;
@@ -102,15 +113,27 @@ pub struct Queue<T> {
 
 impl<T: Send> Queue<T> {
     pub fn new(initial_capacity: usize) -> Self {
+        Self::with(initial_capacity, false)
+    }
+
+    /// A queue that allocates its buffer of `initial_capacity` at its first item
+    /// and halves it only when at most a quarter of it is used (see the module
+    /// docs). Order, sizes, limits and closing are those of [`Queue::new`].
+    pub fn lazy(initial_capacity: usize) -> Self {
+        Self::with(initial_capacity, true)
+    }
+
+    fn with(initial_capacity: usize, lazy: bool) -> Self {
         Queue {
             ring: Mutex::new(Ring {
-                nodes: Ring::slots(initial_capacity),
+                nodes: Ring::slots(if lazy { 0 } else { initial_capacity }),
                 head: 0,
                 tail: 0,
                 cnt: 0,
                 size: 0,
                 closed: false,
                 waiters: 0,
+                lazy,
             }),
             cond: Condvar::new(),
             init_cap: initial_capacity,
@@ -136,7 +159,7 @@ impl<T: Send> Queue<T> {
         if ring.closed {
             return false;
         }
-        ring.append(item);
+        ring.append(item, self.init_cap);
         self.cnt.store(ring.cnt, Ordering::SeqCst);
         self.signal(&ring);
         true
@@ -154,7 +177,7 @@ impl<T: Send> Queue<T> {
             self.closed.store(false, Ordering::SeqCst);
             return PushResult::Overflow;
         }
-        ring.append(item);
+        ring.append(item, self.init_cap);
         self.cnt.store(ring.cnt, Ordering::SeqCst);
         self.signal(&ring);
         PushResult::Ok
@@ -224,7 +247,8 @@ impl<T: Send> Queue<T> {
         self.cnt.store(ring.cnt, Ordering::SeqCst);
 
         let n = ring.nodes.len() / 2;
-        if n >= self.init_cap && ring.cnt <= n && n > 0 {
+        let used = if ring.lazy { n / 2 } else { n };
+        if n >= self.init_cap && ring.cnt <= used && n > 0 {
             ring.resize(n);
         }
         Some(item)
@@ -302,6 +326,88 @@ mod tests {
         assert_eq!(Some(1), q.remove().map(|i| i.data));
         assert_eq!(Some(2), q.remove().map(|i| i.data));
         assert!(q.remove().is_none());
+    }
+
+    #[test]
+    fn a_lazy_queue_allocates_at_its_first_item() {
+        let q = Queue::lazy(16);
+        assert_eq!(0, q.cap());
+        assert!(q.add(item(1)));
+        assert_eq!(16, q.cap());
+        assert_eq!(Some(1), q.remove().map(|i| i.data));
+        assert_eq!(16, q.cap(), "never below the initial capacity once allocated");
+        q.clear();
+        assert_eq!(0, q.cap(), "cleared, it holds no buffer");
+        assert!(q.add(item(2)));
+        assert_eq!((16, 1), (q.cap(), q.size() as usize));
+        q.close();
+        assert!(!q.add(item(3)));
+        assert_eq!(0, q.cap());
+    }
+
+    /// Filling and draining around a power of two: the eager queue halves as soon
+    /// as it is half empty and grows again; the lazy one keeps its buffer until a
+    /// quarter of it is used.
+    #[test]
+    fn a_lazy_queue_shrinks_with_hysteresis() {
+        let lazy = Queue::lazy(2);
+        let eager = Queue::new(2);
+        for q in [&lazy, &eager] {
+            for i in 0..9 {
+                q.add(item(i));
+            }
+            assert_eq!(16, q.cap());
+        }
+        let mut resizes = [0, 0];
+        for round in 0..20 {
+            for (k, q) in [&lazy, &eager].into_iter().enumerate() {
+                for step in 0..4 {
+                    let before = q.cap();
+                    if step % 2 == 0 {
+                        q.remove();
+                    } else {
+                        q.add(item(100 * step + round));
+                    }
+                    resizes[k] += usize::from(q.cap() != before);
+                }
+            }
+        }
+        assert_eq!(0, resizes[0], "the lazy queue keeps its buffer");
+        assert!(resizes[1] > 10, "the eager queue reallocates: {}", resizes[1]);
+        // Drained to a quarter, the lazy queue halves, but never below 2.
+        while lazy.len() > 4 {
+            lazy.remove();
+        }
+        assert_eq!(8, lazy.cap());
+        while lazy.remove().is_some() {}
+        assert_eq!(2, lazy.cap());
+    }
+
+    /// Items come out in order across growth, wrap-around and shrinking, as with
+    /// [`Queue::new`], and the size accounting and limit work the same.
+    #[test]
+    fn a_lazy_queue_keeps_fifo_order_and_sizes() {
+        let q = Queue::lazy(4);
+        let (mut next_in, mut next_out) = (0, 0);
+        for round in 0..200u64 {
+            for _ in 0..(round * 7 % 13) {
+                q.add(item(next_in));
+                next_in += 1;
+            }
+            for _ in 0..(round * 5 % 11) {
+                if let Some(i) = q.remove() {
+                    assert_eq!(next_out, i.data);
+                    next_out += 1;
+                }
+            }
+            assert_eq!((next_in - next_out) as usize, q.len());
+            assert_eq!(next_in - next_out, q.size());
+        }
+        let q = Queue::lazy(4);
+        assert_eq!(PushResult::Ok, q.push(item(1), 2));
+        assert_eq!(PushResult::Ok, q.push(item(2), 2));
+        assert_eq!(PushResult::Overflow, q.push(item(3), 2));
+        assert_eq!((0, 0), (q.len(), q.cap()));
     }
 
     #[test]

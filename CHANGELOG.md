@@ -40,6 +40,13 @@ Differences from the AnyCable Go server are listed by ID in
   machine) the server's CPU time goes from 9.61 s to 8.70 s (-9.5%); at the default fan-out (1000
   clients, 5 of 100 channels, 1,000 events/s) it goes from 15.66 s to 15.22 s (-2.8%). Frames are
   unchanged.
+- A session's write queue, which a WebSocket session uses only while another frame is being
+  written, allocates its buffer at its first frame instead of when the session starts, and
+  shrinks it only when at most a quarter of it is used, so a queue that fills and drains around a
+  power of two keeps its buffer; the disconnect queue does the same. With 20,000 idle WebSocket
+  connections (`cargo xtask stress idle --connections 20000`, medians of 5 runs on an 8-CPU
+  machine) the server's memory per connection goes from 10.1 KiB to 9.8 KiB and its peak RSS from
+  207.8 MiB to 202.4 MiB.
 
 ## [0.5.7] - 2026-11-29
 

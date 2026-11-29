@@ -125,7 +125,7 @@ impl DisconnectQueue {
             node,
             rate,
             workers,
-            queue: Queue::new(capacity),
+            queue: Queue::lazy(capacity),
             limit: config.max_backlog.max(0) as usize,
             stopped: Mutex::new(false),
             log,
