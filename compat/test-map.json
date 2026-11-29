@@ -29583,7 +29583,7 @@
         "ef995afb:redis/config_test.go#TestTLS"
       ],
       "reference_status": "pass",
-      "rust_status": "pending"
+      "rust_status": "pass"
     },
     {
       "rust_case": "conformance::redis_tls::deviation_d138_a_private_ca_is_used_with_redis_tls_ca_cert_path",
@@ -29592,7 +29592,7 @@
         "ef995afb:redis/config_test.go#TestTLSCACert"
       ],
       "reference_status": "pass",
-      "rust_status": "pending"
+      "rust_status": "pass"
     },
     {
       "rust_case": "conformance::redis_tls::deviation_d138_a_trusted_certificate_connects_by_default",
@@ -29601,7 +29601,7 @@
         "ef995afb:redis/config_test.go#TestTLS"
       ],
       "reference_status": "pass",
-      "rust_status": "pending"
+      "rust_status": "pass"
     },
     {
       "rust_case": "conformance::redis_tls::deviation_d138_an_untrusted_certificate_is_refused_by_default",
@@ -29610,7 +29610,7 @@
         "ef995afb:redis/config_test.go#TestTLS"
       ],
       "reference_status": "pass",
-      "rust_status": "pending"
+      "rust_status": "pass"
     },
     {
       "rust_case": "conformance::redis_tls::deviation_d138_mutual_tls_with_verification_on_and_off",
@@ -29620,7 +29620,7 @@
         "ef995afb:redis/config_test.go#TestTLSMutualTLS"
       ],
       "reference_status": "pass",
-      "rust_status": "pending"
+      "rust_status": "pass"
     },
     {
       "rust_case": "conformance::redis_tls::deviation_d138_sentinel_master_certificate_for_another_name_is_refused",
@@ -29629,7 +29629,7 @@
         "ef995afb:redis/config_test.go#TestSentinel"
       ],
       "reference_status": "pass",
-      "rust_status": "pending"
+      "rust_status": "pass"
     },
     {
       "rust_case": "conformance::redis_tls::deviation_d138_sentinel_master_certificate_for_the_address_the_sentinel_gives",
@@ -29638,7 +29638,7 @@
         "ef995afb:redis/config_test.go#TestSentinel"
       ],
       "reference_status": "pass",
-      "rust_status": "pending"
+      "rust_status": "pass"
     },
     {
       "rust_case": "conformance::redis_tls::deviation_d138_sentinel_master_certificate_for_the_first_sentinel_host",
@@ -29647,7 +29647,7 @@
         "ef995afb:redis/config_test.go#TestSentinel"
       ],
       "reference_status": "pass",
-      "rust_status": "pending"
+      "rust_status": "pass"
     },
     {
       "rust_case": "conformance::redis_tls::deviation_d138_sentinel_master_mutual_tls_with_verification_on_and_off",
@@ -29657,7 +29657,7 @@
         "ef995afb:redis/config_test.go#TestTLSFullMutualTLS"
       ],
       "reference_status": "pass",
-      "rust_status": "pending"
+      "rust_status": "pass"
     },
     {
       "rust_case": "conformance::redis_tls::deviation_d138_the_redis_broker_verifies_by_default",
@@ -29666,7 +29666,7 @@
         "ef995afb:redis/config_test.go#TestTLS"
       ],
       "reference_status": "not_observable",
-      "rust_status": "pending"
+      "rust_status": "pass"
     },
     {
       "rust_case": "conformance::rpc_sessions::closing_a_session_aborts_its_rpc_call",
