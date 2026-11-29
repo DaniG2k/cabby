@@ -374,41 +374,41 @@ impl Connection {
     /// Writes one event (the message and a blank line) and flushes; buffered until
     /// the response is established, dropped once closed.
     pub fn write(&self, msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
-        self.send(msg, true).map(|_| ())
+        self.send(msg).map(|_| ())
     }
 
-    /// [`Connection::write`] without waiting for the client: `Ok(false)` when
-    /// the response cannot take the event now (nothing is written; the
-    /// writable handler runs once it can). A writer that is not non-blocking
-    /// is written as by [`Connection::write`].
-    pub fn try_write(&self, msg: &[u8]) -> Result<bool, ConnectionError> {
-        self.send(msg, !self.nonblocking)
+    /// [`Connection::write`] of the concatenation of `parts`, without waiting
+    /// for the client and without copying the parts: `Ok(false)` when the
+    /// response cannot take the event now (nothing is written; the writable
+    /// handler runs once it can). A writer that is not non-blocking is written
+    /// as by [`Connection::write`].
+    pub fn try_write(&self, parts: &[Bytes]) -> Result<bool, ConnectionError> {
+        if self.nonblocking { self.send_parts(parts) } else { self.send(&parts.concat()) }
     }
 
-    fn send(&self, msg: &[u8], wait: bool) -> Result<bool, ConnectionError> {
-        {
-            let mut state = self.state();
-            if let Some(err) = &state.failed {
-                return Err(err.clone());
-            }
-            if state.done {
-                return Ok(true);
-            }
-            if !state.established {
-                state.backlog.extend_from_slice(msg);
-                state.backlog.extend_from_slice(b"\n\n");
-                return Ok(true);
-            }
+    /// The connection's state before a write: `Some` result when the write is
+    /// done with (failed before, dropped once closed, or kept until the
+    /// response is established).
+    fn before_write(&self, parts: &[&[u8]]) -> Option<Result<bool, ConnectionError>> {
+        let mut state = self.state();
+        if let Some(err) = &state.failed {
+            return Some(Err(err.clone()));
         }
-        let mut event = Vec::with_capacity(msg.len() + 2);
-        event.extend_from_slice(msg);
-        event.extend_from_slice(b"\n\n");
-        let mut w = lock_writer(&self.writer);
-        // Closed while this write waited for the writer.
-        if self.state().done {
-            return Ok(true);
+        if state.done {
+            return Some(Ok(true));
         }
-        let res = if wait { w.write(&event).map(|_| true) } else { w.try_write(Bytes::from(event)) };
+        if !state.established {
+            for part in parts {
+                state.backlog.extend_from_slice(part);
+            }
+            state.backlog.extend_from_slice(b"\n\n");
+            return Some(Ok(true));
+        }
+        None
+    }
+
+    /// The outcome of a write to the response writer `w`.
+    fn after_write(&self, w: &mut dyn ResponseWriter, res: std::io::Result<bool>) -> Result<bool, ConnectionError> {
         match res {
             Ok(true) => {
                 w.flush();
@@ -426,6 +426,44 @@ impl Connection {
                 Err(err)
             }
         }
+    }
+
+    /// A non-blocking write of one event: its parts and the blank line, as
+    /// they are.
+    fn send_parts(&self, parts: &[Bytes]) -> Result<bool, ConnectionError> {
+        const END: Bytes = Bytes::from_static(b"\n\n");
+        let slices: Vec<&[u8]> = parts.iter().map(|p| &p[..]).collect();
+        if let Some(res) = self.before_write(&slices) {
+            return res;
+        }
+        let mut chunks = Vec::with_capacity(parts.len() + 1);
+        chunks.extend_from_slice(parts);
+        chunks.push(END);
+        let mut w = lock_writer(&self.writer);
+        // Closed while this write waited for the writer.
+        if self.state().done {
+            return Ok(true);
+        }
+        let res = w.try_write(&chunks);
+        self.after_write(&mut *w, res)
+    }
+
+    /// A write of one event that waits for room in the response (at most the
+    /// write timeout).
+    fn send(&self, msg: &[u8]) -> Result<bool, ConnectionError> {
+        if let Some(res) = self.before_write(&[msg]) {
+            return res;
+        }
+        let mut event = Vec::with_capacity(msg.len() + 2);
+        event.extend_from_slice(msg);
+        event.extend_from_slice(b"\n\n");
+        let mut w = lock_writer(&self.writer);
+        // Closed while this write waited for the writer.
+        if self.state().done {
+            return Ok(true);
+        }
+        let res = w.write(&event).map(|_| true);
+        self.after_write(&mut *w, res)
     }
 
     /// Unsupported for SSE.
@@ -517,7 +555,7 @@ impl node::Connection for Connection {
     /// response's queue is full). The response's own write timeout applies.
     fn try_write_frame(&self, frame: &Arc<SentFrame>, _timeout: Duration) -> Result<bool, ConnectionError> {
         match frame.frame_type {
-            FrameType::Text => self.try_write(&frame.payload),
+            FrameType::Text => self.try_write(std::slice::from_ref(&frame.payload)),
             FrameType::Binary => Connection::write_binary(self, &frame.payload, Instant::now()).map(|()| true),
             FrameType::Close => {
                 Connection::close(self, frame.close_code, &frame.close_reason);
@@ -1766,7 +1804,12 @@ mod tests {
         assert_eq!(Ok(false), res.recv_timeout(Duration::from_secs(5)).expect("refused without waiting"));
 
         let mut body = rt.block_on(resp).into_body();
-        let first = rt.block_on(body.frame()).expect("a frame").expect("data").into_data().unwrap();
+        // The event and its blank line, shared with the frame: two chunks.
+        let mut first = Vec::new();
+        while first.len() < 16 {
+            let frame = rt.block_on(body.frame()).expect("a frame").expect("data");
+            first.extend_from_slice(&frame.into_data().unwrap());
+        }
         assert_eq!("data: one, two\n\n", String::from_utf8_lossy(&first));
         writable.recv_timeout(Duration::from_secs(5)).expect("the writable handler runs once the client read");
         assert_eq!(Ok(true), conn.try_write_frame(&text("data: three"), Duration::from_secs(60)));

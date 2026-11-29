@@ -79,13 +79,14 @@ pub trait ResponseWriter: Send {
     fn nonblocking(&self) -> bool {
         false
     }
-    /// Writes body bytes without waiting for the client to read them:
-    /// `Ok(false)` when the queue is full and nothing was written; the
-    /// handler set with [`ResponseWriter::set_writable_handler`] then runs
-    /// once the client has taken some of the queue, or the response failed.
-    /// Writers that do not queue just write.
-    fn try_write(&mut self, data: Bytes) -> std::io::Result<bool> {
-        self.write(&data).map(|_| true)
+    /// Writes body bytes, the concatenation of `chunks`, without waiting for
+    /// the client to read them: `Ok(false)` when the queue is full and nothing
+    /// was written; the handler set with [`ResponseWriter::set_writable_handler`]
+    /// then runs once the client has taken some of the queue, or the response
+    /// failed. The chunks are queued together, without copying them. Writers
+    /// that do not queue just write.
+    fn try_write(&mut self, chunks: &[Bytes]) -> std::io::Result<bool> {
+        self.write(&chunks.concat()).map(|_| true)
     }
     /// Sets the handler [`ResponseWriter::try_write`] promises to call after
     /// refusing a write.
@@ -145,8 +146,8 @@ impl<W: ResponseWriter + ?Sized> ResponseWriter for Box<W> {
         (**self).nonblocking()
     }
 
-    fn try_write(&mut self, data: Bytes) -> std::io::Result<bool> {
-        (**self).try_write(data)
+    fn try_write(&mut self, chunks: &[Bytes]) -> std::io::Result<bool> {
+        (**self).try_write(chunks)
     }
 
     fn set_writable_handler(&mut self, handler: WritableHandler) {
@@ -468,7 +469,7 @@ impl ResponseWriter for ChannelResponseWriter {
             return Ok(data.len());
         }
         self.send_head(data);
-        self.push(Bytes::copy_from_slice(data), true).map(|_| data.len())
+        self.push(&[Bytes::copy_from_slice(data)], true).map(|_| data.len())
     }
 
     fn flush(&mut self) {
@@ -484,19 +485,23 @@ impl ResponseWriter for ChannelResponseWriter {
         true
     }
 
-    /// Queues `data` unless the queue is full (see the module docs).
-    fn try_write(&mut self, data: Bytes) -> std::io::Result<bool> {
+    /// Queues the chunks unless the queue is full (see the module docs).
+    fn try_write(&mut self, chunks: &[Bytes]) -> std::io::Result<bool> {
         if self.finished {
             return Err(std::io::Error::other("http: response already finished"));
         }
-        if data.is_empty() {
+        if chunks.iter().all(Bytes::is_empty) {
             return Ok(true);
         }
-        if self.buffer_before_head(&data) {
-            return Ok(true);
+        if self.head.is_some() {
+            // Before the head (not a session's write): as one write.
+            let data = chunks.concat();
+            if self.buffer_before_head(&data) {
+                return Ok(true);
+            }
+            self.send_head(&data);
         }
-        self.send_head(&data);
-        self.push(data, false)
+        self.push(chunks, false)
     }
 
     fn set_writable_handler(&mut self, handler: WritableHandler) {
@@ -546,11 +551,11 @@ impl ResponseWriter for ChannelResponseWriter {
 }
 
 impl ChannelResponseWriter {
-    /// Queues `data` once fewer than `max_buffered` bytes wait. With a full
-    /// queue, `wait` waits for room (at most the write timeout, then the
-    /// response fails); otherwise the write is refused (`Ok(false)`) and the
-    /// stall timer runs.
-    fn push(&mut self, data: Bytes, wait: bool) -> std::io::Result<bool> {
+    /// Queues the chunks, together, once fewer than `max_buffered` bytes wait.
+    /// With a full queue, `wait` waits for room (at most the write timeout,
+    /// then the response fails); otherwise the write is refused (`Ok(false)`)
+    /// and the stall timer runs.
+    fn push(&mut self, chunks: &[Bytes], wait: bool) -> std::io::Result<bool> {
         let shared = &self.shared;
         let mut deadline = None;
         let mut s = shared.state();
@@ -583,8 +588,10 @@ impl ChannelResponseWriter {
             s = shared.space.wait_timeout(s, left).unwrap_or_else(PoisonError::into_inner).0;
             s.waiters -= 1;
         }
-        s.buffered += data.len();
-        s.chunks.push_back(data);
+        for chunk in chunks.iter().filter(|c| !c.is_empty()) {
+            s.buffered += chunk.len();
+            s.chunks.push_back(chunk.clone());
+        }
         let waker = s.waker.take();
         drop(s);
         if let Some(w) = waker {
@@ -870,10 +877,10 @@ mod tests {
             w.write_header(200);
             w.flush();
             let resp = resp.await;
-            assert_eq!(Ok(true), kind(w.try_write(Bytes::from_static(b"1234"))));
+            assert_eq!(Ok(true), kind(w.try_write(&[Bytes::from_static(b"1234")])));
             let (tx, rx) = std::sync::mpsc::channel();
             let writer = std::thread::spawn(move || {
-                let _ = tx.send(kind(w.try_write(Bytes::from_static(b"5"))));
+                let _ = tx.send(kind(w.try_write(&[Bytes::from_static(b"5")])));
                 w
             });
             assert_eq!(Ok(false), rx.recv_timeout(Duration::from_secs(5)).expect("refused without waiting"));
@@ -884,7 +891,7 @@ mod tests {
             let first = body.frame().await.expect("a frame").expect("data").into_data().unwrap();
             assert_eq!(&b"1234"[..], &first[..]);
             writable.recv_timeout(Duration::from_secs(5)).expect("the writable handler runs");
-            assert_eq!(Ok(true), kind(w.try_write(Bytes::from_static(b"5"))));
+            assert_eq!(Ok(true), kind(w.try_write(&[Bytes::from_static(b"5")])));
             w.finish();
             assert_eq!(&b"5"[..], &body.collect().await.unwrap().to_bytes()[..]);
             assert!(writable.try_recv().is_err(), "called once per refusal");
@@ -907,15 +914,15 @@ mod tests {
             w.write_header(200);
             w.flush();
             let resp = resp.await;
-            assert_eq!(Ok(true), kind(w.try_write(Bytes::from_static(b"1234"))));
+            assert_eq!(Ok(true), kind(w.try_write(&[Bytes::from_static(b"1234")])));
             let refused = Instant::now();
-            assert_eq!(Ok(false), kind(w.try_write(Bytes::from_static(b"5"))));
+            assert_eq!(Ok(false), kind(w.try_write(&[Bytes::from_static(b"5")])));
 
             tokio::time::timeout(Duration::from_secs(5), abort.cancelled()).await.expect("the connection is aborted");
             assert!(refused.elapsed() >= timeout, "failed after {:?}", refused.elapsed());
             writable.recv_timeout(Duration::from_secs(5)).expect("the writable handler runs");
             let timed_out = Err((std::io::ErrorKind::TimedOut, "i/o timeout".to_owned()));
-            assert_eq!(timed_out, kind(w.try_write(Bytes::from_static(b"6"))));
+            assert_eq!(timed_out, kind(w.try_write(&[Bytes::from_static(b"6")])));
             assert_eq!(timed_out, kind(w.write(b"6").map(|_| true)));
             assert!(resp.into_body().collect().await.is_err(), "the body ends with an error");
         });

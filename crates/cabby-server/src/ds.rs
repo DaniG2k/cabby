@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
+use bytes::Bytes;
 use cabby_core::broker::Broker;
 use cabby_core::common::{Message, PING_TYPE, Status, StreamMessage};
 use cabby_core::encoders::{EncodeError, EncodedMessageJson, Encoder as NodeEncoder, FrameType, SentFrame, no_frame};
@@ -856,8 +857,9 @@ struct SseStream {
 #[derive(Debug, Default)]
 struct SseGate {
     live: LiveGate,
-    /// Events taken but not yet accepted by the response, in order.
-    ready: VecDeque<Vec<u8>>,
+    /// Events taken but not yet accepted by the response, in order, each as
+    /// the parts [`sse::Connection::try_write`] writes.
+    ready: VecDeque<Vec<Bytes>>,
 }
 
 impl SseStream {
@@ -885,7 +887,7 @@ impl SseStream {
     fn release(&self, mark: Watermark) {
         let mut gate = lock(&self.gate);
         for frame in gate.live.open(mark) {
-            if let Some(event) = self.event(&mut gate.live, &frame) {
+            if let Some(event) = self.event(&mut gate.live, Bytes::from(frame)) {
                 gate.ready.push_back(event);
             }
         }
@@ -893,11 +895,12 @@ impl SseStream {
         let _ = self.flush(&mut gate);
     }
 
-    /// What to write for a frame: its data event and this session's control
-    /// event, or the frame as it is (pings); `None` when the client has it or
-    /// the response ends here.
-    fn event(&self, live: &mut LiveGate, msg: &[u8]) -> Option<Vec<u8>> {
-        let Some((offset, data)) = split_frame(msg) else { return Some(msg.to_vec()) };
+    /// What to write for a frame: its data event (shared with the other
+    /// sessions of the stream) and this session's control event, or the frame
+    /// as it is (pings); `None` when the client has it or the response ends
+    /// here.
+    fn event(&self, live: &mut LiveGate, frame: Bytes) -> Option<Vec<Bytes>> {
+        let Some((offset, data)) = split_frame(&frame) else { return Some(vec![frame]) };
         match live.admit(offset) {
             Admit::Deliver => {}
             Admit::Skip => return None,
@@ -907,11 +910,11 @@ impl SseStream {
                 return None;
             }
         }
-        let mut event = Vec::with_capacity(data.len() + 96);
-        event.extend_from_slice(data);
-        event.extend_from_slice(b"\n\n");
-        write_control_event(&mut event, offset, &self.cursor, self.up_to_date);
-        Some(event)
+        let mut control = Vec::with_capacity(96);
+        control.extend_from_slice(b"\n\n");
+        write_control_event(&mut control, offset, &self.cursor, self.up_to_date);
+        let data = frame.slice_ref(data);
+        Some(vec![data, Bytes::from(control)])
     }
 
     /// Writes the kept events: `Ok(false)` while the response refuses one.
@@ -927,15 +930,15 @@ impl SseStream {
 
     /// Takes a frame: `Ok(false)` (not taken) while kept events wait for the
     /// client.
-    fn deliver(&self, msg: &[u8]) -> Result<bool, ConnectionError> {
+    fn deliver(&self, frame: Bytes) -> Result<bool, ConnectionError> {
         let mut gate = lock(&self.gate);
-        if gate.live.keep(msg) {
+        if gate.live.keep(&frame) {
             return Ok(true);
         }
         if !self.flush(&mut gate)? {
             return Ok(false);
         }
-        let Some(event) = self.event(&mut gate.live, msg) else { return Ok(true) };
+        let Some(event) = self.event(&mut gate.live, frame) else { return Ok(true) };
         if !self.conn.try_write(&event)? {
             gate.ready.push_back(event);
         }
@@ -959,7 +962,7 @@ impl SseStream {
 
 impl Connection for SseStream {
     fn write(&self, msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
-        self.deliver(msg).map(|_| ())
+        self.deliver(Bytes::copy_from_slice(msg)).map(|_| ())
     }
 
     fn write_binary(&self, msg: &[u8], deadline: Instant) -> Result<(), ConnectionError> {
@@ -984,7 +987,7 @@ impl Connection for SseStream {
 
     fn try_write_frame(&self, frame: &Arc<SentFrame>, _timeout: Duration) -> Result<bool, ConnectionError> {
         match frame.frame_type {
-            FrameType::Text => self.deliver(&frame.payload),
+            FrameType::Text => self.deliver(frame.payload.clone()),
             FrameType::Binary => self.write_binary(&frame.payload, Instant::now()).map(|()| true),
             FrameType::Close => {
                 self.close(frame.close_code, &frame.close_reason);
