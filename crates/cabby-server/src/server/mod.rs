@@ -31,7 +31,7 @@ pub use request::{
 pub(crate) use response_writer::channel_response_with_limits;
 pub use response_writer::{
     ChannelResponseWriter, MAX_BUFFERED, ResponseWriter, SharedResponseWriter, StopWaits, WRITE_TIMEOUT,
-    channel_response, channel_response_for, lock_writer, shared_writer,
+    WritableHandler, channel_response, channel_response_for, lock_writer, shared_writer,
 };
 
 /// The health endpoint as a server handler (upstream `http.HandlerFunc(HealthHandler)`).

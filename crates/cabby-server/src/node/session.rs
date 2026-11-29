@@ -3073,6 +3073,141 @@ mod tests {
         assert_eq!(1, metrics.counter(METRICS_DISCONNECTED_SLOW_CLIENTS).unwrap().value());
     }
 
+    /// A session over an SSE connection to a client that reads nothing yet:
+    /// the response queues `max_buffered` bytes, and the client's writes fail
+    /// after `write_timeout` without progress. The response future is
+    /// returned, for the client to read.
+    struct StalledSse {
+        session: Arc<Session>,
+        writer: crate::server::SharedResponseWriter,
+        response: Option<std::pin::Pin<Box<dyn std::future::Future<Output = crate::server::Response> + Send>>>,
+        rt: tokio::runtime::Runtime,
+    }
+
+    impl StalledSse {
+        fn new(max_buffered: usize, write_timeout: Duration, opts: Vec<SessionOption>) -> Self {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            // Outside `rt`: the response's own timers run on the server's runtime.
+            let (w, _gone, response) =
+                crate::server::channel_response_with_limits(max_buffered, write_timeout, false, None, None);
+            let writer = crate::server::shared_writer(Box::new(w));
+            {
+                let mut w = crate::server::lock_writer(&writer);
+                w.write_header(200);
+                w.flush();
+            }
+            let conn = Arc::new(crate::sse::Connection::with_writer(writer.clone()));
+            conn.established();
+            let session = Session::build(conn, SessionEnv::new("/events", None));
+            session.apply(opts);
+            session.set_connected(true);
+            Self { session, writer, response: Some(Box::pin(response)), rt }
+        }
+
+        /// Sends `n` events of about 50 bytes: `data: <i> xxx...`.
+        fn send(&self, n: usize) {
+            for i in 0..n {
+                self.session.send_frame(SentFrame::text(format!("data: {i:02} {}", "x".repeat(40)).into_bytes()));
+            }
+        }
+
+        fn writer_state(&self) -> u8 {
+            self.session.writer.load(Ordering::SeqCst)
+        }
+
+        /// Reads the body until it holds `n` events.
+        fn read_events(&mut self, n: usize) -> Vec<String> {
+            use http_body_util::BodyExt;
+            let response = self.response.take().expect("read once");
+            self.rt.block_on(async {
+                let mut body = response.await.into_body();
+                let mut text = String::new();
+                while text.matches("\n\n").count() < n {
+                    let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+                        .await
+                        .expect("an event within 5 s")
+                        .expect("the body goes on")
+                        .expect("data");
+                    text.push_str(&String::from_utf8_lossy(&frame.into_data().unwrap()));
+                }
+                text.split_terminator("\n\n").map(str::to_owned).collect()
+            })
+        }
+    }
+
+    /// D-141: a session over an SSE connection whose client reads nothing
+    /// holds no thread. As over a WebSocket, its writer parks the event the
+    /// response refused and waits to be told that the client has read
+    /// (`WRITER_WAIT_WRITABLE`). Once the client reads, every event arrives
+    /// once, in order and whole. Before, the writer drained on the task pool
+    /// and its thread waited in the response writer.
+    #[test]
+    fn deviation_d141_a_stalled_sse_session_holds_no_writer_thread() {
+        let mut sse = StalledSse::new(64, Duration::from_secs(60), Vec::new());
+        sse.session.send_messages();
+        sse.send(10);
+        crate::node::test_support::wait_until("the writer waits for the client", || {
+            sse.writer_state() == WRITER_WAIT_WRITABLE
+        });
+
+        let events = sse.read_events(10);
+        let want: Vec<String> = (0..10).map(|i| format!("data: {i:02} {}", "x".repeat(40))).collect();
+        assert_eq!(want, events);
+        crate::node::test_support::wait_until("the writer is idle", || sse.writer_state() == WRITER_IDLE);
+        drop(crate::server::lock_writer(&sse.writer));
+    }
+
+    /// D-141: the ping timer of a stalled SSE session does not wait for the
+    /// client: the ping is queued behind the events, the callback returns and
+    /// arms the next ping. Before, the callback wrote the ping itself and
+    /// waited behind the session's blocked write.
+    #[test]
+    fn deviation_d141_pings_of_a_stalled_sse_session_do_not_wait() {
+        let clock = TestClock::new();
+        let sse =
+            StalledSse::new(64, Duration::from_secs(60), vec![SessionOption::PingInterval(Duration::from_secs(3))]);
+        write(&sse.session.settings).clock = Arc::new(clock.clone());
+        sse.session.send_messages();
+        sse.session.start_timers();
+        // Two events fill the response's queue; the third waits for the
+        // client, the other seven in the session's queue.
+        sse.send(10);
+        crate::node::test_support::wait_until("seven events queued", || sse.session.write_queue.len() == 7);
+
+        // Callbacks run on the advancing thread.
+        let (tx, advanced) = channel();
+        {
+            let clock = clock.clone();
+            std::thread::spawn(move || {
+                clock.advance(Duration::from_millis(4500));
+                let _ = tx.send(());
+            });
+        }
+        advanced.recv_timeout(Duration::from_secs(5)).expect("the ping callback returns");
+        assert_eq!(8, sse.session.write_queue.len(), "the ping is queued behind the events");
+        assert_eq!(1, clock.pending(), "the next ping is armed");
+    }
+
+    /// D-141: a stalled SSE session closed because its client took nothing
+    /// for the write timeout counts a write timeout
+    /// (`timeout_server_msg_total`) and a failed send, as a WebSocket session
+    /// does. Before, the failure's text (`timed out`) did not read as a
+    /// timeout, and only the failed send was counted.
+    #[test]
+    fn deviation_d141_a_stalled_sse_session_counts_a_write_timeout() {
+        let metrics = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
+        metrics.register_counter(METRICS_WRITE_TIMEOUT, "timeouts");
+        metrics.register_counter(METRICS_FAILED_SENT, "failed");
+        let sse = StalledSse::new(64, Duration::from_millis(50), vec![SessionOption::Metrics(metrics.clone())]);
+        sse.session.send_messages();
+        sse.send(10);
+        crate::node::test_support::wait_until("the session is closed", || sse.session.is_closed());
+        crate::node::test_support::wait_until("a write timeout is counted", || {
+            metrics.counter(METRICS_WRITE_TIMEOUT).unwrap().value() == 1
+        });
+        assert_eq!(1, metrics.counter(METRICS_FAILED_SENT).unwrap().value());
+    }
+
     #[test]
     fn close_errors() {
         assert!(ConnectionError("websocket: close 1000 (normal)".into()).is_close());

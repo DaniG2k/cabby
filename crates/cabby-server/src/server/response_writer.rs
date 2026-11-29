@@ -57,7 +57,25 @@ pub trait ResponseWriter: Send {
     fn stop_waits_handle(&self) -> Option<StopWaits> {
         None
     }
+    /// Whether [`ResponseWriter::try_write`] never waits for the client.
+    fn nonblocking(&self) -> bool {
+        false
+    }
+    /// Writes body bytes without waiting for the client to read them:
+    /// `Ok(false)` when the queue is full and nothing was written; the
+    /// handler set with [`ResponseWriter::set_writable_handler`] then runs
+    /// once the client has taken some of the queue, or the response failed.
+    /// Writers that do not queue just write.
+    fn try_write(&mut self, data: Bytes) -> std::io::Result<bool> {
+        self.write(&data).map(|_| true)
+    }
+    /// Sets the handler [`ResponseWriter::try_write`] promises to call after
+    /// refusing a write.
+    fn set_writable_handler(&mut self, _handler: WritableHandler) {}
 }
+
+/// Called when a refused [`ResponseWriter::try_write`] may succeed.
+pub type WritableHandler = Arc<dyn Fn() + Send + Sync>;
 
 /// Ends the writes of a [`ChannelResponseWriter`] that wait for the client to
 /// read: [`StopWaits::stop`] makes a write that waits for queue space, and any
@@ -103,6 +121,18 @@ impl<W: ResponseWriter + ?Sized> ResponseWriter for Box<W> {
 
     fn stop_waits_handle(&self) -> Option<StopWaits> {
         (**self).stop_waits_handle()
+    }
+
+    fn nonblocking(&self) -> bool {
+        (**self).nonblocking()
+    }
+
+    fn try_write(&mut self, data: Bytes) -> std::io::Result<bool> {
+        (**self).try_write(data)
+    }
+
+    fn set_writable_handler(&mut self, handler: WritableHandler) {
+        (**self).set_writable_handler(handler);
     }
 }
 
@@ -452,7 +482,7 @@ impl Drop for PendingGuard {
 /// dropped).
 pub fn channel_response()
 -> (ChannelResponseWriter, CancellationToken, impl std::future::Future<Output = Response> + Send + 'static) {
-    channel_response_with_limits(MAX_BUFFERED, WRITE_TIMEOUT, false, None)
+    channel_response_with_limits(MAX_BUFFERED, WRITE_TIMEOUT, false, None, None)
 }
 
 /// [`channel_response`] for `req`: a HEAD response gets no `Content-Length: 0`
@@ -466,6 +496,7 @@ pub fn channel_response_for<B>(
         WRITE_TIMEOUT,
         req.method() == http::Method::HEAD,
         super::http_server::client_closed(req),
+        None,
     )
 }
 
@@ -474,6 +505,7 @@ pub(crate) fn channel_response_with_limits(
     write_timeout: Duration,
     head_request: bool,
     client_closed: Option<CancellationToken>,
+    _abort: Option<CancellationToken>,
 ) -> (ChannelResponseWriter, CancellationToken, impl std::future::Future<Output = Response> + Send + 'static) {
     let (tx, rx) = oneshot::channel();
     let shared = Arc::new(ChannelShared {
@@ -561,7 +593,7 @@ mod tests {
     #[test]
     fn deviation_d031_writes_to_a_stalled_client_time_out() {
         runtime().block_on(async {
-            let (mut w, _gone, resp) = channel_response_with_limits(4, Duration::from_millis(50), false, None);
+            let (mut w, _gone, resp) = channel_response_with_limits(4, Duration::from_millis(50), false, None, None);
             w.write_header(200);
             w.flush();
             // The client got the head but reads nothing.
@@ -583,7 +615,7 @@ mod tests {
     #[test]
     fn deviation_d031_stop_ends_a_write_waiting_for_room() {
         runtime().block_on(async {
-            let (mut w, _gone, resp) = channel_response_with_limits(4, Duration::from_secs(60), false, None);
+            let (mut w, _gone, resp) = channel_response_with_limits(4, Duration::from_secs(60), false, None, None);
             let stop = w.stop_waits_handle().expect("channel writes can wait");
             w.write_header(200);
             w.flush();
@@ -603,10 +635,128 @@ mod tests {
         });
     }
 
+    /// A writable handler that counts its calls.
+    fn writable_counter() -> (WritableHandler, std::sync::mpsc::Receiver<()>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        (
+            Arc::new(move || {
+                let _ = tx.lock().unwrap().send(());
+            }),
+            rx,
+        )
+    }
+
+    fn kind(res: std::io::Result<bool>) -> Result<bool, (std::io::ErrorKind, String)> {
+        res.map_err(|e| (e.kind(), e.to_string()))
+    }
+
+    /// D-141: a write that finds the queue full is refused at once instead of
+    /// waiting for the client (no thread waits for it), and the writable
+    /// handler runs once the client has taken some of the queue; the refused
+    /// data fits then, and the client gets everything once, in order.
+    #[test]
+    fn deviation_d141_try_write_refuses_a_full_queue_without_waiting() {
+        runtime().block_on(async {
+            let (mut w, _gone, resp) = channel_response_with_limits(4, Duration::from_secs(60), false, None, None);
+            assert!(w.nonblocking(), "the channel writer never waits in try_write");
+            let (handler, writable) = writable_counter();
+            w.set_writable_handler(handler);
+            w.write_header(200);
+            w.flush();
+            let resp = resp.await;
+            assert_eq!(Ok(true), kind(w.try_write(Bytes::from_static(b"1234"))));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let _ = tx.send(kind(w.try_write(Bytes::from_static(b"5"))));
+                w
+            });
+            assert_eq!(Ok(false), rx.recv_timeout(Duration::from_secs(5)).expect("refused without waiting"));
+            let mut w = writer.join().unwrap();
+            assert!(writable.try_recv().is_err(), "the client has taken nothing yet");
+
+            let mut body = resp.into_body();
+            let first = body.frame().await.expect("a frame").expect("data").into_data().unwrap();
+            assert_eq!(&b"1234"[..], &first[..]);
+            writable.recv_timeout(Duration::from_secs(5)).expect("the writable handler runs");
+            assert_eq!(Ok(true), kind(w.try_write(Bytes::from_static(b"5"))));
+            w.finish();
+            assert_eq!(&b"5"[..], &body.collect().await.unwrap().to_bytes()[..]);
+            assert!(writable.try_recv().is_err(), "called once per refusal");
+        });
+    }
+
+    /// D-141, keeping D-031's rule: when the client takes nothing for the
+    /// write timeout while a refused write waits, the response fails. What is
+    /// queued is dropped, writes fail with `i/o timeout`, the writable handler
+    /// runs (so the session finds out), the body ends with an error and the
+    /// connection is aborted.
+    #[test]
+    fn deviation_d141_a_client_that_takes_nothing_fails_the_response() {
+        runtime().block_on(async {
+            let abort = CancellationToken::new();
+            let timeout = Duration::from_millis(50);
+            let (mut w, _gone, resp) = channel_response_with_limits(4, timeout, false, None, Some(abort.clone()));
+            let (handler, writable) = writable_counter();
+            w.set_writable_handler(handler);
+            w.write_header(200);
+            w.flush();
+            let resp = resp.await;
+            assert_eq!(Ok(true), kind(w.try_write(Bytes::from_static(b"1234"))));
+            let refused = Instant::now();
+            assert_eq!(Ok(false), kind(w.try_write(Bytes::from_static(b"5"))));
+
+            tokio::time::timeout(Duration::from_secs(5), abort.cancelled()).await.expect("the connection is aborted");
+            assert!(refused.elapsed() >= timeout, "failed after {:?}", refused.elapsed());
+            writable.recv_timeout(Duration::from_secs(5)).expect("the writable handler runs");
+            let timed_out = Err((std::io::ErrorKind::TimedOut, "i/o timeout".to_owned()));
+            assert_eq!(timed_out, kind(w.try_write(Bytes::from_static(b"6"))));
+            assert_eq!(timed_out, kind(w.write(b"6").map(|_| true)));
+            assert!(resp.into_body().collect().await.is_err(), "the body ends with an error");
+        });
+    }
+
+    /// D-141: a finished response whose client takes nothing of what is left
+    /// for the write timeout is aborted, so a stalled client keeps neither its
+    /// connection nor a graceful shutdown waiting.
+    #[test]
+    fn deviation_d141_a_finished_response_the_client_does_not_take_is_aborted() {
+        runtime().block_on(async {
+            let abort = CancellationToken::new();
+            let (mut w, _gone, resp) =
+                channel_response_with_limits(4, Duration::from_millis(50), false, None, Some(abort.clone()));
+            w.write_header(200);
+            w.flush();
+            let resp = resp.await;
+            w.write(b"12").unwrap();
+            w.finish();
+            tokio::time::timeout(Duration::from_secs(5), abort.cancelled()).await.expect("the connection is aborted");
+            assert!(resp.into_body().collect().await.is_err(), "the body ends with an error");
+        });
+    }
+
+    /// A finished response whose client reads it is not aborted.
+    #[test]
+    fn a_finished_response_that_is_read_is_not_aborted() {
+        runtime().block_on(async {
+            let abort = CancellationToken::new();
+            let (mut w, _gone, resp) =
+                channel_response_with_limits(4, Duration::from_millis(50), false, None, Some(abort.clone()));
+            w.write_header(200);
+            w.flush();
+            let resp = resp.await;
+            w.write(b"12").unwrap();
+            w.finish();
+            assert_eq!(&b"12"[..], &resp.into_body().collect().await.unwrap().to_bytes()[..]);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!abort.is_cancelled());
+        });
+    }
+
     #[test]
     fn a_reading_client_unblocks_writers() {
         runtime().block_on(async {
-            let (mut w, _gone, resp) = channel_response_with_limits(4, Duration::from_secs(5), false, None);
+            let (mut w, _gone, resp) = channel_response_with_limits(4, Duration::from_secs(5), false, None, None);
             w.write_header(200);
             w.flush();
             let resp = resp.await;

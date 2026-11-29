@@ -1616,7 +1616,8 @@ mod tests {
     /// D-031: before, `close` waited up to the write timeout.
     #[test]
     fn deviation_d031_close_does_not_wait_for_a_blocked_write() {
-        let (w, _gone, resp) = crate::server::channel_response_with_limits(4, Duration::from_secs(60), false, None);
+        let (w, _gone, resp) =
+            crate::server::channel_response_with_limits(4, Duration::from_secs(60), false, None, None);
         let writer = shared_writer(Box::new(w));
         let conn = Arc::new(Connection::with_writer(writer.clone()));
         conn.established();
@@ -1656,5 +1657,59 @@ mod tests {
             resp.await.into_body().collect().await.unwrap().to_bytes()
         });
         assert_eq!("data: one\n\n", String::from_utf8_lossy(&body));
+    }
+
+    fn text(s: &str) -> Arc<SentFrame> {
+        Arc::new(SentFrame::text(s.as_bytes().to_vec()))
+    }
+
+    /// D-141: over the server's response writer, an SSE connection takes
+    /// events without waiting for the client: once the response's queue is
+    /// full an event is refused at once (`Ok(false)`), and the writable
+    /// handler (the session's) runs when the client has read. The refused
+    /// event goes out then, whole and after the first. Before, the write
+    /// waited for the client on a thread, up to the write timeout.
+    #[test]
+    fn deviation_d141_events_to_a_client_that_does_not_read_are_refused_at_once() {
+        use crate::node::Connection as _;
+        use http_body_util::BodyExt;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (w, _gone, resp) =
+            crate::server::channel_response_with_limits(16, Duration::from_secs(60), false, None, None);
+        let writer = shared_writer(Box::new(w));
+        let conn = Arc::new(Connection::with_writer(writer.clone()));
+        assert!(conn.nonblocking(), "a channel response never makes a write wait");
+        let (tx, writable) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        conn.set_writable_handler(Box::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        }));
+        {
+            let mut w = lock_writer(&writer);
+            w.write_header(200);
+            w.flush();
+        }
+        conn.established();
+        // 16 bytes with the blank line: the queue is full.
+        assert_eq!(Ok(true), conn.try_write_frame(&text("data: one, two"), Duration::from_secs(60)));
+        let (res_tx, res) = std::sync::mpsc::channel();
+        {
+            let conn = conn.clone();
+            std::thread::spawn(move || {
+                let _ = res_tx.send(conn.try_write_frame(&text("data: three"), Duration::from_secs(60)));
+            });
+        }
+        assert_eq!(Ok(false), res.recv_timeout(Duration::from_secs(5)).expect("refused without waiting"));
+
+        let mut body = rt.block_on(resp).into_body();
+        let first = rt.block_on(body.frame()).expect("a frame").expect("data").into_data().unwrap();
+        assert_eq!("data: one, two\n\n", String::from_utf8_lossy(&first));
+        writable.recv_timeout(Duration::from_secs(5)).expect("the writable handler runs once the client read");
+        assert_eq!(Ok(true), conn.try_write_frame(&text("data: three"), Duration::from_secs(60)));
+        conn.close(CLOSE_NORMAL_CLOSURE, "");
+        assert_eq!(Ok(true), conn.try_write_frame(&text("data: four"), Duration::from_secs(60)), "dropped once closed");
+        lock_writer(&writer).finish();
+        let rest = rt.block_on(body.collect()).unwrap().to_bytes();
+        assert_eq!("data: three\n\n", String::from_utf8_lossy(&rest));
     }
 }

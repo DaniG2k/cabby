@@ -3081,6 +3081,59 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         }
     }
 
+    /// D-141: the live messages held while the history was written are
+    /// released without waiting for a client that reads nothing: what the
+    /// response cannot take yet stays with the stream, in order, and goes out
+    /// once the client reads, before any later message. Before, releasing
+    /// waited for the client on the thread that set the request up, up to the
+    /// write timeout.
+    #[test]
+    fn deviation_d141_releasing_held_messages_does_not_wait_for_the_client() {
+        use http_body_util::BodyExt;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (w, _gone, resp) = server::channel_response_with_limits(64, Duration::from_secs(60), false, None, None);
+        let writer = shared_writer(Box::new(w));
+        {
+            let mut w = lock_writer(&writer);
+            w.write_header(200);
+            w.flush();
+        }
+        let conn = Arc::new(sse::Connection::with_writer(writer.clone()));
+        let stream = Arc::new(SseStream::new(conn.clone(), "c".to_owned()));
+        for n in 1..=3 {
+            stream.write(&reply_frame(SseDataEncoder, n, "ep"), Instant::now()).unwrap();
+        }
+        // The history fills the response's queue.
+        let history = format!(": {}\n\n", "x".repeat(60));
+        lock_writer(&writer).write(history.as_bytes()).unwrap();
+        conn.established();
+
+        let (tx, released) = std::sync::mpsc::channel();
+        {
+            let stream = stream.clone();
+            std::thread::spawn(move || {
+                stream.release(Watermark::default());
+                let _ = tx.send(());
+            });
+        }
+        released.recv_timeout(WAIT).expect("release returns while the client reads nothing");
+
+        let mut body = rt.block_on(resp).into_body();
+        let mut got = Vec::new();
+        while !String::from_utf8_lossy(&got).contains("\"streamNextOffset\":\"3::ep\"") {
+            let frame = rt.block_on(tokio::time::timeout(WAIT, body.frame())).expect("data within the wait");
+            got.extend_from_slice(&frame.expect("the body goes on").expect("data").into_data().unwrap());
+        }
+        let live = Arc::new(SentFrame::text(reply_frame(SseDataEncoder, 4, "ep")));
+        assert_eq!(Ok(true), stream.try_write_frame(&live, Duration::from_secs(60)));
+        stream.close(CLOSE_NORMAL_CLOSURE, "");
+        lock_writer(&writer).finish();
+        got.extend_from_slice(&rt.block_on(body.collect()).unwrap().to_bytes());
+
+        let events = got.strip_prefix(history.as_bytes()).expect("the history comes first");
+        assert_eq!((vec![1, 2, 3, 4], offsets(1..=4, "ep")), sse_read(events));
+    }
+
     /// Closing a long-poll (the poll interval elapsing, shutdown) does not wait
     /// for the data response's write: `close` returns while the write is
     /// blocked, and has no effect on the response, which is the data.
