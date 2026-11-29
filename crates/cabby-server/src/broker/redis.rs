@@ -75,7 +75,7 @@ pub const DEFAULT_TIMEOUT: i64 = 5;
 /// other than 0.
 pub const ACL_COMMANDS: &str = "+eval +evalsha +script|load +info +time +hmget +hset +exists +xinfo|stream +xadd \
      +xrevrange +expire +get +set +publish +hget +hdel +hincrby +hgetall +hlen +zadd +zscore +zrem +zrange \
-     +zrangebyscore +pexpire +del +incr";
+     +zrangebyscore +pexpire +del +incr +hkeys +hexists +hsetnx";
 
 fn err(message: impl Into<String>) -> BrokerError {
     BrokerError { message: message.into() }
@@ -149,16 +149,19 @@ impl Keys {
         format!("{}:{{s:{stream}}}:hist", self.prefix)
     }
 
-    /// The stream's presence (see [`presence`]): `pinfo`, `prefs`, `psids`
-    /// and `pdl`, in the order the presence scripts take them.
+    /// The stream's presence (see [`presence`]): `pinfo`, `prefs`, `psids`,
+    /// `pdl`, `pout` and `pdue`, in the order the presence scripts take them.
     pub(crate) fn presence(&self, stream: &str) -> Vec<String> {
-        ["pinfo", "prefs", "psids", "pdl"].iter().map(|k| format!("{}:{{s:{stream}}}:{k}", self.prefix)).collect()
+        ["pinfo", "prefs", "psids", "pdl", "pout", "pdue"]
+            .iter()
+            .map(|k| format!("{}:{{s:{stream}}}:{k}", self.prefix))
+            .collect()
     }
 
     /// The presence expiry index (see [`presence`]), in one Redis Cluster
-    /// slot: `due`, `ver` and `seq`.
+    /// slot: `due`, `ver`, `seq` and `pass`.
     pub(crate) fn presence_index(&self) -> Vec<String> {
-        ["due", "ver", "seq"].iter().map(|k| format!("{}:{{presence}}:{k}", self.prefix)).collect()
+        ["due", "ver", "seq", "pass"].iter().map(|k| format!("{}:{{presence}}:{k}", self.prefix)).collect()
     }
 }
 
@@ -402,6 +405,10 @@ enum Lua {
     Touch,
     /// See [`presence::EXPIRE_LUA`].
     Expire,
+    /// See [`presence::MOVE_LUA`].
+    Move,
+    /// See [`presence::ACK_LUA`].
+    Ack,
     /// See [`presence::INDEX_LUA`].
     Index,
     /// See [`presence::CLAIM_LUA`].
@@ -540,8 +547,19 @@ return {1, epoch, low, latest, out, 0}
 );
 
 impl Lua {
-    const ALL: [Lua; 9] =
-        [Lua::Add, Lua::Read, Lua::Join, Lua::Leave, Lua::Touch, Lua::Expire, Lua::Index, Lua::Claim, Lua::Record];
+    const ALL: [Lua; 11] = [
+        Lua::Add,
+        Lua::Read,
+        Lua::Join,
+        Lua::Leave,
+        Lua::Touch,
+        Lua::Expire,
+        Lua::Move,
+        Lua::Ack,
+        Lua::Index,
+        Lua::Claim,
+        Lua::Record,
+    ];
 
     fn body(self) -> &'static str {
         match self {
@@ -551,6 +569,8 @@ impl Lua {
             Lua::Leave => presence::LEAVE_LUA,
             Lua::Touch => presence::TOUCH_LUA,
             Lua::Expire => presence::EXPIRE_LUA,
+            Lua::Move => presence::MOVE_LUA,
+            Lua::Ack => presence::ACK_LUA,
             Lua::Index => presence::INDEX_LUA,
             Lua::Claim => presence::CLAIM_LUA,
             Lua::Record => presence::RECORD_LUA,
@@ -1418,6 +1438,10 @@ impl Broker for RedisBroker {
         self.presence.info(&self.inner, stream, opts)
     }
 
+    fn restore_presence(&self, prev_sid: &str, sid: &str, streams: &[String]) -> Result<(), BrokerError> {
+        self.presence.restore(&self.inner, prev_sid, sid, streams)
+    }
+
     /// Queues the touch: it is sent to Redis by the broker's touch thread.
     fn touch_presence(&self, sid: &str) -> Result<(), BrokerError> {
         self.presence.touch(sid);
@@ -1476,10 +1500,20 @@ mod tests {
     fn deviation_d143_presence_keys_share_the_streams_slot_and_the_index_its_own() {
         let keys = Keys::new("app");
         assert_eq!(
-            vec!["app:{s:chat/1}:pinfo", "app:{s:chat/1}:prefs", "app:{s:chat/1}:psids", "app:{s:chat/1}:pdl"],
+            vec![
+                "app:{s:chat/1}:pinfo",
+                "app:{s:chat/1}:prefs",
+                "app:{s:chat/1}:psids",
+                "app:{s:chat/1}:pdl",
+                "app:{s:chat/1}:pout",
+                "app:{s:chat/1}:pdue"
+            ],
             keys.presence("chat/1")
         );
-        assert_eq!(vec!["app:{presence}:due", "app:{presence}:ver", "app:{presence}:seq"], keys.presence_index());
+        assert_eq!(
+            vec!["app:{presence}:due", "app:{presence}:ver", "app:{presence}:seq", "app:{presence}:pass"],
+            keys.presence_index()
+        );
         for stream in ["", "a", "a}b", "{x}", "presence-room", "{presence}"] {
             let slot = Slot::for_key(keys.meta(stream));
             assert!(keys.presence(stream).iter().all(|k| Slot::for_key(k) == slot), "{stream:?}");
@@ -1494,14 +1528,23 @@ mod tests {
     fn deviation_d143_presence_timing() {
         let t = presence::Timing::new(15, Duration::from_secs(5));
         assert_eq!(
-            "Timing { ttl_ms: 15000, lifetime_ms: 90000, lease_ms: 18000, stale: 40s, reindex: 15s }",
+            "Timing { ttl_ms: 15000, lifetime_ms: 90000, lease_ms: 12000, hold_ms: 15000, claim_age_ms: 6000, live: 8.5s, stale: 40s, reindex: 15s }",
             format!("{t:?}")
         );
         let t = presence::Timing::new(0, Duration::from_secs(1));
         assert_eq!(
-            "Timing { ttl_ms: 0, lifetime_ms: 60000, lease_ms: 6000, stale: 10s, reindex: 1s }",
+            "Timing { ttl_ms: 0, lifetime_ms: 60000, lease_ms: 4000, hold_ms: 1000, claim_age_ms: 2000, live: 1s, stale: 10s, reindex: 1s }",
             format!("{t:?}")
         );
+    }
+
+    /// Each script's digest slot is its position in [`Lua::ALL`].
+    #[test]
+    fn every_script_is_listed_in_order() {
+        for (i, lua) in Lua::ALL.iter().enumerate() {
+            assert_eq!(i, lua.index(), "{lua:?}");
+        }
+        assert_eq!(Lua::ALL.len(), Lua::Record.index() + 1);
     }
 
     #[test]

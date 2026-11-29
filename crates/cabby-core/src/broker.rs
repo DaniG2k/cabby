@@ -192,6 +192,13 @@ pub trait Broker: Send + Sync {
     fn presence_remove(&self, stream: &str, sid: &str) -> Result<Option<PresenceEvent>, BrokerError>;
     fn presence_info(&self, stream: &str, opts: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError>;
     fn touch_presence(&self, sid: &str) -> Result<(), BrokerError>;
+    /// The session `sid` restored the state of `prev_sid` (session recovery),
+    /// which held presence in `streams`. A broker that shares presence between
+    /// nodes moves it to the new session, without an announcement; the
+    /// others keep it under `prev_sid`, where it expires (the default).
+    fn restore_presence(&self, _prev_sid: &str, _sid: &str, _streams: &[String]) -> Result<(), BrokerError> {
+        Ok(())
+    }
     /// Current stream position, `None` when the stream is unknown or empty.
     fn peak(&self, stream: &str) -> Result<Option<StreamMessage>, BrokerError>;
 }

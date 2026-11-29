@@ -11,35 +11,47 @@
 //! * `<prefix>:{s:<stream>}:psids`: a hash, session ID -> presence ID.
 //! * `<prefix>:{s:<stream>}:pdl`: a sorted set, session ID -> deadline (unix
 //!   milliseconds on the Redis clock of the stream's node).
+//! * `<prefix>:{s:<stream>}:pout`: a hash, presence ID -> its latest
+//!   announcement (join or leave) not yet acknowledged as delivered.
+//! * `<prefix>:{s:<stream>}:pdue`: a sorted set, presence ID -> when an
+//!   unacknowledged announcement is delivered again.
 //!
-//! A join or touch gives the four keys a TTL of `2 x presence_ttl + 60 s`,
-//! and Redis deletes them when they are empty.
+//! A join or touch gives the keys a TTL of `2 x presence_ttl + 60 s`, and
+//! Redis deletes them when they are empty.
 //!
-//! A join is reported by the one script call that takes a presence ID's
-//! count from 0 to 1, a leave by the one call (a removal or an expiry) that
-//! takes it from 1 to 0 and deletes its info. The scripts of a stream run
-//! atomically on its node, so the joins and leaves of an ID alternate, each
-//! reported once in the cluster, by the node that ran the call.
+//! Announcements: the script call that takes a presence ID's count from 0 to
+//! 1 records a join in `pout`, the one (a removal or an expiry) that takes it
+//! from 1 to 0 records a leave, in the same atomic step. The node that ran
+//! the call delivers it (through the presenter, then pub/sub) and then
+//! acknowledges it; an announcement not acknowledged within the lease (a lost
+//! reply, a node that died) is delivered again by an expiry pass, which
+//! claims it for one lease. A newer announcement of the same ID replaces an
+//! older one, so a late delivery never undoes a newer one.
 //!
 //! Expiry: the index `<prefix>:{presence}:due` (a sorted set in its own slot)
 //! holds, for every stream with presence, a time no later than the stream's
-//! earliest deadline; `<prefix>:{presence}:ver` a version per stream, changed
-//! by each join (from the counter `<prefix>:{presence}:seq`). Every node runs
-//! an expiry pass each second: one script on the index claims the streams
-//! that are due (their time moves a lease ahead, so one node at a time works
-//! on a stream), one script per stream removes the sessions whose deadline
-//! has passed and returns the leaves and the next deadline, and one script
-//! on the index records it (or forgets the stream when it is empty and no
-//! join changed its version meanwhile). No script touches two slots; touches
-//! never write the index (they only move deadlines later).
+//! earliest deadline or redelivery; `<prefix>:{presence}:ver` a version per
+//! stream, changed by each join and leave (from the counter `seq`), and
+//! `<prefix>:{presence}:pass` when a pass last claimed and until when passes
+//! hold off. Every node runs an expiry pass each second: one script on the
+//! index claims the streams that are due (they move a lease ahead), one
+//! script per stream removes the sessions whose deadline has passed and
+//! returns the leaves and the announcements to deliver again, and one script
+//! on the index records the next time (or forgets the stream when it is
+//! empty and no join or leave changed its version meanwhile). When no pass ran
+//! anywhere for [`GAP_MS`] (Redis was unreachable for every node, or came
+//! back from a snapshot), passes hold off for `presence_ttl`, so the nodes'
+//! touches win over expiry. No script touches two slots.
 //!
 //! Each node remembers its own sessions' presence: a touch only queues the
 //! session (no round trip on the caller's thread), and a background thread
 //! sends the queued touches in batches. A session whose presence is missing
 //! at its touch (Redis lost it, or it expired while Redis was unreachable) is
-//! added again, and its join reported again.
+//! added again. After a failed call, a node touches all its sessions before
+//! its next expiry pass.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -48,92 +60,183 @@ use cabby_core::common::{PRESENCE_INFO_TYPE, PRESENCE_JOIN_TYPE, PRESENCE_LEAVE_
 use cabby_core::log_debug;
 use redis::Value;
 
-use super::{Call, Inner, Keys, Lua, Mode, REPORT_GRACE, bytes, err, int, items, lock, log, text, unexpected};
+use super::{Call, Inner, Keys, Lua, Mode, REPORT_GRACE, bytes, err, int, items, lock, log, text, token, unexpected};
 
-/// The current time on the Redis clock, in unix milliseconds.
-macro_rules! now_ms_lua {
+/// The current time on the Redis clock, in unix milliseconds, and the repair
+/// of a stream whose keys were lost one by one (an eviction): counts rebuilt
+/// from the sessions, lost deadlines given one TTL (`ttl`), and, when the
+/// sessions themselves are gone, a leave recorded for every listed member.
+macro_rules! stream_lua {
     () => {
         r#"
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local function repair(ttl, id, grace)
+  if redis.call('EXISTS', KEYS[3]) == 0 then
+    if redis.call('EXISTS', KEYS[1]) == 1 then
+      local pids = redis.call('HKEYS', KEYS[1])
+      for i, pid in ipairs(pids) do
+        redis.call('HSET', KEYS[5], pid, id .. ':r' .. i .. '\nleave\n\n')
+        redis.call('ZADD', KEYS[6], string.format('%d', now + grace), pid)
+        redis.call('PEXPIRE', KEYS[5], 3600000)
+        redis.call('PEXPIRE', KEYS[6], 3600000)
+      end
+    end
+    redis.call('DEL', KEYS[1], KEYS[2], KEYS[4])
+    return
+  end
+  if redis.call('EXISTS', KEYS[2]) == 0 then
+    local all = redis.call('HGETALL', KEYS[3])
+    for i = 2, #all, 2 do
+      redis.call('HINCRBY', KEYS[2], all[i], 1)
+    end
+  end
+  if redis.call('EXISTS', KEYS[4]) == 0 then
+    local sids = redis.call('HKEYS', KEYS[3])
+    for _, sid in ipairs(sids) do
+      redis.call('ZADD', KEYS[4], string.format('%d', now + ttl), sid)
+    end
+  end
+end
+local function announce(pid, ev, grace)
+  redis.call('HSET', KEYS[5], pid, ev)
+  redis.call('ZADD', KEYS[6], string.format('%d', now + grace), pid)
+  redis.call('PEXPIRE', KEYS[5], 3600000)
+  redis.call('PEXPIRE', KEYS[6], 3600000)
+end
+local function keep(lifetime)
+  for i = 1, 6 do
+    redis.call('PEXPIRE', KEYS[i], lifetime)
+  end
+end
 "#
     };
 }
 
-/// A session joins. KEYS: pinfo, prefs, psids, pdl. ARGV: session, presence
-/// ID, info, TTL (ms), key lifetime (ms). Returns -1 when the session is in
-/// the stream with another ID (nothing changes), 1 when the ID is new to the
-/// stream, 0 otherwise.
+/// A session joins. KEYS: pinfo, prefs, psids, pdl, pout, pdue. ARGV:
+/// session, presence ID, info, TTL (ms), key lifetime (ms), announcement ID,
+/// the socket the join skips (D-136, or empty), lease (ms). Returns `{-1, ''}`
+/// when the session is in the stream with another ID (nothing changes), `{1,
+/// announcement}` when the ID is new to the stream, `{0, ''}` otherwise.
 pub(crate) const JOIN_LUA: &str = concat!(
-    now_ms_lua!(),
+    stream_lua!(),
     r#"
+repair(tonumber(ARGV[4]), ARGV[6], tonumber(ARGV[8]))
 local old = redis.call('HGET', KEYS[3], ARGV[1])
 if old and old ~= ARGV[2] then
-  return -1
+  return {-1, ''}
 end
-local new = 0
+local ev = ''
 if not old then
   redis.call('HSET', KEYS[3], ARGV[1], ARGV[2])
   if redis.call('HINCRBY', KEYS[2], ARGV[2], 1) == 1 then
-    new = 1
+    ev = ARGV[6] .. '\njoin\n' .. ARGV[7] .. '\n' .. ARGV[3]
+    announce(ARGV[2], ev, tonumber(ARGV[8]))
   end
 end
 redis.call('HSET', KEYS[1], ARGV[2], ARGV[3])
 redis.call('ZADD', KEYS[4], string.format('%d', now + tonumber(ARGV[4])), ARGV[1])
-for i = 1, 4 do
-  redis.call('PEXPIRE', KEYS[i], ARGV[5])
+keep(ARGV[5])
+if ev == '' then
+  return {0, ''}
 end
-return new
+return {1, ev}
 "#
 );
 
-/// A session leaves. KEYS: pinfo, prefs, psids, pdl. ARGV: session. Returns
-/// `{-1, ''}` when nobody is in the stream, `{-2, ''}` when the session is
-/// not, `{1, id}` when its ID left with it, `{0, id}` otherwise.
-pub(crate) const LEAVE_LUA: &str = r#"
-if redis.call('EXISTS', KEYS[1]) == 0 then
-  return {-1, ''}
+/// A session leaves. KEYS: as [`JOIN_LUA`]. ARGV: session, announcement ID,
+/// lease (ms), TTL (ms). Returns `{-1, '', ''}` when nobody is in the stream,
+/// `{-2, '', ''}` when the session is not, `{1, id, announcement}` when its ID
+/// left with it, `{0, id, ''}` otherwise.
+pub(crate) const LEAVE_LUA: &str = concat!(
+    stream_lua!(),
+    r#"
+repair(tonumber(ARGV[4]), ARGV[2], tonumber(ARGV[3]))
+if redis.call('EXISTS', KEYS[1]) == 0 and redis.call('EXISTS', KEYS[3]) == 0 then
+  return {-1, '', ''}
 end
 local pid = redis.call('HGET', KEYS[3], ARGV[1])
 if not pid then
-  return {-2, ''}
+  return {-2, '', ''}
 end
 redis.call('HDEL', KEYS[3], ARGV[1])
 redis.call('ZREM', KEYS[4], ARGV[1])
 if redis.call('HINCRBY', KEYS[2], pid, -1) > 0 then
-  return {0, pid}
+  return {0, pid, ''}
 end
 redis.call('HDEL', KEYS[2], pid)
 redis.call('HDEL', KEYS[1], pid)
-return {1, pid}
-"#;
+local ev = ARGV[2] .. '\nleave\n\n'
+announce(pid, ev, tonumber(ARGV[3]))
+return {1, pid, ev}
+"#
+);
 
-/// A session is touched. KEYS: pinfo, prefs, psids, pdl. ARGV: session, TTL
-/// (ms), key lifetime (ms). Returns 1, or 0 when the session is not in the
-/// stream (nothing is added).
+/// A session is touched. KEYS: as [`JOIN_LUA`]. ARGV: session, TTL (ms), key
+/// lifetime (ms), announcement ID, lease (ms). Returns 1; 0 when the session
+/// is not in the stream (nothing is added); 2 when it is but its ID's info is
+/// missing (the node adds it again, which announces nothing).
 pub(crate) const TOUCH_LUA: &str = concat!(
-    now_ms_lua!(),
+    stream_lua!(),
     r#"
-if not redis.call('ZSCORE', KEYS[4], ARGV[1]) then
+repair(tonumber(ARGV[2]), ARGV[4], tonumber(ARGV[5]))
+local pid = redis.call('HGET', KEYS[3], ARGV[1])
+if not pid or not redis.call('ZSCORE', KEYS[4], ARGV[1]) then
   return 0
 end
 redis.call('ZADD', KEYS[4], string.format('%d', now + tonumber(ARGV[2])), ARGV[1])
-for i = 1, 4 do
-  redis.call('PEXPIRE', KEYS[i], ARGV[3])
+keep(ARGV[3])
+if redis.call('HEXISTS', KEYS[1], pid) == 0 then
+  return 2
 end
 return 1
 "#
 );
 
-/// Removes the sessions whose deadline has passed, at most ARGV[1]. KEYS:
-/// pinfo, prefs, psids, pdl. Returns `{left, next}`: the IDs that left, and
-/// the earliest deadline left (-1 when nobody is left: the keys are gone).
-pub(crate) const EXPIRE_LUA: &str = concat!(
-    now_ms_lua!(),
+/// A restored session takes over the presence of the session it restores.
+/// KEYS: as [`JOIN_LUA`]. ARGV: previous session, session, TTL (ms), key
+/// lifetime (ms), announcement ID, lease (ms). Returns `{1, id, info}`, or
+/// `{0, '', ''}` when the previous session is not in the stream.
+pub(crate) const MOVE_LUA: &str = concat!(
+    stream_lua!(),
     r#"
+repair(tonumber(ARGV[3]), ARGV[5], tonumber(ARGV[6]))
+local pid = redis.call('HGET', KEYS[3], ARGV[1])
+if not pid then
+  return {0, '', ''}
+end
+redis.call('HDEL', KEYS[3], ARGV[1])
+redis.call('ZREM', KEYS[4], ARGV[1])
+if redis.call('HSETNX', KEYS[3], ARGV[2], pid) == 0 then
+  -- The new session joined already: the previous one's share goes.
+  redis.call('HINCRBY', KEYS[2], pid, -1)
+end
+redis.call('ZADD', KEYS[4], string.format('%d', now + tonumber(ARGV[3])), ARGV[2])
+keep(ARGV[4])
+return {1, pid, redis.call('HGET', KEYS[1], pid) or 'null'}
+"#
+);
+
+/// Removes the sessions whose deadline has passed, at most ARGV[1], and
+/// claims for one lease the announcements due again. KEYS: as [`JOIN_LUA`].
+/// ARGV: the limit, announcement ID, lease (ms), TTL (ms), when the stream
+/// was claimed, how old that claim may be (ms). Returns `{left, again,
+/// next}`: `{id, announcement}` pairs of the leaves and of the announcements
+/// to deliver again, and the next deadline or redelivery (-1 when nothing is
+/// left: the keys are gone; -2 when the claim is too old: nothing done).
+pub(crate) const EXPIRE_LUA: &str = concat!(
+    stream_lua!(),
+    r#"
+local grace = tonumber(ARGV[3])
+if now - tonumber(ARGV[5]) > tonumber(ARGV[6]) then
+  -- A late request (held in the network past its timeout): the claim is
+  -- stale, and passes may be holding off since.
+  return {{}, {}, -2}
+end
+repair(tonumber(ARGV[4]), ARGV[2], grace)
 local expired = redis.call('ZRANGEBYSCORE', KEYS[4], '-inf', '(' .. string.format('%d', now), 'LIMIT', 0, ARGV[1])
 local left = {}
-for _, sid in ipairs(expired) do
+for i, sid in ipairs(expired) do
   redis.call('ZREM', KEYS[4], sid)
   local pid = redis.call('HGET', KEYS[3], sid)
   if pid then
@@ -141,25 +244,57 @@ for _, sid in ipairs(expired) do
     if redis.call('HINCRBY', KEYS[2], pid, -1) <= 0 then
       redis.call('HDEL', KEYS[2], pid)
       redis.call('HDEL', KEYS[1], pid)
-      left[#left + 1] = pid
+      local ev = ARGV[2] .. ':' .. i .. '\nleave\n\n'
+      announce(pid, ev, grace)
+      left[#left + 1] = {pid, ev}
     end
   end
 end
-local first = redis.call('ZRANGE', KEYS[4], 0, 0, 'WITHSCORES')
-if #first == 0 then
-  redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
-  return {left, -1}
+local again = {}
+local due = redis.call('ZRANGEBYSCORE', KEYS[6], '-inf', string.format('%d', now), 'LIMIT', 0, ARGV[1])
+for _, pid in ipairs(due) do
+  local ev = redis.call('HGET', KEYS[5], pid)
+  if ev then
+    redis.call('ZADD', KEYS[6], string.format('%d', now + grace), pid)
+    again[#again + 1] = {pid, ev}
+  else
+    redis.call('ZREM', KEYS[6], pid)
+  end
 end
-return {left, tonumber(first[2])}
+local upcoming = -1
+local first = redis.call('ZRANGE', KEYS[4], 0, 0, 'WITHSCORES')
+if #first > 0 then
+  upcoming = tonumber(first[2])
+end
+local out = redis.call('ZRANGE', KEYS[6], 0, 0, 'WITHSCORES')
+if #out > 0 and (upcoming < 0 or tonumber(out[2]) < upcoming) then
+  upcoming = tonumber(out[2])
+end
+if upcoming < 0 then
+  redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[5])
+end
+return {left, again, upcoming}
 "#
 );
 
-/// Records that streams have presence. KEYS: due, ver, seq. ARGV: TTL (ms),
-/// key lifetime (ms), the streams. Each stream is due no later than now plus
-/// the TTL (its earliest deadline can't be later), and gets a new version.
-pub(crate) const INDEX_LUA: &str = concat!(
-    now_ms_lua!(),
-    r#"
+/// Acknowledges delivered announcements. KEYS: as [`JOIN_LUA`]. ARGV: pairs
+/// (presence ID, announcement); one replaced meanwhile stays.
+pub(crate) const ACK_LUA: &str = r#"
+for i = 1, #ARGV, 2 do
+  if redis.call('HGET', KEYS[5], ARGV[i]) == ARGV[i + 1] then
+    redis.call('HDEL', KEYS[5], ARGV[i])
+    redis.call('ZREM', KEYS[6], ARGV[i])
+  end
+end
+return 0
+"#;
+
+/// Records that streams have presence. KEYS: due, ver, seq, pass. ARGV: how
+/// soon (ms), key lifetime (ms), the streams. Each stream is due no later
+/// than now plus that, and gets a new version.
+pub(crate) const INDEX_LUA: &str = r#"
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local at = now + tonumber(ARGV[1])
 for i = 3, #ARGV do
   local stream = ARGV[i]
@@ -174,32 +309,44 @@ for i = 1, 3 do
   redis.call('PEXPIRE', KEYS[i], ARGV[2])
 end
 return 0
-"#
-);
+"#;
 
 /// Claims the streams that are due, at most ARGV[1]: each is due again
-/// after the lease (ARGV[2], ms). KEYS: due, ver, seq. ARGV[3]: key lifetime
-/// (ms). Returns `{stream, version}` pairs.
-pub(crate) const CLAIM_LUA: &str = concat!(
-    now_ms_lua!(),
-    r#"
+/// after the lease (ARGV[2], ms). KEYS: due, ver, seq, pass. ARGV[3]: key
+/// lifetime (ms); ARGV[4]: the gap after which passes hold off, for ARGV[5]
+/// (ms); they hold off too when no claim is recorded while streams are due
+/// (the record was lost). Returns `{now, pairs}`: the claim's time and `{stream, version}`
+/// pairs (none while passes hold off).
+pub(crate) const CLAIM_LUA: &str = r#"
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local last = redis.call('HGET', KEYS[4], 'last')
+redis.call('HSET', KEYS[4], 'last', string.format('%d', now))
+for i = 1, 4 do
+  redis.call('PEXPIRE', KEYS[i], ARGV[3])
+end
+-- No pass for a while, or no record of one while streams have presence
+-- (the record was lost): hold off.
+if (last and now - tonumber(last) > tonumber(ARGV[4])) or (not last and redis.call('EXISTS', KEYS[1]) == 1) then
+  redis.call('HSET', KEYS[4], 'hold', string.format('%d', now + tonumber(ARGV[5])))
+end
+local hold = redis.call('HGET', KEYS[4], 'hold')
+if hold and tonumber(hold) > now then
+  return {now, {}}
+end
 local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', string.format('%d', now), 'LIMIT', 0, ARGV[1])
 local out = {}
 for _, stream in ipairs(due) do
   redis.call('ZADD', KEYS[1], string.format('%d', now + tonumber(ARGV[2])), stream)
   out[#out + 1] = {stream, redis.call('HGET', KEYS[2], stream) or ''}
 end
-for i = 1, 3 do
-  redis.call('PEXPIRE', KEYS[i], ARGV[3])
-end
-return out
-"#
-);
+return {now, out}
+"#;
 
-/// Records what expiry passes found. KEYS: due, ver, seq. ARGV: triples
-/// (stream, version claimed, next deadline or -1). When no join changed the
-/// version since the claim, the stream is due at its next deadline, or
-/// forgotten when nobody is left; otherwise it is due no later than that.
+/// Records what expiry passes found. KEYS: due, ver, seq, pass. ARGV:
+/// triples (stream, version claimed, next time or -1). When no join or leave
+/// changed the version since the claim, the stream is due at its next time,
+/// or forgotten when nothing is left; otherwise it is due no later than that.
 pub(crate) const RECORD_LUA: &str = r#"
 for i = 1, #ARGV, 3 do
   local stream, deadline = ARGV[i], tonumber(ARGV[i + 2])
@@ -223,6 +370,8 @@ return 0
 
 /// How often a node runs an expiry pass (the memory broker's interval).
 const EXPIRE_INTERVAL: Duration = Duration::from_secs(1);
+/// When no node claimed for this long (ms), passes hold off for a TTL.
+pub(crate) const GAP_MS: i64 = 2500;
 /// Streams claimed per index call, and the most sessions one stream's
 /// expiry removes per call (the rest at the next).
 const CLAIM_LIMIT: usize = 128;
@@ -233,6 +382,9 @@ const BATCH_CALLS: usize = 1024;
 /// Streams per index call.
 const INDEX_STREAMS: usize = 256;
 
+/// Delivered announcements to acknowledge: stream -> (presence ID, announcement).
+type Acks = HashMap<String, Vec<(String, String)>>;
+
 /// The body of one of the presence threads.
 type Loop = fn(&Presence, &Arc<Inner>);
 
@@ -242,8 +394,18 @@ pub(crate) struct Timing {
     ttl_ms: i64,
     /// The TTL of every presence key: twice the presence TTL plus a minute.
     lifetime_ms: i64,
-    /// How long a claimed stream is left to its node (three operations).
+    /// How long a claimed stream, or a recorded announcement, is left to its
+    /// node: the two operations that follow (expiry and record, or the call's
+    /// reply and the acknowledgement), each within the timeout.
     lease_ms: i64,
+    /// How long passes hold off after no node could claim for [`GAP_MS`].
+    hold_ms: i64,
+    /// How old a claim may be when its expiry reaches the stream (the
+    /// operation timeout and a second): a later one was held in the network.
+    claim_age_ms: i64,
+    /// A session touched within this long still touches (every TTL / 2):
+    /// the ones [`Presence::touch_all`] touches.
+    live: Duration,
     /// A session not touched for this long is forgotten by its node.
     stale: Duration,
     /// How often a node records again that a stream it touches has presence
@@ -255,11 +417,14 @@ impl Timing {
     pub(crate) fn new(presence_ttl: i64, timeout: Duration) -> Self {
         let ttl_ms = presence_ttl.max(0).saturating_mul(1000);
         let ttl = Duration::from_millis(u64::try_from(ttl_ms).unwrap_or(0));
-        let lease = (timeout + REPORT_GRACE) * 3;
+        let lease = (timeout + REPORT_GRACE) * 2;
         Self {
             ttl_ms,
             lifetime_ms: ttl_ms.saturating_mul(2).saturating_add(60_000),
             lease_ms: i64::try_from(lease.as_millis()).unwrap_or(i64::MAX),
+            hold_ms: ttl_ms.max(1000),
+            claim_age_ms: i64::try_from((timeout + REPORT_GRACE).as_millis()).unwrap_or(i64::MAX),
+            live: ttl / 2 + Duration::from_secs(1),
             stale: ttl * 2 + Duration::from_secs(10),
             reindex: ttl.max(Duration::from_secs(1)),
         }
@@ -296,7 +461,28 @@ struct Local {
 struct Queue {
     sids: Vec<String>,
     queued: HashSet<String>,
+    acks: Acks,
     stopped: bool,
+}
+
+/// An announcement recorded in Redis: `<id>\n<join|leave>\n<socket>\n<info>`.
+struct Announcement {
+    stream: String,
+    pid: String,
+    stored: String,
+}
+
+impl Announcement {
+    fn event(&self) -> (PresenceEvent, Option<String>) {
+        let mut parts = self.stored.splitn(4, '\n');
+        let (_id, kind, exclude, info) = (parts.next(), parts.next(), parts.next(), parts.next());
+        if kind == Some("join") {
+            let info = event_info(&parse_info(info.unwrap_or("null")));
+            (join_event(&self.pid, info), exclude.filter(|s| !s.is_empty()).map(str::to_owned))
+        } else {
+            (leave_event(&self.pid), None)
+        }
+    }
 }
 
 /// The node's presence: its sessions, the touch queue and the expiry loop.
@@ -305,13 +491,15 @@ pub(crate) struct Presence {
     timing: Timing,
     sessions: Mutex<HashMap<String, Arc<Local>>>,
     queue: Mutex<Queue>,
-    /// Signals queued touches (to the touch thread).
+    /// Signals queued work (to the touch thread).
     queued: Condvar,
     /// Signals the stop (to the expiry thread).
     stopping: Condvar,
     /// When this node last recorded each stream in the index.
     indexed: Mutex<HashMap<String, Instant>>,
-    started: std::sync::atomic::AtomicBool,
+    /// A presence call failed: touch every session before the next pass.
+    troubled: AtomicBool,
+    started: AtomicBool,
 }
 
 /// Go's `interface{}` info: JSON `null` is a nil interface, which presence
@@ -337,6 +525,21 @@ fn arg(n: i64) -> Vec<u8> {
     n.to_string().into_bytes()
 }
 
+fn args(values: &[&str]) -> Vec<Vec<u8>> {
+    values.iter().map(|v| v.as_bytes().to_vec()).collect()
+}
+
+/// `{a, b}` text pairs.
+fn pairs(v: &Value) -> Option<Vec<(String, String)>> {
+    items(v)?
+        .iter()
+        .map(|p| match items(p)? {
+            [a, b] => Some((text(a)?, text(b)?)),
+            _ => None,
+        })
+        .collect()
+}
+
 impl Presence {
     pub(crate) fn new(presenter: Option<Arc<dyn Presenter>>, timing: Timing) -> Self {
         Self {
@@ -347,7 +550,8 @@ impl Presence {
             queued: Condvar::new(),
             stopping: Condvar::new(),
             indexed: Mutex::new(HashMap::new()),
-            started: std::sync::atomic::AtomicBool::new(false),
+            troubled: AtomicBool::new(false),
+            started: AtomicBool::new(false),
         }
     }
 
@@ -356,23 +560,24 @@ impl Presence {
     }
 
     fn join_call(&self, keys: &Keys, stream: &str, sid: &str, joined: &Joined) -> Call {
-        Self::script(
-            Lua::Join,
-            keys.presence(stream),
-            vec![
-                sid.as_bytes().to_vec(),
-                joined.pid.as_bytes().to_vec(),
-                joined.info.as_bytes().to_vec(),
-                arg(self.timing.ttl_ms),
-                arg(self.timing.lifetime_ms),
-            ],
-        )
+        let mut a = args(&[sid, &joined.pid, &joined.info]);
+        a.extend([arg(self.timing.ttl_ms), arg(self.timing.lifetime_ms), token().into_bytes()]);
+        a.push(joined.exclude.clone().unwrap_or_default().into_bytes());
+        a.push(arg(self.timing.lease_ms));
+        Self::script(Lua::Join, keys.presence(stream), a)
     }
 
-    fn index_call<'a>(&self, keys: &Keys, streams: impl IntoIterator<Item = &'a String>) -> Call {
-        let mut args = vec![arg(self.timing.ttl_ms), arg(self.timing.lifetime_ms)];
-        args.extend(streams.into_iter().map(|s| s.as_bytes().to_vec()));
-        Self::script(Lua::Index, keys.presence_index(), args)
+    /// Records `streams` in the index, due within `within` ms.
+    fn index_call<'a>(&self, keys: &Keys, within: i64, streams: impl IntoIterator<Item = &'a String>) -> Call {
+        let mut a = vec![arg(within), arg(self.timing.lifetime_ms)];
+        a.extend(streams.into_iter().map(|s| s.as_bytes().to_vec()));
+        Self::script(Lua::Index, keys.presence_index(), a)
+    }
+
+    /// How soon a stream with a new session is due: its deadline or the
+    /// redelivery of the join, whichever comes first.
+    fn join_within(&self) -> i64 {
+        self.timing.ttl_ms.min(self.timing.lease_ms)
     }
 
     /// Notes that this node recorded `streams` in the index now.
@@ -392,17 +597,37 @@ impl Presence {
         local
     }
 
-    /// Reports a join on this thread, without the socket `exclude` (D-136).
-    fn report_join(&self, stream: &str, ev: &PresenceEvent, exclude: Option<String>) {
-        if let Some(p) = &self.presenter {
-            let _skip = exclude.map(crate::node::JoiningPusherSocket::enter);
-            p.handle_join(stream, ev);
+    /// Runs a batch; a failure of the whole operation marks the node troubled.
+    fn batch(
+        &self,
+        inner: &Arc<Inner>,
+        what: impl Fn() -> String,
+        calls: Vec<Call>,
+        mode: Mode,
+    ) -> Result<Vec<Result<Value, BrokerError>>, BrokerError> {
+        let result = inner.op_each(what, calls, mode);
+        if result.is_err() {
+            self.troubled.store(true, Ordering::SeqCst);
         }
+        result
     }
 
-    fn report_leave(&self, stream: &str, ev: &PresenceEvent) {
+    /// Delivers an announcement on this thread (a join without the socket it
+    /// skips, D-136), then queues its acknowledgement.
+    fn deliver(&self, a: Announcement) {
+        let (ev, exclude) = a.event();
         if let Some(p) = &self.presenter {
-            p.handle_leave(stream, ev);
+            if ev.kind == PRESENCE_JOIN_TYPE {
+                let _skip = exclude.map(crate::node::JoiningPusherSocket::enter);
+                p.handle_join(&a.stream, &ev);
+            } else {
+                p.handle_leave(&a.stream, &ev);
+            }
+        }
+        let mut queue = lock(&self.queue);
+        if !queue.stopped {
+            queue.acks.entry(a.stream).or_default().push((a.pid, a.stored));
+            self.queued.notify_one();
         }
     }
 
@@ -422,7 +647,7 @@ impl Presence {
             exclude: crate::node::joining_pusher_socket(),
         };
         let local = self.local(sid);
-        let new = {
+        let announcement = {
             let _op = lock(&local.op);
             let fresh = {
                 let mut state = lock(&local.state);
@@ -437,38 +662,39 @@ impl Presence {
                 }
             };
             let keys = &inner.keys;
-            let calls = vec![self.index_call(keys, [&stream.to_owned()]), self.join_call(keys, stream, sid, &joined)];
+            let streams = [stream.to_owned()];
+            // In order: the index first, so a join that runs is always found.
+            let calls =
+                vec![self.index_call(keys, self.join_within(), &streams), self.join_call(keys, stream, sid, &joined)];
             let what = || format!("failed to add presence in Redis: stream={stream}");
-            // Not run again after a connection error: it may have been added.
-            let mut replies = inner.op_each(what, calls, Mode { idempotent: false, parallel: true })?.into_iter();
+            // Not run again after a connection error: a join that ran is
+            // announced from its record.
+            let mut replies = self.batch(inner, what, calls, Mode::ONCE)?.into_iter();
             if replies.next().is_some_and(|r| r.is_ok()) {
-                self.indexed([&stream.to_owned()]);
+                self.indexed(&streams);
             }
             let reply = replies.next().unwrap_or_else(|| Err(err("no reply")))?;
-            match int(&reply) {
-                Some(-1) => {
+            match items(&reply).and_then(|i| Some((int(i.first()?)?, text(i.get(1)?)?))) {
+                Some((-1, _)) => {
                     if fresh {
                         lock(&local.state).streams.remove(stream);
                     }
                     return Err(err("presence ID mismatch"));
                 }
-                Some(n @ (0 | 1)) => n == 1,
+                Some((0, _)) => None,
+                Some((1, stored)) => Some(Announcement { stream: stream.to_owned(), pid: pid.to_owned(), stored }),
                 _ => return Err(unexpected("presence join", &reply)),
             }
         };
-        if !new {
-            return Ok(None);
-        }
-        let ev = join_event(pid, event_info(&info));
-        if let Some(p) = &self.presenter {
-            // The node's own guard (D-136) is set on this thread.
-            p.handle_join(stream, &ev);
-        }
-        Ok(Some(ev))
+        let Some(a) = announcement else { return Ok(None) };
+        self.deliver(a);
+        Ok(Some(join_event(pid, event_info(&info))))
     }
 
-    /// [`cabby_core::broker::Broker::presence_remove`], with the memory
-    /// broker's errors when there is nothing to remove.
+    /// [`cabby_core::broker::Broker::presence_remove`]. A session that holds
+    /// no presence in the stream on this node gets the memory broker's error
+    /// without a round trip: `presence info not found` when it holds some
+    /// elsewhere, `presence record not found` when it holds none.
     pub(crate) fn remove(
         &self,
         inner: &Arc<Inner>,
@@ -476,34 +702,47 @@ impl Presence {
         sid: &str,
     ) -> Result<Option<PresenceEvent>, BrokerError> {
         let local = lock(&self.sessions).get(sid).cloned();
+        let Some(local) = local else { return Err(err("presence record not found")) };
         let reply = {
-            let _op = local.as_ref().map(|l| lock(&l.op));
-            let elsewhere = local.as_ref().is_some_and(|l| {
-                let mut state = lock(&l.state);
-                state.streams.remove(stream);
+            let _op = lock(&local.op);
+            let elsewhere = {
+                let mut state = lock(&local.state);
+                if state.streams.remove(stream).is_none() {
+                    let message =
+                        if state.streams.is_empty() { "presence record not found" } else { "presence info not found" };
+                    return Err(err(message));
+                }
                 !state.streams.is_empty()
-            });
-            let call = Self::script(Lua::Leave, inner.keys.presence(stream), vec![sid.as_bytes().to_vec()]);
+            };
+            let keys = &inner.keys;
+            let streams = [stream.to_owned()];
+            let mut a = args(&[sid]);
+            a.extend([token().into_bytes(), arg(self.timing.lease_ms), arg(self.timing.ttl_ms)]);
+            let calls = vec![
+                self.index_call(keys, self.timing.lease_ms, &streams),
+                Self::script(Lua::Leave, keys.presence(stream), a),
+            ];
             let what = || format!("failed to remove presence from Redis: stream={stream}");
-            let reply = inner.op(what, vec![call], Mode::ONCE, |v| {
-                let parsed = items(&v[0]).and_then(|i| match i {
-                    [left, pid] => Some((int(left)?, text(pid)?)),
-                    _ => None,
-                });
-                parsed.ok_or_else(|| unexpected("presence leave", &v[0]))
-            })?;
-            match reply {
-                (-1, _) => return Err(err("stream not found")),
-                (-2, _) if elsewhere => return Err(err("presence info not found")),
-                (-2, _) => return Err(err("presence record not found")),
+            let reply = self
+                .batch(inner, what, calls, Mode::ONCE)?
+                .into_iter()
+                .nth(1)
+                .unwrap_or_else(|| Err(err("no reply")))?;
+            let parsed = items(&reply).and_then(|i| match i {
+                [code, pid, stored] => Some((int(code)?, text(pid)?, text(stored)?)),
+                _ => None,
+            });
+            match parsed.ok_or_else(|| unexpected("presence leave", &reply))? {
+                (-1, ..) => return Err(err("stream not found")),
+                (-2, ..) if elsewhere => return Err(err("presence info not found")),
+                (-2, ..) => return Err(err("presence record not found")),
                 other => other,
             }
         };
         match reply {
-            (1, pid) => {
-                let ev = leave_event(&pid);
-                self.report_leave(stream, &ev);
-                Ok(Some(ev))
+            (1, pid, stored) => {
+                self.deliver(Announcement { stream: stream.to_owned(), pid: pid.clone(), stored });
+                Ok(Some(leave_event(&pid)))
             }
             _ => Ok(None),
         }
@@ -545,6 +784,54 @@ impl Presence {
         })
     }
 
+    /// [`cabby_core::broker::Broker::restore_presence`]: the session `sid`
+    /// takes over the presence `prev_sid` held in `streams`, without an
+    /// announcement, and this node touches it from now on.
+    pub(crate) fn restore(
+        &self,
+        inner: &Arc<Inner>,
+        prev_sid: &str,
+        sid: &str,
+        streams: &[String],
+    ) -> Result<(), BrokerError> {
+        if streams.is_empty() {
+            return Ok(());
+        }
+        let exclude = crate::node::joining_pusher_socket();
+        if let Some(old) = lock(&self.sessions).remove(prev_sid) {
+            lock(&old.state).streams.clear();
+        }
+        let local = self.local(sid);
+        let _op = lock(&local.op);
+        let keys = &inner.keys;
+        let calls = streams
+            .iter()
+            .map(|stream| {
+                let mut a = args(&[prev_sid, sid]);
+                a.extend([
+                    arg(self.timing.ttl_ms),
+                    arg(self.timing.lifetime_ms),
+                    token().into_bytes(),
+                    arg(self.timing.lease_ms),
+                ]);
+                Self::script(Lua::Move, keys.presence(stream), a)
+            })
+            .collect();
+        let what = || "failed to restore presence in Redis".to_owned();
+        let replies = self.batch(inner, what, calls, Mode { idempotent: true, parallel: true })?;
+        let mut state = lock(&local.state);
+        for (stream, reply) in streams.iter().zip(replies) {
+            let parsed = reply.ok().and_then(|r| match items(&r)? {
+                [moved, pid, info] => Some((int(moved)?, text(pid)?, text(info)?)),
+                _ => None,
+            });
+            if let Some((1, pid, info)) = parsed {
+                state.streams.insert(stream.clone(), Joined { pid, info, exclude: exclude.clone() });
+            }
+        }
+        Ok(())
+    }
+
     /// [`cabby_core::broker::Broker::touch_presence`]: queues the session's
     /// touch (sent by the touch thread); nothing for a session without presence.
     pub(crate) fn touch(&self, sid: &str) {
@@ -566,7 +853,7 @@ impl Presence {
 
     /// Starts the touch and expiry threads (once).
     pub(crate) fn spawn(self: &Arc<Self>, inner: &Arc<Inner>) -> Result<(), BrokerError> {
-        if self.started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if self.started.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
         let threads: [(&str, Loop); 2] = [
@@ -604,35 +891,58 @@ impl Presence {
         queue.stopped
     }
 
-    /// The next sessions to touch; `None` when stopped.
-    fn next_touches(&self) -> Option<Vec<String>> {
+    /// The next sessions to touch and announcements to acknowledge; `None`
+    /// when stopped.
+    fn next_work(&self) -> Option<(Vec<String>, Acks)> {
         let mut queue = lock(&self.queue);
         loop {
             if queue.stopped {
                 return None;
             }
-            if !queue.sids.is_empty() {
+            if !queue.sids.is_empty() || !queue.acks.is_empty() {
                 let n = queue.sids.len().min(TOUCH_SESSIONS);
                 let sids: Vec<String> = queue.sids.drain(..n).collect();
                 for sid in &sids {
                     queue.queued.remove(sid);
                 }
-                return Some(sids);
+                return Some((sids, std::mem::take(&mut queue.acks)));
             }
             queue = self.queued.wait(queue).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 
     fn touch_loop(&self, inner: &Arc<Inner>) {
-        while let Some(sids) = self.next_touches() {
+        while let Some((sids, acks)) = self.next_work() {
+            self.acknowledge(inner, acks);
             self.touch_batch(inner, &sids);
         }
     }
 
+    /// Acknowledges delivered announcements, one call per stream. One that
+    /// fails is delivered again after its lease.
+    fn acknowledge(&self, inner: &Arc<Inner>, acks: Acks) {
+        if acks.is_empty() {
+            return;
+        }
+        let keys = &inner.keys;
+        let calls: Vec<Call> = acks
+            .iter()
+            .map(|(stream, list)| {
+                let a = list
+                    .iter()
+                    .flat_map(|(pid, stored)| [pid.as_bytes().to_vec(), stored.as_bytes().to_vec()])
+                    .collect();
+                Self::script(Lua::Ack, keys.presence(stream), a)
+            })
+            .collect();
+        let what = || "failed to acknowledge presence announcements in Redis".to_owned();
+        let _ = self.batch(inner, what, calls, Mode { idempotent: true, parallel: true });
+    }
+
     /// Touches the sessions' presence in every stream they joined, records
     /// again the streams this node has not recorded for a while, and adds
-    /// back what Redis no longer has.
-    fn touch_batch(&self, inner: &Arc<Inner>, sids: &[String]) {
+    /// back what Redis no longer has. False when an operation failed.
+    fn touch_batch(&self, inner: &Arc<Inner>, sids: &[String]) -> bool {
         let mut touches: Vec<(String, String)> = Vec::new();
         {
             let sessions = lock(&self.sessions);
@@ -641,6 +951,9 @@ impl Presence {
                     touches.extend(lock(&local.state).streams.keys().map(|s| (sid.clone(), s.clone())));
                 }
             }
+        }
+        if touches.is_empty() {
+            return true;
         }
         let reindex: Vec<String> = {
             let indexed = lock(&self.indexed);
@@ -652,24 +965,32 @@ impl Presence {
                 .collect()
         };
         let keys = &inner.keys;
-        let mut calls: Vec<Call> = reindex.chunks(INDEX_STREAMS).map(|c| self.index_call(keys, c)).collect();
+        let mut calls: Vec<Call> =
+            reindex.chunks(INDEX_STREAMS).map(|c| self.index_call(keys, self.timing.ttl_ms, c)).collect();
         let indexes = calls.len();
         calls.extend(touches.iter().map(|(sid, stream)| {
-            Self::script(
-                Lua::Touch,
-                keys.presence(stream),
-                vec![sid.as_bytes().to_vec(), arg(self.timing.ttl_ms), arg(self.timing.lifetime_ms)],
-            )
+            let mut a = args(&[sid]);
+            a.extend([
+                arg(self.timing.ttl_ms),
+                arg(self.timing.lifetime_ms),
+                token().into_bytes(),
+                arg(self.timing.lease_ms),
+            ]);
+            Self::script(Lua::Touch, keys.presence(stream), a)
         }));
+        let mut ok = true;
         let mut replies = Vec::with_capacity(calls.len());
         let mut calls = calls.into_iter().peekable();
         while calls.peek().is_some() {
             let chunk: Vec<Call> = calls.by_ref().take(BATCH_CALLS).collect();
             let n = chunk.len();
             let what = || "failed to touch presence in Redis".to_owned();
-            match inner.op_each(what, chunk, Mode { idempotent: true, parallel: true }) {
+            match self.batch(inner, what, chunk, Mode { idempotent: true, parallel: true }) {
                 Ok(r) => replies.extend(r),
-                Err(_) => replies.extend((0..n).map(|_| Err(err("not touched")))),
+                Err(_) => {
+                    ok = false;
+                    replies.extend((0..n).map(|_| Err(err("not touched"))));
+                }
             }
         }
         if replies[..indexes].iter().all(Result::is_ok) {
@@ -678,16 +999,17 @@ impl Presence {
         let missing: Vec<(String, String)> = touches
             .into_iter()
             .zip(replies.into_iter().skip(indexes))
-            .filter(|(_, r)| matches!(r.as_ref().map(int), Ok(Some(0))))
+            .filter(|(_, r)| matches!(r.as_ref().map(int), Ok(Some(0 | 2))))
             .map(|(t, _)| t)
             .collect();
         if !missing.is_empty() {
             self.add_back(inner, missing);
         }
+        ok
     }
 
     /// Adds back the sessions' presence Redis does not have, as joins (each
-    /// new member reported, without the joining Pusher socket). A session
+    /// new member announced, without the joining Pusher socket). A session
     /// busy with its own presence call is left to its next touch.
     fn add_back(&self, inner: &Arc<Inner>, missing: Vec<(String, String)>) {
         let mut by_session: HashMap<String, Vec<String>> = HashMap::new();
@@ -719,17 +1041,21 @@ impl Presence {
         let keys = &inner.keys;
         let streams: Vec<String> =
             joins.iter().map(|(_, s, _)| s.clone()).collect::<HashSet<_>>().into_iter().collect();
-        let mut calls: Vec<Call> = streams.chunks(INDEX_STREAMS).map(|c| self.index_call(keys, c)).collect();
+        let mut calls: Vec<Call> =
+            streams.chunks(INDEX_STREAMS).map(|c| self.index_call(keys, self.join_within(), c)).collect();
         let indexes = calls.len();
         calls.extend(joins.iter().map(|(sid, stream, joined)| self.join_call(keys, stream, sid, joined)));
         let what = || "failed to add presence back in Redis".to_owned();
-        let Ok(replies) = inner.op_each(what, calls, Mode { idempotent: false, parallel: true }) else { return };
+        let Ok(replies) = self.batch(inner, what, calls, Mode::ONCE) else { return };
         drop(guards);
         for ((sid, stream, joined), reply) in joins.into_iter().zip(replies.into_iter().skip(indexes)) {
-            if matches!(reply.as_ref().map(int), Ok(Some(1))) {
+            let stored = reply.ok().and_then(|r| match items(&r)? {
+                [code, stored] if int(code) == Some(1) => text(stored),
+                _ => None,
+            });
+            if let Some(stored) = stored {
                 log_debug!(log(), "presence lost in Redis is added again", "sid" => &sid, "stream" => &stream);
-                let ev = join_event(&joined.pid, event_info(&parse_info(&joined.info)));
-                self.report_join(&stream, &ev, joined.exclude);
+                self.deliver(Announcement { stream, pid: joined.pid, stored });
             }
         }
     }
@@ -737,8 +1063,27 @@ impl Presence {
     fn expire_loop(&self, inner: &Arc<Inner>) {
         while !self.wait(EXPIRE_INTERVAL) {
             self.forget_stale();
+            if self.troubled.swap(false, Ordering::SeqCst) && !self.touch_all(inner) {
+                // Redis still fails: touches first, expiry after.
+                self.troubled.store(true, Ordering::SeqCst);
+                continue;
+            }
             self.expire(inner);
         }
+    }
+
+    /// Touches every session of this node that still touches, now (after a
+    /// failed call, before the node expires anything); false when that
+    /// failed too.
+    fn touch_all(&self, inner: &Arc<Inner>) -> bool {
+        // Not the sessions that stopped touching: they are left to expire.
+        let live = self.timing.live;
+        let sids: Vec<String> = lock(&self.sessions)
+            .iter()
+            .filter(|(_, l)| lock(&l.state).touched.is_some_and(|t| t.elapsed() < live))
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        sids.chunks(TOUCH_SESSIONS).all(|chunk| self.touch_batch(inner, chunk))
     }
 
     /// Forgets the sessions that stopped touching (they disconnected; Redis
@@ -752,7 +1097,7 @@ impl Presence {
 
     /// One expiry pass: claims the due streams (in batches, for at most
     /// about a second), expires their sessions, records what is next and
-    /// reports the leaves.
+    /// delivers the leaves and the announcements due again.
     pub(crate) fn expire(&self, inner: &Arc<Inner>) {
         let started = Instant::now();
         let keys = &inner.keys;
@@ -760,21 +1105,25 @@ impl Presence {
             let claim = Self::script(
                 Lua::Claim,
                 keys.presence_index(),
-                vec![arg(CLAIM_LIMIT as i64), arg(self.timing.lease_ms), arg(self.timing.lifetime_ms)],
+                vec![
+                    arg(CLAIM_LIMIT as i64),
+                    arg(self.timing.lease_ms),
+                    arg(self.timing.lifetime_ms),
+                    arg(GAP_MS),
+                    arg(self.timing.hold_ms),
+                ],
             );
             let what = || "failed to claim presence to expire in Redis".to_owned();
-            let Ok(claimed) = inner.op(what, vec![claim], Mode::ONCE, |v| {
+            let claimed = inner.op(what, vec![claim], Mode::ONCE, |v| {
                 items(&v[0])
-                    .and_then(|i| {
-                        i.iter()
-                            .map(|pair| match items(pair)? {
-                                [stream, version] => Some((text(stream)?, text(version)?)),
-                                _ => None,
-                            })
-                            .collect::<Option<Vec<_>>>()
+                    .and_then(|i| match i {
+                        [at, claimed] => Some((int(at)?, pairs(claimed)?)),
+                        _ => None,
                     })
                     .ok_or_else(|| unexpected("presence claim", &v[0]))
-            }) else {
+            });
+            let Ok((claimed_at, claimed)) = claimed else {
+                self.troubled.store(true, Ordering::SeqCst);
                 return;
             };
             if claimed.is_empty() {
@@ -782,33 +1131,53 @@ impl Presence {
             }
             let calls = claimed
                 .iter()
-                .map(|(stream, _)| Self::script(Lua::Expire, keys.presence(stream), vec![arg(EXPIRE_LIMIT as i64)]))
+                .map(|(stream, _)| {
+                    let a = vec![
+                        arg(EXPIRE_LIMIT as i64),
+                        token().into_bytes(),
+                        arg(self.timing.lease_ms),
+                        arg(self.timing.ttl_ms),
+                        arg(claimed_at),
+                        arg(self.timing.claim_age_ms),
+                    ];
+                    Self::script(Lua::Expire, keys.presence(stream), a)
+                })
                 .collect();
             let what = || "failed to expire presence in Redis".to_owned();
-            let Ok(replies) = inner.op_each(what, calls, Mode { idempotent: false, parallel: true }) else { return };
+            let Ok(replies) = self.batch(inner, what, calls, Mode { idempotent: false, parallel: true }) else {
+                return;
+            };
             let mut record = Vec::new();
-            let mut leaves = Vec::new();
+            let mut deliveries = Vec::new();
             for ((stream, version), reply) in claimed.iter().zip(replies) {
                 // A failed stream is claimed again after its lease.
                 let Ok(reply) = reply else { continue };
                 let parsed = items(&reply).and_then(|i| match i {
-                    [left, next] => Some((items(left)?.iter().map(text).collect::<Option<Vec<_>>>()?, int(next)?)),
+                    [left, again, next] => Some((pairs(left)?, pairs(again)?, int(next)?)),
                     _ => None,
                 });
-                let Some((left, next)) = parsed else {
+                let Some((left, again, next)) = parsed else {
                     log_debug!(log(), "unexpected presence expiry reply", "reply" => format!("{reply:?}"));
                     continue;
                 };
+                if next == -2 {
+                    // A stale claim: the stream is claimed again after its lease.
+                    continue;
+                }
                 record.extend([stream.as_bytes().to_vec(), version.as_bytes().to_vec(), arg(next)]);
-                leaves.extend(left.into_iter().map(|pid| (stream.clone(), pid)));
+                deliveries.extend(left.into_iter().chain(again).map(|(pid, stored)| Announcement {
+                    stream: stream.clone(),
+                    pid,
+                    stored,
+                }));
             }
             if !record.is_empty() {
                 let call = Self::script(Lua::Record, keys.presence_index(), record);
                 let what = || "failed to record presence expiry in Redis".to_owned();
                 let _ = inner.op(what, vec![call], Mode::RETRY, |_| Ok(()));
             }
-            for (stream, pid) in leaves {
-                self.report_leave(&stream, &leave_event(&pid));
+            for a in deliveries {
+                self.deliver(a);
             }
             if claimed.len() < CLAIM_LIMIT || started.elapsed() >= EXPIRE_INTERVAL {
                 return;

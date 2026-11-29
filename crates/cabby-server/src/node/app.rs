@@ -980,6 +980,22 @@ impl Node {
             }
         }
 
+        // Presence the previous session held follows it (D-143).
+        let env = s.get_env();
+        let presence: Vec<String> = s
+            .subscriptions()
+            .channels()
+            .iter()
+            .map(|id| env.get_channel_state_field(id, PRESENCE_STREAM_STATE))
+            .filter(|stream| !stream.is_empty())
+            .collect();
+        if !presence.is_empty() {
+            let _joining = s.is_pusher().then(|| JoiningPusherSocket::enter(sid.clone()));
+            if let Err(e) = broker.restore_presence(&prev_sid, &sid, &presence) {
+                log_debug!(s.logger(), "failed to restore presence", "old_sid" => &prev_sid, "error" => e.message);
+            }
+        }
+
         s.send(&Reply {
             kind: WELCOME_TYPE.to_owned(),
             sid,
