@@ -5,7 +5,8 @@
 //!
 //! * **Timers** live in one process-wide map ordered by deadline, served by a single
 //!   thread. Due callbacks run on the node's task pool (see `tasks`), so a slow callback
-//!   (a ping write waiting on its deadline) never delays other sessions' timers. A
+//!   (a ping write waiting on its deadline) does not delay other sessions' timers until
+//!   the pool's `TASK_POOL_MAX_WORKERS` threads all wait; past that, callbacks queue. A
 //!   stopped timer is removed at once, so the map holds the timers that can still fire
 //!   and no others, whatever the rate at which timers are armed and stopped, and its lock
 //!   is held for one insertion or removal, or to take the timers that are due.

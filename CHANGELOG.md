@@ -35,6 +35,11 @@ Differences from the AnyCable Go server are listed by ID in
   found"` with the memory or SQLite broker when the session joined no presence there, `error="presence
   not supported"` with brokers without presence). It is now a debug line, `no presence to remove`;
   other errors still log at error level (D-140).
+- The pool that runs timer callbacks and session writes has at most 512 threads. Before, a burst
+  of callbacks or writes that wait (writes to stalled SSE or Durable Streams clients wait up to
+  5 s each) started one thread per task, without a limit short of the operating system's (12,288
+  threads per process on macOS). Past 512 waiting tasks, the next ones queue in order. Short tasks, such as timers and writes to WebSocket clients, keep a
+  few dozen threads busy even in bursts of thousands, as before.
 
 ## [0.5.5] - 2026-11-29
 
