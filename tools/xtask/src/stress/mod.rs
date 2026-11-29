@@ -378,13 +378,44 @@ pub fn plan(cmd: &StressCmd) -> Result<(Plan, RunArgs)> {
 
 /// The `docker run` arguments of a scenario container (after `docker`).
 pub fn run_args(plan: &Plan, name: &str, image: &str, bin: &Path, out: &Path) -> Vec<String> {
-    let _ = (plan, name, image, bin, out);
-    Vec::new()
+    let l = &plan.limits;
+    let mut a = strings(&["run", "--name", name, "--network", "none", "--init=false"]);
+    a.extend(l.docker_flags());
+    for s in &plan.sysctls {
+        a.extend(["--sysctl".to_owned(), s.clone()]);
+    }
+    a.extend([
+        "-v".into(),
+        format!("{}:/stress/bin:ro", bin.display()),
+        "-v".into(),
+        format!("{}:/out", out.display()),
+        image.to_owned(),
+        // The guard is the container's first process.
+        "/stress/bin/cabby-bench".into(),
+        "guard".into(),
+        "--max-threads".into(),
+        l.max_threads.to_string(),
+        "--max-rss-mb".into(),
+        l.max_rss_mb.to_string(),
+        "--interval".into(),
+        format!("{}ms", l.interval_ms),
+        // Before the host-side timeout, so the guard writes its report.
+        "--timeout".into(),
+        format!("{}s", inner_timeout(l.timeout_seconds)),
+        "--out".into(),
+        "/out/guard.json".into(),
+        "--samples".into(),
+        "/out/samples.csv".into(),
+        "--".into(),
+        "/stress/bin/cabby-bench".into(),
+    ]);
+    a.extend(plan.bench_args.iter().cloned());
+    a
 }
 
 /// The guard's own timeout: a little before the host kills the container.
 fn inner_timeout(timeout: u64) -> u64 {
-    timeout
+    timeout.saturating_sub((timeout / 20).clamp(1, 30)).max(1)
 }
 
 /// The builder image's tag: `cabby-stress:<first 12 hex of the Dockerfile's SHA-256>`.
@@ -424,8 +455,17 @@ pub fn require_docker() -> Result<()> {
 }
 
 fn require_docker_at(docker: &str) -> Result<()> {
-    let _ = docker;
-    Ok(())
+    let out = Command::new(docker).args(["version", "--format", "{{.Server.Version}}"]).stdin(Stdio::null()).output();
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => bail!(
+            "Docker is not available ({}): stress scenarios run only inside a container with limits, never on the host",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => bail!(
+            "Docker is not available ({e}): stress scenarios run only inside a container with limits, never on the host"
+        ),
+    }
 }
 
 fn docker(args: &[&str]) -> Result<std::process::Output> {
@@ -468,8 +508,21 @@ fn ensure_image(dry_run: bool) -> Result<String> {
 /// Waits for `child` until `timeout`; then kills the container `name`.
 /// Returns the exit code (None when killed or by signal) and whether it timed out.
 fn wait_container(child: &mut std::process::Child, name: &str, timeout: Duration) -> Result<(Option<i32>, bool)> {
-    let _ = (name, timeout);
-    Ok((child.wait()?.code(), false))
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok((status.code(), false));
+        }
+        if Instant::now() >= deadline {
+            eprintln!("stress: {name} passed its wall-clock limit of {}s; killing it", timeout.as_secs());
+            let _ = docker(&["kill", name]);
+            // And the docker client, should it not return.
+            let _ = child.kill();
+            let status = child.wait()?;
+            return Ok((status.code(), true));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// Builds `cabby` and `cabby-bench` for Linux; returns the binaries' directory, the
