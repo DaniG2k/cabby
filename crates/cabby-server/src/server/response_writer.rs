@@ -18,11 +18,29 @@
 //! finishes (then with a `Content-Length`, as Go sets one for a short body
 //! written by a handler that returned). A missing `Content-Type` is sniffed from
 //! the first body bytes, as Go does. Body bytes are queued for a streaming
-//! [`Body`]. The queue is bounded
-//! ([`MAX_BUFFERED`] bytes): a writer that finds it full waits for the client to
-//! catch up, at most [`WRITE_TIMEOUT`], then fails the write (the session then
-//! disconnects, as for a failed socket write). Writers always run on blocking
-//! threads (handler setup, session writers), never on the async executor.
+//! [`Body`].
+//!
+//! # A client that does not read
+//!
+//! The queue is bounded: a write is taken while fewer than [`MAX_BUFFERED`]
+//! bytes wait, so the queue holds less than [`MAX_BUFFERED`] plus one write
+//! (hyper's own write buffer holds at most 16 more chunks, below its buffer
+//! size). Sessions write with [`ResponseWriter::try_write`], which never waits:
+//! a full queue refuses the write, the session keeps it, and the writable
+//! handler runs once the client has taken enough for the queue to be under the
+//! bound, as with the WebSocket connection's queue. So no thread waits for a
+//! client to read. [`ResponseWriter::write`] still waits for room, at most
+//! [`WRITE_TIMEOUT`] (handler setup, writers that are not sessions).
+//!
+//! The write timeout keeps its meaning (D-031, D-141): when data waits for the
+//! client (a refused or waiting write, or what is left of a finished response)
+//! and the client takes nothing of it for [`WRITE_TIMEOUT`], the response
+//! fails. Its queue is dropped, writes fail with `i/o timeout` (the session
+//! then disconnects and counts a write timeout, as for a WebSocket), the
+//! writable handler runs so a waiting session finds out, and the HTTP
+//! connection is aborted (the server drops it), which frees hyper's buffers too.
+//! The deadline is kept by a Tokio timer that runs only while data waits, on
+//! the runtime the response was created on, not by a thread.
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -149,11 +167,18 @@ pub fn lock_writer(w: &SharedResponseWriter) -> MutexGuard<'_, dyn ResponseWrite
     w.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Body bytes queued for a slow client before writers wait.
+/// Body bytes queued for a slow client before writes are refused (or wait).
 pub const MAX_BUFFERED: usize = 1024 * 1024;
 
-/// How long a writer waits for a full queue to drain before the write fails.
+/// How long the client may take nothing while data waits for it before the
+/// response fails (and how long a waiting write waits for room).
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The error of writes to a response whose client took nothing for the write
+/// timeout (Go's network timeout text, which the session counts as one).
+fn timed_out() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "i/o timeout")
+}
 
 #[derive(Default)]
 struct ChannelState {
@@ -169,6 +194,34 @@ struct ChannelState {
     exact: Option<u64>,
     /// Writes no longer wait for queue space (see [`StopWaits`]).
     stopped: bool,
+    /// Writers waiting on `space`.
+    waiters: usize,
+    /// Called once the client has taken enough for a refused write to fit.
+    writable: Option<WritableHandler>,
+    /// A `try_write` was refused since the writable handler last ran.
+    want_writable: bool,
+    /// Since when data has waited for the client without it taking any: a
+    /// refused or waiting write, or the rest of a finished response.
+    stalled_since: Option<Instant>,
+    /// A timer for `stalled_since` is running.
+    watching: bool,
+    /// The client took nothing for the write timeout while data waited.
+    failed: bool,
+}
+
+impl ChannelState {
+    /// Data waits for the client from now on, unless it already did.
+    fn stall(&mut self) {
+        if self.stalled_since.is_none() {
+            self.stalled_since = Some(Instant::now());
+        }
+    }
+
+    /// The writable handler, taken off: the response is over.
+    fn release_handler(&mut self) -> Option<WritableHandler> {
+        let handler = self.writable.take();
+        handler.filter(|_| std::mem::take(&mut self.want_writable))
+    }
 }
 
 struct ChannelShared {
@@ -179,6 +232,11 @@ struct ChannelShared {
     write_timeout: Duration,
     /// Cancelled when the client goes away (Go's request context).
     client_gone: CancellationToken,
+    /// Cancelled when the response fails: the server then drops the HTTP
+    /// connection (`None` outside the server).
+    abort: Option<CancellationToken>,
+    /// Where the stall timer runs.
+    runtime: tokio::runtime::Handle,
 }
 
 impl ChannelShared {
@@ -186,17 +244,86 @@ impl ChannelShared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn notify_waiters(&self, s: &ChannelState) {
+        if s.waiters > 0 {
+            self.space.notify_all();
+        }
+    }
+
     fn mark_gone(&self) {
-        let waker = {
+        let (waker, handler) = {
             let mut s = self.state();
             s.gone = true;
             s.chunks.clear();
             s.buffered = 0;
-            s.waker.take()
+            s.stalled_since = None;
+            self.notify_waiters(&s);
+            (s.waker.take(), s.release_handler())
         };
-        self.space.notify_all();
         self.client_gone.cancel();
         drop(waker);
+        // A session waiting for room finds out that the client is gone.
+        if let Some(handler) = handler {
+            handler();
+        }
+    }
+
+    /// Starts the stall timer unless it runs; call with `stalled_since` set.
+    fn watch(self: &Arc<Self>, s: &mut ChannelState) {
+        if std::mem::replace(&mut s.watching, true) {
+            return;
+        }
+        let shared = Arc::downgrade(self);
+        self.runtime.spawn(async move {
+            loop {
+                let deadline = {
+                    let Some(shared) = shared.upgrade() else { return };
+                    let mut s = shared.state();
+                    match s.stalled_since {
+                        Some(since) if !s.gone && !s.failed => {
+                            let deadline = since + shared.write_timeout;
+                            if Instant::now() >= deadline {
+                                shared.fail(s, false);
+                                return;
+                            }
+                            deadline
+                        }
+                        _ => {
+                            s.watching = false;
+                            return;
+                        }
+                    }
+                };
+                tokio::time::sleep_until(deadline.into()).await;
+            }
+        });
+    }
+
+    /// The client took nothing for the write timeout while data waited: drop
+    /// the queue, fail the writes, tell a waiting session, abort the connection.
+    /// A writer that holds the response writer's lock (a waiting write) has the
+    /// session told on the runtime, as the session's writes take that lock.
+    fn fail(&self, mut s: MutexGuard<'_, ChannelState>, writer_locked: bool) {
+        s.failed = true;
+        s.watching = false;
+        s.stalled_since = None;
+        s.chunks.clear();
+        s.buffered = 0;
+        self.notify_waiters(&s);
+        let waker = s.waker.take();
+        let handler = s.release_handler();
+        drop(s);
+        match handler {
+            Some(handler) if writer_locked => drop(self.runtime.spawn(async move { handler() })),
+            Some(handler) => handler(),
+            None => {}
+        }
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        if let Some(abort) = &self.abort {
+            abort.cancel();
+        }
     }
 }
 
@@ -341,32 +468,7 @@ impl ResponseWriter for ChannelResponseWriter {
             return Ok(data.len());
         }
         self.send_head(data);
-        let deadline = Instant::now() + self.shared.write_timeout;
-        let mut s = self.shared.state();
-        loop {
-            if s.gone {
-                return Err(std::io::ErrorKind::BrokenPipe.into());
-            }
-            if s.buffered < self.shared.max_buffered {
-                break;
-            }
-            if s.stopped {
-                return Err(std::io::Error::other("http: response writes stopped"));
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(std::io::ErrorKind::TimedOut.into());
-            }
-            s = self.shared.space.wait_timeout(s, left).unwrap_or_else(PoisonError::into_inner).0;
-        }
-        s.buffered += data.len();
-        s.chunks.push_back(Bytes::copy_from_slice(data));
-        let waker = s.waker.take();
-        drop(s);
-        if let Some(w) = waker {
-            w.wake();
-        }
-        Ok(data.len())
+        self.push(Bytes::copy_from_slice(data), true).map(|_| data.len())
     }
 
     fn flush(&mut self) {
@@ -376,6 +478,32 @@ impl ResponseWriter for ChannelResponseWriter {
 
     fn stop_waits_handle(&self) -> Option<StopWaits> {
         Some(StopWaits(self.shared.clone()))
+    }
+
+    fn nonblocking(&self) -> bool {
+        true
+    }
+
+    /// Queues `data` unless the queue is full (see the module docs).
+    fn try_write(&mut self, data: Bytes) -> std::io::Result<bool> {
+        if self.finished {
+            return Err(std::io::Error::other("http: response already finished"));
+        }
+        if data.is_empty() {
+            return Ok(true);
+        }
+        if self.buffer_before_head(&data) {
+            return Ok(true);
+        }
+        self.send_head(&data);
+        self.push(data, false)
+    }
+
+    fn set_writable_handler(&mut self, handler: WritableHandler) {
+        let mut s = self.shared.state();
+        if !s.gone && !s.failed {
+            s.writable = Some(handler);
+        }
     }
 
     fn finish(&mut self) {
@@ -398,14 +526,71 @@ impl ResponseWriter for ChannelResponseWriter {
             self.send_head(&[]);
         }
         self.finished = true;
-        let waker = {
+        let (waker, handler) = {
             let mut s = self.shared.state();
             s.finished = true;
-            s.waker.take()
+            // What is left must still be taken within the write timeout.
+            if !s.chunks.is_empty() && !s.gone && !s.failed {
+                s.stall();
+                self.shared.watch(&mut s);
+            }
+            // Nothing is written from now on (the handler, maybe the session's,
+            // is dropped outside the state lock).
+            (s.waker.take(), s.writable.take())
         };
         if let Some(w) = waker {
             w.wake();
         }
+        drop(handler);
+    }
+}
+
+impl ChannelResponseWriter {
+    /// Queues `data` once fewer than `max_buffered` bytes wait. With a full
+    /// queue, `wait` waits for room (at most the write timeout, then the
+    /// response fails); otherwise the write is refused (`Ok(false)`) and the
+    /// stall timer runs.
+    fn push(&mut self, data: Bytes, wait: bool) -> std::io::Result<bool> {
+        let shared = &self.shared;
+        let mut deadline = None;
+        let mut s = shared.state();
+        loop {
+            if s.gone {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            if s.failed {
+                return Err(timed_out());
+            }
+            if s.buffered < shared.max_buffered {
+                break;
+            }
+            if s.stopped {
+                return Err(std::io::Error::other("http: response writes stopped"));
+            }
+            if !wait {
+                s.want_writable = true;
+                s.stall();
+                shared.watch(&mut s);
+                return Ok(false);
+            }
+            let deadline = *deadline.get_or_insert_with(|| Instant::now() + shared.write_timeout);
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                shared.fail(s, true);
+                return Err(timed_out());
+            }
+            s.waiters += 1;
+            s = shared.space.wait_timeout(s, left).unwrap_or_else(PoisonError::into_inner).0;
+            s.waiters -= 1;
+        }
+        s.buffered += data.len();
+        s.chunks.push_back(data);
+        let waker = s.waker.take();
+        drop(s);
+        if let Some(w) = waker {
+            w.wake();
+        }
+        Ok(true)
     }
 }
 
@@ -425,12 +610,29 @@ impl hyper::body::Body for ChannelBody {
     type Error = BoxError;
 
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        let mut s = self.shared.state();
+        let shared = &self.shared;
+        let mut s = shared.state();
         if let Some(chunk) = s.chunks.pop_front() {
             s.buffered -= chunk.len();
+            let mut handler = None;
+            if s.finished {
+                // The rest of a finished response: the client takes some.
+                s.stalled_since = (!s.chunks.is_empty()).then(Instant::now);
+            } else if s.buffered < shared.max_buffered {
+                s.stalled_since = None;
+                if std::mem::take(&mut s.want_writable) {
+                    handler = s.writable.clone();
+                }
+            }
+            shared.notify_waiters(&s);
             drop(s);
-            self.shared.space.notify_all();
+            if let Some(handler) = handler {
+                handler();
+            }
             return Poll::Ready(Some(Ok(Frame::data(chunk))));
+        }
+        if s.failed {
+            return Poll::Ready(Some(Err(Box::new(timed_out()))));
         }
         if s.finished || s.gone {
             return Poll::Ready(None);
@@ -441,7 +643,7 @@ impl hyper::body::Body for ChannelBody {
 
     fn is_end_stream(&self) -> bool {
         let s = self.shared.state();
-        s.chunks.is_empty() && (s.finished || s.gone)
+        s.chunks.is_empty() && !s.failed && (s.finished || s.gone)
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
@@ -486,8 +688,9 @@ pub fn channel_response()
 }
 
 /// [`channel_response`] for `req`: a HEAD response gets no `Content-Length: 0`
-/// when nothing is written, as in Go, and the token is also cancelled when
-/// the client closes its side of the connection (Go's request context ends).
+/// when nothing is written, as in Go, the token is also cancelled when the
+/// client closes its side of the connection (Go's request context ends), and a
+/// response that fails drops the connection.
 pub fn channel_response_for<B>(
     req: &http::Request<B>,
 ) -> (ChannelResponseWriter, CancellationToken, impl std::future::Future<Output = Response> + Send + 'static) {
@@ -496,7 +699,7 @@ pub fn channel_response_for<B>(
         WRITE_TIMEOUT,
         req.method() == http::Method::HEAD,
         super::http_server::client_closed(req),
-        None,
+        super::http_server::abort_connection(req),
     )
 }
 
@@ -505,7 +708,7 @@ pub(crate) fn channel_response_with_limits(
     write_timeout: Duration,
     head_request: bool,
     client_closed: Option<CancellationToken>,
-    _abort: Option<CancellationToken>,
+    abort: Option<CancellationToken>,
 ) -> (ChannelResponseWriter, CancellationToken, impl std::future::Future<Output = Response> + Send + 'static) {
     let (tx, rx) = oneshot::channel();
     let shared = Arc::new(ChannelShared {
@@ -514,6 +717,8 @@ pub(crate) fn channel_response_with_limits(
         max_buffered,
         write_timeout,
         client_gone: client_closed.map_or_else(CancellationToken::new, |c| c.child_token()),
+        abort,
+        runtime: super::http_server::runtime_handle(),
     });
     let writer = ChannelResponseWriter {
         headers: http::HeaderMap::new(),

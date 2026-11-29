@@ -636,12 +636,14 @@ where
     let _active = ActiveGuard::new(&inner.active);
     let shutdown = inner.shutdown.clone();
     let state = Arc::new(ConnState::default());
+    let abort = state.abort.clone();
     let io = HeaderTimeout::new(io, Arc::clone(&state), idle_timeout);
     let service = service_fn(move |mut req: Request| {
         state.phase.store(PHASE_REQUEST, Ordering::Release);
         req.extensions_mut().insert(info);
         let bodyless = hyper::body::Body::is_end_stream(req.body());
         req.extensions_mut().insert(ClientClosed(state.next_request(bodyless)));
+        req.extensions_mut().insert(AbortConnection(state.abort.clone()));
         let http10_keep_alive = (req.version() == http::Version::HTTP_10)
             .then(|| has_token(req.headers().get(http::header::CONNECTION), "keep-alive"));
         let response = match go_request_check(&req) {
@@ -671,11 +673,17 @@ where
         .serve_connection(TokioIo::new(io), service)
         .with_upgrades();
     tokio::pin!(conn);
+    // A response whose client took nothing for the write timeout aborts the
+    // connection: dropping it closes the socket and frees hyper's buffers.
     tokio::select! {
         _ = conn.as_mut() => return,
+        () = abort.cancelled() => return,
         () = shutdown.cancelled() => conn.as_mut().graceful_shutdown(),
     }
-    let _ = conn.await;
+    tokio::select! {
+        _ = conn => {}
+        () = abort.cancelled() => {}
+    }
 }
 
 // --- Header read timeout ------------------------------------------------------
@@ -701,6 +709,8 @@ struct ConnState {
     hide_eof: AtomicBool,
     /// The reader waiting for the response to finish after a hidden EOF.
     reader: Mutex<Option<std::task::Waker>>,
+    /// Cancelled to drop the connection (see [`AbortConnection`]).
+    abort: CancellationToken,
 }
 
 impl Default for ConnState {
@@ -710,6 +720,7 @@ impl Default for ConnState {
             closed: Mutex::new(CancellationToken::new()),
             hide_eof: AtomicBool::new(false),
             reader: Mutex::new(None),
+            abort: CancellationToken::new(),
         }
     }
 }
@@ -745,6 +756,18 @@ pub struct ClientClosed(pub CancellationToken);
 /// `r.Context().Done()`), if the request came from an [`HttpServer`].
 pub fn client_closed<B>(req: &http::Request<B>) -> Option<CancellationToken> {
     req.extensions().get::<ClientClosed>().map(|c| c.0.clone())
+}
+
+/// Cancelling it drops the request's HTTP connection: a request extension (see
+/// [`abort_connection`]).
+#[derive(Debug, Clone)]
+pub(crate) struct AbortConnection(CancellationToken);
+
+/// The token that drops the HTTP connection of `req` when cancelled (a
+/// response that cannot be completed), if the request came from an
+/// [`HttpServer`].
+pub(crate) fn abort_connection<B>(req: &http::Request<B>) -> Option<CancellationToken> {
+    req.extensions().get::<AbortConnection>().map(|a| a.0.clone())
 }
 
 /// Go `http.Server` with `ReadHeaderTimeout` and no idle or read timeout: the
