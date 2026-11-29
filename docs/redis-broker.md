@@ -70,7 +70,7 @@ All keys start with `<prefix>:`, so a user can be limited to them. The broker ne
 commands (add `+select` for a database other than 0):
 
 ```text
-ACL SETUSER cabby on >secret ~myapp:* resetchannels &* +eval +evalsha +script|load +info +time +hmget +hset +exists +xinfo|stream +xadd +xrevrange +expire +get +set +publish +hget +hdel +hincrby +hgetall +hlen +zadd +zscore +zrem +zrange +zrangebyscore +pexpire +del +incr
+ACL SETUSER cabby on >secret ~myapp:* resetchannels &* +eval +evalsha +script|load +info +time +hmget +hset +exists +xinfo|stream +xadd +xrevrange +expire +get +set +publish +hget +hdel +hincrby +hgetall +hlen +zadd +zscore +zrem +zrange +zrangebyscore +pexpire +del +incr +hkeys +hexists +hsetnx
 ```
 
 With Redis pub/sub on the same Redis settings (the default), the broadcast script publishes each
@@ -87,7 +87,11 @@ With another pub/sub, the broker publishes nothing and `+publish` and the channe
 Use `maxmemory-policy noeviction` on the Redis that holds the broker's keys. Every broker key
 has a TTL, so the `volatile-*` policies evict them as readily as the `allkeys-*` ones. When
 Redis is full under `noeviction`, broadcasts fail with an error instead of losing history
-silently.
+silently. Presence needs it too: its keys are meant to go together. If one of a stream's
+presence keys is lost on its own anyway, the scripts repair what they can: the session counts
+are rebuilt from the session map, lost deadlines get one TTL, and a lost info is written again
+at the session's next touch, all without an announcement; when the session map itself is lost,
+a leave is recorded for every listed member and the sessions still touched join again.
 
 ## What it stores
 
@@ -100,8 +104,10 @@ silently.
 | `<prefix>:{s:<stream>}:prefs` | hash: presence ID -> its number of sessions in the stream | as `pinfo` |
 | `<prefix>:{s:<stream>}:psids` | hash: session ID -> presence ID | as `pinfo` |
 | `<prefix>:{s:<stream>}:pdl` | sorted set: session ID -> deadline (milliseconds, Redis clock) | as `pinfo` |
+| `<prefix>:{s:<stream>}:pout`, `<prefix>:{s:<stream>}:pdue` | hash: presence ID -> its latest announcement not yet acknowledged; sorted set: presence ID -> when it is delivered again | as `pinfo`, at most an hour after the last announcement; deleted once acknowledged |
 | `<prefix>:{presence}:due` | sorted set: stream -> when its next session may expire | 2 x `presence_ttl` + 60 s after the last join or expiry pass |
 | `<prefix>:{presence}:ver`, `<prefix>:{presence}:seq` | hash: stream -> version; counter | as `due` |
+| `<prefix>:{presence}:pass` | hash: when a pass last claimed, until when passes hold off | as `due` |
 
 The `{s:<stream>}` hash tag puts a stream's keys in one Redis Cluster slot: a broadcast, a join,
 a leave, a touch or an expiry is one Lua script on one node, in every topology, and different
@@ -209,25 +215,54 @@ reconnects to another node within the TTL keeps its user present, without a leav
 How it works:
 
 - a join, a leave and a touch are one Lua script each on the stream's node. The script that
-  takes a user's session count in the stream from 0 to 1 announces the join, the one that takes
-  it back to 0 announces the leave: the scripts of a stream run one at a time, so joins and leaves
-  alternate and each comes from one call on one node;
+  takes a user's session count in the stream from 0 to 1 records a join announcement in the
+  stream's outbox (`pout`), the one that takes it back to 0 records a leave, in the same atomic
+  step: the scripts of a stream run one at a time, so joins and leaves alternate. A newer
+  announcement of a user replaces one of theirs not yet delivered;
+- the node that ran the script delivers the announcement (to its presenter, then pub/sub to
+  every node) and then acknowledges it. An announcement not acknowledged within the lease (2 x
+  (`--redis_broker_timeout` + 1 s), 12 s by default) is delivered again by the next expiry pass
+  of any node, which claims it for another lease;
 - every node runs an expiry pass each second. The index `<prefix>:{presence}:due` holds, for each
-  stream with presence, a time no later than its earliest deadline. A pass claims the streams
-  that are due (at most 128 per call; a claimed stream is left to that node for a lease of 3 x
-  (`--redis_broker_timeout` + 1 s)), runs one script per stream that removes the sessions past
-  their deadline (at most 1000 per call) and returns the leaves and the next deadline, and
-  records that deadline in the index, or removes the stream when nobody is left and no join came
-  meanwhile;
+  stream with presence, a time no later than its earliest deadline or redelivery. A pass claims
+  the streams that are due (at most 128 per call; a claimed stream is left to that node for the
+  lease), runs one script per stream that removes the sessions past their deadline (at most 1000
+  per call), records their leaves and returns them with the announcements due again, and records
+  the next time in the index, or removes the stream when nothing is left and no join or leave
+  came meanwhile;
+- when no pass claimed anywhere for 2.5 s (Redis was unreachable for every node, or came back
+  from a snapshot), or the record of the last claim is gone while streams have presence, passes
+  hold off for `presence_ttl`, so the nodes' touches come first. A node whose own Redis calls
+  failed also touches its sessions that still touch before its next pass. An expiry that
+  reaches a stream more than `--redis_broker_timeout` + 1 s after its claim (a request held in
+  the network) does nothing; on a Redis Cluster this compares the clocks of two nodes, which
+  should agree within a second;
 - a touch does not wait for Redis: the node queues it, and a background thread sends the queued
   touches in pipelined batches (one round trip for up to 1024 scripts; on a Redis Cluster, the
-  calls of a batch go out at once). It also records again, once per `presence_ttl`, the streams
-  its sessions are in, so an index entry Redis lost comes back.
+  calls of a batch go out at once), with the acknowledgements. It also records again, once per
+  `presence_ttl`, the streams its sessions are in, so an index entry Redis lost comes back.
 
-Presence is not restored with a session (`X-ANYCABLE-RESTORE-SID`): a session restored on another
-node joins again when its channel does, and the presence the old connection held expires after
-the TTL unless the same user is present again by then. Presence data, like the session cache,
-lives as long as Redis keeps it: see the next section for failures.
+**Delivery guarantee.** Each join and each leave is recorded in Redis by the same script that
+changes the member list, and is delivered at least once: by the node that made the change, right
+after it, or, when that node does not acknowledge it within the lease, by an expiry pass of any
+node; a later announcement of the same user replaces one not yet delivered, so a late delivery
+never brings back an outdated state. A delivery is made twice only when a node delivered it and
+then could not acknowledge it (its connection dropped, or it died, in between), or when a
+redelivering node takes longer than the lease. Pub/sub then carries it as any broadcast: Redis
+pub/sub delivers at most once to each node, and a node whose subscription is down while it is
+published misses it. A duplicate join reaches subscribers as a second join of a present member
+(Pusher: a second `member_added`; pusher-js keys its member list by user id, so the list is
+unchanged, but the `member_added` callback runs again); a duplicate leave as the leave of an
+absent member (pusher-js emits nothing for it). A redelivered join skips the joining Pusher
+socket, as the first delivery does (D-136).
+
+Presence follows a restored session (`X-ANYCABLE-RESTORE-SID`) to the node that restores it: the
+session's presence moves to the restored session, without an announcement, and that node touches
+it from then on. A client that reconnects without restoring (a Pusher socket, `@cabby/web`'s
+rejoin) joins again as another session of its user, so its user stays present while the old
+session expires. Removing presence a session never joined on that stream needs no round trip:
+its node answers with the memory broker's `presence info not found` or `presence record not
+found`.
 
 ## When Redis fails
 
@@ -258,15 +293,19 @@ answer in time:
   info`), and the users endpoints of the API and of the Pusher REST API answer `400`. A failed
   join is kept by the session's node: the session's next touch once Redis answers adds it if
   Redis does not have it, and announces the join then. After a failed leave the node no longer
-  touches that presence, which expires after the TTL. Joins,
-  leaves and expiry passes are not tried again after a connection error: a join or leave that
-  Redis ran before the connection dropped is kept, but its announcement can be lost; it is never
-  made twice;
-- touches fail in the background (logged). A session whose touches fail for longer than
-  `presence_ttl` expires: when Redis answers again, an expiry pass announces its leave, and its
-  next touch, within `presence_ttl / 2`, adds it back and announces its join again. A node keeps
-  the presence of its connected sessions, so presence that Redis lost (a restart without
-  persistence, writes lost in a failover) comes back the same way, each session with a new join.
+  touches that presence, which expires after the TTL. Joins, leaves and expiry passes are not
+  tried again after a connection error; one that Redis ran is announced from its record (see
+  the delivery guarantee above);
+- touches fail in the background (logged). When only some nodes lose Redis, the sessions of a
+  node cut off for longer than `presence_ttl` expire: another node's pass announces their
+  leave, and their next touch once the node is back adds them again and announces their join.
+  When every node loses Redis for longer than 2.5 s, passes hold off for a TTL after it comes
+  back, so sessions that are still connected touch first and nobody is announced as leaving
+  (for a TTL under about 6 s, an outage between `presence_ttl / 2` and 2.5 s can still expire
+  sessions). A node keeps the presence of its connected sessions, so presence that Redis lost
+  (a restart without persistence, writes lost in a failover) comes back the same way, each
+  session with a new join; announcements not yet delivered are lost with it, and so is the leave
+  of a member whose sessions were already gone.
 
 At startup, Cabby connects and loads the scripts. If that fails within the timeout, the server
 stops with `failed to start broker, cause: failed to start the Redis broker, cause: ...`.
@@ -305,7 +344,7 @@ The broker uses the same connection code as Redis pub/sub and broadcasting:
 Each stream lives on one cluster node, and its epoch follows that node's instance, so a
 restart or failover of one node gives new epochs to the streams it holds and leaves the others
 alone. A stream's presence lives on the same node; the presence index lives on the node that
-holds the `{presence}` slot, and every join writes it, so that node takes a share of the
+holds the `{presence}` slot, and every join and leave writes it, so that node takes a share of the
 presence traffic. Deadlines are read on the clock of the stream's node and the index on the
 clock of its own node; clocks that differ between nodes delay an expiry by the difference, and
 never make a session that is still touched expire.
