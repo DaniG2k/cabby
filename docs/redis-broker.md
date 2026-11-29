@@ -428,8 +428,20 @@ master's `--redis_tls_*` settings: verification, CA and client certificate.
 | `rediss://` | off (default) | TLS | plain |
 | `rediss://` | on | TLS | TLS |
 
-Setting a CA (`--redis_tls_ca_cert_path`) does not turn certificate verification on: until
-`--redis_tls_verify` is set, server certificates are not checked, as in AnyCable.
+Server certificates are verified by default (deviation D-138; AnyCable checks them only with
+`--redis_tls_verify`): against the system trust store, or the CA of `--redis_tls_ca_cert_path`.
+The master's certificate is accepted when it is valid for the address the Sentinel gives for the
+master (an IP address, or a host name with `sentinel announce-hostnames yes`) or for the host of
+the first `--redis_sentinels` address. A certificate valid for neither is refused, and the
+error names the address the Sentinel gave:
+
+```text
+ERR failed to connect to Redis nodeid=Q4Zm-E context=pubsub error="invalid peer certificate: certificate not valid for name \"10.0.0.7\"; certificate is only valid for DnsName(\"redis.internal\")"
+```
+
+The client certificate of `--redis_tls_client_cert_path` and `--redis_tls_client_key_path` is
+presented to the master whether verification is on or off. `--redis_tls_verify=false` turns
+verification off for the master and, with `--redis_sentinel_tls`, the Sentinel nodes.
 
 **Upgrading from Cabby 0.4.2 or earlier:** with `rediss://` in `--redis_sentinels`, those versions
 used TLS for the Sentinel nodes too. If yours accept TLS only, set `--redis_sentinel_tls`;

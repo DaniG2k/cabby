@@ -44,6 +44,10 @@ match in AnyCable, and Cabby warns at startup about entries that can never match
 (and Pusher socket id) and logs a valid `X-Request-ID` as `request_id=`;
 `--request_id_as_session_id` makes the header the session id (D-137,
 [`docs/configuration.md`](configuration.md#session-ids)).
+Cabby verifies the certificate of a Redis server reached over TLS (`rediss://`) by default, where
+AnyCable checks it only with `--redis_tls_verify`; with a self-signed certificate, a private CA or
+a certificate for other names, give the CA with `--redis_tls_ca_cert_path` or set
+`--redis_tls_verify=false` (D-138, [`docs/configuration.md`](configuration.md#redis-tls)).
 
 ## Supported for compatibility
 

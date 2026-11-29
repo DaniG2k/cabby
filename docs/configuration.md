@@ -198,6 +198,42 @@ default, and has no `ANYCABLE_*` name (deviation D-137). Session restore
 (`X-Cabby-Restore-Sid`, `X-AnyCable-Restore-Sid`, `?sid=`) works the same with the setting on or
 off.
 
+## Redis TLS
+
+With `rediss://` (or `valkeys://`) in `--redis_url` or in the first of `--redis_sentinels`,
+Cabby connects to Redis over TLS and verifies the server's certificate: it must be signed by a CA
+of the system trust store, or of `--redis_tls_ca_cert_path` when that is set, and be valid for
+the host in the URL. This applies to Redis pub/sub, the `redis` and `redisx` broadcasters, the
+Redis broker and, with `--redis_sentinel_tls`, the Sentinel nodes. An adapter's own Redis section
+in a configuration file (`[redis_pubsub.Redis]`, `[redis_stream_broadcast.redis]`,
+`[redis_pubsub_broadcast.redis]`) verifies too unless it says `tls_verify = false`.
+
+| Setting | Flag | Variables | Configuration key | Default |
+|---|---|---|---|---|
+| Verify the certificate | `--redis_tls_verify` | `CABBY_REDIS_TLS_VERIFY`, `ANYCABLE_REDIS_TLS_VERIFY` | `tls_verify` under `[redis]` | `true` |
+| CA certificates (PEM) | `--redis_tls_ca_cert_path` | `CABBY_REDIS_TLS_CA_CERT_PATH`, `ANYCABLE_REDIS_TLS_CA_CERT_PATH` | `tls_ca_cert_path` under `[redis]` | system trust store |
+| Client certificate and key (PEM) | `--redis_tls_client_cert_path`, `--redis_tls_client_key_path` | `CABBY_REDIS_TLS_CLIENT_CERT_PATH`, `CABBY_REDIS_TLS_CLIENT_KEY_PATH` (and `ANYCABLE_*`) | `tls_client_cert_path`, `tls_client_key_path` under `[redis]` | none |
+
+A certificate that is not accepted is logged on each connection attempt, for example
+`ERR failed to connect to Redis nodeid=Q4Zm-E context=pubsub error="invalid peer certificate: UnknownIssuer"`,
+or `certificate not valid for name ...` when the certificate is issued for other names; with
+`--broker=redis` the server stops at startup. Give the CA with `--redis_tls_ca_cert_path` and
+use a host name the certificate is issued for, or turn the check off with
+`--redis_tls_verify=false`, which logs at startup:
+
+```text
+WRN Redis server TLS certificate is not verified; set --redis_tls_verify=true to enable verification
+```
+
+With Sentinel, the master's certificate is accepted when it is valid for the address the
+Sentinel gives for the master, or for the host of the first `--redis_sentinels` address; see
+[Sentinel and TLS](redis-broker.md#sentinel-and-tls). The client certificate is presented whether
+verification is on or off.
+
+AnyCable does not verify Redis certificates unless `--redis_tls_verify` is set; Cabby verifies
+them unless it is set to `false` (deviation D-138). `cabby --print-config` writes
+`tls_verify = true` or `tls_verify = false`.
+
 ## Request body limits
 
 Request bodies of the HTTP broadcast endpoint and of the API are limited to 1 MiB by default;
@@ -308,6 +344,9 @@ Nothing has to change: an `anycable.toml` and `ANYCABLE_*` variables keep workin
 convenient, rename the file to `cabby.toml` and the variables to `CABBY_*`; clients and the RPC
 application can move to the Cabby header names above, and `--metrics_namespace=cabby` renames the
 metrics. To use a valid `X-Request-ID` as the session id, set `--request_id_as_session_id` (see
-[Session ids](#session-ids)). Rename all of a
+[Session ids](#session-ids)). If Redis is
+reached over TLS with a certificate that the system trust store does not accept or that is issued
+for other names, give its CA with `--redis_tls_ca_cert_path` or set `--redis_tls_verify=false`
+(see [Redis TLS](#redis-tls)). Rename all of a
 deployment's variables at once, or remove the old ones, so that no stale `ANYCABLE_*` value is
 left behind the warning above.

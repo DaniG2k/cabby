@@ -32,6 +32,53 @@ Differences from the AnyCable Go server are listed by ID in
   and `ds::Config` have a `request_id_as_session_id` field (off by default),
   `server::RequestInfo` has a `request_id` field and `RequestInfo::for_session`, and
   `node::SessionOption` has a `RequestId` variant. `RequestInfo::new` generates the session id.
+- **Breaking:** connections to Redis over TLS (`rediss://`, `valkeys://`) verify the server's
+  certificate by default: `--redis_tls_verify` is now on. Redis pub/sub, the `redis` and `redisx`
+  broadcasters, the Redis broker and, with `--redis_sentinel_tls`, the Sentinel nodes check that
+  the certificate is signed by a CA of the system trust store (or of `--redis_tls_ca_cert_path`)
+  and is valid for the host they connect to; an adapter's own Redis section in a configuration
+  file verifies too unless it says `tls_verify = false`. Before, certificates were not checked
+  unless `--redis_tls_verify` was set. A TLS connection checks who it is talking to unless told
+  not to (D-138). `--help` shows `(default: true)`, and `--print-config` writes
+  `tls_verify = true` (or `tls_verify = false`).
+
+  Who is affected: deployments that connect to Redis over TLS with a certificate that neither the
+  system trust store nor the configured CA accepts: self-signed certificates, certificates from
+  a private CA without `--redis_tls_ca_cert_path`, and certificates whose names do not match the
+  host in the URL (for example a URL with an IP address and a certificate for a host name). With
+  Sentinel, the master's certificate must be valid for the address the Sentinel gives for the
+  master or for the host of the first `--redis_sentinels` address; a certificate valid for
+  neither is refused. Such a deployment logs, for pub/sub and each Redis broadcaster, and again
+  on each reconnect attempt:
+
+  ```text
+  ERR failed to connect to Redis nodeid=Q4Zm-E context=pubsub error="invalid peer certificate: UnknownIssuer"
+  ERR failed to connect to Redis nodeid=Q4Zm-E context=pubsub error="invalid peer certificate: certificate not valid for name \"10.0.0.5\"; certificate is only valid for DnsName(\"redis.internal\")"
+  ```
+
+  and with `--broker=redis` the server stops at startup with `failed to start broker, cause:
+  failed to start the Redis broker, cause: invalid peer certificate: UnknownIssuer`. To fix it,
+  either give the CA that signed the server's certificate with `--redis_tls_ca_cert_path`
+  (`CABBY_REDIS_TLS_CA_CERT_PATH`, `tls_ca_cert_path` under `[redis]`) and use a host name the
+  certificate is issued for, or keep the old behavior with `--redis_tls_verify=false`
+  (`CABBY_REDIS_TLS_VERIFY=false`, `ANYCABLE_REDIS_TLS_VERIFY=false`, or `tls_verify = false`
+  under `[redis]`), which logs `Redis server TLS certificate is not verified; set
+  --redis_tls_verify=true to enable verification` at startup
+  ([`docs/configuration.md`](docs/configuration.md#redis-tls)). A Redis server whose certificate
+  the system trust store accepts and that is issued for the host in the URL, as managed Redis
+  services with publicly trusted certificates present it, needs no change. Plain `redis://`
+  connections are not affected.
+- The startup warning that a Redis certificate is not verified now also covers an adapter whose
+  own Redis section in a configuration file (`[redis_pubsub.Redis]`,
+  `[redis_stream_broadcast.redis]`, `[redis_pubsub_broadcast.redis]`) turns verification off,
+  naming the section (D-081, D-138).
+
+### Fixed (new defaults)
+
+- With Sentinel and `--redis_tls_verify=false`, the client certificate
+  (`--redis_tls_client_cert_path`, `--redis_tls_client_key_path`) is presented to the master, as
+  with verification on; before, a master that requires one refused the connection
+  (`received fatal alert: CertificateRequired`) (D-138).
 
 ## [0.5.11] - 2026-11-30
 

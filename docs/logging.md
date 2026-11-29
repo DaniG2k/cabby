@@ -171,7 +171,7 @@ call sites are found by the message text (`grep -rn '"<message>"' crates`).
 | `cli/cli.go:173` | INF | `Using configuration from file: %s` | `crates/cabby-server/src/cli/runner.rs:313` | matched |  |
 | `cli/cli.go:176` | WRN | `Unknown keys in configuration file (ignored): %s` | `crates/cabby-server/src/cli/runner.rs:318` | matched |  |
 | `cli/cli.go:181` | WRN | `Server is running in the public mode` | `crates/cabby-server/src/cli/runner.rs:339` | matched |  |
-| `cli/cli.go:185` | WRN | `Redis server TLS certificate is not verified; set --redis_tls_verify=true to enable ver...` | `crates/cabby-server/src/cli/runner.rs:961` | matched |  |
+| `cli/cli.go:185` | WRN | `Redis server TLS certificate is not verified; set --redis_tls_verify=true to enable ver...` | `crates/cabby-server/src/cli/runner.rs:961` | matched (D-081, D-138) | only with `--redis_tls_verify=false`: Cabby verifies by default |
 | `cli/cli.go:206` | INF | `Handle WebSocket connections at %s%s` | `crates/cabby-server/src/cli/runner.rs:360` | matched |  |
 | `cli/cli.go:227` | INF | `Handle Pusher WebSocket connections at %s%s` | `crates/cabby-server/src/cli/runner.rs:823` | matched |  |
 | `cli/cli.go:234` | INF | `Handle Pusher API requests at %s%s` | `crates/cabby-server/src/pusher.rs:1559`, `crates/cabby-server/src/cli/runner.rs:831` | matched |  |
