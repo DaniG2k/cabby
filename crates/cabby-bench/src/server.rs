@@ -260,6 +260,31 @@ pub struct Server {
     lease: Option<Port>,
 }
 
+/// How a server under test ended ([`Server::exit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerExit {
+    /// It exited after the harness's SIGTERM.
+    Stopped(ExitStatus),
+    /// It did not stop within the grace period and was killed (SIGKILL).
+    Killed(Option<ExitStatus>),
+    /// It was gone before the harness stopped it: a crash, an abort, the OOM
+    /// killer, or a signal from outside the harness.
+    ExitedEarly(ExitStatus),
+}
+
+impl ServerExit {
+    /// `server_exit=<stopped|killed|exited_early>` and `server_exit_status=<code,
+    /// signal <n> or unknown>` lines of a scenario summary.
+    pub fn summary_lines(&self) -> String {
+        String::new()
+    }
+}
+
+/// An exit status as `<code>` or `signal <n>`.
+pub fn status_text(_status: ExitStatus) -> String {
+    String::new()
+}
+
 fn capture(mut stream: impl Read + Send + 'static, sink: Arc<Mutex<Captured>>, forward: bool) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
@@ -627,6 +652,23 @@ mod tests {
         assert!(!port_taken(
             "server cabby exited (exit status: 1) before listening on port 50695. Output:\nunknown flag"
         ));
+    }
+
+    /// A scenario summary says how the server ended: stopped by the harness, killed
+    /// after the grace period, or gone before (a crash or the OOM killer).
+    #[test]
+    fn server_exit_summary_lines() {
+        use std::os::unix::process::ExitStatusExt;
+        let code = |c: i32| ExitStatus::from_raw(c << 8);
+        let signal = ExitStatus::from_raw;
+        assert_eq!("server_exit=stopped\nserver_exit_status=0\n", ServerExit::Stopped(code(0)).summary_lines());
+        assert_eq!(
+            "server_exit=exited_early\nserver_exit_status=signal 9\n",
+            ServerExit::ExitedEarly(signal(9)).summary_lines()
+        );
+        assert_eq!("server_exit=killed\nserver_exit_status=unknown\n", ServerExit::Killed(None).summary_lines());
+        assert_eq!("signal 6", status_text(signal(6)));
+        assert_eq!("101", status_text(code(101)));
     }
 
     #[test]
