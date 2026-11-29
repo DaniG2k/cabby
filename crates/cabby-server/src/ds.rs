@@ -27,13 +27,14 @@
 //! async. Long-poll sessions have no pings: upstream's long-poll encoder encodes
 //! pings as nothing, so they would never reach the client.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use cabby_core::broker::Broker;
 use cabby_core::common::{Message, PING_TYPE, Status, StreamMessage};
-use cabby_core::encoders::{EncodeError, EncodedMessageJson, Encoder as NodeEncoder, SentFrame, no_frame};
+use cabby_core::encoders::{EncodeError, EncodedMessageJson, Encoder as NodeEncoder, FrameType, SentFrame, no_frame};
 use cabby_core::logger::{Attr, Level, LogValue, Logger};
 use cabby_core::streams::StreamsController;
 use cabby_core::{log_debug, log_error};
@@ -835,54 +836,130 @@ impl LiveGate {
 /// its data event and a control event with this session's cursor (D-090); other
 /// frames (pings) as they are. Frames are held until [`SseStream::release`], and
 /// the frames of messages the client has are dropped (D-089).
+///
+/// Over the server's response writer it is non-blocking, as its
+/// [`sse::Connection`] is (D-141): a frame is compared with the watermark once,
+/// when the stream takes it, so an event the response then refuses is kept
+/// (`ready`) and written before any later frame, once the client has read. The
+/// stream takes a frame only while nothing is kept, except for the frames held
+/// during the history read, which are all kept at release: so it keeps at most
+/// one event, or those held frames.
 struct SseStream {
     conn: Arc<sse::Connection>,
     cursor: String,
     up_to_date: bool,
-    gate: Mutex<LiveGate>,
+    gate: Mutex<SseGate>,
+    /// The session's writable handler (see [`Connection::set_writable_handler`]).
+    writable: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+#[derive(Debug, Default)]
+struct SseGate {
+    live: LiveGate,
+    /// Events taken but not yet accepted by the response, in order.
+    ready: VecDeque<Vec<u8>>,
 }
 
 impl SseStream {
-    fn new(conn: Arc<sse::Connection>, cursor: String) -> Self {
-        Self { conn, cursor, up_to_date: false, gate: Mutex::new(LiveGate::held()) }
+    fn new(conn: Arc<sse::Connection>, cursor: String) -> Arc<Self> {
+        let stream = Arc::new(Self {
+            conn,
+            cursor,
+            up_to_date: false,
+            gate: Mutex::new(SseGate { live: LiveGate::held(), ready: VecDeque::new() }),
+            writable: Mutex::new(None),
+        });
+        // The kept events go out when the response can take them, with or
+        // without a session waiting.
+        let me = Arc::downgrade(&stream);
+        stream.conn.set_writable_handler(Box::new(move || {
+            if let Some(stream) = me.upgrade() {
+                stream.on_writable();
+            }
+        }));
+        stream
     }
 
     /// Writes the frames held and then every frame as it comes, compared with
-    /// `mark`: call it once the history is written.
+    /// `mark`: call it once the history is written. Does not wait for the client.
     fn release(&self, mark: Watermark) {
         let mut gate = lock(&self.gate);
-        for frame in gate.open(mark) {
-            // As for live writes, a failed write ends the response.
-            let _ = self.deliver(&mut gate, &frame, Instant::now());
+        for frame in gate.live.open(mark) {
+            if let Some(event) = self.event(&mut gate.live, &frame) {
+                gate.ready.push_back(event);
+            }
         }
+        // As for live writes, a failed write ends the response.
+        let _ = self.flush(&mut gate);
     }
 
-    fn deliver(&self, gate: &mut LiveGate, msg: &[u8], deadline: Instant) -> Result<(), ConnectionError> {
-        let Some((offset, data)) = split_frame(msg) else { return self.conn.write(msg, deadline) };
-        match gate.admit(offset) {
+    /// What to write for a frame: its data event and this session's control
+    /// event, or the frame as it is (pings); `None` when the client has it or
+    /// the response ends here.
+    fn event(&self, live: &mut LiveGate, msg: &[u8]) -> Option<Vec<u8>> {
+        let Some((offset, data)) = split_frame(msg) else { return Some(msg.to_vec()) };
+        match live.admit(offset) {
             Admit::Deliver => {}
-            Admit::Skip => return Ok(()),
+            Admit::Skip => return None,
             Admit::End => {
                 // The stream ends, as at its TTL; the client reconnects with its offset.
                 self.conn.close(CLOSE_NORMAL_CLOSURE, "");
-                return Ok(());
+                return None;
             }
         }
         let mut event = Vec::with_capacity(data.len() + 96);
         event.extend_from_slice(data);
         event.extend_from_slice(b"\n\n");
         write_control_event(&mut event, offset, &self.cursor, self.up_to_date);
-        self.conn.write(&event, deadline)
+        Some(event)
+    }
+
+    /// Writes the kept events: `Ok(false)` while the response refuses one.
+    fn flush(&self, gate: &mut SseGate) -> Result<bool, ConnectionError> {
+        while let Some(event) = gate.ready.front() {
+            if !self.conn.try_write(event)? {
+                return Ok(false);
+            }
+            gate.ready.pop_front();
+        }
+        Ok(true)
+    }
+
+    /// Takes a frame: `Ok(false)` (not taken) while kept events wait for the
+    /// client.
+    fn deliver(&self, msg: &[u8]) -> Result<bool, ConnectionError> {
+        let mut gate = lock(&self.gate);
+        if gate.live.keep(msg) {
+            return Ok(true);
+        }
+        if !self.flush(&mut gate)? {
+            return Ok(false);
+        }
+        let Some(event) = self.event(&mut gate.live, msg) else { return Ok(true) };
+        if !self.conn.try_write(&event)? {
+            gate.ready.push_back(event);
+        }
+        Ok(true)
+    }
+
+    /// The response can take more: the kept events go first, then the session
+    /// resumes.
+    fn on_writable(&self) {
+        let flushed = self.flush(&mut lock(&self.gate));
+        if matches!(flushed, Ok(false)) {
+            // Refused again: the response calls back.
+            return;
+        }
+        let handler = lock(&self.writable).clone();
+        if let Some(handler) = handler {
+            handler();
+        }
     }
 }
 
 impl Connection for SseStream {
-    fn write(&self, msg: &[u8], deadline: Instant) -> Result<(), ConnectionError> {
-        let mut gate = lock(&self.gate);
-        if gate.keep(msg) {
-            return Ok(());
-        }
-        self.deliver(&mut gate, msg, deadline)
+    fn write(&self, msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
+        self.deliver(msg).map(|_| ())
     }
 
     fn write_binary(&self, msg: &[u8], deadline: Instant) -> Result<(), ConnectionError> {
@@ -899,6 +976,25 @@ impl Connection for SseStream {
 
     fn close(&self, code: i32, reason: &str) {
         self.conn.close(code, reason);
+    }
+
+    fn nonblocking(&self) -> bool {
+        Connection::nonblocking(&*self.conn)
+    }
+
+    fn try_write_frame(&self, frame: &Arc<SentFrame>, _timeout: Duration) -> Result<bool, ConnectionError> {
+        match frame.frame_type {
+            FrameType::Text => self.deliver(&frame.payload),
+            FrameType::Binary => self.write_binary(&frame.payload, Instant::now()).map(|()| true),
+            FrameType::Close => {
+                self.close(frame.close_code, &frame.close_reason);
+                Ok(true)
+            }
+        }
+    }
+
+    fn set_writable_handler(&self, handler: Box<dyn Fn() + Send + Sync>) {
+        *lock(&self.writable) = Some(Arc::from(handler));
     }
 }
 
@@ -1287,7 +1383,7 @@ impl Handler {
                 let c = Arc::new(sse::Connection::with_writer(w.clone()));
                 // The data is encoded once per message for every session of the
                 // stream; the session's connection adds its cursor (D-090).
-                let live = Arc::new(SseStream::new(c.clone(), stream.next_cursor()));
+                let live = SseStream::new(c.clone(), stream.next_cursor());
                 conn = live.clone();
                 sse_conn = Some((c, live));
                 let mut opts = vec![SessionOption::Encoder(Arc::new(SseDataEncoder))];
@@ -2674,7 +2770,7 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
     }
 
     /// A live SSE session with cursor `c` on an established response.
-    fn sse_session() -> (SseStream, Arc<Rec>, Arc<sse::Connection>) {
+    fn sse_session() -> (Arc<SseStream>, Arc<Rec>, Arc<sse::Connection>) {
         let rec = Arc::new(Rec::default());
         let conn =
             Arc::new(sse::Connection::new(Box::new(RecWriter { rec: rec.clone(), headers: Default::default() })));
@@ -3099,7 +3195,7 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             w.flush();
         }
         let conn = Arc::new(sse::Connection::with_writer(writer.clone()));
-        let stream = Arc::new(SseStream::new(conn.clone(), "c".to_owned()));
+        let stream = SseStream::new(conn.clone(), "c".to_owned());
         for n in 1..=3 {
             stream.write(&reply_frame(SseDataEncoder, n, "ep"), Instant::now()).unwrap();
         }
@@ -3121,7 +3217,8 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         let mut body = rt.block_on(resp).into_body();
         let mut got = Vec::new();
         while !String::from_utf8_lossy(&got).contains("\"streamNextOffset\":\"3::ep\"") {
-            let frame = rt.block_on(tokio::time::timeout(WAIT, body.frame())).expect("data within the wait");
+            let frame =
+                rt.block_on(async { tokio::time::timeout(WAIT, body.frame()).await }).expect("data within the wait");
             got.extend_from_slice(&frame.expect("the body goes on").expect("data").into_data().unwrap());
         }
         let live = Arc::new(SentFrame::text(reply_frame(SseDataEncoder, 4, "ep")));

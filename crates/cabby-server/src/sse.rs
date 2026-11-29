@@ -23,15 +23,17 @@
 //! an RPC call), so it runs on a blocking thread. Once the response is streaming,
 //! the handler only waits for the request, the session or the server to end,
 //! which is an async wait: an open SSE response holds no thread. Messages are
-//! written by the session's writer (the node's task pool).
+//! queued by the session's writer on the producer's thread without waiting for
+//! the client, as over a WebSocket ([`Connection`], D-141).
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use cabby_core::common::{
     DisconnectMessage, HistoryPosition, HistoryRequest, Message, PING_TYPE, SERVER_RESTART_REASON, Status,
 };
-use cabby_core::encoders::{EncodeError, EncodedMessageJson, Encoder as NodeEncoder, SentFrame, no_frame};
+use cabby_core::encoders::{EncodeError, EncodedMessageJson, Encoder as NodeEncoder, FrameType, SentFrame, no_frame};
 use cabby_core::logger::{Attr, Level, LogValue};
 use hyper::body::Incoming;
 use serde::Deserialize;
@@ -310,26 +312,39 @@ struct ConnState {
     established: bool,
     /// Messages written before the response started.
     backlog: Vec<u8>,
+    /// A write failed (the client took nothing for the write timeout, or is
+    /// gone): later writes fail the same way, also once closed, so the
+    /// session's writer sees the failure.
+    failed: Option<ConnectionError>,
 }
 
 /// A server-to-client event stream over an HTTP response (upstream `sse.Connection`).
 /// Messages written before [`Connection::established`] are buffered.
 ///
+/// Over the server's response writer the connection is non-blocking
+/// ([`node::Connection::try_write_frame`]): an event the response's queue cannot
+/// take is refused at once, the session keeps it, and the writer's writable
+/// handler (the session's) runs once the client has read. So no thread waits
+/// for a client that does not read; when such a client takes nothing for the
+/// write timeout, writes fail (D-031, D-141). Other writers (tests, embedders)
+/// are written synchronously, as before.
+///
 /// The state lock is never held while the response writer is written to, so
-/// [`Connection::close`] never waits for a write (a write to a slow client can
-/// wait up to the write timeout, D-031). Writes are serialized by the writer's
-/// own lock, taken before the state lock (never the other way round): each
-/// event is one write, so events are not interleaved, and a write checks
+/// [`Connection::close`] never waits for a write. Writes are serialized by the
+/// writer's own lock, taken before the state lock (never the other way round):
+/// each event is one write, so events are not interleaved, and a write checks
 /// `done` again once it holds the writer, so no write starts once `close` has
-/// returned. A write already waiting for the client then ends at once without
-/// queuing its event ([`StopWaits`]), which frees the writer: the handler
-/// finishes the response under the writer's lock, after any write in
+/// returned. A blocking write already waiting for the client then ends at once
+/// without queuing its event ([`StopWaits`]), which frees the writer: the
+/// handler finishes the response under the writer's lock, after any write in
 /// progress, so nothing is written after the handler returns.
 pub struct Connection {
     writer: SharedResponseWriter,
     state: Mutex<ConnState>,
     ctx: CancellationToken,
     stop_waits: Option<StopWaits>,
+    /// The writer queues without waiting ([`ResponseWriter::nonblocking`]).
+    nonblocking: bool,
 }
 
 impl Connection {
@@ -340,8 +355,11 @@ impl Connection {
 
     /// A connection writing to a writer the handler shares.
     pub fn with_writer(writer: SharedResponseWriter) -> Self {
-        let stop_waits = lock_writer(&writer).stop_waits_handle();
-        Self { writer, state: Mutex::new(ConnState::default()), ctx: CancellationToken::new(), stop_waits }
+        let (stop_waits, nonblocking) = {
+            let w = lock_writer(&writer);
+            (w.stop_waits_handle(), w.nonblocking())
+        };
+        Self { writer, state: Mutex::new(ConnState::default()), ctx: CancellationToken::new(), stop_waits, nonblocking }
     }
 
     fn state(&self) -> MutexGuard<'_, ConnState> {
@@ -356,15 +374,30 @@ impl Connection {
     /// Writes one event (the message and a blank line) and flushes; buffered until
     /// the response is established, dropped once closed.
     pub fn write(&self, msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
+        self.send(msg, true).map(|_| ())
+    }
+
+    /// [`Connection::write`] without waiting for the client: `Ok(false)` when
+    /// the response cannot take the event now (nothing is written; the
+    /// writable handler runs once it can). A writer that is not non-blocking
+    /// is written as by [`Connection::write`].
+    pub fn try_write(&self, msg: &[u8]) -> Result<bool, ConnectionError> {
+        self.send(msg, !self.nonblocking)
+    }
+
+    fn send(&self, msg: &[u8], wait: bool) -> Result<bool, ConnectionError> {
         {
             let mut state = self.state();
+            if let Some(err) = &state.failed {
+                return Err(err.clone());
+            }
             if state.done {
-                return Ok(());
+                return Ok(true);
             }
             if !state.established {
                 state.backlog.extend_from_slice(msg);
                 state.backlog.extend_from_slice(b"\n\n");
-                return Ok(());
+                return Ok(true);
             }
         }
         let mut event = Vec::with_capacity(msg.len() + 2);
@@ -373,16 +406,25 @@ impl Connection {
         let mut w = lock_writer(&self.writer);
         // Closed while this write waited for the writer.
         if self.state().done {
-            return Ok(());
+            return Ok(true);
         }
-        match w.write(&event) {
-            Ok(_) => {
+        let res = if wait { w.write(&event).map(|_| true) } else { w.try_write(Bytes::from(event)) };
+        match res {
+            Ok(true) => {
                 w.flush();
-                Ok(())
+                Ok(true)
             }
-            // Closed while this write waited for the client: dropped, as after the close.
-            Err(_) if self.state().done => Ok(()),
-            Err(e) => Err(ConnectionError(e.to_string())),
+            Ok(false) => Ok(false),
+            Err(e) => {
+                let mut state = self.state();
+                // Closed while this write waited for the client: dropped, as after the close.
+                if state.done {
+                    return Ok(true);
+                }
+                let err = ConnectionError(e.to_string());
+                state.failed = Some(err.clone());
+                Err(err)
+            }
         }
     }
 
@@ -433,7 +475,8 @@ impl Connection {
             std::mem::take(&mut state.backlog)
         };
         if !backlog.is_empty() {
-            // Upstream ignores this error too: the next write reports a broken response.
+            // Upstream ignores this error too: the next write reports a broken
+            // response. The queue is empty here: this write does not wait.
             let _ = w.write(&backlog);
             w.flush();
         }
@@ -464,6 +507,27 @@ impl node::Connection for Connection {
 
     fn close(&self, code: i32, reason: &str) {
         Connection::close(self, code, reason);
+    }
+
+    fn nonblocking(&self) -> bool {
+        self.nonblocking
+    }
+
+    /// Queues an event without waiting for the client (`Ok(false)`: the
+    /// response's queue is full). The response's own write timeout applies.
+    fn try_write_frame(&self, frame: &Arc<SentFrame>, _timeout: Duration) -> Result<bool, ConnectionError> {
+        match frame.frame_type {
+            FrameType::Text => self.try_write(&frame.payload),
+            FrameType::Binary => Connection::write_binary(self, &frame.payload, Instant::now()).map(|()| true),
+            FrameType::Close => {
+                Connection::close(self, frame.close_code, &frame.close_reason);
+                Ok(true)
+            }
+        }
+    }
+
+    fn set_writable_handler(&self, handler: Box<dyn Fn() + Send + Sync>) {
+        lock_writer(&self.writer).set_writable_handler(Arc::from(handler));
     }
 }
 
