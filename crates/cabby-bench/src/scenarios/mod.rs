@@ -28,9 +28,12 @@ use std::time::{Duration, Instant};
 
 use crate::cancel::CancelToken;
 
+pub mod disconnect;
 pub mod reconnect_floods;
+mod slow;
 pub mod soak;
 pub mod stress_publications;
+pub mod timers;
 
 /// Environment variable naming the default server binary (`--sut`).
 pub const SUT_ENV: &str = "CABBY_BENCH_SUT";
