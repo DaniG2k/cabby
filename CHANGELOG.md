@@ -8,6 +8,30 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Added
+
+- `cargo xtask stress`: the scenarios `streams` (many streams with history under the memory
+  broker, presence, history requests), `pusher` (fan-out over the Pusher protocol with the Pusher
+  HTTP API as the publisher: one channel per event, multi-channel events or `batch_events`) and
+  `churn` (subscribe, unsubscribe and reconnect churn under broadcasts), with the delivery latency
+  by phase within the second, so a pause that comes back once a second shows
+  ([`docs/stress-testing.md`](docs/stress-testing.md)). `--source-patch` builds now work on Linux
+  and rebuild incrementally. Development tooling; the server is unchanged.
+
+### Changed
+
+- Memory broker (`--broker=memory`): the once-a-second expiry pass visits only the streams with
+  something to expire or drop, from a queue of wake-up times, instead of every stream under the
+  lock of the whole stream map. With 200,000 streams of history, the pass paused every broadcast
+  and history read for about 24 ms each second; on an 8-CPU machine (`cargo xtask stress streams
+  --streams 200000`, medians of 5 runs) the readers' p99.9 latency goes from 23.6 ms to 0.70 ms,
+  p99 from 1.26 ms to 0.37 ms, history requests' p99 from 14.5 ms to 0.37 ms, and the server's
+  CPU time under the load from 4.43 s to 4.00 s. With 20,000 streams, p99.9 goes from 1.78 ms to
+  0.99 ms. The queue costs about 46 bytes per stream (8.8 MiB with 200,000 streams). Expiry times
+  and results are unchanged.
+
 ## [0.5.7] - 2026-11-29
 
 Cabby 0.5.7 no longer spends a thread, or megabytes of memory, on an SSE or Durable Streams client

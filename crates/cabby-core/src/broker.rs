@@ -4,7 +4,8 @@
 //! timestamps, deadlines and TTL expiry from it, so tests drive expiry by
 //! advancing a controlled clock instead of sleeping (`docs/translating-tests.md`, "Hard rules").
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -317,12 +318,23 @@ pub struct Recorded {
 /// A stream in a [`Memory`] broker is written without the broker's map lock:
 /// the expiry pass marks a stream it drops as removed while it holds the
 /// stream's lock, and a writer that finds the mark looks the stream up again
-/// (deviation D-087). Locks are always taken map first, then stream.
+/// (deviation D-087). Locks are always taken map first, then stream, then the
+/// broker's wake-up queue ([`Wakes`]).
+///
+/// A stream of a broker's map is scheduled in the broker's [`Wakes`] for the
+/// second at which an expiry pass would first change it ([`Memstream::wake`]):
+/// its oldest entry expires, or its deadline passes. Every write through the
+/// broker schedules it when that time moved earlier (the first write, a write
+/// into an empty stream, an old timestamp, a restore), under the stream's lock,
+/// so the scheduled time is never after the real one and a pass only visits
+/// the streams that are due. A stream is created for a write and queued by it.
 pub struct Memstream {
     state: RwLock<MemstreamState>,
     ttl: i64,
     limit: usize,
     clock: Arc<dyn Clock>,
+    /// The key of the stream in its broker's map (empty for a standalone stream).
+    name: Arc<str>,
 }
 
 struct MemstreamState {
@@ -334,6 +346,9 @@ struct MemstreamState {
     /// Set when the expiry pass has dropped the stream from its broker's map;
     /// nothing is written to it after that.
     removed: bool,
+    /// The earliest time (unix seconds) the stream is queued for in its
+    /// broker's [`Wakes`]; `i64::MAX` when it is not queued.
+    scheduled: i64,
 }
 
 impl MemstreamState {
@@ -344,11 +359,22 @@ impl MemstreamState {
 
 impl Memstream {
     pub fn new(ttl: i64, limit: usize, clock: Arc<dyn Clock>) -> Self {
+        Self::named("".into(), ttl, limit, clock)
+    }
+
+    fn named(name: Arc<str>, ttl: i64, limit: usize, clock: Arc<dyn Clock>) -> Self {
         Self {
-            state: RwLock::new(MemstreamState { offset: 0, deadline: 0, data: VecDeque::new(), removed: false }),
+            state: RwLock::new(MemstreamState {
+                offset: 0,
+                deadline: 0,
+                data: VecDeque::new(),
+                removed: false,
+                scheduled: i64::MAX,
+            }),
             ttl,
             limit,
             clock,
+            name,
         }
     }
 
@@ -357,12 +383,38 @@ impl Memstream {
         self.add_locked(&mut write(&self.state), data, now).offset
     }
 
+    /// The first time (unix seconds) at which an expiry pass changes the
+    /// stream: its oldest entry is older than the TTL (`expire_entries`), or
+    /// its deadline has passed (`sweep`).
+    fn wake(&self, st: &MemstreamState) -> i64 {
+        let drop_at = st.deadline.saturating_add(1);
+        match st.data.front() {
+            Some(e) => e.timestamp.saturating_add(self.ttl).saturating_add(1).min(drop_at),
+            None => drop_at,
+        }
+    }
+
+    /// Queues the stream for its wake-up time when that is earlier than the
+    /// time it is queued for (the caller holds the stream's lock).
+    fn reschedule(&self, st: &mut MemstreamState, wakes: &Wakes) {
+        let at = self.wake(st);
+        if at < st.scheduled {
+            st.scheduled = at;
+            wakes.push(at, &self.name);
+        }
+    }
+
     /// [`Memstream::add`] for a stream of a broker's map, returning the
     /// assigned offset and timestamp; `None` when the stream was removed.
-    fn add_recorded(&self, data: &str) -> Option<Recorded> {
+    fn add_recorded(&self, data: &str, wakes: &Wakes) -> Option<Recorded> {
         let now = self.clock.now();
         let mut st = write(&self.state);
-        (!st.removed).then(|| self.add_locked(&mut st, data, now))
+        if st.removed {
+            return None;
+        }
+        let recorded = self.add_locked(&mut st, data, now);
+        self.reschedule(&mut st, wakes);
+        Some(recorded)
     }
 
     fn add_locked(&self, st: &mut MemstreamState, data: &str, now: SystemTime) -> Recorded {
@@ -375,7 +427,13 @@ impl Memstream {
 
     /// Stores an entry at an explicit offset (upstream `insert`); `ts: None` is
     /// "now". `None` when the stream was removed.
-    fn insert(&self, data: &str, offset: u64, ts: Option<SystemTime>) -> Option<Result<u64, BrokerError>> {
+    fn insert(
+        &self,
+        data: &str,
+        offset: u64,
+        ts: Option<SystemTime>,
+        wakes: &Wakes,
+    ) -> Option<Result<u64, BrokerError>> {
         let now = self.clock.now();
         let ts = ts.unwrap_or(now);
         let mut st = write(&self.state);
@@ -383,10 +441,13 @@ impl Memstream {
             return None;
         }
         if st.offset >= offset {
+            // A new stream stays without a deadline: queued, the next pass drops it.
+            self.reschedule(&mut st, wakes);
             return Some(Err(BrokerError { message: format!("offset {offset} is already taken") }));
         }
         st.offset = offset;
         self.append(&mut st, Entry { offset, timestamp: unix_secs(ts), data: data.to_owned() }, now);
+        self.reschedule(&mut st, wakes);
         Some(Ok(offset))
     }
 
@@ -398,7 +459,7 @@ impl Memstream {
     /// Installs restored state: the last assigned offset, the deadline (unix
     /// seconds) and the newest entries in ascending offsets, at most `limit`.
     /// `None`, with `entries` left in place, when the stream was removed.
-    fn restore(&self, offset: u64, deadline: i64, entries: &mut Vec<Entry>) -> Option<()> {
+    fn restore(&self, offset: u64, deadline: i64, entries: &mut Vec<Entry>, wakes: &Wakes) -> Option<()> {
         let mut st = write(&self.state);
         if st.removed {
             return None;
@@ -409,6 +470,7 @@ impl Memstream {
         while st.data.len() > self.limit {
             st.data.pop_front();
         }
+        self.reschedule(&mut st, wakes);
         Some(())
     }
 
@@ -433,15 +495,53 @@ impl Memstream {
         }
     }
 
-    /// One expiry pass over a stream of a broker's map (the caller holds the
-    /// map's write lock): expires entries and, when the stream's deadline is
-    /// before `now` (unix seconds), marks it removed in the same critical
-    /// section. Returns whether the map keeps it.
+    /// What a full expiry pass does to a stream of a broker's map (the caller
+    /// holds the map's write lock): expires entries and, when the stream's
+    /// deadline is before `now` (unix seconds), marks it removed in the same
+    /// critical section. Returns whether the map keeps it.
+    #[cfg(test)]
     fn sweep(&self, now: i64) -> bool {
         let mut st = write(&self.state);
         Self::expire_entries(&mut st, now - self.ttl);
         st.removed = st.deadline < now;
         !st.removed
+    }
+
+    /// The expiry pass's visit of a stream it found due at `now` (unix
+    /// seconds), without the map's lock: expires entries and queues the stream
+    /// for its next wake-up. Returns true when the stream's deadline has passed:
+    /// it is then left for [`Memstream::drop_if_expired`] (with the map's write
+    /// lock), still queued for a time already past.
+    fn visit(&self, now: i64, wakes: &Wakes) -> bool {
+        let mut st = write(&self.state);
+        if st.removed || st.scheduled > now {
+            // Removed already, or visited earlier in this pass.
+            return false;
+        }
+        Self::expire_entries(&mut st, now - self.ttl);
+        if st.deadline < now {
+            return true;
+        }
+        st.scheduled = i64::MAX;
+        self.reschedule(&mut st, wakes);
+        false
+    }
+
+    /// The end of [`Memstream::visit`] for a stream past its deadline (the
+    /// caller holds the map's write lock): marks it removed and returns true,
+    /// unless a write since then moved its deadline, which queues it again.
+    fn drop_if_expired(&self, now: i64, wakes: &Wakes) -> bool {
+        let mut st = write(&self.state);
+        if st.removed {
+            return false;
+        }
+        if st.deadline < now {
+            st.removed = true;
+            return true;
+        }
+        st.scheduled = i64::MAX;
+        self.reschedule(&mut st, wakes);
+        false
     }
 
     /// Calls `callback` for every entry after `offset`.
@@ -471,6 +571,39 @@ impl Memstream {
         // Stored timestamps need not be monotonic (`store` takes any), so every
         // entry is checked, as upstream does.
         read(&self.state).data.iter().filter(|e| e.timestamp >= since).for_each(callback);
+    }
+}
+
+/// The broker's streams by wake-up time (unix seconds, [`Memstream::wake`]),
+/// earliest first. Entries are hints: a stream may be queued more than once
+/// (a later time stays queued when a write schedules an earlier one), and the
+/// expiry pass skips a stream that is not due ([`Memstream::visit`]).
+#[derive(Default)]
+struct Wakes(Mutex<BinaryHeap<Reverse<Wake>>>);
+
+/// A stream's name and the time (unix seconds) it is queued for.
+type Wake = (i64, Arc<str>);
+
+impl Wakes {
+    fn push(&self, at: i64, name: &Arc<str>) {
+        lock(&self.0).push(Reverse((at, Arc::clone(name))));
+    }
+
+    /// Takes the names queued for `now` or earlier.
+    fn due(&self, now: i64) -> Vec<Arc<str>> {
+        let mut heap = lock(&self.0);
+        let mut due = Vec::new();
+        while heap.peek().is_some_and(|Reverse((at, _))| *at <= now) {
+            if let Some(Reverse((_, name))) = heap.pop() {
+                due.push(name);
+            }
+        }
+        due
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        lock(&self.0).len()
     }
 }
 
@@ -539,7 +672,9 @@ struct MemoryInner {
     clock: Arc<dyn Clock>,
     tracker: StreamsTracker,
     epoch: RwLock<String>,
-    streams: RwLock<HashMap<String, Arc<Memstream>>>,
+    streams: RwLock<HashMap<Arc<str>, Arc<Memstream>>>,
+    /// When each stream of `streams` is next due for the expiry pass.
+    wakes: Wakes,
     sessions: Mutex<SessionsState>,
     presence: Mutex<PresenceState>,
 }
@@ -595,6 +730,7 @@ impl Memory {
                 tracker: StreamsTracker::new(),
                 epoch: RwLock::new(nanoid(4)),
                 streams: RwLock::new(HashMap::new()),
+                wakes: Wakes::default(),
                 sessions: Mutex::new(SessionsState { entries: HashMap::new(), expiration: PriorityQueue::new() }),
                 presence: Mutex::new(PresenceState::default()),
             }),
@@ -612,7 +748,7 @@ impl Memory {
 
     /// Appends a message and returns its offset.
     pub fn add(&self, stream: &str, data: &str) -> u64 {
-        self.inner.on_stream(stream, |s| s.add_recorded(data)).offset
+        self.inner.on_stream(stream, |s| s.add_recorded(data, &self.inner.wakes)).offset
     }
 
     /// Stores a message at an explicit offset; `ts: None` means "now".
@@ -620,7 +756,7 @@ impl Memory {
         // Go converts the bytes with `string(data)`, which keeps invalid UTF-8;
         // history data is text here, so invalid sequences become U+FFFD.
         let data = String::from_utf8_lossy(data);
-        self.inner.on_stream(stream, |s| s.insert(&data, offset, ts))
+        self.inner.on_stream(stream, |s| s.insert(&data, offset, ts, &self.inner.wakes))
     }
 
     /// One expiration pass over history, sessions and presence.
@@ -637,7 +773,7 @@ impl Memory {
             }
             return Ok(None);
         }
-        let recorded = self.inner.on_stream(&msg.stream, |s| s.add_recorded(&msg.data));
+        let recorded = self.inner.on_stream(&msg.stream, |s| s.add_recorded(&msg.data, &self.inner.wakes));
         let msg = StreamMessage { epoch: self.epoch(), offset: recorded.offset, ..msg.clone() };
         if let Some(b) = &self.inner.broadcaster {
             b.broadcast(&msg);
@@ -663,7 +799,7 @@ impl Memory {
                 message: format!("restored entries of {name} must be contiguous and end at offset {max_offset}"),
             });
         }
-        self.inner.on_stream(name, |s| s.restore(max_offset, deadline, &mut entries));
+        self.inner.on_stream(name, |s| s.restore(max_offset, deadline, &mut entries, &self.inner.wakes));
         Ok(())
     }
 
@@ -703,12 +839,21 @@ impl MemoryInner {
         if let Some(s) = read(&self.streams).get(name) {
             return s.clone();
         }
-        write(&self.streams)
-            .entry(name.to_owned())
-            .or_insert_with(|| {
-                Arc::new(Memstream::new(self.config.history_ttl, self.config.history_limit, self.clock.clone()))
-            })
-            .clone()
+        let mut streams = write(&self.streams);
+        if let Some(s) = streams.get(name) {
+            return s.clone();
+        }
+        let name: Arc<str> = name.into();
+        let stream = Arc::new(Memstream::named(
+            Arc::clone(&name),
+            self.config.history_ttl,
+            self.config.history_limit,
+            self.clock.clone(),
+        ));
+        // Not queued yet: the write that follows (`on_stream`) queues it, and
+        // a pass meanwhile leaves it alone, as if it came after the write.
+        streams.insert(name, Arc::clone(&stream));
+        stream
     }
 
     /// Runs `write` on the stream `name`, created if missing. `write` returns
@@ -752,13 +897,42 @@ impl MemoryInner {
     }
 
     fn expire(&self) {
-        {
-            let now = unix_secs(self.clock.now());
-            // Lock order: map, then each stream (`Memstream::sweep`).
-            write(&self.streams).retain(|_, stream| stream.sweep(now));
-        }
+        self.expire_streams();
         self.expire_sessions_cache();
         self.expire_presence();
+    }
+
+    /// Expires the entries of the streams that are due and drops the streams
+    /// past their deadline: what a pass over every stream would do, since the
+    /// others are not due ([`Memstream`]). Only dropping a stream takes the
+    /// map's write lock.
+    fn expire_streams(&self) {
+        let now = unix_secs(self.clock.now());
+        let due = self.wakes.due(now);
+        if due.is_empty() {
+            return;
+        }
+        let mut expired = Vec::new();
+        {
+            let streams = read(&self.streams);
+            for name in due {
+                if let Some(stream) = streams.get(&name)
+                    && stream.visit(now, &self.wakes)
+                {
+                    expired.push((name, Arc::clone(stream)));
+                }
+            }
+        }
+        if expired.is_empty() {
+            return;
+        }
+        // Lock order: map, then each stream.
+        let mut streams = write(&self.streams);
+        for (name, stream) in expired {
+            if stream.drop_if_expired(now, &self.wakes) && streams.get(&name).is_some_and(|s| Arc::ptr_eq(s, &stream)) {
+                streams.remove(&name);
+            }
+        }
     }
 
     fn expire_sessions_cache(&self) {
@@ -1721,6 +1895,69 @@ mod tests {
         );
     }
 
+    /// A store that fails into a new stream leaves it without a deadline: the
+    /// next pass drops it.
+    #[test]
+    fn memory_a_stream_left_by_a_failed_store_is_dropped_by_the_next_pass() {
+        let broker = Memory::new(None, None, &Config::new(), TestClock::new());
+        assert!(broker.store("s", b"m", 0, None).is_err());
+        assert_eq!(Some(vec![]), stored(&broker, "s"));
+        broker.expire();
+        assert_eq!(None, stored(&broker, "s"));
+    }
+
+    /// Each new stream is queued once, by its first write.
+    #[test]
+    fn memory_a_new_stream_is_queued_once() {
+        let broker = Memory::new(None, None, &Config::new(), TestClock::new());
+        for i in 0..100 {
+            broker.add(&format!("s{i}"), "a");
+            broker.add(&format!("s{i}"), "b");
+        }
+        assert_eq!(100, broker.inner.wakes.len());
+    }
+
+    /// Streams with the same wake-up time are all handled by one pass, and a
+    /// pass with nothing due leaves the queue as it is.
+    #[test]
+    fn memory_streams_due_at_the_same_time_expire_together() {
+        let clock = TestClock::new();
+        let mut config = Config::new();
+        config.history_ttl = 1;
+        let broker = Memory::new(None, None, &config, clock.clone());
+        for i in 0..100 {
+            broker.add(&format!("s{i}"), "a");
+        }
+        broker.expire();
+        let queued = broker.inner.wakes.len();
+        assert_eq!(100, queued, "one wake-up per stream");
+        broker.expire();
+        assert_eq!(queued, broker.inner.wakes.len(), "nothing was due");
+        clock.advance(Duration::from_secs(2));
+        broker.expire();
+        assert!((0..100).all(|i| stored(&broker, &format!("s{i}")) == Some(vec![])));
+    }
+
+    /// A stream written all the time stays queued about once: writes that move
+    /// its wake-up time later do not queue it again.
+    #[test]
+    fn memory_a_busy_stream_stays_queued_once() {
+        let clock = TestClock::new();
+        let mut config = Config::new();
+        config.history_ttl = 3;
+        config.history_limit = 5;
+        let broker = Memory::new(None, None, &config, clock.clone());
+        for _ in 0..50 {
+            for _ in 0..10 {
+                broker.add("s", "m");
+            }
+            clock.advance(Duration::from_secs(1));
+            broker.expire();
+        }
+        assert!(broker.inner.wakes.len() <= 2, "{} queued", broker.inner.wakes.len());
+        assert_eq!(5, stored(&broker, "s").unwrap().len());
+    }
+
     /// A stream dropped while a stale wake-up for it is queued, then created
     /// again: the new stream is not affected by the old one's entries.
     #[test]
@@ -1989,7 +2226,7 @@ mod tests {
         let entry = |offset| Entry { timestamp: 1, offset, data: format!("m{offset}") };
         let mut entries = vec![entry(2), entry(3)];
 
-        assert_eq!(None, stream.restore(3, i64::MAX, &mut entries));
+        assert_eq!(None, stream.restore(3, i64::MAX, &mut entries, &Wakes::default()));
 
         assert_eq!(vec![entry(2), entry(3)], entries, "the entries stay with the caller");
         let st = read(&stream.state);
