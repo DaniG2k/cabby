@@ -67,6 +67,7 @@ client path adds one.
 | D-053 | embedded NATS server records come from the child process |
 | D-148 | `Redis stream handler failed` once per pending entry, then at debug level as `Redis stream handler failed again` |
 | D-056 | `failed to handle incoming message` with `error="too many deeply nested messages in progress"` for a deep message dropped at the cap |
+| D-137 | a session's lines name a valid `X-Request-ID` as `request_id=` after `sid=`, which the server generated (with `--request_id_as_session_id`, the header is the `sid` and nothing is added) |
 | D-140 | an unsubscribe with no presence to remove logs `DBG no presence to remove`, not `ERR failed to remove presence` |
 
 Lines Cabby logs that Go does not, all recorded: the D-003 Redis resubscription warnings,

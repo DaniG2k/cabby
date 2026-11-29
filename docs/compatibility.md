@@ -40,7 +40,10 @@ startup; remove the setting, or set a real secret. `none` still turns off a sing
 as `--http_rpc_secret=none` (D-086, [`docs/configuration.md`](configuration.md#secrets-and-none)).
 `--allowed_origins` also accepts full origins such as `https://app.example.com`, which never
 match in AnyCable, and Cabby warns at startup about entries that can never match (D-128,
-[`docs/configuration.md`](configuration.md#allowed-origins)).
+[`docs/configuration.md`](configuration.md#allowed-origins)). Cabby generates every session id
+(and Pusher socket id) and logs a valid `X-Request-ID` as `request_id=`;
+`--request_id_as_session_id` makes the header the session id (D-137,
+[`docs/configuration.md`](configuration.md#session-ids)).
 
 ## Supported for compatibility
 

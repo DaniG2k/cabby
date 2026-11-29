@@ -8,6 +8,31 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Changed (new defaults)
+
+- **Breaking:** the server generates every session id. A WebSocket, SSE or Durable Streams
+  session gets a generated id (21 characters) and a Pusher connection a generated socket id,
+  also when the request has a valid `X-Request-ID`; before, a valid `X-Request-ID` became the
+  session id (and, in Pusher's `<digits>.<digits>` format, the socket id). A session id is chosen
+  by the server and belongs to one connection. The request id stays
+  in the logs: the session's lines name it as `request_id=` after `sid=`. Session restore
+  (`X-Cabby-Restore-Sid`, `X-AnyCable-Restore-Sid`, `?sid=`) works as before (D-137).
+
+  Who is affected: setups where a proxy or client sets `X-Request-ID` and something relies on the
+  session id being that value, such as an application that looks sessions up by the request id,
+  log searches that join the proxy's request id with `sid=`, or Pusher clients that pick their
+  socket id through the header instead of reading it from `pusher:connection_established`. To
+  keep the old behavior, set `--request_id_as_session_id` (`CABBY_REQUEST_ID_AS_SESSION_ID=true`,
+  or `request_id_as_session_id = true` under `[server]`); it is a Cabby-only setting with no
+  `ANYCABLE_*` name, so an `ANYCABLE_*` variable does not set it
+  ([`docs/configuration.md`](docs/configuration.md#session-ids)). Other setups need no change.
+- **Breaking (Rust embedding API):** `cabby_server::server::Config`, `ws::Config`, `sse::Config`
+  and `ds::Config` have a `request_id_as_session_id` field (off by default),
+  `server::RequestInfo` has a `request_id` field and `RequestInfo::for_session`, and
+  `node::SessionOption` has a `RequestId` variant. `RequestInfo::new` generates the session id.
+
 ## [0.5.11] - 2026-11-30
 
 Cabby 0.5.11 fixes the catch-up after a pub/sub outage that 0.5.10 added: messages are no longer

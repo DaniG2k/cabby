@@ -71,6 +71,7 @@ means `false`.
 | `--redis_broker_key_prefix`, `--redis_broker_timeout` | `CABBY_REDIS_BROKER_KEY_PREFIX`, `CABBY_REDIS_BROKER_TIMEOUT` only |
 | `--redis_sentinel_tls` | `CABBY_REDIS_SENTINEL_TLS` only |
 | `--metrics_namespace` | `CABBY_METRICS_NAMESPACE` only |
+| `--request_id_as_session_id` | `CABBY_REQUEST_ID_AS_SESSION_ID` only |
 | `--postgres_url`, `--postgres_*` | `CABBY_POSTGRES_URL`, `CABBY_POSTGRES_*` only |
 
 Two settings aren't flags and follow the same order: `CABBY_FILTER_LOGS` / `ANYCABLE_FILTER_LOGS`
@@ -87,7 +88,9 @@ does nothing. The same goes for the Redis broker's `--redis_broker_key_prefix` a
 `--redis_sentinel_tls` (`CABBY_REDIS_SENTINEL_TLS`, `sentinel_tls` in `[redis]`, deviation D-115;
 see [Sentinel and TLS](redis-broker.md#sentinel-and-tls)), and for `--metrics_namespace`
 (`CABBY_METRICS_NAMESPACE`, `namespace` in `[metrics]`, deviation D-133; see
-[Metrics names](#metrics-names)).
+[Metrics names](#metrics-names)), and for `--request_id_as_session_id`
+(`CABBY_REQUEST_ID_AS_SESSION_ID`, `request_id_as_session_id` in `[server]`, deviation D-137; see
+[Session ids](#session-ids)).
 So do the `--postgres_*` settings of the PostgreSQL adapters (`CABBY_POSTGRES_URL` and
 the others, the `[postgres]` section, deviations D-070 and D-071; see
 [`postgres.md`](postgres.md)). In a configuration file, their keys work under any of the four file names.
@@ -168,6 +171,32 @@ WRN allowed_origins entry "https://app.example.com/path" never matches and is ig
 
 The other reasons are a scheme other than `http` or `https`, an empty host, whitespace inside the
 entry, and a host or port that no origin has. `cabby --print-config` prints the setting as written.
+
+## Session ids
+
+The server generates every session id: 21 characters for a WebSocket, SSE or Durable Streams
+session, and a socket id in Pusher's format (`<digits>.<digits>`) for a Pusher connection. A
+session id is chosen by the server and belongs to one connection. The application gets it in its
+RPC calls (`sid`), and the client in the welcome message when the application or the protocol
+sends it there.
+
+A valid `X-Request-ID` request header (printable ASCII without spaces, at most 128 bytes), such
+as the one a proxy adds, is kept for the logs: the session's lines name it after the session id,
+
+```text
+DBG WebSocket session established nodeid=xbRhtB sid=NsH_e59GkJgF-cO1IsQyv request_id=4b1f0a7c-req
+```
+
+An invalid header is ignored. To pass the header to the application, add it to `--headers`
+(`--headers=cookie,x-request-id`).
+
+`--request_id_as_session_id` (`CABBY_REQUEST_ID_AS_SESSION_ID=true`, or
+`request_id_as_session_id = true` under `[server]`) makes a valid `X-Request-ID` the session
+id (and, in Pusher's format, the socket id), for setups that rely on it; then nothing more is
+logged, since the header is the `sid`. It is a Cabby-only setting, off by
+default, and has no `ANYCABLE_*` name (deviation D-137). Session restore
+(`X-Cabby-Restore-Sid`, `X-AnyCable-Restore-Sid`, `?sid=`) works the same with the setting on or
+off.
 
 ## Request body limits
 
@@ -278,6 +307,7 @@ sessions touch every `presence_ttl / 2`. With the Redis broker, give every serve
 Nothing has to change: an `anycable.toml` and `ANYCABLE_*` variables keep working. When
 convenient, rename the file to `cabby.toml` and the variables to `CABBY_*`; clients and the RPC
 application can move to the Cabby header names above, and `--metrics_namespace=cabby` renames the
-metrics. Rename all of a
+metrics. To use a valid `X-Request-ID` as the session id, set `--request_id_as_session_id` (see
+[Session ids](#session-ids)). Rename all of a
 deployment's variables at once, or remove the old ones, so that no stale `ANYCABLE_*` value is
 left behind the warning above.
