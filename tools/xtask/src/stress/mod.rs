@@ -632,7 +632,10 @@ fn hex(bytes: &[u8]) -> String {
 /// The shell script a builder container runs. A patched build copies the source
 /// (without `target/`, `.git` and the reference checkout) and applies the patch
 /// to the copy, in `/build/patched-src` (the build cache: on Linux the builder
-/// runs as the invoking user, who cannot write to `/`).
+/// runs as the invoking user, who cannot write to `/`). The files the patch
+/// changed get the patch file's modification time, so the next build of the same
+/// patch (its own target directory) finds them unchanged and builds
+/// incrementally instead of recompiling the crates they belong to.
 pub fn build_script(target_dir: &str, patched: bool) -> String {
     let cargo = format!(
         "cargo build --release --locked -p cabby-server -p cabby-bench --bin cabby --bin cabby-bench --target-dir {target_dir}"
@@ -641,7 +644,8 @@ pub fn build_script(target_dir: &str, patched: bool) -> String {
         format!(
             "set -eu; rm -rf /build/patched-src; mkdir -p /build/patched-src; cd /src; \
              tar --exclude=./target --exclude=./.git --exclude=./compat/reference -cf - . | tar -xf - -C /build/patched-src; \
-             cd /build/patched-src; patch -p1 --forward < /patch/source.diff; {cargo}"
+             cd /build/patched-src; touch /build/patched-src.mark; patch -p1 --forward < /patch/source.diff; \
+             find . -newer /build/patched-src.mark -type f -exec touch -r /patch/source.diff {{}} +; {cargo}"
         )
     } else {
         format!("set -eu; cd /src; {cargo}")
@@ -1125,6 +1129,7 @@ mod tests {
         let s = build_script("/build/patch-abc", true);
         assert!(s.contains("patch -p1 --forward < /patch/source.diff") && s.contains("cd /build/patched-src;"), "{s}");
         assert!(!s.contains(" /work"), "nothing outside the build cache is written: {s}");
+        assert!(s.contains("-exec touch -r /patch/source.diff {} +;"), "patched files keep a stable time: {s}");
         assert!(s.contains("--exclude=./target"), "{s}");
     }
 
