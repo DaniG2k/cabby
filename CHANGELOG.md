@@ -25,9 +25,10 @@ Differences from the AnyCable Go server are listed by ID in
   once: a lost reply or a server that dies at a bad moment no longer loses it. When every server
   lost Redis for a while, touches come before expiry, so connected members are not announced as
   leaving. A restored session (`X-ANYCABLE-RESTORE-SID`) keeps its presence on the server that
-  restores it, and an unsubscribe from a stream without presence costs no round trip. Needs Redis 6 or later; the ACL in
-  [`docs/redis-broker.md`](docs/redis-broker.md#redis-acl) lists the extra commands. The memory
-  and SQLite brokers keep presence per server, and the NATS and Postgres brokers keep none.
+  restores it, and an unsubscribe from a stream without presence costs no round trip. Needs
+  Redis 6 or later; the ACL in [`docs/redis-broker.md`](docs/redis-broker.md#redis-acl) lists
+  the extra commands. The memory and SQLite brokers keep presence per server, and the NATS and
+  Postgres brokers keep none.
 - Recovery metrics (D-145): `history_requests_total` (client requests for stream history over
   WebSocket, SSE and Durable Streams), `rejected_history_requests_total` (those answered with
   `reject_history` or `410 Gone`), `history_msg_total` (messages sent from history),
