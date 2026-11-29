@@ -31,6 +31,10 @@ Differences from the AnyCable Go server are listed by ID in
 - Session timers: re-arming after a ping, pong, keepalive or presence timer fires no longer takes
   the process-wide timer lock to stop the timer that just fired, one lock fewer per timer for
   every session.
+- An ordinary unsubscribe no longer logs `ERR failed to remove presence` (`error="stream not
+  found"` with the memory or SQLite broker when the session joined no presence there, `error="presence
+  not supported"` with brokers without presence). It is now a debug line, `no presence to remove`;
+  other errors still log at error level (D-140).
 
 ## [0.5.5] - 2026-11-29
 

@@ -310,6 +310,16 @@ struct Lifecycle {
     closed: bool,
 }
 
+/// Whether a `presence_remove` error means there was no presence to remove:
+/// the broker keeps none (`presence not supported`), or none for the stream or
+/// the session (the memory and SQLite brokers' texts).
+fn nothing_to_remove(e: &BrokerError) -> bool {
+    matches!(
+        e.message.as_str(),
+        "presence not supported" | "stream not found" | "presence info not found" | "presence record not found"
+    )
+}
+
 /// The whole application: hub, broker, controller and disconnector (upstream
 /// `node.Node`).
 pub struct Node {
@@ -1067,8 +1077,14 @@ impl Node {
         // Make sure presence is removed on explicit unsubscribe
         if !presence_stream.is_empty() {
             log_debug!(s.logger(), "remove presence", "stream" => &presence_stream);
-            if let Err(e) = self.broker().presence_remove(&presence_stream, &s.get_id()) {
-                log_error!(s.logger(), "failed to remove presence", "error" => e.message);
+            match self.broker().presence_remove(&presence_stream, &s.get_id()) {
+                Ok(_) => {}
+                // The session joined no presence there, or the broker keeps none:
+                // an ordinary unsubscribe (D-140; Go logs an error).
+                Err(e) if nothing_to_remove(&e) => {
+                    log_debug!(s.logger(), "no presence to remove", "stream" => &presence_stream, "error" => e.message);
+                }
+                Err(e) => log_error!(s.logger(), "failed to remove presence", "error" => e.message),
             }
         }
 

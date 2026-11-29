@@ -180,22 +180,116 @@ fn logprobe(debug: bool) -> (String, Vec<String>, Vec<u16>) {
     (output, vec![sid], ports)
 }
 
+/// Go logs `ERR failed to remove presence` when an unsubscribe finds no
+/// presence to remove; Cabby does not (D-140).
+const NO_PRESENCE_TO_REMOVE: &str = "ERR failed to remove presence ";
+
+/// `expected` for the backend under test: on Cabby, without the line of
+/// D-140 and with `rust_only` (its debug line) instead.
+fn for_backend<'a>(expected: &[&'a str], rust_only: &[&'a str]) -> Vec<&'a str> {
+    match cabby_testkit::backend() {
+        cabby_testkit::Backend::Go => expected.to_vec(),
+        cabby_testkit::Backend::Rust => expected
+            .iter()
+            .copied()
+            .filter(|l| !l.starts_with(NO_PRESENCE_TO_REMOVE))
+            .chain(rust_only.iter().copied())
+            .collect(),
+    }
+}
+
 /// regression-for: node/node_test.go#TestUnsubscribe
 /// note: Review finding H7: the node, session and hub layers logged nothing. The review's logprobe scenario at the default level must print the same lines as Go: `failed to handle incoming message` warnings, `failed to remove presence`, `no RPC configured`, `closing active connections`.
+/// note: Deviation D-140: Cabby does not log `failed to remove presence` for the unsubscribe (the no-op broker has no presence); the other lines are Go's.
 #[test]
 fn logprobe_lines_match_go_at_the_default_level() {
     let (output, sids, ports) = logprobe(false);
     let lines = normalized(&output, &sids, &ports, None);
-    assert_lines(&lines, LOGPROBE_DEFAULT, &output);
+    assert_lines(&lines, &for_backend(LOGPROBE_DEFAULT, &[]), &output);
 }
 
 /// regression-for: node/node_test.go#TestUnsubscribe
 /// note: Review finding H7: with `--debug`, the per-message trace (incoming message, controller results, hub registrations and subscriptions, presence removal, shutdown) must match Go's lines and attributes.
+/// note: Deviation D-140: for the unsubscribe Cabby logs `DBG no presence to remove` (the no-op broker has no presence) instead of `ERR failed to remove presence`; the other lines are Go's.
 #[test]
 fn logprobe_lines_match_go_at_debug_level() {
     let (output, sids, ports) = logprobe(true);
     let lines = normalized(&output, &sids, &ports, None);
-    assert_lines(&lines, LOGPROBE_DEBUG, &output);
+    assert_lines(
+        &lines,
+        &for_backend(
+            LOGPROBE_DEBUG,
+            &["DBG no presence to remove context=node sid=SID1 stream=public1 error=\"presence not supported\""],
+        ),
+        &output,
+    );
+}
+
+/// A signed stream name as Rails signs it: `base64(json(stream)) + "--" +
+/// hex(hmac_sha256(secret, base64))`.
+fn signed_stream(secret: &str, stream: &str) -> String {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(json!(stream).to_string());
+    format!("{encoded}--{}", cabby_testkit::pusher_auth::hmac_sha256_hex(secret, &encoded))
+}
+
+/// One session subscribes to two signed streams on a server with
+/// `broker_args`, joins no presence, and unsubscribes from the second; the
+/// server then stops. Returns its output.
+fn unsubscribe_without_presence(broker_args: &[String]) -> String {
+    const SECRET: &str = "presence-secret";
+    let mut args = vec!["--noauth", "--norpc", "--broadcast_adapter=http", "--streams_secret=presence-secret"];
+    args.extend(broker_args.iter().map(String::as_str));
+    let sut = Sut::start(&args);
+    let (mut c, _) = connect(&sut);
+    let ids: Vec<String> = ["first", "second"]
+        .iter()
+        .map(|s| json!({"channel": "$pubsub", "signed_stream_name": signed_stream(SECRET, s)}).to_string())
+        .collect();
+    for id in &ids {
+        c.send(&json!({"command": "subscribe", "identifier": id}));
+        receive_type(&mut c, "confirm_subscription");
+    }
+    c.send(&json!({"command": "unsubscribe", "identifier": ids[1]}));
+    // Commands are handled in order: the unsubscribe is done when the pong comes.
+    c.send(&json!({"command": "ping"}));
+    receive_type(&mut c, "pong");
+    let output = stop(sut);
+    drop(c);
+    output
+}
+
+/// Checks the presence lines of an unsubscribe without presence: Go logs
+/// `ERR failed to remove presence` with `go_error`, Cabby logs nothing about it.
+fn assert_no_presence_error(output: &str, go_error: &str) {
+    let lines: Vec<&str> = output.lines().filter(|l| l.contains("failed to remove presence")).collect();
+    match cabby_testkit::backend() {
+        cabby_testkit::Backend::Go => {
+            assert_eq!(1, lines.len(), "{output}");
+            assert!(lines[0].contains(" ERR ") && lines[0].contains(go_error), "{}", lines[0]);
+        }
+        cabby_testkit::Backend::Rust => assert!(lines.is_empty(), "{output}"),
+    }
+}
+
+/// regression-for: node/node_test.go#TestUnsubscribe
+/// note: Deviation D-140: unsubscribing from a signed stream on which the session joined no presence (memory broker): Go logs `ERR failed to remove presence ... error="stream not found"`; Cabby logs nothing at the default level (a debug line says there was no presence to remove).
+#[test]
+fn deviation_d140_unsubscribe_without_presence_logs_no_error() {
+    let output = unsubscribe_without_presence(&["--broker=memory".to_owned()]);
+    assert_no_presence_error(&output, "error=\"stream not found\"");
+}
+
+/// regression-for: node/node_test.go#TestUnsubscribe
+/// note: Deviation D-140: the same with the SQLite broker, which keeps presence as the memory broker does: no error line.
+/// note: not_observable on Go: AnyCable rejects --broker=sqlite.
+#[test]
+fn deviation_d140_unsubscribe_without_presence_logs_no_error_with_the_sqlite_broker() {
+    cabby_testkit::sqlite_broker::rust_only();
+    let dir = cabby_testkit::sqlite_broker::DataDir::new("d140");
+    let args = cabby_testkit::sqlite_broker::server_args(&dir.db(), &[]);
+    let output = unsubscribe_without_presence(&args);
+    assert_no_presence_error(&output, "");
 }
 
 fn broadcast(sut: &Sut, body: &Value) {

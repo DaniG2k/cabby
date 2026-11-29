@@ -66,10 +66,11 @@ client path adds one.
 | D-052 | Redis publishing failures are logged (Go ignores them) |
 | D-053 | embedded NATS server records come from the child process |
 | D-056 | `failed to handle incoming message` with `error="too many deeply nested messages in progress"` for a deep message dropped at the cap |
+| D-140 | an unsubscribe with no presence to remove logs `DBG no presence to remove`, not `ERR failed to remove presence` |
 
 Lines Cabby logs that Go does not, all recorded: the D-003 Redis resubscription warnings,
 D-044's `embedded NATS server exited unexpectedly`, D-052's publishing failures,
-D-056's dropped deep messages, D-117's `shutdown step panicked` (error, with `error=` the
+D-056's dropped deep messages, D-140's `no presence to remove` (debug, in place of an error line), D-117's `shutdown step panicked` (error, with `error=` the
 panic message; a Go process ends at the panic).
 
 ## Coverage
@@ -283,7 +284,7 @@ call sites are found by the message text (`grep -rn '"<message>"' crates`).
 | `node/node.go:602` | DBG | `unsubscribed` | `crates/cabby-core/src/hub.rs:691`, `crates/cabby-core/src/hub.rs:728`, `crates/cabby-server/src/node/app.rs:940` | matched |  |
 | `node/node.go:618` | ERR | `failed to persist session in cache` | `crates/cabby-server/src/node/app.rs:658` | matched |  |
 | `node/node.go:624` | DBG | `remove presence` | `crates/cabby-server/src/node/app.rs:957` | matched |  |
-| `node/node.go:626` | ERR | `failed to remove presence` | `crates/cabby-server/src/node/app.rs:959` | matched |  |
+| `node/node.go:626` | ERR | `failed to remove presence` | `crates/cabby-server/src/node/app.rs:959` | matched | D-140: at debug level, as `no presence to remove`, when there was no presence to remove |
 | `node/node.go:651` | DBG | `skip perform result: closed` | `crates/cabby-server/src/node/app.rs:983` | matched |  |
 | `node/node.go:659` | DBG | `controller perform` | `crates/cabby-server/src/node/app.rs:991` | matched |  |
 | `node/node.go:671` | ERR | `failed to persist session in cache` | `crates/cabby-server/src/node/app.rs:658` | matched |  |
