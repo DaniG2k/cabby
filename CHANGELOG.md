@@ -19,6 +19,32 @@ Differences from the AnyCable Go server are listed by ID in
   ([`docs/stress-testing.md`](docs/stress-testing.md)). Development tooling; the server is
   unchanged.
 
+### Changed
+
+- SSE and Durable Streams: a client that takes nothing for 5 s while events wait for it is now
+  disconnected with its connection closed, and counts in `timeout_server_msg_total` (and
+  `failed_server_msg_total`), as a WebSocket client does. Before, its session closed but its
+  connection stayed open with up to 2 MiB queued, and no timeout was counted. Such a client reads
+  what was already sent, then the end of the connection; `EventSource` reconnects (D-141).
+- The node's task pool (timer callbacks, session writes) has at most 512 threads again. With the
+  change below it never comes near: in the stress runner its peak was 15 to 47 threads.
+
+### Fixed
+
+- SSE and Durable Streams: writes to a client that stops reading no longer wait for it on a
+  thread. The event is refused and kept until the client reads, as over a WebSocket, its pings
+  are queued behind it, and the queue holds the broadcast the hub encoded once instead of a copy
+  per client. Measured with the stress runner (`cargo xtask stress`, each stalled client filled
+  with 40 broadcasts of 64 KiB): with 300 stalled clients, 73 server threads at peak instead of
+  775 and 27 MiB RSS instead of 659 MiB; with 800, 109 threads and 43 MiB, where 0.5.6 passed
+  2,000 threads and was stopped. Reading clients' p99 latency stays at 1 to 2 ms (D-141).
+- A graceful shutdown with SSE clients that do not read takes about 5 s (their write timeout)
+  instead of the whole shutdown timeout: 4.5 s instead of 30 s with 300 or 800 such clients
+  (D-141).
+- SSE and Durable Streams requests run their sign-in, subscriptions and disconnect on the node's
+  command pool, as WebSocket sessions do, instead of a thread each: a burst of 800 requests ending
+  at once no longer starts 512 threads.
+
 ## [0.5.6] - 2026-11-29
 
 Cabby 0.5.6 starts on Fly.io with the published image, closes SSE and Durable Streams
