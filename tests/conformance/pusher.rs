@@ -516,7 +516,7 @@ fn deviation_d136_presence_joiner_gets_no_member_added_for_itself_with_the_redis
 /// regression-for: features/pusher-presence.testfile#scenario
 /// note: Deviation D-143: two servers with the Redis broker keep one member list per presence channel: alice's `subscription_succeeded` on server one lists bob, who joined on server two (count 2); bob gets one `member_added` for alice and alice none for herself (D-136); the users endpoint of both servers lists both.
 /// note: A second socket of alice on server two: `subscription_succeeded` with count 2 and no `member_added` for anyone. It unsubscribes: nothing is sent and both are still listed. Her socket on server one unsubscribes: bob gets one `member_removed` and both servers list bob only.
-/// note: ordering: as in `deviation_d136_presence_joiner_gets_no_member_added_for_itself`; before alice joins, the users endpoint is polled (bounded) until bob is listed. not_observable on Go: AnyCable rejects --broker=redis.
+/// note: ordering: as in `deviation_d136_presence_joiner_gets_no_member_added_for_itself`; before alice joins, the users endpoint is polled (bounded) until bob is listed and a REST event marks his join as delivered. not_observable on Go: AnyCable rejects --broker=redis.
 #[test]
 fn deviation_d143_pusher_presence_is_one_list_across_servers() {
     cabby_testkit::redis_broker::rust_only();
@@ -573,7 +573,7 @@ fn deviation_d143_pusher_presence_is_one_list_across_servers() {
 /// regression-for: pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)
 /// regression-for: features/pusher-presence.testfile#scenario
 /// note: Deviation D-143: two servers with the Redis broker and a 2 s presence TTL; alice joins on server one, which is then killed (SIGKILL, no shutdown). After the TTL bob, on server two, gets one `member_removed` for alice, and the users endpoint lists bob only; bob, still connected, is not removed.
-/// note: ordering: the broker's keys are polled (bounded) until alice's presence is gone, then a REST event marks that nothing else followed. not_observable on Go: AnyCable rejects --broker=redis.
+/// note: ordering: before alice joins, the users endpoint is polled (bounded) until bob is listed and a REST event marks his join as delivered; the broker's keys are polled (bounded) until alice's presence is gone, then a REST event marks that nothing else followed. not_observable on Go: AnyCable rejects --broker=redis.
 #[test]
 fn deviation_d143_pusher_members_of_a_killed_server_are_removed_after_the_ttl() {
     cabby_testkit::redis_broker::rust_only();
@@ -584,6 +584,8 @@ fn deviation_d143_pusher_members_of_a_killed_server_are_removed_after_the_ttl() 
 
     let (mut bob, _) = join(&two, "2026.1", channel, "bob");
     assert_eq!(vec!["bob"], users_when(&two, channel, |ids| !ids.is_empty()));
+    rest_marker(&two, channel, "m0-rest");
+    assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m0-rest"));
     let (mut alice, _) = join(&one, "2026.2", channel, "alice");
     client_marker(&mut alice, channel, "m1-client");
     assert_eq!(vec![member_added(channel, "alice")], frames_before(&mut bob, "m1-client"));
@@ -606,7 +608,7 @@ fn deviation_d143_pusher_members_of_a_killed_server_are_removed_after_the_ttl() 
 /// regression-for: pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)
 /// regression-for: features/pusher-presence.testfile#scenario
 /// note: Deviation D-143: presence lost in Redis (the channel's presence keys deleted, as a restart without persistence would) comes back with the next touches of the sockets still connected: alice (server one) and bob (server two) are listed again, each gets one `member_added` for the other, and neither gets one for itself (D-136 for a join added again by the broker).
-/// note: ordering: each socket waits (bounded) for the other's `member_added`; a REST event afterwards marks that nothing else followed. not_observable on Go: AnyCable rejects --broker=redis.
+/// note: ordering: before alice joins, the users endpoint is polled (bounded) until bob is listed and a REST event marks his join as delivered; after the keys are deleted each socket waits (bounded) for the other's `member_added`, and a REST event afterwards marks that nothing else followed. not_observable on Go: AnyCable rejects --broker=redis.
 #[test]
 fn deviation_d143_pusher_presence_lost_in_redis_comes_back_without_own_member_added() {
     cabby_testkit::redis_broker::rust_only();
@@ -617,6 +619,8 @@ fn deviation_d143_pusher_presence_lost_in_redis_comes_back_without_own_member_ad
 
     let (mut bob, _) = join(&two, "2026.1", channel, "bob");
     assert_eq!(vec!["bob"], users_when(&two, channel, |ids| !ids.is_empty()));
+    rest_marker(&two, channel, "m0-rest");
+    assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m0-rest"));
     let (mut alice, _) = join(&one, "2026.2", channel, "alice");
     client_marker(&mut alice, channel, "m1-client");
     assert_eq!(vec![member_added(channel, "alice")], frames_before(&mut bob, "m1-client"));
