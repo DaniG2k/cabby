@@ -28,10 +28,14 @@ use std::time::{Duration, Instant};
 
 use crate::cancel::CancelToken;
 
+pub mod churn;
 pub mod disconnect;
+mod load;
+pub mod pusher_fanout;
 pub mod reconnect_floods;
 mod slow;
 pub mod soak;
+pub mod streams;
 pub mod stress_publications;
 pub mod timers;
 

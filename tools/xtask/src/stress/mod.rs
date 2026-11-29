@@ -138,6 +138,103 @@ pub enum StressCmd {
         #[command(flatten)]
         run: RunArgs,
     },
+    /// Many streams with history under the memory broker (some with presence)
+    /// while a few take a steady broadcast load and history is requested: 20000
+    /// streams of 3 messages, 500 presence clients, 200 readers of 5 of 200 hot
+    /// streams, 1000 broadcasts/s and 100 history requests/s for 20 s. At most
+    /// 200000 streams, 5000 presence clients, 2000 readers, 5000 broadcasts/s and
+    /// 120 s without --i-know.
+    Streams {
+        /// Streams with history (default 20000, maximum 200000).
+        #[arg(long, default_value_t = 20_000, allow_negative_numbers = true)]
+        streams: i64,
+        /// Messages stored in each stream before the run (default 3, maximum 20).
+        #[arg(long, default_value_t = 3, allow_negative_numbers = true)]
+        history: i64,
+        /// Clients that join a stream's presence (default 500, maximum 5000).
+        #[arg(long, default_value_t = 500, allow_negative_numbers = true)]
+        presence: i64,
+        /// Streams that take the broadcast load (default 200, maximum 10000).
+        #[arg(long, default_value_t = 200, allow_negative_numbers = true)]
+        hot: i64,
+        /// Clients that time deliveries (default 200, maximum 2000).
+        #[arg(long, default_value_t = 200, allow_negative_numbers = true)]
+        readers: i64,
+        /// Broadcasts per second (default 1000, maximum 5000).
+        #[arg(long, default_value_t = 1000, allow_negative_numbers = true)]
+        rate: i64,
+        /// History requests per second (default 100, maximum 2000).
+        #[arg(long, default_value_t = 100, allow_negative_numbers = true)]
+        history_rate: i64,
+        /// Seconds of load (default 20, maximum 120).
+        #[arg(long, default_value_t = 20, allow_negative_numbers = true)]
+        duration: i64,
+        #[command(flatten)]
+        run: RunArgs,
+    },
+    /// Fan-out over the Pusher protocol with the Pusher HTTP API as the
+    /// publisher, sized like `fanout`: 1000 clients with 5 of 100 channels, 1000
+    /// channel broadcasts/s for 20 s, one channel per event (--mode single), 5
+    /// channels per event (multi) or 10 events per batch_events request (batch).
+    /// At most 5000 clients, 5000 broadcasts/s and 120 s without --i-know.
+    Pusher {
+        /// Clients (default 1000, maximum 5000).
+        #[arg(long, default_value_t = 1000, allow_negative_numbers = true)]
+        clients: i64,
+        /// Channel broadcasts per second (default 1000, maximum 5000).
+        #[arg(long, default_value_t = 1000, allow_negative_numbers = true)]
+        rate: i64,
+        /// Channels (default 100, maximum 10000).
+        #[arg(long, default_value_t = 100, allow_negative_numbers = true)]
+        channels: i64,
+        /// Channels per client (default 5, at most --channels).
+        #[arg(long, default_value_t = 5, allow_negative_numbers = true)]
+        subscriptions: i64,
+        /// How broadcasts are posted: single, multi or batch.
+        #[arg(long, default_value = "single", value_parser = ["single", "multi", "batch"])]
+        mode: String,
+        /// Channels of a multi-channel event (default 5, at most 100 and --channels).
+        #[arg(long, default_value_t = 5, allow_negative_numbers = true)]
+        channels_per_event: i64,
+        /// Publish window in seconds (default 20, maximum 120).
+        #[arg(long, default_value_t = 20, allow_negative_numbers = true)]
+        duration: i64,
+        #[command(flatten)]
+        run: RunArgs,
+    },
+    /// Subscribe, unsubscribe and reconnect churn on streams that are being
+    /// broadcast to: 1000 clients with 5 of 50 streams, 200 of them churning at
+    /// 500 operations/s (20/s of them reconnects), 1000 broadcasts/s for 20 s. At
+    /// most 5000 clients, 5000 operations/s, 500 reconnects/s, 5000 broadcasts/s
+    /// and 120 s without --i-know.
+    Churn {
+        /// Clients, churners included (default 1000, maximum 5000).
+        #[arg(long, default_value_t = 1000, allow_negative_numbers = true)]
+        clients: i64,
+        /// Clients that churn (default 200, below --clients).
+        #[arg(long, default_value_t = 200, allow_negative_numbers = true)]
+        churners: i64,
+        /// Streams (default 50, maximum 10000).
+        #[arg(long, default_value_t = 50, allow_negative_numbers = true)]
+        streams: i64,
+        /// Streams per churner (default 5, maximum 500, below --streams).
+        #[arg(long, default_value_t = 5, allow_negative_numbers = true)]
+        churner_subscriptions: i64,
+        /// Broadcasts per second (default 1000, maximum 5000).
+        #[arg(long, default_value_t = 1000, allow_negative_numbers = true)]
+        rate: i64,
+        /// Churn operations per second in all (default 500, maximum 5000).
+        #[arg(long, default_value_t = 500, allow_negative_numbers = true)]
+        churn_rate: i64,
+        /// Of those, reconnects per second (default 20, maximum 500, at most --churn-rate).
+        #[arg(long, default_value_t = 20, allow_negative_numbers = true)]
+        reconnect_rate: i64,
+        /// Seconds of load (default 20, maximum 120).
+        #[arg(long, default_value_t = 20, allow_negative_numbers = true)]
+        duration: i64,
+        #[command(flatten)]
+        run: RunArgs,
+    },
     /// Compares two reports: cargo xtask stress compare <a.json> <b.json>.
     Compare { a: PathBuf, b: PathBuf },
     /// Builds the Linux binaries (and the builder image) without running anything.
@@ -234,6 +331,9 @@ pub fn plan(cmd: &StressCmd) -> Result<(Plan, RunArgs)> {
         StressCmd::Reconnect { run, .. } => ("reconnect", run),
         StressCmd::Timers { run, .. } => ("timers", run),
         StressCmd::Disconnect { run, .. } => ("disconnect", run),
+        StressCmd::Streams { run, .. } => ("streams", run),
+        StressCmd::Pusher { run, .. } => ("pusher", run),
+        StressCmd::Churn { run, .. } => ("churn", run),
         _ => bail!("not a scenario"),
     };
     let limits = run.limits.validate()?;
@@ -357,6 +457,108 @@ pub fn plan(cmd: &StressCmd) -> Result<(Plan, RunArgs)> {
                 ("by", by.clone()),
             ]);
             fill.apply(k, &mut args, &mut p)?;
+            (p, args)
+        }
+        StressCmd::Streams { streams, history, presence, hot, readers, rate, history_rate, duration, .. } => {
+            let n = size("streams", *streams, 200_000, k)?;
+            let h = size("history", *history, 20, k)?;
+            let pr = size("presence", *presence, 5000, k)?;
+            let hot = size("hot", *hot, 10_000, k)?;
+            if hot + pr > n {
+                bail!("--hot {hot} and --presence {pr} must fit in --streams {n}");
+            }
+            let rd = size("readers", *readers, 2000, k)?;
+            let r = size("rate", *rate, 5000, k)?;
+            let hr = size("history-rate", *history_rate, 2000, k)?;
+            let d = size("duration", *duration, 120, k)?;
+            let mut args = strings(&["streams", "--streams", &n.to_string(), "--history", &h.to_string()]);
+            args.extend(strings(&["--presence", &pr.to_string(), "--hot", &hot.to_string()]));
+            args.extend(strings(&["--readers", &rd.to_string(), "--rate", &r.to_string()]));
+            args.extend(strings(&["--history-rate", &hr.to_string(), "-d", &format!("{d}s")]));
+            let p = params(&[
+                ("streams", n.to_string()),
+                ("history", h.to_string()),
+                ("presence", pr.to_string()),
+                ("hot", hot.to_string()),
+                ("readers", rd.to_string()),
+                ("rate", r.to_string()),
+                ("history_rate", hr.to_string()),
+                ("duration_seconds", d.to_string()),
+            ]);
+            (p, args)
+        }
+        StressCmd::Pusher { clients, rate, channels, subscriptions, mode, channels_per_event, duration, .. } => {
+            let c = size("clients", *clients, 5000, k)?;
+            let r = size("rate", *rate, 5000, k)?;
+            let ch = size("channels", *channels, 10_000, k)?;
+            let s = size("subscriptions", *subscriptions, i64::try_from(ch)?, k)?;
+            if s > ch {
+                bail!("--subscriptions {s} must be at most --channels {ch}");
+            }
+            let per = size("channels-per-event", *channels_per_event, 100, false)?;
+            if per > ch {
+                bail!("--channels-per-event {per} must be at most --channels {ch}");
+            }
+            let d = size("duration", *duration, 120, k)?;
+            let mut args = strings(&["pusher_fanout", "--clients", &c.to_string(), "--rate", &r.to_string()]);
+            args.extend(strings(&["--channels", &ch.to_string(), "--subscriptions", &s.to_string()]));
+            args.extend(strings(&["--mode", mode, "--channels-per-event", &per.to_string(), "-d", &format!("{d}s")]));
+            let p = params(&[
+                ("clients", c.to_string()),
+                ("rate", r.to_string()),
+                ("channels", ch.to_string()),
+                ("subscriptions", s.to_string()),
+                ("mode", mode.clone()),
+                ("channels_per_event", per.to_string()),
+                ("duration_seconds", d.to_string()),
+            ]);
+            (p, args)
+        }
+        StressCmd::Churn {
+            clients,
+            churners,
+            streams,
+            churner_subscriptions,
+            rate,
+            churn_rate,
+            reconnect_rate,
+            duration,
+            ..
+        } => {
+            let c = size("clients", *clients, 5000, k)?;
+            let ch = u64::try_from(*churners).map_err(|_| anyhow::anyhow!("--churners {churners}: must be >= 0"))?;
+            if ch >= c {
+                bail!("--churners {ch} must be below --clients {c}");
+            }
+            let st = size("streams", *streams, 10_000, k)?;
+            let cs = size("churner-subscriptions", *churner_subscriptions, 500, k)?;
+            if cs >= st {
+                bail!("--churner-subscriptions {cs} must be below --streams {st}");
+            }
+            let r = size("rate", *rate, 5000, k)?;
+            let cr = size("churn-rate", *churn_rate, 5000, k)?;
+            let rr = u64::try_from(*reconnect_rate).map_err(|_| anyhow::anyhow!("--reconnect-rate: must be >= 0"))?;
+            if rr > 500 && !k {
+                bail!("--reconnect-rate {rr} is above the maximum 500; pass --i-know to raise it");
+            }
+            if rr > cr {
+                bail!("--reconnect-rate {rr} must be at most --churn-rate {cr}");
+            }
+            let d = size("duration", *duration, 120, k)?;
+            let mut args = strings(&["churn", "--clients", &c.to_string(), "--churners", &ch.to_string()]);
+            args.extend(strings(&["--streams", &st.to_string(), "--churner-subscriptions", &cs.to_string()]));
+            args.extend(strings(&["--rate", &r.to_string(), "--churn-rate", &cr.to_string()]));
+            args.extend(strings(&["--reconnect-rate", &rr.to_string(), "-d", &format!("{d}s")]));
+            let p = params(&[
+                ("clients", c.to_string()),
+                ("churners", ch.to_string()),
+                ("streams", st.to_string()),
+                ("churner_subscriptions", cs.to_string()),
+                ("rate", r.to_string()),
+                ("churn_rate", cr.to_string()),
+                ("reconnect_rate", rr.to_string()),
+                ("duration_seconds", d.to_string()),
+            ]);
             (p, args)
         }
         _ => unreachable!(),
@@ -779,6 +981,64 @@ mod tests {
         );
         assert_eq!(Some("--server-arg=--write_timeout=1"), p.bench_args.last().map(String::as_str));
         assert_eq!(Some("client"), p.params.get("by").map(String::as_str));
+        let p = parse(&["streams"]).unwrap();
+        assert_eq!(
+            "streams --streams 20000 --history 3 --presence 500 --hot 200 --readers 200 --rate 1000 --history-rate 100 -d 20s",
+            p.bench_args[..17].join(" ")
+        );
+        assert!(p.sysctls.is_empty());
+        let p = parse(&["pusher", "--mode", "multi"]).unwrap();
+        assert_eq!(
+            "pusher_fanout --clients 1000 --rate 1000 --channels 100 --subscriptions 5 --mode multi --channels-per-event 5 -d 20s",
+            p.bench_args[..15].join(" ")
+        );
+        assert_eq!(Some("multi"), p.params.get("mode").map(String::as_str));
+        let p = parse(&["churn"]).unwrap();
+        assert_eq!(
+            "churn --clients 1000 --churners 200 --streams 50 --churner-subscriptions 5 --rate 1000 --churn-rate 500 --reconnect-rate 20 -d 20s",
+            p.bench_args[..17].join(" ")
+        );
+        assert_eq!(Some(&"/stress/bin/cabby".to_owned()), p.bench_args.get(18));
+    }
+
+    /// The limits of the `streams`, `pusher` and `churn` scenarios.
+    #[test]
+    fn new_scenario_limits() {
+        for args in [
+            &["streams", "--streams", "200001"][..],
+            &["streams", "--history", "21"],
+            &["streams", "--presence", "5001", "--streams", "100000"],
+            &["streams", "--readers", "2001"],
+            &["streams", "--rate", "5001"],
+            &["streams", "--history-rate", "2001"],
+            &["streams", "--duration", "121"],
+            &["pusher", "--clients", "5001"],
+            &["pusher", "--rate", "5001"],
+            &["pusher", "--duration", "121"],
+            &["churn", "--clients", "5001"],
+            &["churn", "--churn-rate", "5001"],
+            &["churn", "--reconnect-rate", "501", "--churn-rate", "1000"],
+            &["churn", "--rate", "5001"],
+            &["churn", "--duration", "121"],
+        ] {
+            let e = parse(args).unwrap_err().to_string();
+            assert!(e.contains("pass --i-know"), "{args:?}: {e}");
+            let mut with: Vec<&str> = args.to_vec();
+            with.push("--i-know");
+            assert!(parse(&with).is_ok(), "{with:?}");
+        }
+        assert!(parse(&["streams", "--streams", "600"]).is_err(), "hot and presence streams must fit");
+        assert!(parse(&["streams", "--rate", "0"]).is_err());
+        assert!(parse(&["pusher", "--subscriptions", "6", "--channels", "5"]).is_err());
+        assert!(parse(&["pusher", "--channels-per-event", "101", "--channels", "200", "--i-know"]).is_err());
+        assert!(parse(&["pusher", "--mode", "fan"]).is_err());
+        assert!(parse(&["churn", "--churners", "1000"]).is_err());
+        assert!(parse(&["churn", "--churner-subscriptions", "50"]).is_err());
+        assert!(parse(&["churn", "--reconnect-rate", "600"]).is_err());
+        assert!(parse(&["churn", "--churners", "-1"]).is_err());
+        assert!(
+            parse(&["churn", "--streams", "8", "--pids-limit", "8192"]).unwrap_err().to_string().contains("--i-know")
+        );
     }
 
     #[test]

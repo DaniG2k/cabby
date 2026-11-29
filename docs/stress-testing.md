@@ -81,6 +81,9 @@ killer stops a process inside it; the report shows `OOM killed` and the containe
 | `reconnect` | 1000 RPC-backed clients, waves of 250 and 500, 10 s apart | 5000 clients | a reconnect flood: time to healthy again, threads during the storm |
 | `timers` | 300 stalled SSE clients, 10 readers, 20 s | 800 stalled, 100 readers, 120 s | writes and ping timers of stalled sessions due at once (up to 0.5.6 they waited on the task pool) |
 | `disconnect` | 300 stalled SSE clients and 50 readers; the server stops (SIGTERM) | 800 stalled, 500 readers | every session disconnected at once |
+| `streams` | 20000 streams of 3 messages (memory broker), 500 presence clients, 200 readers of 5 of 200 hot streams, 1000 broadcasts/s, 100 history requests/s, 20 s | 200000 streams, 20 messages, 5000 presence, 2000 readers, 5000/s, 2000 history/s, 120 s | the memory broker with many streams: a pause once a second, history latency |
+| `pusher` | 1000 Pusher clients, 5 of 100 channels each, 1000 channel broadcasts/s through the Pusher HTTP API, 20 s; `--mode single`, `multi` (5 channels per event) or `batch` (10 events per request) | 5000 clients, 5000/s, 120 s | Pusher fan-out: delivery latency, CPU |
+| `churn` | 1000 clients with 5 of 50 streams, 200 of them churning at 500 operations/s (20/s reconnects), 1000 broadcasts/s, 20 s | 5000 clients, 5000 operations/s, 500 reconnects/s, 5000/s, 120 s | subscribe, unsubscribe and reconnect churn under broadcasts |
 
 `idle`, `fanout` and `reconnect` run `cabby-bench stress_publications` and `reconnect_floods` (see
 [`benchmarks.md`](benchmarks.md)). `timers` and `disconnect` are `cabby-bench timers` and
@@ -105,7 +108,38 @@ killer stops a process inside it; the report shows `OOM killed` and the containe
   time from SIGTERM to the server's exit, or from the close to the server's descriptors being
   back to their baseline; the latency is the time until each reader saw its connection end.
 
-These two scenarios set small TCP buffers in the container (`net.ipv4.tcp_wmem` and `tcp_rmem` at
+`streams`, `pusher` and `churn` are `cabby-bench streams`, `pusher_fanout` and `churn`. Their
+broadcasts carry the dispatch time, and the clients that read them report the delivery latency
+overall (with p99.9), by phase within the second (the ten 100 ms slots of a second:
+`latency_phase_p99_ms`, `latency_phase_max_ms`; the report's `worst phase p99` and `median phase
+p99`) and as the worst latency of each 100 ms window (`latency_window_max_*`). A pause that comes
+back once a second lands in one or two phases, which then stand out. `window server CPU` is the
+server's CPU time over the load only.
+
+- **`streams`.** The server runs with `--broker=memory`. Every stream gets `--history` messages
+  before the run (POSTs of 100 broadcasts); then presence clients join one stream each, readers
+  subscribe to hot streams, and 20 history clients subscribe to 10 other streams each. During
+  the run, stamped broadcasts go to random hot streams, and the history clients ask for a
+  stream's history (`history` with `since`, one request at a time each), timed to its
+  `confirm_history` (`history_*`; `history_messages` counts what came back).
+  `server_rss_fill_kib_per_stream` is the memory the stored history took per stream. At 200000
+  streams, Cabby 0.5.7 shows its once-a-second expiry pass over every stream as a pause of about
+  15 ms in the readers' latency and in the history requests.
+- **`pusher`.** The server runs in Pusher mode; the clients speak pusher-js's protocol 7 and
+  answer its pings. Broadcasts are signed `POST /apps/<id>/events` (`single`: one channel each;
+  `multi`: `"channels"` with `--channels-per-event` channels and the same data) or `POST
+  .../batch_events` with 10 events (`batch`). `--rate` counts channel broadcasts in every mode, so
+  each delivers the same number of messages per second.
+- **`churn`.** The churners, in turn, unsubscribe from one of their streams and subscribe to
+  another (`subscribe_*`: until the confirmation), or close their connection and connect again
+  with all their streams (`reconnect_*`: until every subscription is confirmed). The readers keep
+  their subscriptions, so every broadcast to their streams is expected.
+
+These three run with the default TCP buffers. They exit 1 when a broadcast did not reach every
+reader or client that should have received it, or (`streams`) a history request was not
+confirmed, or (`churn`) a churn operation failed.
+
+`timers` and `disconnect` set small TCP buffers in the container (`net.ipv4.tcp_wmem` and `tcp_rmem` at
 most 64 KiB): a stalled connection then fills the server's own queue, as a slow client on a real
 network does, instead of megabytes of loopback buffers per connection.
 
@@ -121,8 +155,9 @@ network does, instead of megabytes of loopback buffers per connection.
   (MiB), peak file descriptors, CPU seconds, memory per connection (`idle`), and how the server
   ended (`stopped`, `killed` after the 5 s grace period, `exited_early`, `killed_by_guard`) with
   its exit status;
-- `load`: latency percentiles (p50, p95, p99, max) and delivered/expected counts, as the scenario
-  defines them, and the load generator's exit code;
+- `load`: latency percentiles (p50, p95, p99, max; p99.9 and the worst and median phase p99 for
+  `streams`, `pusher` and `churn`, with their server CPU over the load) and delivered/expected
+  counts, as the scenario defines them, and the load generator's exit code;
 - `run`: the guard's stop (reason, value, ceiling, time), whether the host-side timeout fired, the
   container's exit code, OOM kills, the container's peak pids and memory, the run's duration;
 - `summary`: every `key=value` line of the load generator.

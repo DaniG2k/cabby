@@ -74,7 +74,21 @@ pub struct Load {
     pub latency_p50_ms: Option<f64>,
     pub latency_p95_ms: Option<f64>,
     pub latency_p99_ms: Option<f64>,
+    /// p99.9 (`streams`, `pusher`, `churn`).
+    #[serde(default)]
+    pub latency_p999_ms: Option<f64>,
     pub latency_max_ms: Option<f64>,
+    /// The worst and the median p99 of the ten 100 ms phases of a second
+    /// (`streams`, `pusher`, `churn`): a pause that comes back once a second
+    /// raises the worst one.
+    #[serde(default)]
+    pub phase_p99_worst_ms: Option<f64>,
+    #[serde(default)]
+    pub phase_p99_median_ms: Option<f64>,
+    /// Server CPU seconds over the measured window only (`streams`, `pusher`,
+    /// `churn`; `server.cpu_seconds` covers the whole run).
+    #[serde(default)]
+    pub window_cpu_seconds: Option<f64>,
     pub delivered: Option<u64>,
     pub expected: Option<u64>,
     /// The load generator's exit code (0: clean; see the scenario's docs).
@@ -128,6 +142,9 @@ fn int(summary: &BTreeMap<String, String>, key: &str) -> Option<u64> {
 /// * `timers`: stamped broadcasts the readers received; their delivery latency.
 /// * `disconnect`: readers that saw their connection end; the time from the
 ///   disconnect to that (`close_latency_*`).
+/// * `streams`, `pusher`, `churn`: broadcasts the readers received; their delivery
+///   latency, with p99.9, the worst and median phase p99, and the server CPU over
+///   the load (`server_cpu_seconds`).
 pub fn load(scenario: &str, summary: &BTreeMap<String, String>, exit_code: Option<i64>) -> Load {
     let latency = match scenario {
         "reconnect" => "healthy",
@@ -156,7 +173,14 @@ pub fn load(scenario: &str, summary: &BTreeMap<String, String>, exit_code: Optio
         latency_p50_ms: q("p50"),
         latency_p95_ms: q("p95"),
         latency_p99_ms: q("p99"),
+        latency_p999_ms: q("p999"),
         latency_max_ms: q("max"),
+        phase_p99_worst_ms: num(summary, &format!("{latency}_phase_p99_worst_ms")),
+        phase_p99_median_ms: num(summary, &format!("{latency}_phase_p99_median_ms")),
+        window_cpu_seconds: match scenario {
+            "streams" | "pusher" | "churn" => num(summary, "server_cpu_seconds"),
+            _ => None,
+        },
         delivered,
         expected,
         exit_code,
@@ -323,7 +347,11 @@ fn rows(r: &Report) -> Vec<(&'static str, String)> {
         ("latency p50 (ms)", opt(r.load.latency_p50_ms)),
         ("latency p95 (ms)", opt(r.load.latency_p95_ms)),
         ("latency p99 (ms)", opt(r.load.latency_p99_ms)),
+        ("latency p99.9 (ms)", opt(r.load.latency_p999_ms)),
         ("latency max (ms)", opt(r.load.latency_max_ms)),
+        ("worst phase p99 (ms)", opt(r.load.phase_p99_worst_ms)),
+        ("median phase p99 (ms)", opt(r.load.phase_p99_median_ms)),
+        ("window server CPU (s)", opt(r.load.window_cpu_seconds)),
         ("delivered", opt_u(r.load.delivered)),
         ("expected", opt_u(r.load.expected)),
         ("stopped by the guard", ceiling),
@@ -471,6 +499,12 @@ mod tests {
         let l = load("idle", &parse_summary("clients_complete=1990\nclients_short=10\n"), Some(1));
         assert_eq!((Some(1990), Some(2000)), (l.delivered, l.expected));
         assert_eq!("close_latency", load("disconnect", &BTreeMap::new(), None).latency);
+        let streams = "latency_p999_ms=9.50\nlatency_phase_p99_worst_ms=4.00\nlatency_phase_p99_median_ms=2.00\n\
+            server_cpu_seconds=3.25\nexpected=10\ndelivered=10\n";
+        let l = load("streams", &parse_summary(streams), Some(0));
+        assert_eq!((Some(9.5), Some(4.0), Some(2.0)), (l.latency_p999_ms, l.phase_p99_worst_ms, l.phase_p99_median_ms));
+        assert_eq!((Some(3.25), Some(10), Some(10)), (l.window_cpu_seconds, l.delivered, l.expected));
+        assert_eq!(None, load("timers", &parse_summary(streams), Some(0)).window_cpu_seconds);
     }
 
     #[test]
