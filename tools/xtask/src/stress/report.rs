@@ -350,10 +350,11 @@ fn change(a: &str, b: &str) -> String {
 pub fn compare(a: &Report, b: &Report) -> String {
     let name = |r: &Report| {
         format!(
-            "{} {} {}{}",
+            "{} {} {} {}{}",
             r.scenario,
             r.started_at,
             short(&r.source.commit),
+            r.source.build,
             r.label.as_ref().map(|l| format!(" {l}")).unwrap_or_default()
         )
     };
@@ -370,10 +371,20 @@ pub fn compare(a: &Report, b: &Report) -> String {
     if a.limits != b.limits {
         out.push_str("limits differ\n");
     }
-    out.push_str(&format!("{:<24} {:>16} {:>16} {:>10}\n", "metric", "a", "b", "change"));
-    for ((label, x), (_, y)) in rows(a).into_iter().zip(rows(b)) {
-        let c = change(&x, &y);
-        out.push_str(&format!("{label:<24} {x:>16} {y:>16} {c:>10}\n"));
+    let lines: Vec<(&str, String, String, String)> = rows(a)
+        .into_iter()
+        .zip(rows(b))
+        .map(|((label, x), (_, y))| {
+            let c = change(&x, &y);
+            (label, x, y, c)
+        })
+        .collect();
+    let w =
+        |f: fn(&(&str, String, String, String)) -> usize, min: usize| lines.iter().map(f).max().unwrap_or(0).max(min);
+    let (wa, wb, wc) = (w(|l| l.1.len(), 1), w(|l| l.2.len(), 1), w(|l| l.3.len(), 6));
+    out.push_str(&format!("{:<24}  {:>wa$}  {:>wb$}  {:>wc$}\n", "metric", "a", "b", "change"));
+    for (label, x, y, c) in &lines {
+        out.push_str(&format!("{label:<24}  {x:>wa$}  {y:>wb$}  {c:>wc$}\n"));
     }
     out
 }
@@ -532,7 +543,7 @@ mod tests {
         let t = compare(&report(false), &report(true));
         assert!(
             t.starts_with(
-                "a: timers 2026-11-29T10:00:00Z 95f7b244540e\nb: timers 2026-11-29T10:00:00Z 95f7b244540e uncapped\n"
+                "a: timers 2026-11-29T10:00:00Z 95f7b244540e base\nb: timers 2026-11-29T10:00:00Z 95f7b244540e base uncapped\n"
             ),
             "{t}"
         );
