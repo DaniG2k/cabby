@@ -28,6 +28,9 @@ Differences from the AnyCable Go server are listed by ID in
   with `CREATE INDEX CONCURRENTLY`; with `--postgres_auto_migrate=false`, create it with the
   statement in [`docs/postgres.md`](docs/postgres.md). A long pruning pass no longer delays the
   1 s check of the shared epoch (D-071).
+- Session timers: re-arming after a ping, pong, keepalive or presence timer fires no longer takes
+  the process-wide timer lock to stop the timer that just fired, one lock fewer per timer for
+  every session.
 
 ## [0.5.5] - 2026-11-29
 

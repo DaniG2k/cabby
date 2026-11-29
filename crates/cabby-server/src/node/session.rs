@@ -960,10 +960,13 @@ impl Session {
 
     fn on_timer(self: &Arc<Self>, generation: u64) {
         let ev = {
-            let t = lock(&self.timers);
+            let mut t = lock(&self.timers);
             if t.generation != generation || t.stopped {
                 return;
             }
+            // It fired: the clock has let go of it, so the next `arm` has
+            // nothing to stop.
+            t.timer = None;
             t.armed
         };
         if let Some((ev, _)) = ev {
@@ -2078,15 +2081,19 @@ mod tests {
     struct TestClock {
         base: Instant,
         state: Arc<Mutex<ClockState>>,
+        /// `stop` calls on its timers, pending or not.
+        stops: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     struct TestTimer {
         state: Arc<Mutex<ClockState>>,
         id: u64,
+        stops: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Timer for TestTimer {
         fn stop(&self) -> bool {
+            self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut s = lock(&self.state);
             let before = s.2.len();
             s.2.retain(|(id, _, _)| *id != self.id);
@@ -2096,7 +2103,11 @@ mod tests {
 
     impl TestClock {
         fn new() -> Self {
-            Self { base: Instant::now(), state: Arc::new(Mutex::new((Duration::ZERO, 0, Vec::new()))) }
+            Self {
+                base: Instant::now(),
+                state: Arc::new(Mutex::new((Duration::ZERO, 0, Vec::new()))),
+                stops: Arc::default(),
+            }
         }
 
         fn advance(&self, d: Duration) {
@@ -2139,6 +2150,11 @@ mod tests {
         fn armed(&self) -> u64 {
             lock(&self.state).1
         }
+
+        /// `stop` calls so far.
+        fn stops(&self) -> usize {
+            self.stops.load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     impl Clock for TestClock {
@@ -2150,7 +2166,7 @@ mod tests {
             s.1 += 1;
             let (id, due) = (s.1, s.0 + delay);
             s.2.push((id, due, f));
-            Box::new(TestTimer { state: self.state.clone(), id })
+            Box::new(TestTimer { state: self.state.clone(), id, stops: self.stops.clone() })
         }
         fn ticker(&self, _period: Duration) -> Arc<dyn Ticker> {
             unimplemented!("not used by sessions")
@@ -2210,6 +2226,35 @@ mod tests {
         clock.advance(Duration::from_secs(3));
         assert!(next(&rx).starts_with(r#"{"type":"ping","message":"#));
         assert_eq!(1, clock.pending(), "one timer armed for the next ping");
+    }
+
+    /// A timer that fired is not stopped again when the next one is armed (on
+    /// the system clock, a stop takes the shared timer list's lock for a timer
+    /// that is gone); a timer re-armed before it fires is stopped, and does not
+    /// fire.
+    #[test]
+    fn fired_timers_are_not_stopped_and_replaced_ones_are() {
+        let clock = TestClock::new();
+        let (s, rx) = session(&clock, vec![SessionOption::PingInterval(Duration::from_secs(3))]);
+        s.start_timers();
+        // The first ping comes within [1.5s, 4.5s), then every 3s.
+        for step in [Duration::from_millis(4500), Duration::from_secs(3), Duration::from_secs(3)] {
+            clock.advance(step);
+            assert!(next(&rx).starts_with(r#"{"type":"ping","message":"#));
+        }
+        assert_eq!((4, 0), (clock.armed(), clock.stops()), "each ping arms the next timer, none is stopped");
+
+        // A deadline that changes before the timer fires re-arms it: the
+        // pending timer is stopped and only the new one fires.
+        let first = lock(&s.timers).ping.unwrap();
+        lock(&s.timers).ping = Some(first + Duration::from_secs(60));
+        s.schedule();
+        assert_eq!((5, 1, 1), (clock.armed(), clock.stops(), clock.pending()));
+        clock.advance(first.saturating_duration_since(clock.now()) + Duration::from_secs(1));
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "the stopped timer does not fire");
+        clock.advance(Duration::from_secs(60));
+        assert!(next(&rx).starts_with(r#"{"type":"ping","message":"#));
+        assert_eq!(1, clock.stops());
     }
 
     /// Pins D-054: huge pong, keepalive and write intervals are capped at ten
