@@ -41,7 +41,7 @@ use crate::metrics::Instrumenter;
 use crate::node::{self, CLOSE_NORMAL_CLOSURE, ConnectionError, Node, Session, SessionOption};
 use crate::server::{
     self, AllowedOrigins, ConnInfo, HeadersExtractor, HttpRequest, RequestInfo, ResponseFuture, ResponseWriter,
-    SharedResponseWriter, lock_writer, query_param, query_param_utf8, shared_writer, write_cors_headers,
+    SharedResponseWriter, StopWaits, lock_writer, query_param, query_param_utf8, shared_writer, write_cors_headers,
 };
 
 /// Default ping interval in seconds (upstream `DefaultPingInterval`).
@@ -314,10 +314,22 @@ struct ConnState {
 
 /// A server-to-client event stream over an HTTP response (upstream `sse.Connection`).
 /// Messages written before [`Connection::established`] are buffered.
+///
+/// The state lock is never held while the response writer is written to, so
+/// [`Connection::close`] never waits for a write (a write to a slow client can
+/// wait up to the write timeout, D-031). Writes are serialized by the writer's
+/// own lock, taken before the state lock (never the other way round): each
+/// event is one write, so events are not interleaved, and a write checks
+/// `done` again once it holds the writer, so no write starts once `close` has
+/// returned. A write already waiting for the client then ends at once without
+/// queuing its event ([`StopWaits`]), which frees the writer: the handler
+/// finishes the response under the writer's lock, after any write in
+/// progress, so nothing is written after the handler returns.
 pub struct Connection {
     writer: SharedResponseWriter,
     state: Mutex<ConnState>,
     ctx: CancellationToken,
+    stop_waits: Option<StopWaits>,
 }
 
 impl Connection {
@@ -328,7 +340,8 @@ impl Connection {
 
     /// A connection writing to a writer the handler shares.
     pub fn with_writer(writer: SharedResponseWriter) -> Self {
-        Self { writer, state: Mutex::new(ConnState::default()), ctx: CancellationToken::new() }
+        let stop_waits = lock_writer(&writer).stop_waits_handle();
+        Self { writer, state: Mutex::new(ConnState::default()), ctx: CancellationToken::new(), stop_waits }
     }
 
     fn state(&self) -> MutexGuard<'_, ConnState> {
@@ -343,20 +356,34 @@ impl Connection {
     /// Writes one event (the message and a blank line) and flushes; buffered until
     /// the response is established, dropped once closed.
     pub fn write(&self, msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
-        let mut state = self.state();
-        if state.done {
-            return Ok(());
+        {
+            let mut state = self.state();
+            if state.done {
+                return Ok(());
+            }
+            if !state.established {
+                state.backlog.extend_from_slice(msg);
+                state.backlog.extend_from_slice(b"\n\n");
+                return Ok(());
+            }
         }
-        if !state.established {
-            state.backlog.extend_from_slice(msg);
-            state.backlog.extend_from_slice(b"\n\n");
-            return Ok(());
-        }
+        let mut event = Vec::with_capacity(msg.len() + 2);
+        event.extend_from_slice(msg);
+        event.extend_from_slice(b"\n\n");
         let mut w = lock_writer(&self.writer);
-        w.write(msg).map_err(|e| ConnectionError(e.to_string()))?;
-        w.write(b"\n\n").map_err(|e| ConnectionError(e.to_string()))?;
-        w.flush();
-        Ok(())
+        // Closed while this write waited for the writer.
+        if self.state().done {
+            return Ok(());
+        }
+        match w.write(&event) {
+            Ok(_) => {
+                w.flush();
+                Ok(())
+            }
+            // Closed while this write waited for the client: dropped, as after the close.
+            Err(_) if self.state().done => Ok(()),
+            Err(e) => Err(ConnectionError(e.to_string())),
+        }
     }
 
     /// Unsupported for SSE.
@@ -374,13 +401,19 @@ impl Connection {
         self.ctx.clone()
     }
 
-    /// Marks the connection closed: later writes are dropped.
+    /// Marks the connection closed: later writes are dropped, and a write that
+    /// waits for the client ends without its event. Does not wait for a write.
     pub fn close(&self, _code: i32, _reason: &str) {
-        let mut state = self.state();
-        if state.done {
-            return;
+        {
+            let mut state = self.state();
+            if state.done {
+                return;
+            }
+            state.done = true;
         }
-        state.done = true;
+        if let Some(stop) = &self.stop_waits {
+            stop.stop();
+        }
         self.ctx.cancel();
     }
 
@@ -389,13 +422,17 @@ impl Connection {
         self.state().done
     }
 
-    /// Marks the response as started and flushes buffered messages.
+    /// Marks the response as started and flushes buffered messages. The writer
+    /// is taken first, so a write that sees the response started comes after
+    /// the buffered messages.
     pub fn established(&self) {
-        let mut state = self.state();
-        state.established = true;
-        if !state.backlog.is_empty() {
-            let backlog = std::mem::take(&mut state.backlog);
-            let mut w = lock_writer(&self.writer);
+        let mut w = lock_writer(&self.writer);
+        let backlog = {
+            let mut state = self.state();
+            state.established = true;
+            std::mem::take(&mut state.backlog)
+        };
+        if !backlog.is_empty() {
             // Upstream ignores this error too: the next write reports a broken response.
             let _ = w.write(&backlog);
             w.flush();
@@ -1560,5 +1597,64 @@ mod tests {
         let mut r = std::io::BufReader::new(stream);
         read_until(&mut r, "event: confirm_subscription");
         endpoint.wait_for_sessions(1);
+    }
+
+    /// Waits (bounded, without sleeping) until `cond` holds.
+    fn spin_until(what: &str, cond: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Closing a connection (TTL, disconnect, shutdown) does not wait for a
+    /// write blocked on a client that reads nothing: `close` returns while the
+    /// write waits for queue space, the write then ends without queuing its
+    /// event, later writes are dropped, and the handler finishes the response
+    /// at once. The client gets the events written before the close, whole.
+    /// D-031: before, `close` waited up to the write timeout.
+    #[test]
+    fn deviation_d031_close_does_not_wait_for_a_blocked_write() {
+        let (w, _gone, resp) = crate::server::channel_response_with_limits(4, Duration::from_secs(60), false, None);
+        let writer = shared_writer(Box::new(w));
+        let conn = Arc::new(Connection::with_writer(writer.clone()));
+        conn.established();
+        conn.write(b"data: one", Instant::now()).expect("the first event fills the queue");
+
+        let (wrote_tx, wrote) = std::sync::mpsc::channel();
+        {
+            let conn = conn.clone();
+            std::thread::spawn(move || {
+                let _ = wrote_tx.send(conn.write(b"data: two", Instant::now()));
+            });
+        }
+        // The blocked write holds the response writer while it waits for room.
+        spin_until("the second write to wait", || writer.try_lock().is_err());
+
+        let (closed_tx, closed) = std::sync::mpsc::channel();
+        {
+            let conn = conn.clone();
+            std::thread::spawn(move || {
+                conn.close(CLOSE_NORMAL_CLOSURE, "");
+                let _ = closed_tx.send(());
+            });
+        }
+        closed.recv_timeout(Duration::from_secs(5)).expect("close returns while the write waits");
+        assert!(conn.is_done());
+        assert!(conn.context().is_cancelled());
+        assert_eq!(
+            Ok(()),
+            wrote.recv_timeout(Duration::from_secs(5)).expect("the waiting write ends once the connection is closed"),
+            "a write ended by the close is dropped like a write after it"
+        );
+        assert_eq!(Ok(()), conn.write(b"data: three", Instant::now()));
+
+        lock_writer(&writer).finish();
+        let body = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            use http_body_util::BodyExt;
+            resp.await.into_body().collect().await.unwrap().to_bytes()
+        });
+        assert_eq!("data: one\n\n", String::from_utf8_lossy(&body));
     }
 }

@@ -52,6 +52,32 @@ pub trait ResponseWriter: Send {
     /// The handler returned: complete the response (Go's server does this after
     /// `ServeHTTP`). Later calls have no effect on the response.
     fn finish(&mut self) {}
+    /// A handle that ends writes waiting for the client, taken before the
+    /// writer is shared (see [`StopWaits`]); `None` when writes never wait.
+    fn stop_waits_handle(&self) -> Option<StopWaits> {
+        None
+    }
+}
+
+/// Ends the writes of a [`ChannelResponseWriter`] that wait for the client to
+/// read: [`StopWaits::stop`] makes a write that waits for queue space, and any
+/// later one that would, fail at once without queuing its data. A transport
+/// connection calls it when it closes, so closing never waits behind a write
+/// to a slow client, and the writer is free for the handler to finish.
+#[derive(Clone)]
+pub struct StopWaits(Arc<ChannelShared>);
+
+impl StopWaits {
+    pub fn stop(&self) {
+        self.0.state().stopped = true;
+        self.0.space.notify_all();
+    }
+}
+
+impl std::fmt::Debug for StopWaits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StopWaits")
+    }
 }
 
 impl<W: ResponseWriter + ?Sized> ResponseWriter for Box<W> {
@@ -73,6 +99,10 @@ impl<W: ResponseWriter + ?Sized> ResponseWriter for Box<W> {
 
     fn finish(&mut self) {
         (**self).finish();
+    }
+
+    fn stop_waits_handle(&self) -> Option<StopWaits> {
+        (**self).stop_waits_handle()
     }
 }
 
@@ -107,6 +137,8 @@ struct ChannelState {
     /// The whole body's length, when the handler finished before the head
     /// was sent.
     exact: Option<u64>,
+    /// Writes no longer wait for queue space (see [`StopWaits`]).
+    stopped: bool,
 }
 
 struct ChannelShared {
@@ -288,6 +320,9 @@ impl ResponseWriter for ChannelResponseWriter {
             if s.buffered < self.shared.max_buffered {
                 break;
             }
+            if s.stopped {
+                return Err(std::io::Error::other("http: response writes stopped"));
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(std::io::ErrorKind::TimedOut.into());
@@ -307,6 +342,10 @@ impl ResponseWriter for ChannelResponseWriter {
     fn flush(&mut self) {
         // Queued bytes are sent as soon as the body is polled.
         self.send_head(&[]);
+    }
+
+    fn stop_waits_handle(&self) -> Option<StopWaits> {
+        Some(StopWaits(self.shared.clone()))
     }
 
     fn finish(&mut self) {
@@ -430,7 +469,7 @@ pub fn channel_response_for<B>(
     )
 }
 
-fn channel_response_with_limits(
+pub(crate) fn channel_response_with_limits(
     max_buffered: usize,
     write_timeout: Duration,
     head_request: bool,
@@ -536,6 +575,31 @@ mod tests {
             let (kind, waited) = writer.join().unwrap();
             assert_eq!(std::io::ErrorKind::TimedOut, kind);
             assert!(waited >= Duration::from_millis(50), "{waited:?}");
+        });
+    }
+
+    /// D-031: `StopWaits::stop` ends a write that waits for queue space at
+    /// once, without queuing its data; writes that fit the queue still go.
+    #[test]
+    fn deviation_d031_stop_ends_a_write_waiting_for_room() {
+        runtime().block_on(async {
+            let (mut w, _gone, resp) = channel_response_with_limits(4, Duration::from_secs(60), false, None);
+            let stop = w.stop_waits_handle().expect("channel writes can wait");
+            w.write_header(200);
+            w.flush();
+            let resp = resp.await;
+            w.write(b"1234").expect("fits the queue");
+            let (tx, rx) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let _ = tx.send(w.write(b"5").map_err(|e| e.to_string()));
+                w
+            });
+            stop.stop();
+            let res = rx.recv_timeout(Duration::from_secs(5)).expect("the waiting write ends");
+            assert_eq!(Err("http: response writes stopped".to_owned()), res);
+            let mut w = writer.join().unwrap();
+            w.finish();
+            assert_eq!(&b"1234"[..], &resp.into_body().collect().await.unwrap().to_bytes()[..]);
         });
     }
 

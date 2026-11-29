@@ -923,6 +923,12 @@ pub struct PollConnection {
     pub etag: Mutex<Option<ETagFn>>,
 }
 
+/// A long-poll data response: the offset headers' value and the body.
+struct DataResponse {
+    offset: String,
+    body: Vec<u8>,
+}
+
 #[derive(Debug, Default)]
 struct PollState {
     /// A response was written or the connection closed (upstream field `done`).
@@ -995,17 +1001,28 @@ impl PollConnection {
     /// Answers with the first held message the client does not have, if any;
     /// later messages are compared with `mark` too.
     fn release(&self, mark: Watermark) {
-        let mut st = lock(&self.state);
-        for frame in st.gate.open(mark) {
-            if st.done {
-                break;
+        let data = {
+            let mut st = lock(&self.state);
+            let mut data = None;
+            for frame in st.gate.open(mark) {
+                if st.done {
+                    break;
+                }
+                // As for live writes, the error ends the response.
+                data = self.respond(&mut st, &frame).ok().flatten();
             }
-            // As for live writes, the error ends the response.
-            let _ = self.respond(&mut st, &frame);
+            data
+        };
+        if let Some(data) = data {
+            let _ = self.send(data);
         }
     }
 
-    fn respond(&self, st: &mut PollState, msg: &[u8]) -> Result<(), ConnectionError> {
+    /// Decides the response to a message under the state lock: `Some` data
+    /// response to write once the lock is released (so a close never waits for
+    /// the write; `done` is set already, so the close has no effect), or
+    /// `None` when the message is skipped or the response is a status.
+    fn respond(&self, st: &mut PollState, msg: &[u8]) -> Result<Option<DataResponse>, ConnectionError> {
         let Some(pos) = msg.iter().position(|b| *b == b'\n') else {
             st.done = true;
             self.ctx.cancel();
@@ -1014,35 +1031,39 @@ impl PollConnection {
         let offset = String::from_utf8_lossy(&msg[..pos]).into_owned();
         match st.gate.admit(&offset) {
             Admit::Deliver => {}
-            Admit::Skip => return Ok(()),
+            Admit::Skip => return Ok(None),
             // As when the poll interval elapses: the client polls again.
             Admit::End => {
                 self.close_with(st, 204, "No content");
-                return Ok(());
+                return Ok(None);
             }
         }
         st.done = true;
-        let _cancel = self.ctx.clone().drop_guard();
 
         let mut body = Vec::with_capacity(msg.len() + 1);
         body.push(b'[');
         body.extend_from_slice(&msg[pos + 1..]);
         body.push(b']');
+        Ok(Some(DataResponse { offset, body }))
+    }
 
+    /// Writes a data response [`PollConnection::respond`] decided.
+    fn send(&self, data: DataResponse) -> Result<(), ConnectionError> {
+        let _cancel = self.ctx.clone().drop_guard();
         let cache_control = lock(&self.cache_control).clone();
         let etag = lock(&self.etag).clone();
 
         let mut w = lock_writer(&self.writer);
         let h = w.headers_mut();
-        set_header(h, STREAM_OFFSET_HEADER, &offset);
+        set_header(h, STREAM_OFFSET_HEADER, &data.offset);
         set_header(h, STREAM_UP_TO_DATE_HEADER, "true");
         if !cache_control.is_empty() {
             set_header(h, "cache-control", &cache_control);
         }
         if let Some(etag) = etag {
-            set_header(h, "etag", &etag(&offset));
+            set_header(h, "etag", &etag(&data.offset));
         }
-        w.write(&body).map_err(|e| ConnectionError(e.to_string()))?;
+        w.write(&data.body).map_err(|e| ConnectionError(e.to_string()))?;
         w.flush();
         Ok(())
     }
@@ -1070,11 +1091,14 @@ impl Connection for PollConnection {
     /// Writes `[<body>]` with the offset headers of an encoded `<offset>\n<body>`
     /// message (see [`PollEncoder`]); only the first write or close counts.
     fn write(&self, msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
-        let mut st = lock(&self.state);
-        if st.done || st.gate.keep(msg) {
-            return Ok(());
-        }
-        self.respond(&mut st, msg)
+        let data = {
+            let mut st = lock(&self.state);
+            if st.done || st.gate.keep(msg) {
+                return Ok(());
+            }
+            self.respond(&mut st, msg)?
+        };
+        data.map_or(Ok(()), |data| self.send(data))
     }
 
     fn write_binary(&self, _msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
@@ -3028,5 +3052,68 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         live.publish(2);
         c.wait_sse(1);
         assert_eq!((vec![2], offsets(2..=2, "ep")), sse_read(&c.close().body));
+    }
+
+    /// A [`RecWriter`] whose body writes wait until the test lets them go.
+    struct GatedWriter {
+        rec: RecWriter,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl ResponseWriter for GatedWriter {
+        fn headers_mut(&mut self) -> &mut http::HeaderMap {
+            self.rec.headers_mut()
+        }
+        fn write_header(&mut self, status: u16) {
+            self.rec.write_header(status);
+        }
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let _ = self.entered.send(());
+            let _ = self.release.recv_timeout(Duration::from_secs(60));
+            self.rec.write(data)
+        }
+        fn flush(&mut self) {
+            self.rec.flush();
+        }
+        fn finish(&mut self) {
+            self.rec.finish();
+        }
+    }
+
+    /// Closing a long-poll (the poll interval elapsing, shutdown) does not wait
+    /// for the data response's write: `close` returns while the write is
+    /// blocked, and has no effect on the response, which is the data.
+    #[test]
+    fn a_long_poll_close_does_not_wait_for_the_response_write() {
+        let rec = Arc::new(Rec::default());
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let writer = GatedWriter {
+            rec: RecWriter { rec: rec.clone(), headers: Default::default() },
+            entered: entered_tx,
+            release: release_rx,
+        };
+        let poll = Arc::new(PollConnection::new(Box::new(writer)));
+        {
+            let poll = poll.clone();
+            std::thread::spawn(move || poll.write(&reply_frame(PollEncoder, 3, "ep"), Instant::now()));
+        }
+        entered.recv_timeout(WAIT).expect("the response write starts");
+
+        let (closed_tx, closed) = std::sync::mpsc::channel();
+        {
+            let poll = poll.clone();
+            std::thread::spawn(move || {
+                poll.close(204, "No content");
+                let _ = closed_tx.send(());
+            });
+        }
+        let returned = closed.recv_timeout(WAIT);
+        release.send(()).unwrap();
+        returned.expect("close returns while the write is blocked");
+        assert!(poll.is_done());
+
+        assert_poll(&rec.wait("the data response", |st| !st.body.is_empty()), &[3], "3::ep");
     }
 }

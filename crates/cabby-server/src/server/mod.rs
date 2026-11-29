@@ -27,9 +27,11 @@ pub use request::{
     HttpResponse, NotUtf8, REMOTE_ADDR_HEADER, RequestError, RequestInfo, fetch_uid, health_handler, query_param,
     query_param_utf8, write_cors_headers,
 };
+#[cfg(test)]
+pub(crate) use response_writer::channel_response_with_limits;
 pub use response_writer::{
-    ChannelResponseWriter, MAX_BUFFERED, ResponseWriter, SharedResponseWriter, WRITE_TIMEOUT, channel_response,
-    channel_response_for, lock_writer, shared_writer,
+    ChannelResponseWriter, MAX_BUFFERED, ResponseWriter, SharedResponseWriter, StopWaits, WRITE_TIMEOUT,
+    channel_response, channel_response_for, lock_writer, shared_writer,
 };
 
 /// The health endpoint as a server handler (upstream `http.HandlerFunc(HealthHandler)`).

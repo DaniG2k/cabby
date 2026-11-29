@@ -19,6 +19,9 @@ Differences from the AnyCable Go server are listed by ID in
   `CABBY_NATS_SERVER_BIN`) to form the cluster, or set `--pubsub=none` to silence the warning.
   `--embed_nats` or an explicit `--presets=fly` still stops the server without `nats-server`
   (D-139).
+- SSE and Durable Streams: closing a connection (at `sse_ttl`, on a disconnect or at shutdown)
+  no longer waits up to 5 s behind a write to a client that has stopped reading. That write is
+  dropped, and the response ends at once with the events sent before it (D-031).
 
 ## [0.5.5] - 2026-11-29
 
