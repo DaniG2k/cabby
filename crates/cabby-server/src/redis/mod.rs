@@ -37,10 +37,12 @@ const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(1);
 
 /// Redis adapter configuration (upstream `redis.RedisConfig`).
 ///
-/// `Default` is Go's zero value (`RedisConfig{}`); upstream defaults come from
-/// [`RedisConfig::new`]. The resolved host list is derived state, filled in by
+/// `Default` is Go's zero value (`RedisConfig{}`) except for `tls_verify`,
+/// which is on (D-138): an adapter's own Redis section in a configuration file
+/// is decoded over it. Upstream defaults come from [`RedisConfig::new`]. The
+/// resolved host list is derived state, filled in by
 /// [`RedisConfig::to_client_options`] as upstream does.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedisConfig {
     /// Instance URL, sentinel master name, or comma-separated cluster URLs.
     pub url: String,
@@ -50,6 +52,8 @@ pub struct RedisConfig {
     pub sentinel_discovery_interval: i64,
     /// Seconds.
     pub keepalive_ping_interval: i64,
+    /// Verify the server's certificate on TLS connections. On by default in
+    /// Cabby (D-138), off in AnyCable.
     pub tls_verify: bool,
     pub tls_ca_cert_path: String,
     pub tls_client_cert_path: String,
@@ -113,14 +117,37 @@ cabby_core::toml_section!(RedisConfig, "redis.RedisConfig" {
     "disable_cache" => disable_cache,
 });
 
+impl Default for RedisConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            sentinels: String::new(),
+            sentinel_discovery_interval: 0,
+            keepalive_ping_interval: 0,
+            // Cabby verifies certificates unless told not to (D-138).
+            tls_verify: true,
+            tls_ca_cert_path: String::new(),
+            tls_client_cert_path: String::new(),
+            tls_client_key_path: String::new(),
+            sentinel_tls: false,
+            max_reconnect_attempts: 0,
+            disable_cache: false,
+            hosts: Vec::new(),
+            hidden_hosts: Vec::new(),
+            sentinel_master: String::new(),
+        }
+    }
+}
+
 impl RedisConfig {
-    /// Upstream `redis.NewRedisConfig()` (defaults).
+    /// Upstream `redis.NewRedisConfig()` (defaults), with certificate
+    /// verification on (D-138; off in AnyCable).
     pub fn new() -> Self {
         Self {
             url: "redis://localhost:6379".to_owned(),
             keepalive_ping_interval: 30,
             sentinel_discovery_interval: 30,
-            tls_verify: false,
+            tls_verify: true,
             max_reconnect_attempts: 5,
             disable_cache: false,
             ..Default::default()
@@ -376,7 +403,8 @@ impl RedisConfig {
         out.push_str("# Keepalive ping interval (seconds)\n");
         out.push_str(&format!("keepalive_ping_interval = {}\n", self.keepalive_ping_interval));
         out.push_str("# Enable TLS Verify\n");
-        out.push_str(if self.tls_verify { "tls_verify = true\n" } else { "# tls_verify = true\n" });
+        // On by default (D-138): `false` is written as such, so that it loads back.
+        out.push_str(if self.tls_verify { "tls_verify = true\n" } else { "tls_verify = false\n" });
         out.push_str("# Path to CA certificate file to verify Redis server\n");
         optional(&mut out, "tls_ca_cert_path", &self.tls_ca_cert_path, "/path/to/ca.pem");
         out.push_str("# Path to client TLS certificate file for mutual TLS\n");

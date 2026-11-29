@@ -246,7 +246,7 @@ sentinel_discovery_interval = 30
 # Keepalive ping interval (seconds)
 keepalive_ping_interval = 30
 # Enable TLS Verify
-# tls_verify = true
+tls_verify = true
 # Path to CA certificate file to verify Redis server
 # tls_ca_cert_path = "/path/to/ca.pem"
 # Path to client TLS certificate file for mutual TLS

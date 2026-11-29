@@ -157,7 +157,7 @@ impl AsyncWrite for ClientStream {
 
 /// `InsecureSkipVerify`: accepts any server certificate.
 #[derive(Debug)]
-struct NoVerification;
+pub(crate) struct NoVerification;
 
 impl ServerCertVerifier for NoVerification {
     fn verify_server_cert(

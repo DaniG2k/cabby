@@ -1,20 +1,32 @@
 //! Connecting to Redis: what a [`super::RedisConfig`] resolves to, the runtime
 //! Redis background work runs on, and connection builders (single instance,
 //! sentinel-managed master, cluster) on top of the `redis` crate.
+//!
+//! A sentinel-managed master is found by asking the Sentinel nodes here, and
+//! a master over TLS is reached with Cabby's own TLS settings (D-138): its
+//! certificate is accepted for the address the Sentinel gives or for the host
+//! of the first Sentinel address, and the client certificate is presented
+//! whether verification is on or off.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use redis::aio::{ConnectionLike, MultiplexedConnection};
 use redis::cluster::ClusterClientBuilder;
 use redis::cluster_async::ClusterConnection;
-use redis::io::tcp::TcpSettings;
-use redis::sentinel::{SentinelClientBuilder, SentinelServerType};
+use redis::io::tcp::{TcpSettings, socket2};
 use redis::{
-    AsyncConnectionConfig, Client, ClientTlsConfig, Cmd, ConnectionAddr, ConnectionInfo, IntoConnectionInfo, Pipeline,
-    ProtocolVersion, PushInfo, RedisConnectionInfo, RedisFuture, RedisResult, TlsCertificates, TlsMode, Value,
+    AsyncConnectionConfig, Client, ClientTlsConfig, Cmd, ConnectionAddr, ConnectionInfo, ErrorKind, IntoConnectionInfo,
+    Pipeline, ProtocolVersion, PushInfo, RedisConnectionInfo, RedisError, RedisFuture, RedisResult, TlsCertificates,
+    TlsMode, Value,
 };
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -292,8 +304,17 @@ impl ConnectSpec {
     /// gone.
     fn tcp_settings(&self) -> TcpSettings {
         let settings = TcpSettings::default();
-        let Some(period) = self.keepalive else { return settings };
-        settings.set_keepalive(crate::tcp_keepalive::go_keepalive(period, period))
+        match self.tcp_keepalive() {
+            Some(keepalive) => settings.set_keepalive(keepalive),
+            None => settings,
+        }
+    }
+
+    /// The TCP keepalive of [`Self::tcp_settings`], for the connections made
+    /// here (to a Sentinel's master over TLS).
+    fn tcp_keepalive(&self) -> Option<socket2::TcpKeepalive> {
+        let period = self.keepalive?;
+        Some(crate::tcp_keepalive::go_keepalive(period, period))
     }
 
     /// A client for one node.
@@ -314,8 +335,9 @@ impl ConnectSpec {
         }
     }
 
-    /// Clients for the nodes to try, in order (the resolved master for sentinels).
-    async fn node_clients(&self, protocol: ProtocolVersion) -> RedisResult<Vec<Client>> {
+    /// Clients for the nodes to try, in order (a single instance, or the
+    /// nodes of a cluster); none for sentinels ([`Self::sentinel_master`]).
+    fn node_clients(&self, protocol: ProtocolVersion) -> RedisResult<Vec<Client>> {
         match &self.topology {
             Topology::Single(addr) => Ok(vec![self.client_for(addr, protocol)?]),
             Topology::Cluster(addrs) => {
@@ -332,39 +354,176 @@ impl ConnectSpec {
                 }
                 Ok(clients)
             }
-            Topology::Sentinel { sentinels, master, username, password, tls } => {
-                install_crypto_provider();
-                let addrs: Vec<ConnectionAddr> = sentinels.iter().map(|a| connection_addr(a, tls.as_ref())).collect();
-                let mut builder = SentinelClientBuilder::new(addrs, master, SentinelServerType::Master)?
-                    .set_client_to_redis_db(self.db)
-                    .set_client_to_redis_protocol(protocol);
-                if !self.username.is_empty() {
-                    builder = builder.set_client_to_redis_username(&self.username);
+            Topology::Sentinel { .. } => Ok(Vec::new()),
+        }
+    }
+
+    /// A connection to the master of a sentinel-managed set: each Sentinel in
+    /// turn lists the masters it monitors (`SENTINEL MASTERS`, as the `redis`
+    /// crate asks), and the first master of the set that is up and answers
+    /// `ROLE` as a master is used. An error from a master outranks one from a
+    /// Sentinel, which outranks finding no master.
+    async fn sentinel_master(
+        &self,
+        protocol: ProtocolVersion,
+        config: &AsyncConnectionConfig,
+    ) -> RedisResult<MultiplexedConnection> {
+        let Topology::Sentinel { sentinels, master, username, password, tls } = &self.topology else {
+            return Err(RedisError::from((ErrorKind::InvalidClientConfig, "not a Sentinel configuration")));
+        };
+        install_crypto_provider();
+        let tls_config = self.tls.as_ref().map(|t| self.master_tls_config(t)).transpose()?;
+        let (mut master_err, mut sentinel_err) = (None, None);
+        for sentinel in sentinels {
+            let masters = match self.sentinel_masters(sentinel, username, password, tls.as_ref()).await {
+                Ok(masters) => masters,
+                Err(e) => {
+                    sentinel_err = Some(e);
+                    continue;
                 }
-                if !self.password.is_empty() {
-                    builder = builder.set_client_to_redis_password(&self.password);
+            };
+            for (host, port) in valid_masters(&masters, master) {
+                match self.master_connection(&host, port, protocol, config, tls_config.as_ref()).await {
+                    Ok(mut conn) => match is_master(&mut conn).await {
+                        Ok(true) => return Ok(conn),
+                        Ok(false) => {}
+                        Err(e) => master_err = Some(e),
+                    },
+                    Err(e) => master_err = Some(e),
                 }
-                if !username.is_empty() {
-                    builder = builder.set_client_to_sentinel_username(username);
-                }
-                if !password.is_empty() {
-                    builder = builder.set_client_to_sentinel_password(password);
-                }
-                if let Some(mode) = self.tls_mode() {
-                    builder = builder.set_client_to_redis_tls_mode(mode);
-                }
-                if let Some(certs) = self.certificates() {
-                    builder = builder.set_client_to_redis_certificates(certs);
-                }
-                if let Some(tls) = tls {
-                    builder = builder.set_client_to_sentinel_tls_mode(tls.mode());
-                    if let Some(certs) = tls.certificates() {
-                        builder = builder.set_client_to_sentinel_certificates(certs);
+            }
+        }
+        Err(master_err.or(sentinel_err).unwrap_or_else(|| {
+            RedisError::from((ErrorKind::MasterNameNotFoundBySentinel, "Master with given name not found in sentinel"))
+        }))
+    }
+
+    /// The masters one Sentinel monitors (`SENTINEL MASTERS`), over TLS with
+    /// `tls` (`--redis_sentinel_tls`, D-115).
+    async fn sentinel_masters(
+        &self,
+        addr: &Addr,
+        username: &str,
+        password: &str,
+        tls: Option<&TlsSpec>,
+    ) -> RedisResult<Vec<HashMap<String, String>>> {
+        let mut info = RedisConnectionInfo::default().set_protocol(ProtocolVersion::RESP2);
+        if !username.is_empty() {
+            info = info.set_username(username);
+        }
+        if !password.is_empty() {
+            info = info.set_password(password);
+        }
+        let info = connection_addr(addr, tls)
+            .into_connection_info()?
+            .set_redis_settings(info)
+            .set_tcp_settings(self.tcp_settings());
+        let client = match (tls.and_then(TlsSpec::certificates), info.addr()) {
+            (Some(certs), ConnectionAddr::TcpTls { .. }) => Client::build_with_tls(info, certs)?,
+            _ => Client::open(info)?,
+        };
+        let mut conn = client
+            .get_multiplexed_async_connection_with_config(&self.connection_config(Some(self.connect_timeout())))
+            .await?;
+        redis::cmd("SENTINEL").arg("MASTERS").query_async(&mut conn).await
+    }
+
+    /// A connection to a master at `host:port` (as a Sentinel gave it):
+    /// plain, or over TLS with `tls_config`.
+    async fn master_connection(
+        &self,
+        host: &str,
+        port: u16,
+        protocol: ProtocolVersion,
+        config: &AsyncConnectionConfig,
+        tls_config: Option<&Arc<ClientConfig>>,
+    ) -> RedisResult<MultiplexedConnection> {
+        let Some(tls_config) = tls_config else {
+            let info = ConnectionAddr::Tcp(host.to_owned(), port)
+                .into_connection_info()?
+                .set_redis_settings(self.redis_info(protocol))
+                .set_tcp_settings(self.tcp_settings());
+            return Client::open(info)?.get_multiplexed_async_connection_with_config(config).await;
+        };
+        let name = ServerName::try_from(host.to_owned()).map_err(|e| {
+            RedisError::from((ErrorKind::InvalidClientConfig, "invalid TLS server name", format!("{host:?}: {e}")))
+        })?;
+        let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls_config));
+        let connect = async {
+            let tcp = tokio::net::TcpStream::connect((host, port)).await?;
+            let _ = tcp.set_nodelay(true);
+            if let Some(keepalive) = self.tcp_keepalive() {
+                let _ = socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive);
+            }
+            let stream = connector.connect(name, tcp).await?;
+            let (conn, driver) =
+                MultiplexedConnection::new_with_config(&self.redis_info(protocol), stream, config.clone()).await?;
+            // The driver ends when the last handle of the connection is dropped.
+            tokio::spawn(driver);
+            Ok(conn)
+        };
+        tokio::time::timeout(self.connect_timeout(), connect)
+            .await
+            .unwrap_or_else(|_| Err(RedisError::from(std::io::Error::from(std::io::ErrorKind::TimedOut))))
+    }
+
+    /// The TLS settings of connections to a sentinel-managed master: the CA
+    /// (or the system trust store) and the name check of [`MasterVerifier`]
+    /// with verification on, nothing with it off; the client certificate in
+    /// both cases (D-138).
+    fn master_tls_config(&self, tls: &TlsSpec) -> RedisResult<Arc<ClientConfig>> {
+        let invalid = |what: &'static str, e: String| RedisError::from((ErrorKind::InvalidClientConfig, what, e));
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+            .map_err(|e| invalid("invalid TLS settings", e.to_string()))?;
+        let verifier: Arc<dyn ServerCertVerifier> = if tls.insecure {
+            Arc::new(crate::client_tls::NoVerification)
+        } else {
+            let mut roots = RootCertStore::empty();
+            match &tls.root_pem {
+                Some(pem) => {
+                    for cert in CertificateDer::pem_slice_iter(pem).flatten() {
+                        let _ = roots.add(cert);
                     }
                 }
-                let mut sentinel = builder.build()?;
-                Ok(vec![sentinel.async_get_client().await?])
+                // The system trust store; unreadable entries are skipped.
+                None => {
+                    for cert in rustls_native_certs::load_native_certs().certs {
+                        let _ = roots.add(cert);
+                    }
+                }
             }
+            let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|e| invalid("failed to build the TLS verifier", e.to_string()))?;
+            Arc::new(MasterVerifier { inner, first_sentinel: self.first_sentinel_name() })
+        };
+        let builder = builder.dangerous().with_custom_certificate_verifier(verifier);
+        let config = match &tls.client {
+            None => builder.with_no_client_auth(),
+            Some((cert, key)) => {
+                let chain = CertificateDer::pem_slice_iter(cert)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| invalid("Unable to parse client certificate chain PEM", e.to_string()))?;
+                let key = PrivateKeyDer::from_pem_slice(key)
+                    .map_err(|e| invalid("Unable to extract private key from PEM file", e.to_string()))?;
+                builder
+                    .with_client_auth_cert(chain, key)
+                    .map_err(|e| invalid("Unable to build client with TLS parameters provided.", e.to_string()))?
+            }
+        };
+        Ok(Arc::new(config))
+    }
+
+    /// The host of the first Sentinel address, as a TLS server name.
+    fn first_sentinel_name(&self) -> Option<ServerName<'static>> {
+        match &self.topology {
+            Topology::Sentinel { sentinels, .. } => match sentinels.first() {
+                Some(Addr::Tcp(host, _)) => ServerName::try_from(host.clone()).ok(),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -379,18 +538,29 @@ impl ConnectSpec {
         protocol: ProtocolVersion,
         config: &AsyncConnectionConfig,
     ) -> RedisResult<MultiplexedConnection> {
-        let clients = self.node_clients(protocol).await?;
+        let mut conn = if matches!(self.topology, Topology::Sentinel { .. }) {
+            self.sentinel_master(protocol, config).await?
+        } else {
+            self.first_node(protocol, config).await?
+        };
+        self.set_name(&mut conn).await;
+        Ok(conn)
+    }
+
+    /// A connection to the first node of [`Self::node_clients`] that accepts one.
+    async fn first_node(
+        &self,
+        protocol: ProtocolVersion,
+        config: &AsyncConnectionConfig,
+    ) -> RedisResult<MultiplexedConnection> {
         let mut last = None;
-        for client in clients {
+        for client in self.node_clients(protocol)? {
             match client.get_multiplexed_async_connection_with_config(config).await {
-                Ok(mut conn) => {
-                    self.set_name(&mut conn).await;
-                    return Ok(conn);
-                }
+                Ok(conn) => return Ok(conn),
                 Err(e) => last = Some(e),
             }
         }
-        Err(last.unwrap_or_else(|| redis::RedisError::from((redis::ErrorKind::Io, "no Redis address to connect to"))))
+        Err(last.unwrap_or_else(|| RedisError::from((ErrorKind::Io, "no Redis address to connect to"))))
     }
 
     /// Names the connection with the URL's `client_name`, if any (on a
@@ -464,6 +634,96 @@ impl ConnectSpec {
     }
 }
 
+/// The addresses of the masters of `set` that a Sentinel lists as up (the
+/// `redis` crate's checks: the name, an `ip` and a valid `port`, `master` in
+/// the flags and neither `s_down` nor `o_down`).
+fn valid_masters(masters: &[HashMap<String, String>], set: &str) -> Vec<(String, u16)> {
+    masters
+        .iter()
+        .filter(|m| m.get("name").map(String::as_str) == Some(set))
+        .filter(|m| {
+            m.get("flags").is_some_and(|f| f.contains("master") && !f.contains("s_down") && !f.contains("o_down"))
+        })
+        .filter_map(|m| Some((m.get("ip")?.clone(), m.get("port")?.parse().ok()?)))
+        .collect()
+}
+
+/// Whether the server answers `ROLE` (or, without it, `INFO replication`) as a master.
+async fn is_master(conn: &mut MultiplexedConnection) -> RedisResult<bool> {
+    let is = |v: &Value| match v {
+        Value::BulkString(b) => b.as_slice() == b"master",
+        Value::SimpleString(s) => s == "master",
+        _ => false,
+    };
+    match redis::cmd("ROLE").query_async::<Value>(conn).await {
+        Ok(Value::Array(items)) => Ok(items.first().is_some_and(is)),
+        Ok(_) => Ok(false),
+        Err(e) if e.is_io_error() || e.is_timeout() || e.is_connection_dropped() => Err(e),
+        Err(_) => {
+            let info: String = redis::cmd("INFO").arg("REPLICATION").query_async(conn).await?;
+            Ok(info.lines().any(|l| l.trim() == "role:master"))
+        }
+    }
+}
+
+/// Checks the certificate of a sentinel-managed master (D-138): it must be
+/// valid for the name the connection is made with (the address the Sentinel
+/// gives) or, failing that, for the host of the first Sentinel address. When it
+/// is valid for neither, the error is the one for the address the Sentinel
+/// gives.
+#[derive(Debug)]
+struct MasterVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+    first_sentinel: Option<ServerName<'static>>,
+}
+
+impl ServerCertVerifier for MasterVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        match self.inner.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now) {
+            Err(
+                e @ rustls::Error::InvalidCertificate(
+                    CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+                ),
+            ) => match &self.first_sentinel {
+                Some(name) if name != server_name => {
+                    self.inner.verify_server_cert(end_entity, intermediates, name, ocsp_response, now).map_err(|_| e)
+                }
+                _ => Err(e),
+            },
+            other => other,
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 /// rueidis' cluster probe: a node answering `CLUSTER SLOTS` with slots belongs
 /// to a Redis Cluster. Servers without cluster support answer with an error
 /// (`cluster support disabled`, an unknown or forbidden command), which means
@@ -513,5 +773,55 @@ mod tests {
     fn consumer_names() {
         let n = nanoid6();
         assert_eq!(6, n.len());
+    }
+
+    /// D-138: a Sentinel master's certificate is accepted for the address the
+    /// Sentinel gives or for the first Sentinel's host; otherwise the error is
+    /// the one for the address the Sentinel gives. `server.crt` (self-signed,
+    /// used as its own CA) is valid for `localhost` and `127.0.0.1`.
+    #[test]
+    fn master_certificates_are_checked_for_either_name() {
+        let pem = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/server.crt")).unwrap();
+        let cert = CertificateDer::pem_slice_iter(&pem).next().unwrap().unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider).build().unwrap();
+        let name = |n: &str| ServerName::try_from(n.to_owned()).unwrap();
+        let verify = |first_sentinel: Option<&str>, given: &str| {
+            let verifier = MasterVerifier { inner: inner.clone(), first_sentinel: first_sentinel.map(name) };
+            verifier
+                .verify_server_cert(&cert, &[], &name(given), &[], UnixTime::now())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+
+        assert_eq!(Ok(()), verify(None, "127.0.0.1"));
+        assert_eq!(Ok(()), verify(Some("sentinel.test"), "localhost"));
+        assert_eq!(Ok(()), verify(Some("localhost"), "10.1.2.3"), "valid for the first Sentinel's host");
+        assert_eq!(Ok(()), verify(Some("127.0.0.1"), "redis-1.test"));
+        let refused = verify(Some("sentinel.test"), "10.1.2.3").unwrap_err();
+        assert!(
+            refused.starts_with("invalid peer certificate: certificate not valid for name \"10.1.2.3\""),
+            "{refused}"
+        );
+        let refused = verify(None, "10.1.2.3").unwrap_err();
+        assert!(
+            refused.starts_with("invalid peer certificate: certificate not valid for name \"10.1.2.3\""),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn sentinels_name_valid_masters() {
+        let master = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        let masters: Vec<HashMap<String, String>> = vec![
+            master(&[("name", "other"), ("ip", "10.0.0.1"), ("port", "6379"), ("flags", "master")]),
+            master(&[("name", "mymaster"), ("ip", "10.0.0.2"), ("port", "6379"), ("flags", "master,s_down")]),
+            master(&[("name", "mymaster"), ("ip", "10.0.0.3"), ("port", "x"), ("flags", "master")]),
+            master(&[("name", "mymaster"), ("ip", "redis-1"), ("port", "6380"), ("flags", "master")]),
+        ];
+        assert_eq!(vec![("redis-1".to_owned(), 6380)], valid_masters(&masters, "mymaster"));
+        assert!(valid_masters(&masters, "none").is_empty());
     }
 }

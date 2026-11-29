@@ -846,7 +846,7 @@ mod tests {
         /// `[redis]` `sentinel_tls` setting (D-115), the `[metrics]`
         /// `namespace` setting (D-133) and the `[server]`
         /// `request_id_as_session_id` setting (D-137), under Cabby's header
-        /// (D-135).
+        /// (D-135), with `[redis]` `tls_verify` on (D-138).
         #[test]
         fn the_default_configuration_prints_as_before() {
             assert_eq!(Config::new().to_toml(), fixture("default.expected.toml"));
@@ -856,7 +856,7 @@ mod tests {
         /// Cabby 0.4.1 printed, plus the `[redis]` `sentinel_tls` setting
         /// (D-115), the `[metrics]` `namespace` setting (D-133) and the
         /// `[server]` `request_id_as_session_id` setting (D-137), under Cabby's
-        /// header (D-135).
+        /// header (D-135), with `[redis]` `tls_verify` on (D-138).
         #[test]
         fn plain_values_print_as_before() {
             let mut c = Config::new();

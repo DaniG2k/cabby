@@ -995,8 +995,32 @@ fn default_rpc_controller() -> ControllerFactory {
 /// The warnings about Redis TLS settings at startup: connections that use TLS
 /// without verification (`--redis_tls_verify=false`, D-138), or that do not
 /// use TLS although a URL asks for it (D-081).
+///
+/// An adapter's own Redis section (`[redis_pubsub.Redis]`,
+/// `[redis_stream_broadcast.redis]`, `[redis_pubsub_broadcast.redis]` in a
+/// configuration file) is not `[redis]`: TLS without verification there is
+/// reported on its own, naming the section, when the adapter is in use.
 fn redis_tls_warnings(c: &Config) -> Vec<String> {
-    redis_tls_warning(c).into_iter().map(str::to_owned).collect()
+    let mut warnings: Vec<String> = redis_tls_warning(c).into_iter().map(str::to_owned).collect();
+    let broadcasts = |name: &str| c.broadcast_adapters.iter().any(|a| a == name);
+    let adapters = [
+        (c.pubsub_adapter == "redis", &c.redis_pubsub.redis, "Redis pub/sub", "redis_pubsub.Redis"),
+        (broadcasts("redisx"), &c.redis_broadcast.redis, "the redisx broadcaster", "redis_stream_broadcast.redis"),
+        (broadcasts("redis"), &c.legacy_redis_broadcast.redis, "the redis broadcaster", "redis_pubsub_broadcast.redis"),
+    ];
+    // A copy of `[redis]` (the adapter has no section of its own) is reported above.
+    let own = |r: &&crate::redis::RedisConfig| {
+        (&r.url, &r.sentinels, r.tls_verify, r.sentinel_tls)
+            != (&c.redis.url, &c.redis.sentinels, c.redis.tls_verify, c.redis.sentinel_tls)
+    };
+    for (used, redis, what, section) in adapters {
+        if used && redis.as_ref().filter(own).is_some_and(|r| r.tls_verification_skipped()) {
+            warnings.push(format!(
+                "Redis server TLS certificate is not verified for {what}; set tls_verify = true in [{section}] to enable verification"
+            ));
+        }
+    }
+    warnings
 }
 
 /// The warning for `[redis]` (D-081).
