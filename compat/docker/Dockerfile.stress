@@ -1,0 +1,14 @@
+# Builder and runner of `cargo xtask stress` (docs/stress-testing.md): the pinned
+# Rust toolchain (rust-toolchain.toml), protoc for the gRPC bindings, procps for
+# kill(1), which the load harness uses to stop the server, and patch(1) for
+# --source-patch builds. The binaries are built and run in this image, so they
+# match its glibc. The digest is the multi-arch index of
+# rust:1.100.0-slim-bookworm (created 2026-11-24). To look it up again:
+#   docker buildx imagetools inspect rust:1.100.0-slim-bookworm | grep -m1 Digest
+FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126
+RUN apt-get update -qq \
+ && apt-get install -y -qq --no-install-recommends protobuf-compiler procps patch >/dev/null \
+ && rm -rf /var/lib/apt/lists/*
+# Use the image's toolchain as it is: rust-toolchain.toml names the same
+# version, plus components a build does not need.
+ENV RUSTUP_TOOLCHAIN=1.100.0 CARGO_TERM_COLOR=never
