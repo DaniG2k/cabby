@@ -418,18 +418,26 @@ fn stream_id(id: &str) -> (u64, u64) {
     (ms.parse().unwrap_or(0), seq.parse().unwrap_or(0))
 }
 
-impl Drop for RedisScope {
-    fn drop(&mut self) {
-        for user in self.users.clone() {
-            let _ = self.command(&["CLIENT", "KILL", "USER", &user]);
-            let _ = self.command(&["ACL", "DELUSER", &user]);
-        }
+impl RedisScope {
+    /// Deletes every key under the scope's prefix (what `FLUSHALL` would do
+    /// to this test's data, without touching other tests' keys).
+    pub fn delete_keys(&self) {
         let pattern = format!("{}:*", self.prefix);
         if let Ok(r) = self.command(&["KEYS", &pattern]) {
             for k in r.items().iter().filter_map(Resp::as_text) {
                 let _ = self.command(&["DEL", &k]);
             }
         }
+    }
+}
+
+impl Drop for RedisScope {
+    fn drop(&mut self) {
+        for user in self.users.clone() {
+            let _ = self.command(&["CLIENT", "KILL", "USER", &user]);
+            let _ = self.command(&["ACL", "DELUSER", &user]);
+        }
+        self.delete_keys();
     }
 }
 

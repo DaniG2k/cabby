@@ -38,6 +38,7 @@ pub mod ports;
 pub mod postgres;
 pub mod process;
 pub mod redis_broker;
+pub mod redis_topology;
 pub mod reference;
 pub mod rpc_doubles;
 pub mod runtime;

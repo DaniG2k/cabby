@@ -41,6 +41,8 @@ pub struct FaultProxy {
     sever_on: Arc<Mutex<Option<Vec<u8>>>>,
     /// See [`FaultProxy::sever_every_on`]; kept.
     sever_every_on: Arc<Mutex<Option<Vec<u8>>>>,
+    /// See [`FaultProxy::cut_after`]; taken when it happens.
+    cut_after: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 /// Waits while the proxy is frozen.
@@ -87,8 +89,9 @@ impl FaultProxy {
         let frozen = Arc::new(AtomicBool::new(false));
         let sever_on: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
         let sever_every_on: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
+        let cut_after: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
         let (c, st, fz) = (Arc::clone(&conns), Arc::clone(&stop), Arc::clone(&frozen));
-        let (sv, se) = (Arc::clone(&sever_on), Arc::clone(&sever_every_on));
+        let (sv, se, ca) = (Arc::clone(&sever_on), Arc::clone(&sever_every_on), Arc::clone(&cut_after));
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 if st.load(Ordering::SeqCst) {
@@ -108,7 +111,7 @@ impl FaultProxy {
                 c.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&conn));
                 // client -> Redis
                 let (mut from_client, cn) = (client.try_clone().expect("clone client"), Arc::clone(&conn));
-                let (f, sv, se) = (Arc::clone(&fz), Arc::clone(&sv), Arc::clone(&se));
+                let (f, sv, se, ca) = (Arc::clone(&fz), Arc::clone(&sv), Arc::clone(&se), Arc::clone(&ca));
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 16 * 1024];
                     while let Ok(n @ 1..) = from_client.read(&mut buf) {
@@ -117,6 +120,16 @@ impl FaultProxy {
                             continue; // half-open: swallow everything
                         }
                         if take_match(&sv, &buf[..n], true) || take_match(&se, &buf[..n], false) {
+                            cn.sever();
+                            continue;
+                        }
+                        if take_match(&ca, &buf[..n], true) {
+                            // Redis gets the request; its reply never reaches the client.
+                            cn.severed.store(true, Ordering::SeqCst);
+                            if let Some(s) = cn.upstream.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                                let _ = s.write_all(&buf[..n]);
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
                             cn.sever();
                             continue;
                         }
@@ -154,7 +167,7 @@ impl FaultProxy {
                 });
             }
         });
-        Self { addr, conns, stop, frozen, sever_on, sever_every_on }
+        Self { addr, conns, stop, frozen, sever_on, sever_every_on, cut_after }
     }
 
     /// Stops forwarding on every connection, both ways, and holds new
@@ -166,6 +179,13 @@ impl FaultProxy {
     /// Resumes forwarding (data held meanwhile is delivered).
     pub fn thaw(&self) {
         self.frozen.store(false, Ordering::SeqCst);
+    }
+
+    /// Forwards the next chunk the server sends that contains `bytes` (in one
+    /// chunk), then severs that connection, once: Redis runs the request, and
+    /// its reply never reaches the server, whose side stays open and silent.
+    pub fn cut_after(&self, bytes: &[u8]) {
+        *self.cut_after.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.to_vec());
     }
 
     /// Severs the connection on which the server next sends `bytes` (in one
