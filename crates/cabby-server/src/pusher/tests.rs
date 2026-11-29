@@ -521,3 +521,84 @@ fn deviation_d066_pusher_rejects_an_empty_secret() {
         .unwrap();
     assert_eq!(401, empty_api.handle(req).status().as_u16());
 }
+
+// --- Encoder fast paths ---
+
+/// A reply that an encoder can only read through its JSON (as any message
+/// other than the common ones).
+struct JsonOnly(cabby_core::common::EncodedMessage);
+
+impl cabby_core::encoders::EncodedMessage for JsonOnly {
+    fn get_type(&self) -> String {
+        self.0.get_type()
+    }
+}
+
+impl EncodedMessageJson for JsonOnly {
+    fn to_json_value(&self) -> Value {
+        self.0.to_json_value()
+    }
+}
+
+/// Replies and disconnects read in place encode as they do through their JSON.
+#[test]
+fn replies_read_in_place_encode_as_through_their_json() {
+    use cabby_core::common::{DisconnectMessage, EncodedMessage as Msg};
+    let id = channel_to_identifier;
+    let reply = |kind: &str, identifier: String, message: Option<Value>| Reply {
+        kind: kind.to_owned(),
+        identifier,
+        message,
+        ..Default::default()
+    };
+    let mut cases = vec![
+        Msg::Reply(reply("", id("chat"), Some(json!({"event": "e", "data": "d"})))),
+        Msg::Reply(reply("", id("chat"), Some(json!({"event": "e", "data": {"n": 1.50}})))),
+        Msg::Reply(reply("", id("chat"), Some(json!({"event": "e"})))),
+        Msg::Reply(reply("", id("chat"), Some(json!({"data": "no event"})))),
+        Msg::Reply(reply("", id("chat"), Some(json!("a string")))),
+        Msg::Reply(reply("", id("chat"), Some(Value::Null))),
+        Msg::Reply(reply("", id("a<b>&\"q\"\\é"), Some(json!({"event": "e", "data": "x"})))),
+        Msg::Reply(reply("", r#"{"stream":"s","channel":"$pusher"}"#.into(), Some(json!({"event": "e"})))),
+        Msg::Reply(reply("", r#"{"channel":"other","stream":"s"}"#.into(), Some(json!({"event": "e"})))),
+        Msg::Reply(reply("", "not json".into(), Some(json!({"event": "e"})))),
+        Msg::Reply(reply(common::CONFIRMED_TYPE, id("chat"), None)),
+        Msg::Reply(reply(common::CONFIRMED_TYPE, id("presence-room"), Some(json!("{\"presence\":{}}")))),
+        Msg::Reply(reply(common::REJECTED_TYPE, id("chat"), None)),
+        Msg::Reply(Reply { kind: common::WELCOME_TYPE.into(), sid: "1.2".into(), ..Default::default() }),
+        Msg::Reply(reply(
+            common::PRESENCE_TYPE,
+            id("presence-r"),
+            Some(json!({"type": "join", "id": "u", "info": {"a": 1}})),
+        )),
+        Msg::Reply(reply(common::PRESENCE_TYPE, id("presence-r"), Some(json!({"type": "leave", "id": "u"})))),
+        Msg::Reply(reply(common::PRESENCE_TYPE, id("presence-r"), Some(json!({"type": "x", "id": "u"})))),
+        Msg::Reply(reply(common::PRESENCE_TYPE, id("presence-r"), Some(json!({"type": "join", "id": 1})))),
+        Msg::Reply(reply(common::PRESENCE_TYPE, id("presence-r"), None)),
+        Msg::Reply(Reply {
+            kind: common::DISCONNECT_TYPE.into(),
+            reason: "r".into(),
+            reconnect: true,
+            ..Default::default()
+        }),
+        Msg::Disconnect(DisconnectMessage {
+            kind: common::DISCONNECT_TYPE.into(),
+            reason: "bye".into(),
+            reconnect: true,
+        }),
+        Msg::Disconnect(DisconnectMessage {
+            kind: common::DISCONNECT_TYPE.into(),
+            reason: "".into(),
+            reconnect: false,
+        }),
+    ];
+    for c in ['\n', '\u{1}', '"', '\\'] {
+        cases.push(Msg::Reply(reply("", id(&format!("a{c}b")), Some(json!({"event": "e"})))));
+    }
+    let coder = Encoder::new();
+    for msg in cases {
+        let fast = coder.encode_message(&msg).map(|f| f.map(|f| f.payload.to_vec()));
+        let slow = coder.encode_message(&JsonOnly(msg.clone())).map(|f| f.map(|f| f.payload.to_vec()));
+        assert_eq!(slow, fast, "{msg:?}");
+    }
+}
