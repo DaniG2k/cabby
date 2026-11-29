@@ -8,7 +8,12 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [0.5.7] - 2026-11-29
+
+Cabby 0.5.7 no longer spends a thread, or megabytes of memory, on an SSE or Durable Streams client
+that stops reading: with 800 such clients the server stays near 100 threads and 43 MiB, and a
+graceful shutdown takes about 5 s. A client that takes nothing for 5 s is disconnected and
+counted as a write timeout. No setting changes. It stays compatible with AnyCable server 1.6.22.
 
 ### Added
 
