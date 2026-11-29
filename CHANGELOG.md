@@ -8,7 +8,12 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [0.5.8] - 2026-11-29
+
+Cabby 0.5.8 is a performance release: with many streams of history in the memory broker, the
+once-a-second expiry pass no longer pauses broadcasts and history reads; Pusher messages are
+encoded with less work; and an idle connection takes a little less memory. Nothing changes in
+what clients receive.
 
 ### Added
 

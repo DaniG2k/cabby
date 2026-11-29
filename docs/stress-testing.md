@@ -123,8 +123,9 @@ server's CPU time over the load only.
   stream's history (`history` with `since`, one request at a time each), timed to its
   `confirm_history` (`history_*`; `history_messages` counts what came back).
   `server_rss_fill_kib_per_stream` is the memory the stored history took per stream. At 200000
-  streams, Cabby 0.5.7 shows its once-a-second expiry pass over every stream as a pause of about
-  15 ms in the readers' latency and in the history requests.
+  streams, Cabby up to 0.5.7 showed its once-a-second expiry pass over every stream as a pause in
+  the readers' latency and in the history requests; from 0.5.8 the pass visits only the streams
+  that are due.
 - **`pusher`.** The server runs in Pusher mode; the clients speak pusher-js's protocol 7 and
   answer its pings. Broadcasts are signed `POST /apps/<id>/events` (`single`: one channel each;
   `multi`: `"channels"` with `--channels-per-event` channels and the same data) or `POST
