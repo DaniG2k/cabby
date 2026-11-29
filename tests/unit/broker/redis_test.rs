@@ -1399,7 +1399,9 @@ mod presence {
         let dead_sessions = || {
             ["r1", "r2"].iter().any(|s| {
                 let key = format!("{}:{{s:{s}}}:psids", scope.prefix);
-                ["d1", "d2"].iter().any(|sid| scope.command(&["HEXISTS", &key, sid]).ok().and_then(|r| r.as_int()) == Some(1))
+                ["d1", "d2"]
+                    .iter()
+                    .any(|sid| scope.command(&["HEXISTS", &key, sid]).ok().and_then(|r| r.as_int()) == Some(1))
             })
         };
         touching_until(&b, &["b1"], "the stopped broker's sessions are expired", || {

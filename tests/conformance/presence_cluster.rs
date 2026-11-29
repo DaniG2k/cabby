@@ -167,12 +167,14 @@ fn deviation_d143_action_cable_presence_is_one_list_across_servers() {
 
     // That socket leaves: alice is still there, nobody gets a leave.
     alice2.send(&json!({"command": "leave", "identifier": id}));
-    assert_eq!(2, members(&mut alice2, &id).0.len());
+    let (list, events) = members(&mut alice2, &id);
+    assert_eq!((2, Vec::<Value>::new()), (list.len(), events));
     // A third socket of hers joins and closes: its presence expires, she stays.
     let (mut alice3, sid3) = connect(&one);
     ext::subscribe(&mut alice3, &stream);
     join(&mut alice3, &id, "alice", "Alice 3");
-    assert_eq!(2, members(&mut alice3, &id).0.len());
+    let (list, events) = members(&mut alice3, &id);
+    assert_eq!((2, Vec::<Value>::new()), (list.len(), events));
     assert!(holds_session(&scope, &stream, &sid3));
     alice3.close(true);
     wait_session_gone(&scope, &stream, &sid3);
@@ -180,13 +182,20 @@ fn deviation_d143_action_cable_presence_is_one_list_across_servers() {
     for client in [&mut alice, &mut bob, &mut alice2] {
         assert_eq!(Vec::<Value>::new(), events_before(client, "m2"), "no early leave");
     }
-    assert_eq!(2, members(&mut bob, &id).0.len());
+    assert_eq!((2, Vec::<Value>::new()), {
+        let (list, events) = members(&mut bob, &id);
+        (list.len(), events)
+    });
 
     // Her last socket leaves: one leave, on both servers.
     alice.send(&json!({"command": "leave", "identifier": id}));
-    assert_eq!(vec![member("bob", "Bob")], members(&mut alice, &id).0, "only bob is left");
+    // Her own leave may come before the reply.
+    let (list, mut alice_events) = members(&mut alice, &id);
+    assert_eq!(vec![member("bob", "Bob")], list, "only bob is left");
     ext::broadcast(&two, &stream, "m3");
-    for client in [&mut alice, &mut bob, &mut alice2] {
+    alice_events.extend(events_before(&mut alice, "m3"));
+    assert_eq!(vec![left(&id, "alice")], alice_events, "one leave");
+    for client in [&mut bob, &mut alice2] {
         assert_eq!(vec![left(&id, "alice")], events_before(client, "m3"), "one leave");
     }
     assert_eq!((vec![member("bob", "Bob")], vec![]), members(&mut bob, &id));
@@ -217,10 +226,7 @@ fn deviation_d143_action_cable_members_of_a_killed_server_leave_once() {
         join(client, &id, user, name);
         members(client, &id);
     }
-    assert_eq!(
-        vec![member("bob", "Bob"), member("cleo", "Cleo"), member("dora", "Dora")],
-        members(&mut cleo, &id).0
-    );
+    assert_eq!(vec![member("bob", "Bob"), member("cleo", "Cleo"), member("dora", "Dora")], members(&mut cleo, &id).0);
     ext::broadcast(&two, &stream, "joined");
     for client in [&mut bob, &mut cleo] {
         let events = events_before(client, "joined");
