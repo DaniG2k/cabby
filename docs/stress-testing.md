@@ -26,15 +26,12 @@ threads and memory well under the limits.
 
 `--source-patch <file>` builds the binaries from a copy of the source with a patch applied, inside
 the builder container, and leaves the working tree as it is. `--label <name>` names the run in its
-report. For example, to measure the task pool without its cap:
+report. For example, to measure a change kept as a patch file against the committed code:
 
 ```sh
-f=crates/cabby-server/src/node/tasks.rs
-sed 's/TASK_POOL_MAX_WORKERS: usize = 512;/TASK_POOL_MAX_WORKERS: usize = usize::MAX;/' "$f" |
-  diff -u --label "a/$f" --label "b/$f" "$f" - >/tmp/uncapped.diff
-cargo xtask stress timers --stalled 800 --label capped
-cargo xtask stress timers --stalled 800 --source-patch /tmp/uncapped.diff --label uncapped
-cargo xtask stress compare target/stress/<capped>.json target/stress/<uncapped>.json
+cargo xtask stress timers --stalled 800 --label before
+cargo xtask stress timers --stalled 800 --source-patch change.diff --label after
+cargo xtask stress compare target/stress/<before>.json target/stress/<after>.json
 ```
 
 ## Limits
@@ -93,10 +90,12 @@ killer stops a process inside it; the report shows `OOM killed` and the containe
   window, and never read. Forty broadcasts of 64 KiB fill each stalled connection (`--fill`,
   `--fill-kib`): about 2 MiB per SSE response before the server's writes wait, so each stalled
   session holds about 2 MiB of server memory. Every write to it then waits for the 5 s write
-  timeout, and its ping callback waits behind the write; both run on the node's task pool, which
-  has at most 512 threads (`TASK_POOL_MAX_WORKERS` in `crates/cabby-server/src/node/tasks.rs`). The
-  readers time stamped broadcasts sent 20 times a second, whose writes run on the same pool. The
-  report shows the task pool's peak threads (`peak task pool threads`) and the readers' latency.
+  timeout, and its ping callback waits behind the write; both run on the node's task pool
+  (`crates/cabby-server/src/node/tasks.rs`), which starts a thread for each task that waits, so
+  the server's threads grow with the stalled clients: about two per stalled session. The guard's
+  thread ceiling stops the run when they pass it. The readers time stamped broadcasts sent 20
+  times a second, whose writes run on the same pool. The report shows the task pool's peak
+  threads (`peak task pool threads`) and the readers' latency.
 - **`disconnect`.** Stalled and reading clients over `--transport sse` (default) or `ws`, filled as
   for `timers`; then `--by server` (default) stops the server, or `--by client` closes every
   client's socket at the same moment. `disconnect_seconds` in the load generator's output is the

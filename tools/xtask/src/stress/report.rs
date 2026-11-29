@@ -561,7 +561,7 @@ mod tests {
     #[test]
     fn utc_timestamps() {
         assert_eq!(("1970-01-01T00:00:00Z".to_owned(), "19700101T000000Z".to_owned()), timestamps(0));
-        // 2026-11-29T09:00:42Z (the cap commit's date).
+        // 2026-11-29T09:00:42Z (the date of the commit in the fixture).
         assert_eq!("2026-11-29T09:00:42Z", timestamps(1_795_942_842).0);
         assert_eq!("2000-02-29T23:59:59Z", timestamps(951_868_799).0);
     }

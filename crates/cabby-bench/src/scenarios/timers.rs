@@ -1,8 +1,7 @@
-//! `timers`: many sessions whose writes wait at the same time, the case the
-//! server's task pool cap (`TASK_POOL_MAX_WORKERS` in
-//! `crates/cabby-server/src/node/tasks.rs`) exists for. A Cabby scenario without
-//! an upstream counterpart; run it through `cargo xtask stress timers`
-//! (`docs/stress-testing.md`).
+//! `timers`: many sessions whose writes wait at the same time, the case in
+//! which the server's task pool (`crates/cabby-server/src/node/tasks.rs`) starts
+//! the most threads. A Cabby scenario without an upstream counterpart; run it
+//! through `cargo xtask stress timers` (`docs/stress-testing.md`).
 //!
 //! 1. The server starts with SSE on and a short ping interval (`--ping-interval`).
 //! 2. `--readers` SSE clients connect and read everything.

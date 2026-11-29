@@ -8,11 +8,7 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [0.5.6] - 2026-11-29
-
-Cabby 0.5.6 starts on Fly.io with the published image, closes SSE and Durable Streams
-connections without waiting for a stalled client, and makes the Postgres broker's pruning use
-indexes. No setting changes. It stays compatible with AnyCable server 1.6.22.
+## [Unreleased]
 
 ### Added
 
@@ -22,6 +18,12 @@ indexes. No setting changes. It stays compatible with AnyCable server 1.6.22.
   memory ceiling, with a JSON report per run and `stress compare` for two of them
   ([`docs/stress-testing.md`](docs/stress-testing.md)). Development tooling; the server is
   unchanged.
+
+## [0.5.6] - 2026-11-29
+
+Cabby 0.5.6 starts on Fly.io with the published image, closes SSE and Durable Streams
+connections without waiting for a stalled client, and makes the Postgres broker's pruning use
+indexes. No setting changes. It stays compatible with AnyCable server 1.6.22.
 
 ### Fixed
 
