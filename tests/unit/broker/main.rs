@@ -14,4 +14,5 @@ mod delivery_order_test;
 mod memory_test;
 mod nats_test;
 mod postgres_test;
+mod redis_presence_model;
 mod redis_test;
