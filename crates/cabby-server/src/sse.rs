@@ -20,7 +20,8 @@
 //! # Execution
 //!
 //! Setting a session up calls the node synchronously (authentication may perform
-//! an RPC call), so it runs on a blocking thread. Once the response is streaming,
+//! an RPC call), so it runs on the node's command pool, as a WebSocket
+//! session's commands do. Once the response is streaming,
 //! the handler only waits for the request, the session or the server to end,
 //! which is an async wait: an open SSE response holds no thread. Messages are
 //! queued by the session's writer on the producer's thread without waiting for
@@ -874,9 +875,26 @@ struct Started {
     guard: SessionGuard,
 }
 
-/// Runs a blocking node call off the async executor.
+/// Runs a node call that may block (authentication, subscriptions, a
+/// disconnect) off the async executor, on the node's command pool, as the
+/// commands of a WebSocket session run: its seats bound the threads such calls
+/// use at once, and a call waiting for an RPC gives its seat up. Before, each
+/// call took a thread of Tokio's blocking pool, so a burst of requests starting
+/// or ending at once (a reconnecting crowd, a shutdown, clients closed together
+/// for not reading) started up to 512 threads. `Err` when the call panicked.
+pub(crate) async fn node_call<R: Send + 'static>(
+    f: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, tokio::sync::oneshot::error::RecvError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    node::execute(Box::new(move || {
+        let _ = tx.send(f());
+    }));
+    rx.await
+}
+
+/// [`node_call`] for a call whose result is not needed.
 async fn blocking(f: impl FnOnce() + Send + 'static) {
-    let _ = tokio::task::spawn_blocking(f).await;
+    let _ = node_call(f).await;
 }
 
 impl Handler {
@@ -893,8 +911,8 @@ impl Handler {
         lock_writer(&w).finish();
     }
 
-    /// [`Handler::serve`] for the async server: blocking node calls run on Tokio's
-    /// blocking pool, the body read and the wait are async.
+    /// [`Handler::serve`] for the async server: blocking node calls run on the
+    /// node's command pool ([`node_call`]), the body read and the wait are async.
     async fn serve_async(
         self: Arc<Self>,
         req: Request,
@@ -935,9 +953,9 @@ impl Handler {
         req: Request,
         body: Incoming,
         w: SharedResponseWriter,
-    ) -> Result<Option<Active>, tokio::task::JoinError> {
+    ) -> Result<Option<Active>, tokio::sync::oneshot::error::RecvError> {
         let (this, writer) = (self.clone(), w.clone());
-        let started = tokio::task::spawn_blocking(move || this.start(&req, &writer)).await?;
+        let started = node_call(move || this.start(&req, &writer)).await?;
         // The body of a request answered by now, or of a GET, is not read. It is
         // dropped only here, so a body that has arrived meanwhile is drained by
         // hyper and the connection stays open.
@@ -950,7 +968,7 @@ impl Handler {
             None => self.read_commands(body).await,
         };
         // Leaving out the session (answered 400) disconnects it: a blocking call too.
-        tokio::task::spawn_blocking(move || {
+        node_call(move || {
             let cmds = self.body_commands(&started.sid, cmds, &w)?;
             self.subscribe(started, &cmds, &w)
         })
@@ -1197,11 +1215,18 @@ mod tests {
     struct App {
         sign_in: bool,
         sign_ins: std::sync::atomic::AtomicUsize,
+        /// The names of the threads sign-ins and subscriptions ran on.
+        threads: Mutex<Vec<String>>,
     }
 
     impl App {
         fn new(sign_in: bool) -> Self {
-            Self { sign_in, sign_ins: std::sync::atomic::AtomicUsize::new(0) }
+            Self { sign_in, sign_ins: std::sync::atomic::AtomicUsize::new(0), threads: Mutex::new(Vec::new()) }
+        }
+
+        fn record_thread(&self) {
+            let name = std::thread::current().name().unwrap_or_default().to_owned();
+            self.threads.lock().unwrap().push(name);
         }
     }
 
@@ -1218,6 +1243,7 @@ mod tests {
             _env: Option<&cabby_core::common::SessionEnv>,
         ) -> cabby_core::common::Outcome<cabby_core::common::ConnectResult> {
             self.sign_ins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.record_thread();
             let result = if self.sign_in {
                 cabby_core::common::ConnectResult {
                     identifier: "ids".into(),
@@ -1236,6 +1262,7 @@ mod tests {
             _ids: &str,
             _channel: &str,
         ) -> cabby_core::common::Outcome<cabby_core::common::CommandResult> {
+            self.record_thread();
             cabby_core::common::Outcome {
                 result: Some(cabby_core::common::CommandResult {
                     streams: vec!["s1".into()],
@@ -1670,6 +1697,21 @@ mod tests {
         read_until(&mut r, "event: welcome");
         read_until(&mut r, "event: confirm_subscription");
         endpoint.wait_for_sessions(1);
+    }
+
+    /// The node calls of a request (sign-in, subscriptions) run on the node's
+    /// command pool, as a WebSocket session's commands do: a burst of requests
+    /// is served by its seats, not by a thread each. Before, they ran on Tokio's
+    /// blocking pool, which started a thread per call running at once (up to
+    /// 512).
+    #[test]
+    fn node_calls_of_a_request_run_on_the_command_pool() {
+        let endpoint = Served::signing_in(true);
+        let (stream, _) = endpoint.send("GET /events?stream=s1 HTTP/1.1");
+        let mut r = std::io::BufReader::new(stream);
+        read_until(&mut r, "event: confirm_subscription");
+        let threads = endpoint.app.threads.lock().unwrap().clone();
+        assert_eq!(vec!["cabby-command".to_owned(); 2], threads);
     }
 
     /// Pins D-131: an SSE response carries `x-cabby-version` (Cabby's version)

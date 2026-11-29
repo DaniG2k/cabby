@@ -23,8 +23,8 @@
 //! Requests are authenticated like any session (unless `skip_auth`), and the
 //! stream is authorized with the streams controller (signed stream names).
 //!
-//! As in [`crate::sse`], setup runs on a blocking thread and the live wait is
-//! async. Long-poll sessions have no pings: upstream's long-poll encoder encodes
+//! As in [`crate::sse`], setup runs on the node's command pool and the live wait
+//! is async. Long-poll sessions have no pings: upstream's long-poll encoder encodes
 //! pings as nothing, so they would never reach the client.
 
 use std::collections::VecDeque;
@@ -1323,9 +1323,10 @@ struct DsSession {
     sse: Option<(Arc<sse::Connection>, Arc<SseStream>)>,
 }
 
-/// Runs a blocking node call off the async executor.
+/// Runs a blocking node call off the async executor, on the node's command
+/// pool ([`sse::node_call`]).
 async fn blocking(f: impl FnOnce() + Send + 'static) {
-    let _ = tokio::task::spawn_blocking(f).await;
+    let _ = sse::node_call(f).await;
 }
 
 impl Handler {
@@ -1351,7 +1352,7 @@ impl Handler {
     ) {
         let w = shared_writer(w);
         let (this, writer) = (self.clone(), w.clone());
-        match tokio::task::spawn_blocking(move || this.prepare(&req, &writer)).await {
+        match sse::node_call(move || this.prepare(&req, &writer)).await {
             Ok(Some(active)) => {
                 self.wait(&active, &request_done).await;
                 blocking(move || drop(active)).await;
