@@ -234,6 +234,19 @@ pub fn reserve_n<const N: usize>() -> [Port; N] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{PoisonError, RwLock, RwLockReadGuard};
+
+    /// From its fork to its exec, a child process holds copies of this
+    /// process's sockets. A probe's listener that is closed in that window
+    /// stays open in the child, the probe's own connect reaches it, and the
+    /// free port is dropped as taken (harmless outside these tests: the pool
+    /// has other ports). The tests that count the ports of a pool hold this
+    /// shared; the test that starts a process holds it alone.
+    static STARTING_A_PROCESS: RwLock<()> = RwLock::new(());
+
+    fn no_process_starts() -> RwLockReadGuard<'static, ()> {
+        STARTING_A_PROCESS.read().unwrap_or_else(PoisonError::into_inner)
+    }
 
     /// The pool behind [`reserve`] is shared by the tests running in parallel,
     /// so the queue is checked on a pool of the test's own; it locks blocks of
@@ -241,6 +254,7 @@ mod tests {
     /// would).
     #[test]
     fn ports_are_in_the_range_and_handed_out_once() {
+        let _quiet = no_process_starts();
         let mut pool = Pool::default();
         let mut ports: Vec<u16> = (0..2 * BLOCK).map(|_| pool.take()).collect();
         assert!(ports.iter().all(|p| RANGE.contains(p)), "{ports:?}");
@@ -252,6 +266,7 @@ mod tests {
 
     #[test]
     fn a_released_port_comes_back_after_the_other_free_ones() {
+        let _quiet = no_process_starts();
         let mut pool = Pool::default();
         let first = pool.take();
         pool.give_back(first);
@@ -262,6 +277,7 @@ mod tests {
 
     #[test]
     fn a_port_something_else_listens_on_is_skipped() {
+        let _quiet = no_process_starts();
         let mut pool = Pool::default();
         let port = pool.take();
         let listener = TcpListener::bind(("127.0.0.1", port)).expect("binding the reserved port");
@@ -276,6 +292,7 @@ mod tests {
     /// has IPv6 loopback).
     #[test]
     fn a_port_held_on_a_wildcard_or_ipv6_address_is_skipped() {
+        let _quiet = no_process_starts();
         let mut addrs: Vec<IpAddr> = vec![Ipv4Addr::UNSPECIFIED.into()];
         if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
             addrs.extend([IpAddr::from(Ipv6Addr::UNSPECIFIED), Ipv6Addr::LOCALHOST.into()]);
@@ -305,6 +322,7 @@ mod tests {
 
     #[test]
     fn a_listener_of_another_process_is_not_the_servers() {
+        let _alone = STARTING_A_PROCESS.write().unwrap_or_else(PoisonError::into_inner);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         assert!(listening(std::process::id(), port), "this process listens on {port}");
