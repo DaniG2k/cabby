@@ -101,8 +101,13 @@ pub struct Run {
 
 /// `key=value` lines; other lines are skipped.
 pub fn parse_summary(text: &str) -> BTreeMap<String, String> {
-    let _ = text;
-    BTreeMap::new()
+    text.lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            (!k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                .then(|| (k.to_owned(), v.trim().to_owned()))
+        })
+        .collect()
 }
 
 fn num(summary: &BTreeMap<String, String>, key: &str) -> Option<f64> {
@@ -124,16 +129,67 @@ fn int(summary: &BTreeMap<String, String>, key: &str) -> Option<u64> {
 /// * `disconnect`: readers that saw their connection end; the time from the
 ///   disconnect to that (`close_latency_*`).
 pub fn load(scenario: &str, summary: &BTreeMap<String, String>, exit_code: Option<i64>) -> Load {
-    let _ = (scenario, summary, exit_code);
-    Load::default()
+    let latency = match scenario {
+        "reconnect" => "healthy",
+        "disconnect" => "close_latency",
+        _ => "latency",
+    };
+    let q = |label: &str| num(summary, &format!("{latency}_{label}_ms"));
+    let (delivered, expected) = match scenario {
+        "idle" => {
+            let complete = int(summary, "clients_complete");
+            (complete, complete.map(|c| c + int(summary, "clients_short").unwrap_or(0)))
+        }
+        "fanout" => {
+            let received = int(summary, "latency_count");
+            let missing = int(summary, "messages_missing_ids").unwrap_or(0);
+            (received, received.map(|r| r + missing))
+        }
+        "reconnect" => {
+            let dropped: u64 = (1..).map_while(|n| int(summary, &format!("wave_{n}_dropped"))).sum();
+            (int(summary, "reconnects"), int(summary, "waves_fired").map(|_| dropped))
+        }
+        _ => (int(summary, "delivered"), int(summary, "expected")),
+    };
+    Load {
+        latency: latency.to_owned(),
+        latency_p50_ms: q("p50"),
+        latency_p95_ms: q("p95"),
+        latency_p99_ms: q("p99"),
+        latency_max_ms: q("max"),
+        delivered,
+        expected,
+        exit_code,
+    }
 }
 
 const MIB: f64 = (1u64 << 20) as f64;
 
 /// The server figures from the guard's JSON report and the load generator's summary.
 pub fn server(guard: &Value, summary: &BTreeMap<String, String>) -> Server {
-    let _ = (guard, summary);
-    Server::default()
+    let u = |k: &str| guard.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let f = |k: &str| guard.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+    let stopped = guard.get("stopped").is_some_and(|s| !s.is_null());
+    let (exit, exit_status) = match (summary.get("server_exit"), summary.get("server_exit_status")) {
+        (Some(e), Some(s)) => (e.clone(), s.clone()),
+        _ if stopped => ("killed_by_guard".to_owned(), "signal 9".to_owned()),
+        _ => ("unknown".to_owned(), "unknown".to_owned()),
+    };
+    Server {
+        peak_threads: u("peak_threads"),
+        peak_rss_mb: round1(u("peak_rss_bytes") as f64 / MIB),
+        peak_fds: u("peak_fds"),
+        cpu_seconds: round2(f("cpu_seconds")),
+        samples: u("samples"),
+        exit,
+        exit_status,
+        rss_per_connection_kib: None,
+        peak_threads_by_name: guard
+            .get("peak_threads_by_name")
+            .and_then(Value::as_object)
+            .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_u64()?))).collect())
+            .unwrap_or_default(),
+    }
 }
 
 /// Thread name of the task pool's workers.
@@ -142,14 +198,29 @@ pub const TASK_POOL_THREAD: &str = "cabby-node-task";
 /// `idle`'s memory per connection: the guard's peak RSS less the RSS before the
 /// clients connected (`baseline_server_rss_mb`), per connection, in KiB.
 pub fn per_connection_kib(peak_rss_mb: f64, summary: &BTreeMap<String, String>, connections: u64) -> Option<f64> {
-    let _ = (peak_rss_mb, summary, connections);
-    None
+    let baseline = num(summary, "baseline_server_rss_mb")?;
+    (connections > 0 && peak_rss_mb > baseline).then(|| round1((peak_rss_mb - baseline) * 1024.0 / connections as f64))
 }
 
 /// How the run ended, from the guard's JSON and the container's state.
 pub fn run(guard: &Value, timed_out: bool, container_exit_code: Option<i64>, oom_killed: bool, seconds: f64) -> Run {
-    let _ = (guard, timed_out, container_exit_code, oom_killed, seconds);
-    Run::default()
+    let stop = guard.get("stopped").filter(|s| !s.is_null());
+    let sf = |k: &str| stop.and_then(|s| s.get(k)).and_then(Value::as_f64);
+    Run {
+        ceiling: stop.and_then(|s| s.get("reason")).and_then(Value::as_str).map(str::to_owned),
+        ceiling_value: sf("value"),
+        ceiling_limit: sf("limit"),
+        ceiling_at_seconds: sf("at_seconds"),
+        timed_out,
+        container_exit_code,
+        oom_killed,
+        oom_kills: guard.get("oom_kills").and_then(Value::as_u64).unwrap_or(0),
+        peak_container_pids: guard.get("peak_container_pids").and_then(Value::as_u64).unwrap_or(0),
+        peak_container_memory_mb: round1(
+            guard.get("peak_container_memory_bytes").and_then(Value::as_u64).unwrap_or(0) as f64 / MIB,
+        ),
+        seconds: round2(seconds),
+    }
 }
 
 fn round1(v: f64) -> f64 {
@@ -162,8 +233,19 @@ fn round2(v: f64) -> f64 {
 
 /// UTC civil time of `secs` since the Unix epoch: `(y, m, d, hh, mm, ss)`.
 pub fn civil(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
-    let _ = secs;
-    (1970, 1, 1, 0, 0, 0)
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // Howard Hinnant's days-to-civil algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d, (rem / 3600) as u32, (rem / 60 % 60) as u32, (rem % 60) as u32)
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` and the file-name form `YYYYMMDDTHHMMSSZ`.
@@ -266,8 +348,34 @@ fn change(a: &str, b: &str) -> String {
 
 /// The comparison table of two reports.
 pub fn compare(a: &Report, b: &Report) -> String {
-    let _ = (a, b);
-    String::new()
+    let name = |r: &Report| {
+        format!(
+            "{} {} {}{}",
+            r.scenario,
+            r.started_at,
+            short(&r.source.commit),
+            r.label.as_ref().map(|l| format!(" {l}")).unwrap_or_default()
+        )
+    };
+    let mut out = format!("a: {}\nb: {}\n", name(a), name(b));
+    let differing: Vec<String> = a
+        .params
+        .iter()
+        .filter(|(k, v)| b.params.get(*k) != Some(v))
+        .map(|(k, v)| format!("{k} {v} -> {}", b.params.get(k).map_or("-", String::as_str)))
+        .collect();
+    if !differing.is_empty() {
+        out.push_str(&format!("parameters differ: {}\n", differing.join(", ")));
+    }
+    if a.limits != b.limits {
+        out.push_str("limits differ\n");
+    }
+    out.push_str(&format!("{:<24} {:>16} {:>16} {:>10}\n", "metric", "a", "b", "change"));
+    for ((label, x), (_, y)) in rows(a).into_iter().zip(rows(b)) {
+        let c = change(&x, &y);
+        out.push_str(&format!("{label:<24} {x:>16} {y:>16} {c:>10}\n"));
+    }
+    out
 }
 
 /// Reads a report file.
