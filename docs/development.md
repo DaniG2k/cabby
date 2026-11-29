@@ -62,5 +62,9 @@ When you add or re-annotate a test under `tests/`, record the manifest with Go:
 `--backend rust --record` (a filter limits both to the new test). Releases are built locally with
 `compat/scripts/release.sh` ([`docs/releasing.md`](releasing.md)).
 
+Stress and worst-case scenarios (thread and memory peaks, mass disconnects) run only in a
+container with hard limits, through `cargo xtask stress`: see
+[`docs/stress-testing.md`](stress-testing.md).
+
 See [`docs/implementing.md`](implementing.md) and
 [`docs/translating-tests.md`](translating-tests.md).

@@ -14,6 +14,15 @@ Cabby 0.5.6 starts on Fly.io with the published image, closes SSE and Durable St
 connections without waiting for a stalled client, and makes the Postgres broker's pruning use
 indexes. No setting changes. It stays compatible with AnyCable server 1.6.22.
 
+### Added
+
+- `cargo xtask stress`: stress and worst-case scenarios (`idle`, `fanout`, `reconnect`, `timers`,
+  `disconnect`) that run only inside a Docker container with a pids limit, a memory limit, a CPU
+  limit, a file descriptor limit and a timeout, under a watchdog that stops the run at a thread or
+  memory ceiling, with a JSON report per run and `stress compare` for two of them
+  ([`docs/stress-testing.md`](docs/stress-testing.md)). Development tooling; the server is
+  unchanged.
+
 ### Fixed
 
 - On Fly.io, a server without a `nats-server` executable (the Docker image has none) no longer

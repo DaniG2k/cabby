@@ -134,7 +134,9 @@ DURATION=2h compat/scripts/soak-compare.sh
 compat/scripts/bench-summary.py RESULTS && compat/scripts/bench-charts.py RESULTS docs/benchmarks
 ```
 
-Action Cable needs its gems ([`bench/actioncable`](../bench/actioncable)).
+Action Cable needs its gems ([`bench/actioncable`](../bench/actioncable)). Stress and worst-case
+runs (stalled clients, mass disconnects, the server's thread and memory peaks) are separate and run
+only in a container with limits: [`stress-testing.md`](stress-testing.md).
 
 ## Method
 
