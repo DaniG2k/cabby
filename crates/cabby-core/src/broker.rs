@@ -1648,6 +1648,220 @@ mod tests {
         writer.join().unwrap()
     }
 
+    /// The stored `(offset, data)` of `name`, `None` when the broker has no such stream.
+    fn stored(broker: &Memory, name: &str) -> Option<Vec<(u64, String)>> {
+        broker.history_since(name, i64::MIN).unwrap().map(|h| h.into_iter().map(|m| (m.offset, m.data)).collect())
+    }
+
+    /// An entry written before its stream's wake-up time does not change when
+    /// the older entry expires: each one expires in the second after its TTL.
+    #[test]
+    fn memory_entries_expire_one_by_one_after_their_ttl() {
+        let clock = TestClock::new();
+        let mut config = Config::new();
+        config.history_ttl = 2;
+        let broker = Memory::new(None, None, &config, clock.clone());
+        broker.add("s", "a");
+        clock.advance(Duration::from_secs(1));
+        broker.add("s", "b");
+        clock.advance(Duration::from_secs(1));
+        broker.expire();
+        assert_eq!(Some(vec![(1, "a".into()), (2, "b".into())]), stored(&broker, "s"), "nothing is older than 2 s");
+        clock.advance(Duration::from_secs(1));
+        broker.expire();
+        assert_eq!(Some(vec![(2, "b".into())]), stored(&broker, "s"), "a is older than 2 s");
+        clock.advance(Duration::from_secs(1));
+        broker.expire();
+        assert_eq!(Some(vec![]), stored(&broker, "s"), "the stream stays, without entries");
+        assert_eq!(3, broker.add("s", "c"), "and keeps its offsets");
+    }
+
+    /// A stream whose entries all expired waits for its deadline; a message
+    /// written to it then expires after its own TTL, not at the deadline.
+    #[test]
+    fn memory_an_emptied_stream_written_again_expires_the_new_entry_on_time() {
+        let clock = TestClock::new();
+        let mut config = Config::new();
+        config.history_ttl = 1;
+        let broker = Memory::new(None, None, &config, clock.clone());
+        broker.add("s", "a");
+        clock.advance(Duration::from_secs(2));
+        broker.expire();
+        assert_eq!(Some(vec![]), stored(&broker, "s"));
+        broker.add("s", "b");
+        clock.advance(Duration::from_secs(2));
+        broker.expire();
+        assert_eq!(Some(vec![]), stored(&broker, "s"), "b expired one TTL after it was written");
+        // Ten TTLs after the last message, the stream is dropped.
+        clock.advance(Duration::from_secs(9));
+        broker.expire();
+        assert_eq!(None, stored(&broker, "s"));
+        assert_eq!(1, broker.add("s", "c"), "a new stream");
+    }
+
+    /// A message stored with an old timestamp expires at the next pass, as a
+    /// pass over every stream would expire it.
+    #[test]
+    fn memory_a_message_stored_with_an_old_timestamp_expires_at_the_next_pass() {
+        let clock = TestClock::new();
+        let mut config = Config::new();
+        config.history_ttl = 10;
+        let broker = Memory::new(None, None, &config, clock.clone());
+        broker.add("s", "a");
+        broker.expire();
+        let old = clock.now() - Duration::from_secs(60);
+        broker.store("t", b"old", 1, Some(old)).unwrap();
+        broker.store("s", b"later", 5, Some(old)).unwrap();
+        broker.expire();
+        assert_eq!(Some(vec![]), stored(&broker, "t"));
+        assert_eq!(
+            Some(vec![(1, "a".into()), (5, "later".into())]),
+            stored(&broker, "s"),
+            "behind a newer entry, an old one waits for it, as before"
+        );
+    }
+
+    /// A stream dropped while a stale wake-up for it is queued, then created
+    /// again: the new stream is not affected by the old one's entries.
+    #[test]
+    fn memory_a_stream_created_again_ignores_the_old_streams_wake_ups() {
+        let clock = TestClock::new();
+        let mut config = Config::new();
+        config.history_ttl = 1;
+        let broker = Memory::new(None, None, &config, clock.clone());
+        broker.add("s", "a");
+        clock.advance(Duration::from_secs(5));
+        broker.add("s", "b"); // queues nothing new: its wake-up (a's expiry) is earlier
+        clock.advance(Duration::from_secs(11));
+        broker.expire();
+        assert_eq!(None, stored(&broker, "s"), "past its deadline");
+        broker.add("s", "c");
+        broker.expire();
+        assert_eq!(Some(vec![(1, "c".into())]), stored(&broker, "s"));
+        clock.advance(Duration::from_secs(1));
+        broker.expire();
+        assert_eq!(Some(vec![(1, "c".into())]), stored(&broker, "s"), "c is not older than the TTL yet");
+        clock.advance(Duration::from_secs(1));
+        broker.expire();
+        assert_eq!(Some(vec![]), stored(&broker, "s"));
+    }
+
+    /// A restore into a stream queued for later installs entries and a deadline
+    /// that may be due sooner: the next pass expires and drops on time.
+    #[test]
+    fn memory_a_restore_reschedules_its_stream() {
+        let clock = TestClock::new();
+        let mut config = Config::new();
+        config.history_ttl = 10;
+        let broker = Memory::new(None, None, &config, clock.clone());
+        broker.add("s", "a");
+        broker.add("t", "a");
+        broker.expire();
+        let now = unix_secs(clock.now());
+        let old = |o| Entry { timestamp: now - 60, offset: o, data: format!("r{o}") };
+        broker.restore_stream("s", 2, now + 100, vec![old(1), old(2)]).unwrap();
+        broker.restore_stream("t", 5, now - 1, vec![]).unwrap();
+        broker.expire();
+        assert_eq!(Some(vec![]), stored(&broker, "s"), "the restored entries are older than the TTL");
+        assert_eq!(None, stored(&broker, "t"), "the restored deadline has passed");
+    }
+
+    /// The broker against a model of upstream's pass over every stream
+    /// (`expire` in `broker/memory.go`), with random appends, stores (old,
+    /// current and taken offsets), restores and clock steps: after every step
+    /// both hold the same streams with the same entries.
+    #[test]
+    fn memory_expiry_matches_a_pass_over_every_stream() {
+        #[derive(Default, Clone)]
+        struct Model {
+            offset: u64,
+            deadline: i64,
+            data: VecDeque<(i64, u64, String)>,
+        }
+        let (ttl, limit) = (3i64, 4usize);
+        let clock = TestClock::new();
+        let mut config = Config::new();
+        config.history_ttl = ttl;
+        config.history_limit = limit;
+        let broker = Memory::new(None, None, &config, clock.clone());
+        let mut model: HashMap<String, Model> = HashMap::new();
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let push = |m: &mut Model, e: (i64, u64, String), now: i64| {
+            m.data.push_back(e);
+            while m.data.len() > limit {
+                m.data.pop_front();
+            }
+            m.deadline = now + ttl * 10;
+        };
+        for step in 0..20_000 {
+            let now = unix_secs(clock.now());
+            let name = format!("s{}", next(12));
+            match next(10) {
+                0..=3 => {
+                    let data = format!("d{step}");
+                    let offset = broker.add(&name, &data);
+                    let m = model.entry(name.clone()).or_default();
+                    m.offset += 1;
+                    assert_eq!(m.offset, offset, "step {step}: offset of {name}");
+                    push(m, (now, offset, data), now);
+                }
+                4 => {
+                    let m = model.entry(name.clone()).or_default();
+                    let offset = m.offset + next(3);
+                    let ts = now - next(2 * ttl as u64) as i64;
+                    let data = format!("o{step}");
+                    let at = UNIX_EPOCH + Duration::from_secs(ts.unsigned_abs());
+                    let res = broker.store(&name, data.as_bytes(), offset, Some(at));
+                    if m.offset >= offset {
+                        assert!(res.is_err(), "step {step}: offset {offset} of {name} is taken");
+                    } else {
+                        assert_eq!(Ok(offset), res, "step {step}");
+                        m.offset = offset;
+                        push(m, (ts, offset, data), now);
+                    }
+                }
+                5 => {
+                    let max = 3 + next(5);
+                    let deadline = now + next(4 * ttl as u64) as i64 - ttl;
+                    let entries: Vec<Entry> = (max - 1..=max)
+                        .map(|o| Entry {
+                            timestamp: now - next(ttl as u64 + 2) as i64,
+                            offset: o,
+                            data: format!("r{o}"),
+                        })
+                        .collect();
+                    broker.restore_stream(&name, max, deadline, entries.clone()).unwrap();
+                    let m = model.entry(name.clone()).or_default();
+                    m.offset = max;
+                    m.deadline = deadline;
+                    m.data = entries.into_iter().map(|e| (e.timestamp, e.offset, e.data)).collect();
+                }
+                6 => clock.advance(Duration::from_millis(next(2500))),
+                _ => {
+                    broker.expire();
+                    let now = unix_secs(clock.now());
+                    model.retain(|_, m| {
+                        while m.data.front().is_some_and(|e| e.0 < now - ttl) {
+                            m.data.pop_front();
+                        }
+                        m.deadline >= now
+                    });
+                }
+            }
+            for i in 0..12 {
+                let name = format!("s{i}");
+                let want = model.get(&name).map(|m| m.data.iter().map(|e| (e.1, e.2.clone())).collect::<Vec<_>>());
+                assert_eq!(want, stored(&broker, &name), "step {step}: {name}");
+            }
+        }
+    }
+
     /// A new stream has no deadline yet, so an expiry pass between its
     /// creation and the first append removes it; the append still lands in
     /// the stream the broker holds (D-087).
