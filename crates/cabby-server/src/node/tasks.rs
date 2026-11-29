@@ -2,14 +2,11 @@
 //!
 //! * The **task pool** ([`spawn`]) runs short-lived work: session write drains
 //!   and fired timer callbacks (upstream runs both on fresh goroutines). It never
-//!   blocks the caller: a task goes to an idle worker when one is waiting,
-//!   otherwise a new worker thread starts, up to [`TASK_POOL_MAX_WORKERS`]. So
-//!   the number of threads follows the number of tasks running at the same time
-//!   (typically writes blocked on slow clients), not the number of sessions, and
-//!   a task waits behind blocked ones only when that many are running: past the
-//!   cap, tasks queue in submission order. Without the cap, a burst of tasks
-//!   that wait (writes to stalled SSE clients, which wait up to the write
-//!   timeout) started one thread each, up to the operating system's limit.
+//!   blocks the caller and never makes a task wait behind a blocked one: a task
+//!   goes to an idle worker when one is waiting, otherwise a new worker thread
+//!   starts. So the number of threads follows the number of tasks running at the
+//!   same time (typically writes blocked on slow clients), not the number of
+//!   sessions.
 //! * The **command pool** ([`execute`]) runs client commands and session setup
 //!   (authentication). Upstream runs them on each session's reader goroutine;
 //!   here transports hand messages over (push model), and a session with nothing
@@ -70,11 +67,6 @@ pub const DEFAULT_COMMAND_CONCURRENCY: usize = 64;
 /// a controller call (see the module docs).
 pub const MAX_BLOCKED: usize = 8192;
 
-/// At most this many task pool threads. Short tasks (writes to WebSocket
-/// connections, timer callbacks) keep a few dozen busy even in bursts of
-/// thousands; the cap matters when this many tasks wait at once.
-pub const TASK_POOL_MAX_WORKERS: usize = 512;
-
 #[derive(Default)]
 struct State {
     tasks: VecDeque<Task>,
@@ -116,7 +108,7 @@ fn task_pool() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
     POOL.get_or_init(|| Pool {
         name: "cabby-node-task",
-        max: AtomicUsize::new(TASK_POOL_MAX_WORKERS),
+        max: AtomicUsize::new(usize::MAX),
         max_blocked: 0,
         state: Mutex::default(),
         work: Condvar::new(),
@@ -134,8 +126,7 @@ fn command_pool() -> &'static Pool {
     })
 }
 
-/// Runs `task` on a task pool thread; it waits for a busy worker only when
-/// [`TASK_POOL_MAX_WORKERS`] are busy.
+/// Runs `task` on a task pool thread (never waits for a busy worker).
 pub(super) fn spawn(task: Task) {
     submit(task_pool(), task);
 }
@@ -177,8 +168,7 @@ pub fn blocking<R>(call: impl FnOnce() -> R) -> R {
         }
     }
 
-    // Only the command pool gives seats up (the task pool's workers keep theirs).
-    let pool = WORKER_OF.with(Cell::get).filter(|p| p.bounded() && p.max_blocked > 0);
+    let pool = WORKER_OF.with(Cell::get).filter(|p| p.bounded());
     let _retake = pool.filter(|p| release_seat(p)).map(|p| {
         // Without a seat until the call returns (a nested call has none to give up).
         WORKER_OF.with(|w| w.set(None));
@@ -298,57 +288,6 @@ mod tests {
         spawn(Box::new(move || done_tx.send(()).unwrap()));
         assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok());
         release_tx.send(()).unwrap();
-    }
-
-    /// The task pool is bounded: a burst of tasks that all wait, five times
-    /// the cap, runs on at most the cap's threads; the rest queue and run once
-    /// workers are free, each task once. Pinned on a pool of the task pool's
-    /// shape with a small cap, so the test starts few threads.
-    #[test]
-    fn a_burst_of_waiting_tasks_runs_on_at_most_the_cap() {
-        const CAP: usize = 16;
-        const TASKS: usize = CAP * 5;
-        assert_eq!(TASK_POOL_MAX_WORKERS, task_pool().max.load(Ordering::Relaxed));
-        assert_eq!(0, task_pool().max_blocked, "task pool workers never give their thread up");
-        let pool: &'static Pool = Box::leak(Box::new(Pool {
-            name: "test-task-cap",
-            max: AtomicUsize::new(CAP),
-            max_blocked: 0,
-            state: Mutex::default(),
-            work: Condvar::new(),
-        }));
-        let running = std::sync::Arc::new(AtomicUsize::new(0));
-        let peak = std::sync::Arc::new(AtomicUsize::new(0));
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let release_rx = std::sync::Arc::new(Mutex::new(release_rx));
-        let (done_tx, done_rx) = mpsc::channel();
-        for i in 0..TASKS {
-            let (running, peak, rx, tx) = (running.clone(), peak.clone(), release_rx.clone(), done_tx.clone());
-            submit(
-                pool,
-                Box::new(move || {
-                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(now, Ordering::SeqCst);
-                    let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
-                    running.fetch_sub(1, Ordering::SeqCst);
-                    tx.send(i).unwrap();
-                }),
-            );
-        }
-        let (workers, queued) = {
-            let s = lock(pool);
-            (s.workers, s.tasks.len())
-        };
-        assert_eq!(CAP, workers, "no more threads than the cap");
-        assert!(queued >= TASKS - CAP, "{queued} queued");
-        for _ in 0..TASKS {
-            release_tx.send(()).unwrap();
-        }
-        let mut done: Vec<usize> = (0..TASKS).map(|_| done_rx.recv_timeout(Duration::from_secs(10)).unwrap()).collect();
-        done.sort_unstable();
-        assert!(done.iter().copied().eq(0..TASKS), "each task ran once");
-        assert!(peak.load(Ordering::SeqCst) <= CAP, "{} ran at once", peak.load(Ordering::SeqCst));
-        assert!(lock(pool).workers <= CAP);
     }
 
     #[test]
