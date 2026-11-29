@@ -46,6 +46,10 @@ Differences from the AnyCable Go server are listed by ID in
 - Docker image: `CABBY_HOST` or `CABBY_BROADCAST_ADAPTER` overrides the image's default without
   the "both CABBY_X and ANYCABLE_X are set" warning. The image lists its defaults in
   `CABBY_IMAGE_DEFAULTS`; the values it uses are unchanged (D-134).
+- **Breaking (Rust embedding API):** `cabby_server::server::origin_allowed` is removed, and
+  `cabby_server::server::write_cors_headers` takes `&AllowedOrigins` instead of `&[String]`. Parse
+  the setting once with `AllowedOrigins::new` (or `AllowedOrigins::parse`, which also returns the
+  entries that can never match) and ask it with `allows`.
 
 ### Fixed
 
