@@ -8,7 +8,12 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [0.5.6] - 2026-11-29
+
+Cabby 0.5.6 starts on Fly.io with the published image, limits the threads that run timer
+callbacks and session writes, closes SSE and Durable Streams connections without waiting for a
+stalled client, and makes the Postgres broker's pruning use indexes. No setting changes. It stays
+compatible with AnyCable server 1.6.22.
 
 ### Fixed
 
@@ -38,8 +43,9 @@ Differences from the AnyCable Go server are listed by ID in
 - The pool that runs timer callbacks and session writes has at most 512 threads. Before, a burst
   of callbacks or writes that wait (writes to stalled SSE or Durable Streams clients wait up to
   5 s each) started one thread per task, without a limit short of the operating system's (12,288
-  threads per process on macOS). Past 512 waiting tasks, the next ones queue in order. Short tasks, such as timers and writes to WebSocket clients, keep a
-  few dozen threads busy even in bursts of thousands, as before.
+  threads per process on macOS). Past 512 waiting tasks, the next ones queue in order. Short
+  tasks, such as timers and writes to WebSocket clients, keep a few dozen threads busy even in
+  bursts of thousands, as before.
 
 ## [0.5.5] - 2026-11-29
 
