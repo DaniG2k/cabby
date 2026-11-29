@@ -138,6 +138,8 @@ pub struct Summary {
     pub publications_failed_posts: i64,
     pub publisher_queue_peak: usize,
     pub peak_server_rss_mb: f64,
+    /// Server RSS before the clients connected.
+    pub baseline_server_rss_mb: f64,
     pub peak_server_threads: u64,
     pub peak_server_sockets: u64,
     /// Server CPU time over the publish + drain window.
@@ -476,6 +478,7 @@ pub fn run_with_config(cfg: RunConfig, opts: RunOpts, stdout: &mut dyn Write, st
         publications_failed_posts: pub_counters.failed_posts(),
         publisher_queue_peak: pub_counters.queue_peak(),
         peak_server_rss_mb: mib(peaks.rss_bytes),
+        baseline_server_rss_mb: mib(baseline.rss_bytes),
         peak_server_threads: peaks.threads,
         peak_server_sockets: peaks.sockets,
         server_cpu_seconds: server_cpu.as_secs_f64(),
@@ -489,6 +492,7 @@ pub fn run_with_config(cfg: RunConfig, opts: RunOpts, stdout: &mut dyn Write, st
     ui.log(stderr, "summary:");
     print_summary(stdout, &s);
     let _ = server.shutdown();
+    super::write_server_exit(stdout, &server);
 
     if s.clients_short > 0
         || s.publications_dropped > 0
@@ -606,6 +610,7 @@ pub fn print_summary(w: &mut dyn Write, s: &Summary) {
     out.push_str(&format!("publications_failed_posts={}\n", s.publications_failed_posts));
     out.push_str(&format!("publisher_queue_peak={}\n", s.publisher_queue_peak));
     out.push_str(&format!("peak_server_rss_mb={:.1}\n", s.peak_server_rss_mb));
+    out.push_str(&format!("baseline_server_rss_mb={:.1}\n", s.baseline_server_rss_mb));
     out.push_str(&format!("peak_server_threads={}\n", s.peak_server_threads));
     out.push_str(&format!("peak_server_sockets={}\n", s.peak_server_sockets));
     out.push_str(&format!("server_cpu_seconds={:.2}\n", s.server_cpu_seconds));

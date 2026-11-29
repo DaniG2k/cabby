@@ -530,6 +530,14 @@ impl Drop for GeneratorMonitor {
     }
 }
 
+/// After [`crate::server::Server::shutdown`]: how the server ended, as the
+/// `server_exit` and `server_exit_status` summary lines.
+pub(crate) fn write_server_exit(w: &mut dyn Write, server: &crate::server::Server) {
+    if let Some(exit) = server.exit() {
+        let _ = w.write_all(exit.summary_lines().as_bytes());
+    }
+}
+
 /// `value` as `MiB` with one decimal.
 pub(crate) fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 20) as f64

@@ -258,6 +258,8 @@ pub struct Server {
     pusher: Option<PusherApp>,
     /// The server's reserved port ([`crate::ports`]), released after it stopped.
     lease: Option<Port>,
+    /// How the server ended, set by [`Server::shutdown`].
+    exit: Mutex<Option<ServerExit>>,
 }
 
 /// How a server under test ended ([`Server::exit`]).
@@ -276,13 +278,23 @@ impl ServerExit {
     /// `server_exit=<stopped|killed|exited_early>` and `server_exit_status=<code,
     /// signal <n> or unknown>` lines of a scenario summary.
     pub fn summary_lines(&self) -> String {
-        String::new()
+        let (how, status) = match self {
+            ServerExit::Stopped(s) => ("stopped", Some(*s)),
+            ServerExit::Killed(s) => ("killed", *s),
+            ServerExit::ExitedEarly(s) => ("exited_early", Some(*s)),
+        };
+        format!("server_exit={how}\nserver_exit_status={}\n", status.map_or("unknown".to_owned(), status_text))
     }
 }
 
 /// An exit status as `<code>` or `signal <n>`.
-pub fn status_text(_status: ExitStatus) -> String {
-    String::new()
+pub fn status_text(status: ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => code.to_string(),
+        (None, Some(signal)) => format!("signal {signal}"),
+        (None, None) => "unknown".to_owned(),
+    }
 }
 
 fn capture(mut stream: impl Read + Send + 'static, sink: Arc<Mutex<Captured>>, forward: bool) -> JoinHandle<()> {
@@ -380,6 +392,7 @@ impl Server {
             metrics_served: OnceLock::new(),
             pusher: cfg.pusher.clone(),
             lease: None,
+            exit: Mutex::new(None),
         };
         let deadline = Instant::now() + cfg.start_timeout;
         loop {
@@ -429,6 +442,11 @@ impl Server {
         self.pid
     }
 
+    /// The server's port: WebSocket, SSE and HTTP broadcasts.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// `ws://127.0.0.1:<port>/cable`, or the Pusher endpoint in Pusher mode.
     pub fn websocket_url(&self) -> String {
         match &self.pusher {
@@ -472,8 +490,18 @@ impl Server {
         String::from_utf8_lossy(&c.tail.iter().copied().collect::<Vec<u8>>()).into_owned()
     }
 
+    /// How the server ended, once [`Server::shutdown`] returned.
+    pub fn exit(&self) -> Option<ServerExit> {
+        *self.exit.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn record_exit(&self, exit: ServerExit) {
+        *self.exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
+    }
+
     /// Stops the server (SIGTERM, then SIGKILL after a grace period). The first call
-    /// reports the shutdown result; later calls are no-ops returning `Ok`.
+    /// reports the shutdown result; later calls are no-ops returning `Ok`. How it
+    /// ended is kept for [`Server::exit`].
     pub fn shutdown(&self) -> Result<(), BenchError> {
         let mut stopped = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
         if *stopped {
@@ -481,6 +509,7 @@ impl Server {
         }
         *stopped = true;
         if let Some(status) = self.try_wait() {
+            self.record_exit(ServerExit::ExitedEarly(status));
             self.join_readers();
             return Err(BenchError(format!(
                 "server exited before shutdown ({status}). Output:\n{}",
@@ -494,11 +523,12 @@ impl Server {
             .status();
         let deadline = Instant::now() + self.grace;
         let result = loop {
-            if self.try_wait().is_some() {
+            if let Some(status) = self.try_wait() {
+                self.record_exit(ServerExit::Stopped(status));
                 break Ok(());
             }
             if Instant::now() >= deadline {
-                let _ = self.kill();
+                self.record_exit(ServerExit::Killed(self.kill().ok()));
                 break Err(BenchError(format!("server did not stop within {:?} of SIGTERM; killed", self.grace)));
             }
             std::thread::sleep(PROBE_INTERVAL);
