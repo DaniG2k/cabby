@@ -1415,6 +1415,7 @@ mod presence {
         assert!(gone.leaves().is_empty());
     }
 
+    /// regression-for: broker/memory_test.go#TestMemory_Presence
     /// note: Deviation D-143: when the last member leaves, the stream's presence keys are gone, and the expiry index forgets the stream at its next pass; every presence key has a TTL (2 x presence_ttl + 60 s), so nothing outlives the nodes that wrote it; not_observable on Go: AnyCable rejects --broker=redis.
     #[test]
     fn presence_keys_go_away_and_expire() {
@@ -1439,6 +1440,7 @@ mod presence {
         });
     }
 
+    /// regression-for: broker/memory_test.go#TestMemory_expirePresence
     /// note: Deviation D-143: presence lost in Redis (here deleted; a failover can lose recent writes, a restart without persistence loses everything) comes back with the sessions' next touches: each session still connected is added again and its join reported again; not_observable on Go: AnyCable rejects --broker=redis.
     #[test]
     fn lost_presence_is_added_again_by_the_next_touch() {
