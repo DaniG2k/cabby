@@ -48,7 +48,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cabby_core::broker::{
-    Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, PresenceInfoOptions, StreamsTracker,
+    Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, PresenceInfoOptions, Presenter,
+    StreamsTracker,
 };
 use cabby_core::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use cabby_core::logger::Logger;
@@ -898,6 +899,7 @@ impl RedisBroker {
     /// [`Broker::start`]. Fails on invalid options or Redis settings.
     pub fn new(
         broadcaster: Option<Arc<dyn Broadcaster>>,
+        _presenter: Option<Arc<dyn Presenter>>,
         config: &Config,
         redis: &RedisConfig,
         options: &RedisBrokerConfig,
@@ -1323,7 +1325,7 @@ mod tests {
     fn broker(options: &RedisBrokerConfig, metrics: Option<Arc<dyn Instrumenter>>) -> Result<RedisBroker, BrokerError> {
         let mut config = Config::new();
         config.history_limit = 7;
-        RedisBroker::new(None, &config, &RedisConfig::new(), options, metrics)
+        RedisBroker::new(None, None, &config, &RedisConfig::new(), options, metrics)
     }
 
     /// Phase one has no presence: the Redis broker answers as the NATS broker
@@ -1354,7 +1356,7 @@ mod tests {
         assert!(broker(&options, None).is_err());
         let mut redis = RedisConfig::new();
         redis.url = "redis://localhost:notaport".into();
-        let e = RedisBroker::new(None, &Config::new(), &redis, &RedisBrokerConfig::new(), None).err().unwrap();
+        let e = RedisBroker::new(None, None, &Config::new(), &redis, &RedisBrokerConfig::new(), None).err().unwrap();
         assert!(e.message.starts_with("failed to configure the Redis broker, cause: "), "{e}");
     }
 

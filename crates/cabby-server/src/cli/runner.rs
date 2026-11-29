@@ -754,6 +754,7 @@ impl Runner {
                     "redis" => {
                         let broker = crate::broker::RedisBroker::new(
                             Some(br),
+                            Some(node.clone() as Arc<dyn core_broker::Presenter>),
                             &c.broker,
                             &c.redis,
                             &c.redis_broker,

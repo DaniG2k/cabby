@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use cabby_core::broker::{Broadcaster, BrokerError, Config};
+use cabby_core::broker::{Broadcaster, BrokerError, Config, Presenter};
 use cabby_core::common::{RemoteCommandMessage, StreamMessage};
 use cabby_server::metrics::{Instrumenter, Metrics};
 use cabby_server::redis::RedisConfig;
@@ -41,14 +41,32 @@ pub fn try_new_broker(
     broadcaster: Option<Arc<dyn Broadcaster>>,
     metrics: Option<Arc<Metrics>>,
 ) -> Result<RedisBroker, BrokerError> {
+    try_new_broker_with_presenter(url, config, options, broadcaster, None, metrics)
+}
+
+/// [`try_new_broker`] reporting presence events to `presenter`.
+pub fn try_new_broker_with_presenter(
+    url: &str,
+    config: &Config,
+    options: &RedisBrokerConfig,
+    broadcaster: Option<Arc<dyn Broadcaster>>,
+    presenter: Option<Arc<dyn Presenter>>,
+    metrics: Option<Arc<Metrics>>,
+) -> Result<RedisBroker, BrokerError> {
     let mut redis = RedisConfig::new();
     redis.url = url.to_owned();
-    RedisBroker::new(broadcaster, config, &redis, options, metrics.map(|m| m as Arc<dyn Instrumenter>))
+    RedisBroker::new(broadcaster, presenter, config, &redis, options, metrics.map(|m| m as Arc<dyn Instrumenter>))
 }
 
 /// A broker on the test's scope (not started).
 pub fn new_broker(scope: &RedisScope, config: &Config, broadcaster: Option<Arc<dyn Broadcaster>>) -> RedisBroker {
     try_new_broker(&scope.url(), config, &options(scope), broadcaster, None).expect("Redis broker")
+}
+
+/// A broker on the test's scope that reports presence events to `presenter` (not started).
+pub fn new_broker_with_presenter(scope: &RedisScope, config: &Config, presenter: Arc<dyn Presenter>) -> RedisBroker {
+    try_new_broker_with_presenter(&scope.url(), config, &options(scope), None, Some(presenter), None)
+        .expect("Redis broker")
 }
 
 /// Metrics a broker can report to.
