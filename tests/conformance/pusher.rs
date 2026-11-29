@@ -450,3 +450,188 @@ fn deviation_d136_presence_joiner_gets_no_member_added_for_itself_across_servers
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     presence_across_servers(&start(&args), &start(&args));
 }
+
+// --- D-143: presence shared by servers on one Redis broker -------------------------
+
+/// The arguments of a server with the Redis broker on `scope` (Redis pub/sub, as
+/// `--broker=redis` selects it) and a 2 s presence TTL.
+fn redis_broker_args(scope: &cabby_testkit::services::RedisScope) -> Vec<String> {
+    vec![
+        "--broker=redis".to_owned(),
+        format!("--redis_url={}", scope.url()),
+        format!("--redis_broker_key_prefix={}", scope.prefix),
+        "--redis_broker_timeout=1".to_owned(),
+        "--presence_ttl=2".to_owned(),
+    ]
+}
+
+fn start_on(scope: &cabby_testkit::services::RedisScope) -> Sut {
+    let args = redis_broker_args(scope);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    start(&args)
+}
+
+/// The frames `ws` receives up to the first one that contains `needle` (included),
+/// server pings left out; waits at most `within` in all.
+fn frames_until(ws: &mut TextWs, needle: &str, within: Duration) -> Vec<String> {
+    let deadline = Instant::now() + within;
+    let mut frames = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let frame = ws.recv_text(left.max(Duration::from_millis(1))).unwrap_or_else(|e| {
+            panic!("no frame with {needle:?} within {within:?} ({e:#}); got {frames:?}")
+        });
+        if frame.contains(r#""event":"pusher:ping""#) {
+            continue;
+        }
+        let found = frame.contains(needle);
+        frames.push(frame);
+        if found {
+            return frames;
+        }
+    }
+}
+
+/// Whether the Redis broker on `scope` still holds a presence session in `channel`
+/// for `user` (any of their sockets).
+fn redis_lists(scope: &cabby_testkit::services::RedisScope, channel: &str, user: &str) -> bool {
+    let key = format!("{}:{{s:{channel}}}:prefs", scope.prefix);
+    scope.command(&["HEXISTS", &key, user]).ok().and_then(|r| r.as_int()) == Some(1)
+}
+
+/// regression-for: pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)
+/// regression-for: features/pusher-presence.testfile#scenario
+/// note: Deviation D-136: as `deviation_d136_presence_joiner_gets_no_member_added_for_itself`, with the Redis broker (`--broker=redis`, presence in Redis, D-143) on one server.
+/// note: not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d136_presence_joiner_gets_no_member_added_for_itself_with_the_redis_broker() {
+    cabby_testkit::redis_broker::rust_only();
+    let scope = cabby_testkit::services::redis().scope("d136rb");
+    let sut = start_on(&scope);
+    presence_on_one_server(&sut, &format!("presence-{}", cabby_testkit::services::unique("d136")));
+}
+
+/// regression-for: pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)
+/// regression-for: pusher/http_test.go#TestGetUsersIntegration/Get_users_from_presence_channel_with_users
+/// regression-for: features/pusher-presence.testfile#scenario
+/// note: Deviation D-143: two servers with the Redis broker keep one member list per presence channel: alice's `subscription_succeeded` on server one lists bob, who joined on server two (count 2); bob gets one `member_added` for alice and alice none for herself (D-136); the users endpoint of both servers lists both.
+/// note: A second socket of alice on server two: `subscription_succeeded` with count 2 and no `member_added` for anyone. It unsubscribes: nothing is sent and both are still listed. Her socket on server one unsubscribes: bob gets one `member_removed` and both servers list bob only.
+/// note: ordering: as in `deviation_d136_presence_joiner_gets_no_member_added_for_itself`. not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d143_pusher_presence_is_one_list_across_servers() {
+    cabby_testkit::redis_broker::rust_only();
+    let scope = cabby_testkit::services::redis().scope("d143p");
+    let one = start_on(&scope);
+    let two = start_on(&scope);
+    let channel = &format!("presence-{}", cabby_testkit::services::unique("d143"));
+
+    let (mut bob, confirmed) = join(&two, "2026.1", channel, "bob");
+    assert!(confirmed.contains(r#"\"count\":1"#), "{confirmed}");
+    rest_marker(&two, channel, "m1-rest");
+    assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m1-rest"));
+
+    let (mut alice, confirmed) = join(&one, "2026.2", channel, "alice");
+    assert!(confirmed.contains(r#"\"count\":2"#), "server one lists bob: {confirmed}");
+    assert!(confirmed.contains(r#"\"bob\":{\"name\":\"bob\"}"#), "{confirmed}");
+    client_marker(&mut alice, channel, "m2-client");
+    assert_eq!(vec![member_added(channel, "alice")], frames_before(&mut bob, "m2-client"));
+    rest_marker(&one, channel, "m2-rest");
+    assert_eq!(Vec::<String>::new(), frames_before(&mut alice, "m2-rest"));
+    assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m2-rest"));
+    assert_eq!(vec!["alice", "bob"], users_when(&one, channel, |ids| ids.len() == 2));
+    assert_eq!(vec!["alice", "bob"], users_when(&two, channel, |ids| ids.len() == 2));
+
+    // A second socket of alice, on server two: nobody gets member_added.
+    let (mut alice2, confirmed) = join(&two, "2026.3", channel, "alice");
+    assert!(confirmed.contains(r#"\"count\":2"#), "{confirmed}");
+    client_marker(&mut alice2, channel, "m3-client");
+    assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m3-client"));
+    assert_eq!(Vec::<String>::new(), frames_before(&mut alice, "m3-client"));
+    rest_marker(&one, channel, "m3-rest");
+    for ws in [&mut alice2, &mut alice, &mut bob] {
+        assert_eq!(Vec::<String>::new(), frames_before(ws, "m3-rest"));
+    }
+    assert_eq!(vec!["alice", "bob"], sorted_users(&one, channel));
+
+    // That socket leaves: alice is still there, nothing is sent.
+    leave(&mut alice2, channel);
+    rest_marker(&two, channel, "m4-rest");
+    for ws in [&mut alice, &mut bob] {
+        assert_eq!(Vec::<String>::new(), frames_before(ws, "m4-rest"));
+    }
+    assert_eq!(vec!["alice", "bob"], sorted_users(&two, channel));
+
+    // Her last socket leaves, on server one: bob, on server two, gets member_removed.
+    leave(&mut alice, channel);
+    rest_marker(&one, channel, "m5-rest");
+    assert_eq!(vec![member_removed(channel, "alice")], frames_before(&mut bob, "m5-rest"));
+    assert_eq!(vec!["bob"], users_when(&two, channel, |ids| ids.len() == 1));
+    assert_eq!(vec!["bob"], users_when(&one, channel, |ids| ids.len() == 1));
+}
+
+/// regression-for: pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)
+/// regression-for: features/pusher-presence.testfile#scenario
+/// note: Deviation D-143: two servers with the Redis broker and a 2 s presence TTL; alice joins on server one, which is then killed (SIGKILL, no shutdown). After the TTL bob, on server two, gets one `member_removed` for alice, and the users endpoint lists bob only; bob, still connected, is not removed.
+/// note: ordering: the broker's keys are polled (bounded) until alice's presence is gone, then a REST event marks that nothing else followed. not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d143_pusher_members_of_a_killed_server_are_removed_after_the_ttl() {
+    cabby_testkit::redis_broker::rust_only();
+    let scope = cabby_testkit::services::redis().scope("d143pk");
+    let mut one = start_on(&scope);
+    let two = start_on(&scope);
+    let channel = &format!("presence-{}", cabby_testkit::services::unique("d143"));
+
+    let (mut bob, _) = join(&two, "2026.1", channel, "bob");
+    let (mut alice, _) = join(&one, "2026.2", channel, "alice");
+    client_marker(&mut alice, channel, "m1-client");
+    assert_eq!(vec![member_added(channel, "alice")], frames_before(&mut bob, "m1-client"));
+
+    cabby_testkit::sqlite_broker::kill_hard(&mut one);
+    drop(alice);
+
+    let removed = member_removed(channel, "alice");
+    assert_eq!(vec![removed.clone()], frames_until(&mut bob, &removed, Duration::from_secs(20)));
+    cabby_testkit::services::wait_until("alice's presence is gone", Duration::from_secs(20), || {
+        (!redis_lists(&scope, channel, "alice")).then_some(())
+    })
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    rest_marker(&two, channel, "m2-rest");
+    assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m2-rest"), "one member_removed");
+    assert_eq!(vec!["bob"], sorted_users(&two, channel));
+    assert!(redis_lists(&scope, channel, "bob"));
+}
+
+/// regression-for: pusher/controller_test.go#TestPusherController/Subscribe_presence_(success)
+/// regression-for: features/pusher-presence.testfile#scenario
+/// note: Deviation D-143: presence lost in Redis (the channel's presence keys deleted, as a restart without persistence would) comes back with the next touches of the sockets still connected: alice (server one) and bob (server two) are listed again, each gets one `member_added` for the other, and neither gets one for itself (D-136 for a join added again by the broker).
+/// note: ordering: each socket waits (bounded) for the other's `member_added`; a REST event afterwards marks that nothing else followed. not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d143_pusher_presence_lost_in_redis_comes_back_without_own_member_added() {
+    cabby_testkit::redis_broker::rust_only();
+    let scope = cabby_testkit::services::redis().scope("d143pl");
+    let one = start_on(&scope);
+    let two = start_on(&scope);
+    let channel = &format!("presence-{}", cabby_testkit::services::unique("d143"));
+
+    let (mut bob, _) = join(&two, "2026.1", channel, "bob");
+    let (mut alice, _) = join(&one, "2026.2", channel, "alice");
+    client_marker(&mut alice, channel, "m1-client");
+    assert_eq!(vec![member_added(channel, "alice")], frames_before(&mut bob, "m1-client"));
+    rest_marker(&one, channel, "m1-rest");
+    assert_eq!(Vec::<String>::new(), frames_before(&mut alice, "m1-rest"));
+    assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m1-rest"));
+
+    let keys: Vec<String> =
+        ["pinfo", "prefs", "psids", "pdl"].iter().map(|k| format!("{}:{{s:{channel}}}:{k}", scope.prefix)).collect();
+    let mut del = vec!["DEL"];
+    del.extend(keys.iter().map(String::as_str));
+    scope.command(&del).expect("DEL");
+
+    let within = Duration::from_secs(20);
+    assert_eq!(vec![member_added(channel, "alice")], frames_until(&mut bob, &member_added(channel, "alice"), within));
+    assert_eq!(vec![member_added(channel, "bob")], frames_until(&mut alice, &member_added(channel, "bob"), within));
+    rest_marker(&two, channel, "m2-rest");
+    assert_eq!(Vec::<String>::new(), frames_before(&mut alice, "m2-rest"), "no member_added for herself");
+    assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m2-rest"), "no member_added for himself");
+    assert_eq!(vec!["alice", "bob"], sorted_users(&one, channel));
+}

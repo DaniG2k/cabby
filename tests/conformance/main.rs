@@ -31,6 +31,7 @@ mod logging_transport;
 mod origin;
 mod ping_intervals;
 mod postgres;
+mod presence_cluster;
 mod presets;
 mod pubsub_subscribe;
 mod pusher;
