@@ -1041,3 +1041,26 @@ fn a_slow_reader_with_a_backlog_is_still_read() {
     );
     server.shutdown();
 }
+
+/// The request info of a session opened with `X-Request-ID: <request_id>`.
+fn info_with_request_id(config: &Config, request_id: &str) -> RequestInfo {
+    let (_server, addr, rx) = ws_server(config);
+    let uri: tungstenite::http::Uri = format!("ws://{addr}/cable").parse().unwrap();
+    let req = ClientRequestBuilder::new(uri).with_header("X-Request-ID", request_id);
+    let (_ws, _resp) = tungstenite::client(req, connect(addr)).expect("handshake");
+    session(&rx).1
+}
+
+/// Pins D-137: by default the session id is generated and a valid
+/// `X-Request-ID` is passed on as the request id; with
+/// `request_id_as_session_id` it is the session id.
+#[test]
+fn deviation_d137_the_endpoint_generates_session_ids() {
+    let info = info_with_request_id(&Config::new(), "req-ws-1");
+    assert_eq!((21, "req-ws-1"), (info.uid.len(), info.request_id.as_str()));
+    assert_ne!("req-ws-1", info.uid);
+
+    let config = Config { request_id_as_session_id: true, ..Config::new() };
+    let info = info_with_request_id(&config, "req-ws-1");
+    assert_eq!(("req-ws-1", ""), (info.uid.as_str(), info.request_id.as_str()));
+}

@@ -114,6 +114,10 @@ pub struct Config {
     /// Not configurable through TOML (upstream tag `toml:"-"`).
     #[serde(skip)]
     pub allowed_origins: String,
+    /// A valid `X-Request-ID` is the session id (D-137; the server's
+    /// `request_id_as_session_id`, not part of the TOML section).
+    #[serde(skip)]
+    pub request_id_as_session_id: bool,
 }
 
 cabby_core::toml_section!(Config, "ds.Config" {
@@ -1993,6 +1997,14 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
     impl Served {
         /// Connections are authenticated by `controller`, or not at all.
         fn new(controller: Option<Arc<dyn cabby_core::common::Controller>>) -> Self {
+            Self::with_session_ids(controller, false)
+        }
+
+        /// [`Served::new`] with the endpoint's `request_id_as_session_id`.
+        fn with_session_ids(
+            controller: Option<Arc<dyn cabby_core::common::Controller>>,
+            request_id_as_session_id: bool,
+        ) -> Self {
             let mut nconf = node::Config::new();
             nconf.disconnect_mode = node::DISCONNECT_MODE_NEVER.into();
             let mut sconf = cabby_core::streams::Config::new();
@@ -2001,6 +2013,7 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             let mut conf = Config::new();
             conf.skip_auth = controller.is_none();
             conf.poll_interval = 5;
+            conf.request_id_as_session_id = request_id_as_session_id;
             let controller = controller.unwrap_or_else(|| streams.clone());
             let metrics = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
             let node = Node::new(
@@ -2075,8 +2088,15 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         assert_eq!([4, 1, 1], endpoint.history_counters(), "the long-poll found no history");
     }
 
-    /// Answers every connection with a status, and no error.
-    struct Answering(Status);
+    /// Answers every connection with a status, and no error; keeps the
+    /// session ids it was asked for.
+    struct Answering(Status, std::sync::Mutex<Vec<String>>);
+
+    impl Answering {
+        fn new(status: Status) -> Self {
+            Self(status, std::sync::Mutex::default())
+        }
+    }
 
     impl cabby_core::common::Controller for Answering {
         fn start(&self) -> Result<(), cabby_core::common::ControllerError> {
@@ -2087,9 +2107,10 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         }
         fn authenticate(
             &self,
-            _sid: &str,
+            sid: &str,
             _env: Option<&cabby_core::common::SessionEnv>,
         ) -> Outcome<cabby_core::common::ConnectResult> {
+            self.1.lock().unwrap().push(sid.to_owned());
             let result =
                 cabby_core::common::ConnectResult { status: self.0, identifier: "ids".into(), ..Default::default() };
             Outcome { result: Some(result), error: None }
@@ -2136,11 +2157,43 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
     #[test]
     fn only_successful_authentication_is_served() {
         for (status, want) in [(Status::Success, "200"), (Status::Failure, "401"), (Status::Error, "401")] {
-            let endpoint = Served::new(Some(Arc::new(Answering(status))));
+            let endpoint = Served::new(Some(Arc::new(Answering::new(status))));
             let get = request(endpoint.addr, "GET", "/ds/s?offset=-1");
             assert!(get.starts_with(&format!("http/1.1 {want}")), "{status:?}: {get}");
             assert_eq!(want == "200", get.contains(r#"[{"n":1}]"#), "{status:?}: {get}");
         }
+    }
+
+    /// The session id the application signs in for a catch-up read, a
+    /// long-poll and an SSE read with `X-Request-ID: <request_id>`.
+    fn signed_in_sids(request_id_as_session_id: bool, request_id: &str) -> Vec<String> {
+        use std::io::{Read, Write};
+        let app = Arc::new(Answering::new(Status::Failure));
+        let endpoint = Served::with_session_ids(Some(app.clone()), request_id_as_session_id);
+        for target in ["/ds/s?offset=-1", "/ds/s?offset=-1&live=long-poll", "/ds/s?offset=-1&live=sse"] {
+            let mut s = std::net::TcpStream::connect(endpoint.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            write!(s, "GET {target} HTTP/1.1\r\nHost: x\r\nX-Request-ID: {request_id}\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            assert!(out.starts_with("HTTP/1.1 401"), "{target}: {out}");
+        }
+        std::mem::take(&mut *app.1.lock().unwrap())
+    }
+
+    /// Pins D-137: by default a Durable Streams session's id is generated, also
+    /// when the request has a valid `X-Request-ID`, in every read mode; with
+    /// `request_id_as_session_id` the header is the session id.
+    #[test]
+    fn deviation_d137_the_session_id_is_generated_by_default() {
+        let sids = signed_in_sids(false, "req-ds-1");
+        assert_eq!(3, sids.len());
+        for sid in &sids {
+            assert_eq!(21, sid.len(), "{sid}");
+            assert_ne!("req-ds-1", sid);
+        }
+        assert_eq!(vec!["req-ds-1"; 3], signed_in_sids(true, "req-ds-1"));
     }
 
     /// The mounted endpoint over a real socket: HEAD, catch-up, a long-poll
@@ -2196,7 +2249,7 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             resp
         };
 
-        let refusing = Served::new(Some(Arc::new(Answering(Status::Failure))));
+        let refusing = Served::new(Some(Arc::new(Answering::new(Status::Failure))));
         for (head, status) in [
             ("OPTIONS /ds/s HTTP/1.1", 200),
             ("POST /ds/s HTTP/1.1", 405),

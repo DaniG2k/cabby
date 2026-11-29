@@ -173,7 +173,11 @@ pub struct RequestError(pub String);
 /// Connection request data (upstream `server.RequestInfo`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RequestInfo {
+    /// The session id.
     pub uid: String,
+    /// A valid `X-Request-ID` that is not the session id (D-137): the session
+    /// logs it as `request_id`. Empty otherwise.
+    pub request_id: String,
     pub url: String,
     pub headers: Option<HashMap<String, String>>,
     anycable_headers: Option<HashMap<String, String>>,
@@ -181,8 +185,19 @@ pub struct RequestInfo {
 }
 
 impl RequestInfo {
-    /// Upstream `NewRequestInfo` (`extractor: None` collects no headers).
+    /// Upstream `NewRequestInfo` (`extractor: None` collects no headers), with
+    /// a session id the server generates (D-137).
     pub fn new(req: &HttpRequest, extractor: Option<&dyn HeadersExtractor>) -> Result<RequestInfo, RequestError> {
+        Self::for_session(req, extractor, false)
+    }
+
+    /// [`RequestInfo::new`] for a session whose id is a valid `X-Request-ID`
+    /// when `request_id_as_session_id` is set (D-137).
+    pub fn for_session(
+        req: &HttpRequest,
+        extractor: Option<&dyn HeadersExtractor>,
+        _request_id_as_session_id: bool,
+    ) -> Result<RequestInfo, RequestError> {
         let headers = extractor.map(|e| e.extract_headers(req)).unwrap_or_default();
 
         // `X-AnyCable-*` headers; the last value of a repeated header wins.
@@ -210,6 +225,7 @@ impl RequestInfo {
 
         Ok(RequestInfo {
             uid,
+            request_id: String::new(),
             url,
             headers: Some(headers),
             anycable_headers: Some(anycable_headers),
@@ -510,5 +526,72 @@ mod tests {
     fn generates_21_character_uids() {
         let uid = fetch_uid(&HttpRequest::default()).unwrap();
         assert_eq!(21, uid.len());
+    }
+
+    fn session_info(request_id: Option<&str>, request_id_as_session_id: bool) -> RequestInfo {
+        let headers = request_id.map(|v| vec![("X-Request-ID".to_owned(), v.to_owned())]).unwrap_or_default();
+        let req = HttpRequest { target: "/cable".into(), headers, ..Default::default() };
+        RequestInfo::for_session(&req, None, request_id_as_session_id).unwrap()
+    }
+
+    fn generated(uid: &str) {
+        assert_eq!(21, uid.len(), "{uid}");
+        assert!(uid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'), "{uid}");
+    }
+
+    /// Pins D-137: by default the session id is generated, also when the
+    /// request has a valid `X-Request-ID`, which is kept for the log context.
+    /// `RequestInfo::new` is the default.
+    #[test]
+    fn deviation_d137_the_server_generates_the_session_id() {
+        let longest = "r".repeat(MAX_REQUEST_ID_LENGTH);
+        for request_id in ["external-request-id", "2025.1234", "~!", longest.as_str()] {
+            let info = session_info(Some(request_id), false);
+            generated(&info.uid);
+            assert_eq!(request_id, info.request_id);
+        }
+        let req = HttpRequest { headers: vec![("x-request-id".into(), "external".into())], ..Default::default() };
+        let info = RequestInfo::new(&req, None).unwrap();
+        generated(&info.uid);
+        assert_eq!("external", info.request_id);
+        let other = RequestInfo::new(&req, None).unwrap();
+        assert_ne!(info.uid, other.uid, "each request gets its own session id");
+    }
+
+    /// Pins D-137: with `request_id_as_session_id`, a valid `X-Request-ID` is
+    /// the session id, and nothing else is logged.
+    #[test]
+    fn deviation_d137_request_id_as_session_id_uses_a_valid_request_id() {
+        let longest = "r".repeat(MAX_REQUEST_ID_LENGTH);
+        for request_id in ["external-request-id", "2025.1234", longest.as_str()] {
+            let info = session_info(Some(request_id), true);
+            assert_eq!((request_id, ""), (info.uid.as_str(), info.request_id.as_str()));
+        }
+    }
+
+    /// Pins D-137: an invalid `X-Request-ID` (empty, over 128 bytes, with a
+    /// space, a control character or a byte outside printable ASCII) is never
+    /// the session id and is not logged, with the setting on or off.
+    #[test]
+    fn deviation_d137_an_invalid_request_id_is_ignored() {
+        let long = "r".repeat(MAX_REQUEST_ID_LENGTH + 1);
+        for request_id in ["", long.as_str(), "with space", "new\tline", "del\u{7f}", "юникод"] {
+            for request_id_as_session_id in [false, true] {
+                let info = session_info(Some(request_id), request_id_as_session_id);
+                generated(&info.uid);
+                assert_eq!("", info.request_id, "{request_id:?}");
+            }
+        }
+    }
+
+    /// Pins D-137: without `X-Request-ID` the session id is generated and no
+    /// request id is recorded (nothing is allocated for it).
+    #[test]
+    fn deviation_d137_without_a_request_id_nothing_is_recorded() {
+        for request_id_as_session_id in [false, true] {
+            let info = session_info(None, request_id_as_session_id);
+            generated(&info.uid);
+            assert_eq!((0, 0), (info.request_id.len(), info.request_id.capacity()));
+        }
     }
 }

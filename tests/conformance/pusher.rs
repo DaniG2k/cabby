@@ -1,7 +1,9 @@
 //! Pusher compatibility (`--pusher_app_id`, `--pusher_app_key`, `--pusher_secret`),
 //! observed externally: the Pusher WebSocket protocol at `/app/<key>` and the REST
 //! API at `/apps/<app_id>/...` on the main port. Signatures are computed client-side
-//! (`cabby_testkit::pusher_auth`), as Pusher client libraries do.
+//! (`cabby_testkit::pusher_auth`), as Pusher client libraries do. The tests set
+//! the socket ids with `X-Request-ID`, so Cabby runs with
+//! `CABBY_REQUEST_ID_AS_SESSION_ID=true` (D-137).
 
 use std::time::{Duration, Instant};
 
@@ -9,7 +11,7 @@ use cabby_testkit::pusher_auth::{
     channel_auth, get_channel_users, hmac_sha256_hex_bytes, md5_hex, now_timestamp, signed_target,
 };
 use cabby_testkit::raw_http;
-use cabby_testkit::sut::Sut;
+use cabby_testkit::sut::{REQUEST_ID_AS_SESSION_ID, Sut};
 use cabby_testkit::text_ws::TextWs;
 use serde_json::json;
 
@@ -31,10 +33,11 @@ fn start(extra: &[&str]) -> Sut {
     let secret = format!("--pusher_secret={SECRET}");
     let mut args = vec![app.as_str(), key.as_str(), secret.as_str(), "--broadcast_adapter=http"];
     args.extend_from_slice(extra);
-    Sut::start(&args)
+    Sut::try_start(&args, &[REQUEST_ID_AS_SESSION_ID]).unwrap_or_else(|e| panic!("{e:#}"))
 }
 
-/// Connects with `X-Request-ID: <socket_id>` (a valid Pusher socket ID is kept).
+/// Connects with `X-Request-ID: <socket_id>` (a valid Pusher socket ID is kept
+/// with `REQUEST_ID_AS_SESSION_ID`).
 fn connect(sut: &Sut, socket_id: &str) -> TextWs {
     TextWs::connect(sut.addr(), &format!("/app/{KEY}"), &[("X-Request-ID", socket_id)]).unwrap_or_else(|e| {
         sut.process.propagate_pending();

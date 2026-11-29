@@ -80,6 +80,8 @@ impl From<GoServerConfig> for Config {
             max_conn: g.max_conn,
             health_path: g.health_path,
             ssl: g.ssl.into(),
+            // Cabby only (D-137): Go has no such setting.
+            request_id_as_session_id: false,
         }
     }
 }

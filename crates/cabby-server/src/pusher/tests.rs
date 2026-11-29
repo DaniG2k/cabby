@@ -244,8 +244,15 @@ struct App {
     _node: Arc<Node>,
 }
 
-/// What `cli.Runner` mounts when Pusher is enabled, on a fresh server.
+/// What `cli.Runner` mounts when Pusher is enabled, on a fresh server. Clients
+/// choose their socket ids with `X-Request-ID` (`request_id_as_session_id`,
+/// D-137).
 fn app() -> App {
+    app_with(&ws::Config { request_id_as_session_id: true, ..ws::Config::new() })
+}
+
+/// [`app`] with the given WebSocket settings.
+fn app_with(ws_config: &ws::Config) -> App {
     let mut conf = Config::new();
     conf.app_id = "my-test-id".into();
     conf.app_key = "278d425bdf160c739803".into();
@@ -269,7 +276,7 @@ fn app() -> App {
     node.start().unwrap();
 
     let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
-    server.setup_handler(&conf.websocket_path(), websocket_handler(node.clone(), &conf, &ws::Config::new(), None, 15));
+    server.setup_handler(&conf.websocket_path(), websocket_handler(node.clone(), &conf, ws_config, None, 15));
     let api = Arc::new(RestApi::new(Arc::new(NodeBroadcastHandler(node.clone())), broker, conf.clone()));
     server.setup_handler(&conf.api_path(), api.into_handler());
     let addr = start(&server);
@@ -281,14 +288,22 @@ type Client = WebSocket<TcpStream>;
 
 impl App {
     fn connect(&self, socket_id: &str) -> Client {
-        let uri: tungstenite::http::Uri = format!("ws://{}{}", self.addr, self.conf.websocket_path()).parse().unwrap();
-        let req = ClientRequestBuilder::new(uri).with_header("X-Request-ID", socket_id);
-        let (mut ws, _resp) = tungstenite::client(req, connect(self.addr)).expect("handshake");
-        let welcome = format!(
-            r#"{{"event":"pusher:connection_established","data":"{{\"socket_id\":\"{socket_id}\",\"activity_timeout\":30}}"}}"#
-        );
-        assert_eq!(welcome, recv(&mut ws));
+        let (ws, got) = self.connect_with_request_id(socket_id);
+        assert_eq!(socket_id, got);
         ws
+    }
+
+    /// Connects with `X-Request-ID: <request_id>`; returns the client and the
+    /// socket id of its `pusher:connection_established`.
+    fn connect_with_request_id(&self, request_id: &str) -> (Client, String) {
+        let uri: tungstenite::http::Uri = format!("ws://{}{}", self.addr, self.conf.websocket_path()).parse().unwrap();
+        let req = ClientRequestBuilder::new(uri).with_header("X-Request-ID", request_id);
+        let (mut ws, _resp) = tungstenite::client(req, connect(self.addr)).expect("handshake");
+        let welcome: Value = serde_json::from_str(&recv(&mut ws)).unwrap();
+        assert_eq!("pusher:connection_established", welcome["event"], "{welcome}");
+        let data: Value = serde_json::from_str(welcome["data"].as_str().unwrap()).unwrap();
+        assert_eq!(json!(30), data["activity_timeout"], "{data}");
+        (ws, data["socket_id"].as_str().unwrap().to_owned())
     }
 
     fn subscribe(&self, ws: &mut Client, socket_id: &str, channel: &str, channel_data: Option<&str>) -> String {
@@ -646,4 +661,33 @@ fn a_typed_broadcast_is_the_broadcast_of_its_json() {
         };
         assert_eq!(*msg, back, "the typed path delivers what the JSON decodes to");
     }
+}
+
+// --- D-137: the server chooses the socket id ---
+
+/// Pins D-137: by default the socket id is generated in Pusher's format
+/// (`<digits>.<digits>`), also when `X-Request-ID` holds a valid socket id;
+/// a subscription signed for the generated id succeeds.
+#[test]
+fn deviation_d137_the_socket_id_is_generated_by_default() {
+    let app = app_with(&ws::Config::new());
+    let (mut ws, socket_id) = app.connect_with_request_id("1234.5678");
+    assert_ne!("1234.5678", socket_id);
+    assert!(valid_socket_id(&socket_id), "{socket_id}");
+    let (_, other) = app.connect_with_request_id("1234.5678");
+    assert_ne!(socket_id, other, "each connection has its own socket id");
+    assert_eq!(
+        r#"{"event":"pusher_internal:subscription_succeeded","data":"{}","channel":"private-foobar"}"#,
+        app.subscribe(&mut ws, &socket_id, "private-foobar", None)
+    );
+}
+
+/// Pins D-137: with `request_id_as_session_id`, a valid socket id in
+/// `X-Request-ID` is the socket id; another value is not.
+#[test]
+fn deviation_d137_request_id_as_session_id_keeps_a_valid_socket_id() {
+    let app = app();
+    assert_eq!("1234.5678", app.connect_with_request_id("1234.5678").1);
+    let (_, socket_id) = app.connect_with_request_id("not-a-socket-id");
+    assert!(valid_socket_id(&socket_id), "{socket_id}");
 }

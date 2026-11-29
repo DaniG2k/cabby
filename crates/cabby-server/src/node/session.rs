@@ -181,6 +181,9 @@ pub enum SessionOption {
     MaxPendingSize(u64),
     /// `InactiveSession`: no timers, no writer, not registered in the hub.
     Inactive,
+    /// The request's `X-Request-ID` in the session's log context, as
+    /// `request_id` (Cabby, D-137).
+    RequestId(String),
 }
 
 // Writer states.
@@ -697,6 +700,7 @@ impl Session {
                             hot_changed = true;
                         }
                         SessionOption::Inactive => s.inactive = true,
+                        SessionOption::RequestId(_) => {}
                         SessionOption::HandshakeMessageDeadline(_) | SessionOption::MaxPendingSize(_) => {
                             unreachable!()
                         }
@@ -3233,6 +3237,27 @@ mod tests {
             metrics.counter(METRICS_WRITE_TIMEOUT).unwrap().value() == 1
         });
         assert_eq!(1, metrics.counter(METRICS_FAILED_SENT).unwrap().value());
+    }
+
+    /// Pins D-137: `SessionOption::RequestId` adds `request_id` to the
+    /// session's log context, after `sid`; without it the context is unchanged.
+    #[test]
+    fn deviation_d137_the_request_id_is_in_the_session_log_context() {
+        let node = Node::new(crate::node::Config::new(), Vec::new());
+        let context = |opts: Vec<SessionOption>| {
+            let (tx, _rx) = channel();
+            let conn = Arc::new(Recorder { tx: Mutex::new(tx) });
+            let s = Session::new(&node, conn, "/cable", None, "generated-sid", opts);
+            let attrs = s.logger().context().iter().map(|a| format!("{}={:?}", a.key, a.value)).collect::<Vec<_>>();
+            s.disconnect_now("Closed", 1000);
+            attrs
+        };
+        let with = context(vec![SessionOption::RequestId("req-1".into())]);
+        let without = context(Vec::new());
+        assert_eq!(without.len() + 1, with.len(), "{with:?}");
+        assert_eq!(&without[..], &with[..without.len()]);
+        assert!(without.last().is_some_and(|a| a.starts_with("sid=")), "{without:?}");
+        assert!(with.last().is_some_and(|a| a.starts_with("request_id=") && a.contains("req-1")), "{with:?}");
     }
 
     #[test]

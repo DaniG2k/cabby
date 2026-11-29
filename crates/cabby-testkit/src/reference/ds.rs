@@ -77,6 +77,8 @@ impl From<GoConfig> for rs::Config {
             sse_ttl: g.sse_ttl,
             sse_ping_interval: g.sse_ping_interval,
             allowed_origins: g.allowed_origins,
+            // Cabby only (D-137): Go has no such setting.
+            request_id_as_session_id: false,
         }
     }
 }
@@ -1197,6 +1199,9 @@ impl Harness {
             }
         };
         let shutdown = CancellationToken::new();
+        // The translated upstream tests key the controller by session id:
+        // Cabby's handler runs with `request_id_as_session_id` (D-137).
+        let conf = rs::Config { request_id_as_session_id: true, ..conf.clone() };
         let h = rs::ds_handler(
             r.node.clone(),
             r.broker.clone(),
@@ -1204,7 +1209,7 @@ impl Harness {
             None,
             shutdown.clone(),
             Some(Arc::new(DefaultHeadersExtractor::default())),
-            conf,
+            &conf,
         )
         .map_err(|e| e.0)?;
         Ok(Handler { go: None, rust: Some(Arc::new(h)), resolved: Some(resolved), _shutdown: shutdown })

@@ -83,6 +83,9 @@ pub struct Config {
     pub max_conn: i64,
     pub health_path: String,
     pub ssl: SslConfig,
+    /// Use a valid `X-Request-ID` as the session id (Cabby only, D-137). Off
+    /// by default: the server generates every session id.
+    pub request_id_as_session_id: bool,
 }
 
 cabby_core::toml_section!(Config, "server.Config" {

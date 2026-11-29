@@ -2252,6 +2252,50 @@ mod tests {
         );
     }
 
+    /// Pins D-137: `--request_id_as_session_id` is Cabby-only
+    /// (`CABBY_REQUEST_ID_AS_SESSION_ID`, no `ANYCABLE_*` alias, `[server]`
+    /// `request_id_as_session_id` in a configuration file), off by default, and
+    /// reaches the WebSocket (and Pusher), SSE and Durable Streams settings.
+    #[test]
+    fn deviation_d137_request_id_as_session_id_flag_and_cabby_env() {
+        let set = |res: Result<(Config, bool), CliError>| {
+            let c = res.unwrap().0;
+            [
+                c.server.request_id_as_session_id,
+                c.ws.request_id_as_session_id,
+                c.sse.request_id_as_session_id,
+                c.ds.request_id_as_session_id,
+            ]
+        };
+        assert_eq!([false; 4], set(run(&[], &[]).0));
+        assert_eq!([true; 4], set(run(&["--request_id_as_session_id"], &[]).0));
+        assert_eq!([true; 4], set(run(&[], &[("CABBY_REQUEST_ID_AS_SESSION_ID", "true")]).0));
+        assert_eq!(
+            [false; 4],
+            set(run(&["--request_id_as_session_id=false"], &[("CABBY_REQUEST_ID_AS_SESSION_ID", "true")]).0),
+            "the command line wins"
+        );
+        assert_eq!(
+            [false; 4],
+            set(run(&[], &[("ANYCABLE_REQUEST_ID_AS_SESSION_ID", "true")]).0),
+            "no ANYCABLE_* alias"
+        );
+
+        let file = config_file("d137", "[server]\nrequest_id_as_session_id = true\n");
+        assert_eq!([true; 4], set(run_file(&file, &[], &[])));
+        assert_eq!([false; 4], set(run_file(&file, &["--request_id_as_session_id=false"], &[])));
+        std::fs::remove_file(&file).unwrap();
+
+        let (_, out) = run(&["--help"], &[]);
+        assert!(
+            out.lines().any(|l| l.trim_start().starts_with("--request_id_as_session_id ")
+                && l.ends_with(
+                    "Use a valid X-Request-ID header as the session id; otherwise the server generates every session id (Cabby only) (default: false) [$CABBY_REQUEST_ID_AS_SESSION_ID]"
+                )),
+            "{out}"
+        );
+    }
+
     #[test]
     fn redis_broker_flags_show_in_help() {
         let (_, out) = run(&["--help"], &[]);
@@ -2289,7 +2333,7 @@ mod tests {
     }
 
     /// Pins D-061: the help footer names every Cabby-only variable, the flags
-    /// that have no `ANYCABLE_*` name (D-065, D-069, D-115, D-133).
+    /// that have no `ANYCABLE_*` name (D-065, D-069, D-115, D-133, D-137).
     #[test]
     fn deviation_d061_cabby_only_variables_are_named_in_help() {
         let cabby_only: Vec<String> = definitions(&Config::new())
@@ -2308,11 +2352,16 @@ mod tests {
             "CABBY_POSTGRES_TLS_CA_CERT_PATH",
             "CABBY_POSTGRES_UNLOGGED",
         ];
-        let expected: Vec<&str> = ["CABBY_SQLITE_PATH", "CABBY_REDIS_BROKER_KEY_PREFIX", "CABBY_REDIS_BROKER_TIMEOUT"]
-            .into_iter()
-            .chain(postgres)
-            .chain(["CABBY_REDIS_SENTINEL_TLS", "CABBY_METRICS_NAMESPACE"])
-            .collect();
+        let expected: Vec<&str> = [
+            "CABBY_REQUEST_ID_AS_SESSION_ID",
+            "CABBY_SQLITE_PATH",
+            "CABBY_REDIS_BROKER_KEY_PREFIX",
+            "CABBY_REDIS_BROKER_TIMEOUT",
+        ]
+        .into_iter()
+        .chain(postgres)
+        .chain(["CABBY_REDIS_SENTINEL_TLS", "CABBY_METRICS_NAMESPACE"])
+        .collect();
         assert_eq!(cabby_only, expected);
         for v in &cabby_only {
             let named = ENV_FOOTER.contains(v.as_str())

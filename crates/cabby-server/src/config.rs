@@ -843,16 +843,19 @@ mod tests {
         }
 
         /// The default configuration prints what Cabby 0.4.1 printed, plus the
-        /// `[redis]` `sentinel_tls` setting (D-115) and the `[metrics]`
-        /// `namespace` setting (D-133), under Cabby's header (D-135).
+        /// `[redis]` `sentinel_tls` setting (D-115), the `[metrics]`
+        /// `namespace` setting (D-133) and the `[server]`
+        /// `request_id_as_session_id` setting (D-137), under Cabby's header
+        /// (D-135).
         #[test]
         fn the_default_configuration_prints_as_before() {
             assert_eq!(Config::new().to_toml(), fixture("default.expected.toml"));
         }
 
         /// A configuration with plain values in every string setting prints what
-        /// Cabby 0.4.1 printed, plus the `[redis]` `sentinel_tls` setting (D-115)
-        /// and the `[metrics]` `namespace` setting (D-133), under Cabby's
+        /// Cabby 0.4.1 printed, plus the `[redis]` `sentinel_tls` setting
+        /// (D-115), the `[metrics]` `namespace` setting (D-133) and the
+        /// `[server]` `request_id_as_session_id` setting (D-137), under Cabby's
         /// header (D-135).
         #[test]
         fn plain_values_print_as_before() {
@@ -873,6 +876,30 @@ mod tests {
                 "{}",
                 Config::new().to_toml()
             );
+        }
+
+        /// Pins D-137: `[server]` `request_id_as_session_id` prints commented out
+        /// when off and as set when on, and loads back over a default
+        /// configuration.
+        #[test]
+        fn deviation_d137_request_id_as_session_id_loads_back() {
+            let comment = "\n# Use a valid X-Request-ID header as the session id (Cabby only)\n";
+            for (value, line) in
+                [(false, "# request_id_as_session_id = true\n"), (true, "request_id_as_session_id = true\n")]
+            {
+                let mut c = Config::new();
+                c.server.request_id_as_session_id = value;
+                let printed = c.to_toml();
+                assert!(printed.contains(&format!("{comment}{line}")), "{printed}");
+                let mut back = Config::new();
+                back.load_from_str(&printed).unwrap();
+                assert!(back.unknown_config_keys.is_empty(), "{:?}", back.unknown_config_keys);
+                assert_eq!(c.server, back.server);
+            }
+            let mut c = Config::new();
+            c.load_from_str("[server]\nrequest_id_as_session_id = true\n").unwrap();
+            assert!(c.unknown_config_keys.is_empty(), "{:?}", c.unknown_config_keys);
+            assert!(c.server.request_id_as_session_id);
         }
 
         /// Pins D-133: `[metrics]` `namespace` prints commented out at its default

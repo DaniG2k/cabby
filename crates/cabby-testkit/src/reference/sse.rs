@@ -54,6 +54,8 @@ pub fn new_config() -> rs::Config {
                 comment_pings: g.comment_pings,
                 ping_interval: g.ping_interval,
                 allowed_origins: g.allowed_origins,
+                // Cabby only (D-137): Go has no such setting.
+                request_id_as_session_id: false,
             }
         }
     }
@@ -83,6 +85,8 @@ pub fn decode_config_toml(s: &str) -> Result<rs::Config, String> {
                 comment_pings: g.comment_pings,
                 ping_interval: g.ping_interval,
                 allowed_origins: g.allowed_origins,
+                // Cabby only (D-137): Go has no such setting.
+                request_id_as_session_id: false,
             })
         }
     }
@@ -757,7 +761,10 @@ pub fn sse_handler(node: &Node, conf: &rs::Config) -> Handler {
     match &node.rust {
         Some(n) => {
             let extractor: rs::SharedHeadersExtractor = Arc::new(DefaultHeadersExtractor::default());
-            let h = rs::sse_handler(n.clone(), None, shutdown.clone(), Some(extractor), conf);
+            // The translated upstream tests key the controller by session id:
+            // Cabby's handler runs with `request_id_as_session_id` (D-137).
+            let conf = rs::Config { request_id_as_session_id: true, ..conf.clone() };
+            let h = rs::sse_handler(n.clone(), None, shutdown.clone(), Some(extractor), &conf);
             Handler { rust: Some(Arc::new(h)), shutdown, go: None }
         }
         None => {

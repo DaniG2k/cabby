@@ -39,6 +39,8 @@ allowed_origins = "*.example.com,example.org"
 # max_conn = 1000
 # Health check endpoint path
 health_path = "/up"
+# Use a valid X-Request-ID header as the session id (Cabby only)
+# request_id_as_session_id = true
 # SSL configuration
 ssl.cert_path = "/etc/ssl/cert.pem"
 ssl.key_path = "/etc/ssl/key.pem"

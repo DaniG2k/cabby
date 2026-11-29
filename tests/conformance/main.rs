@@ -39,6 +39,7 @@ mod pusher;
 mod recovery_metrics;
 mod redis_broker;
 mod rpc_sessions;
+mod session_ids;
 mod sqlite;
 mod sse;
 mod threads;

@@ -60,6 +60,8 @@ impl From<GoWsConfig> for Config {
             max_pending_size: g.max_pending_size,
             enable_compression: g.enable_compression,
             allowed_origins: g.allowed_origins,
+            // Cabby only (D-137): Go has no such setting.
+            request_id_as_session_id: false,
         }
     }
 }

@@ -7,11 +7,14 @@ use std::time::Duration;
 
 use cabby_testkit::pusher_auth::{channel_auth, get_channel_users, now_timestamp, signed_target};
 use cabby_testkit::raw_http;
+use cabby_testkit::sut::REQUEST_ID_AS_SESSION_ID;
 use cabby_testkit::wsdirector::{Client, Connection, Expect, Protocol, StepError};
 use serde_json::json;
 
 use crate::support::*;
 
+/// A client whose socket id is `socket_id`, set through `x-request-id`: the
+/// server runs with [`REQUEST_ID_AS_SESSION_ID`] (D-137).
 fn pusher_client(url: &str, socket_id: &str) -> Result<Client, StepError> {
     wsd(
         url,
@@ -67,7 +70,7 @@ fn pusher() {
 fn pusher_private() {
     let sut = launch(
         &["--pusher_app_id=my-test-id", "--pusher_app_key=ballard", "--public_streams", "--pusher_secret=oaugc1"],
-        &[],
+        &[REQUEST_ID_AS_SESSION_ID],
     );
     let url = ws_url(&sut, "/app/ballard");
     let subscribe = |c: &mut Client, socket_id: &str| -> Result<(), StepError> {
@@ -121,7 +124,7 @@ fn pusher_presence() {
             "--pusher_secret=oaugc1",
             "--broker=memory",
         ],
-        &[],
+        &[REQUEST_ID_AS_SESSION_ID],
         "--pusher_api_port={port}",
     );
     let url = ws_url(&sut, "/app/ballard");
@@ -190,7 +193,7 @@ fn pusher_presence() {
 fn pusher_private_frames_are_exact() {
     let sut = launch(
         &["--pusher_app_id=my-test-id", "--pusher_app_key=ballard", "--public_streams", "--pusher_secret=oaugc1"],
-        &[],
+        &[REQUEST_ID_AS_SESSION_ID],
     );
     let url = ws_url(&sut, "/app/ballard");
     let subscribe = |socket_id: &str| -> Result<Client, StepError> {

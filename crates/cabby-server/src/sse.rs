@@ -96,6 +96,10 @@ pub struct Config {
     /// Not configurable through TOML (upstream tag `toml:"-"`).
     #[serde(skip)]
     pub allowed_origins: String,
+    /// A valid `X-Request-ID` is the session id (D-137; the server's
+    /// `request_id_as_session_id`, not part of the TOML section).
+    #[serde(skip)]
+    pub request_id_as_session_id: bool,
 }
 
 impl Config {
@@ -1220,17 +1224,24 @@ mod tests {
     }
 
     /// Accepts every subscription (`streams` is the stream of every
-    /// subscription) and every connection, or none; counts sign-ins.
+    /// subscription) and every connection, or none; counts sign-ins and keeps
+    /// the session ids they were for.
     struct App {
         sign_in: bool,
         sign_ins: std::sync::atomic::AtomicUsize,
         /// The names of the threads sign-ins and subscriptions ran on.
         threads: Mutex<Vec<String>>,
+        sids: Mutex<Vec<String>>,
     }
 
     impl App {
         fn new(sign_in: bool) -> Self {
-            Self { sign_in, sign_ins: std::sync::atomic::AtomicUsize::new(0), threads: Mutex::new(Vec::new()) }
+            Self {
+                sign_in,
+                sign_ins: std::sync::atomic::AtomicUsize::new(0),
+                threads: Mutex::new(Vec::new()),
+                sids: Mutex::default(),
+            }
         }
 
         fn record_thread(&self) {
@@ -1248,11 +1259,12 @@ mod tests {
         }
         fn authenticate(
             &self,
-            _sid: &str,
+            sid: &str,
             _env: Option<&cabby_core::common::SessionEnv>,
         ) -> cabby_core::common::Outcome<cabby_core::common::ConnectResult> {
             self.sign_ins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.record_thread();
+            self.sids.lock().unwrap().push(sid.to_owned());
             let result = if self.sign_in {
                 cabby_core::common::ConnectResult {
                     identifier: "ids".into(),
@@ -1675,6 +1687,27 @@ mod tests {
         ));
         assert_eq!(400, answered_without_the_body(&mut stream, sent).status);
         assert_eq!(0, endpoint.app.sign_ins.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// The session id the application signs in for a GET with
+    /// `X-Request-ID: <request_id>`.
+    fn signed_in_sid(config: &Config, request_id: &str) -> String {
+        let endpoint = Served::new(App::new(false), config, BODY_READ_TIMEOUT);
+        let (mut stream, _) = endpoint.send(&format!("GET /events?stream=s1 HTTP/1.1\r\nX-Request-ID: {request_id}"));
+        assert_eq!(401, crate::server::tests::support::read_response(&mut stream).status);
+        endpoint.app.sids.lock().unwrap().pop().expect("a sign-in")
+    }
+
+    /// Pins D-137: by default an SSE session's id is generated, also when the
+    /// request has a valid `X-Request-ID`; with `request_id_as_session_id` the
+    /// header is the session id.
+    #[test]
+    fn deviation_d137_the_session_id_is_generated_by_default() {
+        let sid = signed_in_sid(&Config::new(), "req-sse-1");
+        assert_eq!(21, sid.len(), "{sid}");
+        assert_ne!("req-sse-1", sid);
+        let config = Config { request_id_as_session_id: true, ..Config::new() };
+        assert_eq!("req-sse-1", signed_in_sid(&config, "req-sse-1"));
     }
 
     /// A GET has its command in the query: its body is never read, and the

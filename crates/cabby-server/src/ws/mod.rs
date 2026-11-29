@@ -86,6 +86,9 @@ pub struct Config {
     pub enable_compression: bool,
     /// Not part of the TOML section (upstream tag `toml:"-"`).
     pub allowed_origins: String,
+    /// A valid `X-Request-ID` is the session id (D-137; the server's
+    /// `request_id_as_session_id`, not part of the TOML section).
+    pub request_id_as_session_id: bool,
 }
 
 cabby_core::toml_section!(Config, "ws.Config" {

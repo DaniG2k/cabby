@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 341
+      "cases": 348
     },
     "translation": {
       "reviewed": 919,
@@ -29602,6 +29602,71 @@
       ],
       "reference_status": "pass",
       "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::session_ids::deviation_d137_a_session_with_a_generated_id_restores",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::session_ids::deviation_d137_an_invalid_or_missing_request_id_is_not_used",
+      "relation": "regression",
+      "links": [
+        "ef995afb:server/request_info_test.go#TestFetchUID/With_invalid_request_id",
+        "ef995afb:server/request_info_test.go#TestFetchUID/Without_request_id"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::session_ids::deviation_d137_durable_streams_session_id_is_chosen_by_the_server",
+      "relation": "regression",
+      "links": [
+        "ef995afb:ds/integration_test.go#TestDSIntegration_Authenticate"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::session_ids::deviation_d137_pusher_socket_id_is_chosen_by_the_server",
+      "relation": "regression",
+      "links": [
+        "ef995afb:features/pusher-private.testfile#scenario",
+        "ef995afb:pusher/controller_test.go#TestPusherController/Subscribe_private_(success)"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::session_ids::deviation_d137_request_id_as_session_id_keeps_the_header_as_the_session_id",
+      "relation": "regression",
+      "links": [
+        "ef995afb:server/request_info_test.go#TestFetchUID/With_request_id"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::session_ids::deviation_d137_sse_session_id_is_chosen_by_the_server",
+      "relation": "regression",
+      "links": [
+        "ef995afb:sse/handler_test.go#TestSSEHandler/when_authentication_fails"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::session_ids::deviation_d137_websocket_session_id_is_chosen_by_the_server",
+      "relation": "regression",
+      "links": [
+        "ef995afb:server/request_info_test.go#TestFetchUID/With_request_id"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pending"
     },
     {
       "rust_case": "conformance::sqlite::deviation_d065_sqlite_broker_resumes_history_and_sessions_after_a_graceful_restart",
