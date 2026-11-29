@@ -95,7 +95,12 @@ pub struct Limits {
 
 /// `value` must be positive and, without `--i-know`, at most `max`.
 fn bounded(flag: &str, value: i64, max: i64, i_know: bool) -> Result<u64> {
-    let _ = (flag, max, i_know);
+    if value <= 0 {
+        bail!("--{flag} {value}: must be > 0 (a limit is never removed)");
+    }
+    if value > max && !i_know {
+        bail!("--{flag} {value} is above the maximum {max}; pass --i-know to raise it");
+    }
     Ok(value as u64)
 }
 
@@ -105,10 +110,27 @@ impl LimitArgs {
         let i = self.i_know;
         let pids_limit = bounded("pids-limit", self.pids_limit, PIDS_LIMIT, i)?;
         let memory_mb = bounded("memory-mb", self.memory_mb, MEMORY_MB, i)?;
+        if !(self.cpus.is_finite() && self.cpus > 0.0) {
+            bail!("--cpus {}: must be > 0", self.cpus);
+        }
+        if self.cpus > CPUS && !i {
+            bail!("--cpus {} is above the maximum {CPUS}; pass --i-know to raise it", self.cpus);
+        }
         let nofile = bounded("nofile", self.nofile, NOFILE, i)?;
         let timeout_seconds = bounded("timeout", self.timeout, MAX_TIMEOUT_SECONDS, i)?;
         let max_threads = bounded("max-threads", self.max_threads, i64::MAX, i)?;
         let max_rss_mb = bounded("max-rss-mb", self.max_rss_mb, i64::MAX, i)?;
+        if max_threads >= pids_limit {
+            bail!(
+                "--max-threads {max_threads} must be below --pids-limit {pids_limit}, so the guard stops the run first"
+            );
+        }
+        if max_rss_mb >= memory_mb {
+            bail!("--max-rss-mb {max_rss_mb} must be below --memory-mb {memory_mb}, so the guard stops the run first");
+        }
+        if !(10..=1000).contains(&self.interval_ms) {
+            bail!("--interval-ms {}: must be between 10 and 1000", self.interval_ms);
+        }
         Ok(Limits {
             pids_limit,
             memory_mb,
