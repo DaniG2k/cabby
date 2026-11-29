@@ -117,3 +117,12 @@ How:
 
 Not covered: transient broadcasts (they have no offset), and messages a server misses while its
 pub/sub connection is down (clients catch up from history).
+
+## Presence across servers
+
+AnyCable keeps presence in each server's memory broker: with several servers, a client sees the
+members connected to its own server only. In Cabby, the Redis broker (`--broker=redis`) keeps one
+member list per stream for all servers on the same Redis, with one join and one leave per user
+in the cluster (D-143, [`docs/redis-broker.md`](redis-broker.md#presence)). The memory and SQLite
+brokers keep presence per server, as AnyCable's memory broker does; the NATS and Postgres brokers
+keep none ([`docs/configuration.md`](configuration.md#presence-and-the-broker)).

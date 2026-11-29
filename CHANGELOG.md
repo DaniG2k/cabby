@@ -12,6 +12,18 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Added
 
+- Presence across servers with the Redis broker (`--broker=redis`, D-143): every server on the
+  same Redis and key prefix lists the same members of a stream or presence channel (the Action
+  Cable `presence` command, the Pusher member list and users endpoints), each user once. A join
+  is announced once in the cluster, when a user's first session anywhere joins, and a leave once,
+  when the user's last session anywhere leaves or expires: a user with sockets on two servers is
+  no longer announced twice, and closing one of them no longer announces a leave. The members
+  of a server that stops without a shutdown leave `presence_ttl` after their last touch,
+  announced once by a surviving server. Touches are sent in batches by a background thread and
+  never make a session wait for Redis; presence that Redis lost comes back with the sessions'
+  next touches. Needs Redis 6 or later; the ACL in
+  [`docs/redis-broker.md`](docs/redis-broker.md#redis-acl) lists the extra commands. The memory
+  and SQLite brokers keep presence per server, and the NATS and Postgres brokers keep none.
 - Recovery metrics (D-145): `history_requests_total` (client requests for stream history over
   WebSocket, SSE and Durable Streams), `rejected_history_requests_total` (those answered with
   `reject_history` or `410 Gone`), `history_msg_total` (messages sent from history),

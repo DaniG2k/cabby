@@ -1,8 +1,9 @@
 # Redis broker (`--broker=redis`)
 
-The Redis broker keeps stream history and session state in Redis, so several Cabby nodes share
-them. A client that reconnects to any node catches up on the messages it missed and gets its
-session back. Deployments that already run Redis get this without NATS JetStream. The Redis
+The Redis broker keeps stream history, session state and presence in Redis, so several Cabby
+nodes share them. A client that reconnects to any node catches up on the messages it missed and
+gets its session back, and every node lists the same members of a presence channel (D-143).
+Deployments that already run Redis get this without NATS JetStream. The Redis
 broker is a Cabby addition (deviation D-069 in [`compat/deviations.md`](../compat/deviations.md)):
 the open-source AnyCable server has no such broker and stops at startup with
 `Unsupported broker adapter: redis`.
@@ -17,9 +18,10 @@ Run every node with the same Redis URL and the same key prefix. Without `--pubsu
 broker also selects Redis pub/sub, so a broadcast received by one node reaches the clients of
 every node. To use NATS for pub/sub instead, set `--pubsub=nats`.
 
-The history and session settings are the usual broker ones: `--history_limit` (messages per
-stream, default 100), `--history_ttl` (seconds, default 300) and `--sessions_ttl` (seconds,
-default 300).
+The history, session and presence settings are the usual broker ones: `--history_limit`
+(messages per stream, default 100), `--history_ttl` (seconds, default 300), `--sessions_ttl`
+(seconds, default 300) and `--presence_ttl` (seconds, default 15). Give every node the same
+values.
 
 ## Which broadcasts are stored
 
@@ -68,7 +70,7 @@ All keys start with `<prefix>:`, so a user can be limited to them. The broker ne
 commands (add `+select` for a database other than 0):
 
 ```text
-ACL SETUSER cabby on >secret ~myapp:* resetchannels &* +eval +evalsha +script|load +info +time +hmget +hset +exists +xinfo|stream +xadd +xrevrange +expire +get +set +publish
+ACL SETUSER cabby on >secret ~myapp:* resetchannels &* +eval +evalsha +script|load +info +time +hmget +hset +exists +xinfo|stream +xadd +xrevrange +expire +get +set +publish +hget +hdel +hincrby +hgetall +hlen +zadd +zscore +zrem +zrange +zrangebyscore +pexpire +del +incr
 ```
 
 With Redis pub/sub on the same Redis settings (the default), the broadcast script publishes each
@@ -94,9 +96,17 @@ silently.
 | `<prefix>:{s:<stream>}:meta` | hash: the stream's last offset, its epoch, the Redis instance that wrote it | 10 x `history_ttl` after the last message |
 | `<prefix>:{s:<stream>}:hist` | stream, one entry per message (ID `<offset>-0`, with its epoch) | `history_ttl` after the last message |
 | `<prefix>:sess:<sid>` | string, a session's state | `sessions_ttl` after the last commit or touch |
+| `<prefix>:{s:<stream>}:pinfo` | hash: presence ID -> info (JSON) | 2 x `presence_ttl` + 60 s after the last join or touch; deleted when the last member leaves |
+| `<prefix>:{s:<stream>}:prefs` | hash: presence ID -> its number of sessions in the stream | as `pinfo` |
+| `<prefix>:{s:<stream>}:psids` | hash: session ID -> presence ID | as `pinfo` |
+| `<prefix>:{s:<stream>}:pdl` | sorted set: session ID -> deadline (milliseconds, Redis clock) | as `pinfo` |
+| `<prefix>:{presence}:due` | sorted set: stream -> when its next session may expire | 2 x `presence_ttl` + 60 s after the last join or expiry pass |
+| `<prefix>:{presence}:ver`, `<prefix>:{presence}:seq` | hash: stream -> version; counter | as `due` |
 
-The `{s:<stream>}` hash tag puts a stream's keys in one Redis Cluster slot: a broadcast is one
-Lua script on one node, in every topology, and different streams spread over the cluster.
+The `{s:<stream>}` hash tag puts a stream's keys in one Redis Cluster slot: a broadcast, a join,
+a leave, a touch or an expiry is one Lua script on one node, in every topology, and different
+streams spread over the cluster. The presence index (`{presence}`) has a slot of its own; no
+script touches keys in two slots.
 
 The offset and epoch outlive the history: a stream that is quiet for longer than `history_ttl`
 loses its messages but keeps counting from where it was, so offsets never repeat for a client
@@ -175,9 +185,49 @@ ordered with each other ([Delivery order](compatibility.md#delivery-order)).
 
 ## Presence
 
-The Redis broker has no presence yet, like the NATS broker. Presence commands get an error,
-Pusher `presence-` channels can't be subscribed to, and the users endpoints of the API and the
-Pusher REST API answer `501`. Use the memory broker on a single node if you need presence.
+With the Redis broker, presence is one member list per stream for every node on the same Redis
+and key prefix (deviation D-143). The rules are the memory broker's:
+
+- the Action Cable `presence` command, the member list of a Pusher `subscription_succeeded`
+  and the users endpoints of the API and of the Pusher REST API list every member once,
+  whichever node its sessions are connected to, with the info of its latest join;
+- a join is announced once in the cluster, when a user's first session anywhere joins; a second
+  session of the user, on any node, announces nothing;
+- a leave is announced once, when the user's last session anywhere leaves or expires; closing
+  one of two sockets announces nothing;
+- the announcements reach the subscribers of every node through pub/sub, as before, and a
+  Pusher socket gets no `member_added` for its own join (D-136).
+
+A session's presence is kept alive by touches every `presence_ttl / 2` (the session's
+keepalive) and expires `presence_ttl` after the last one, as with the memory broker: a closed
+socket leaves after the TTL. A node that stops without a clean shutdown (killed, crashed, cut
+off) stops touching its sessions; after the TTL every surviving node may find them expired,
+and each leave is announced once, by the node whose expiry pass removed the session. Sessions
+that are still touched never expire. A graceful restart behaves the same way: a client that
+reconnects to another node within the TTL keeps its user present, without a leave and a join.
+
+How it works:
+
+- a join, a leave and a touch are one Lua script each on the stream's node. The script that
+  takes a user's session count in the stream from 0 to 1 announces the join, the one that takes
+  it back to 0 announces the leave: the scripts of a stream run one at a time, so joins and leaves
+  alternate and each comes from one call on one node;
+- every node runs an expiry pass each second. The index `<prefix>:{presence}:due` holds, for each
+  stream with presence, a time no later than its earliest deadline. A pass claims the streams
+  that are due (at most 128 per call; a claimed stream is left to that node for a lease of 3 x
+  (`--redis_broker_timeout` + 1 s)), runs one script per stream that removes the sessions past
+  their deadline (at most 1000 per call) and returns the leaves and the next deadline, and
+  records that deadline in the index, or removes the stream when nobody is left and no join came
+  meanwhile;
+- a touch does not wait for Redis: the node queues it, and a background thread sends the queued
+  touches in pipelined batches (one round trip for up to 1024 scripts; on a Redis Cluster, the
+  calls of a batch go out at once). It also records again, once per `presence_ttl`, the streams
+  its sessions are in, so an index entry Redis lost comes back.
+
+Presence is not restored with a session (`X-ANYCABLE-RESTORE-SID`): a session restored on another
+node joins again when its channel does, and the presence the old connection held expires after
+the TTL unless the same user is present again by then. Presence data, like the session cache,
+lives as long as Redis keeps it: see the next section for failures.
 
 ## When Redis fails
 
@@ -202,7 +252,21 @@ answer in time:
 - operations wait for one connection attempt at a time. After a timeout or a failed attempt,
   they fail at once for about a second (`Redis is unavailable after a failure; retrying after a
   short back-off`) instead of each waiting the full timeout again. These failures are logged at
-  most once a second, with the number not logged since; the metrics count each one.
+  most once a second, with the number not logged since; the metrics count each one;
+- presence calls fail with an error, logged as other broker errors: the `presence` command
+  answers with type `error`, a Pusher `presence-` subscription fails (`failed to load presence
+  info`), and the users endpoints of the API and of the Pusher REST API answer `400`. A failed
+  join is kept by the session's node: the session's next touch once Redis answers adds it if
+  Redis does not have it, and announces the join then. After a failed leave the node no longer
+  touches that presence, which expires after the TTL. Joins,
+  leaves and expiry passes are not tried again after a connection error: a join or leave that
+  Redis ran before the connection dropped is kept, but its announcement can be lost; it is never
+  made twice;
+- touches fail in the background (logged). A session whose touches fail for longer than
+  `presence_ttl` expires: when Redis answers again, an expiry pass announces its leave, and its
+  next touch, within `presence_ttl / 2`, adds it back and announces its join again. A node keeps
+  the presence of its connected sessions, so presence that Redis lost (a restart without
+  persistence, writes lost in a failover) comes back the same way, each session with a new join.
 
 At startup, Cabby connects and loads the scripts. If that fails within the timeout, the server
 stops with `failed to start broker, cause: failed to start the Redis broker, cause: ...`.
@@ -212,7 +276,7 @@ stops with `failed to start broker, cause: failed to start the Redis broker, cau
 At startup:
 
 ```text
-INF Using Redis broker: redis.internal:6379 (key prefix: myapp, history limit: 100, history ttl: 300s, sessions ttl: 300s)
+INF Using Redis broker: redis.internal:6379 (key prefix: myapp, history limit: 100, history ttl: 300s, sessions ttl: 300s, presence ttl: 15s)
 INF Redis broker is ready (Redis 7.4.12, epochs per stream, publishing to Redis pub/sub) context=broker provider=redis
 ```
 
@@ -240,7 +304,11 @@ The broker uses the same connection code as Redis pub/sub and broadcasting:
 
 Each stream lives on one cluster node, and its epoch follows that node's instance, so a
 restart or failover of one node gives new epochs to the streams it holds and leaves the others
-alone.
+alone. A stream's presence lives on the same node; the presence index lives on the node that
+holds the `{presence}` slot, and every join writes it, so that node takes a share of the
+presence traffic. Deadlines are read on the clock of the stream's node and the index on the
+clock of its own node; clocks that differ between nodes delay an expiry by the difference, and
+never make a session that is still touched expire.
 
 ### Sentinel and TLS
 

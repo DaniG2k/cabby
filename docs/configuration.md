@@ -251,6 +251,20 @@ include them, Cabby logs `WRN broadcasts through the redis adapter are delivered
 stored in history; use http or redisx to keep history` (naming the adapters in use). With the
 default list or a preset's, the same line is logged at debug level.
 
+## Presence and the broker
+
+Presence (Action Cable's `join`, `leave` and `presence` commands, Pusher presence channels and
+the users endpoints) is kept by the broker (`--broker`), and its reach depends on it:
+
+| Broker | Presence |
+|---|---|
+| `redis` | one member list per stream for every server on the same Redis and key prefix: each user listed once, one join and one leave in the cluster (deviation D-143, [`redis-broker.md`](redis-broker.md#presence)) |
+| `memory`, `sqlite` | per server: each server lists the members connected to it (SQLite keeps presence in memory only) |
+| `nats`, `postgres`, none | not supported: the `presence` command answers with an error, Pusher `presence-` subscriptions fail, the users endpoints answer `501` |
+
+`--presence_ttl` (seconds, default 15) is how long a session's presence outlives its last touch;
+sessions touch every `presence_ttl / 2`. With the Redis broker, give every server the same value.
+
 ## Migrating from AnyCable
 
 Nothing has to change: an `anycable.toml` and `ANYCABLE_*` variables keep working. When
