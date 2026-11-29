@@ -57,6 +57,8 @@ use cabby_core::toml_config;
 use cabby_core::{log_debug, log_error, log_info, log_warn};
 use redis::Value;
 
+mod presence;
+
 use crate::metrics::Instrumenter;
 use crate::redis::RedisConfig;
 use crate::redis::connect::{self, Commands, ConnectSpec};
@@ -71,7 +73,9 @@ pub const DEFAULT_TIMEOUT: i64 = 5;
 /// plus the streams' channels (`&*`) when the broker publishes
 /// ([`RedisBroker::publishing`]). `SELECT` is needed only for a database
 /// other than 0.
-pub const ACL_COMMANDS: &str = "+eval +evalsha +script|load +info +time +hmget +hset +exists +xinfo|stream +xadd +xrevrange +expire +get +set +publish";
+pub const ACL_COMMANDS: &str = "+eval +evalsha +script|load +info +time +hmget +hset +exists +xinfo|stream +xadd \
+     +xrevrange +expire +get +set +publish +hget +hdel +hincrby +hgetall +hlen +zadd +zscore +zrem +zrange \
+     +zrangebyscore +pexpire +del +incr";
 
 fn err(message: impl Into<String>) -> BrokerError {
     BrokerError { message: message.into() }
@@ -143,6 +147,18 @@ impl Keys {
     /// The stream's history (a Redis Stream).
     pub(crate) fn hist(&self, stream: &str) -> String {
         format!("{}:{{s:{stream}}}:hist", self.prefix)
+    }
+
+    /// The stream's presence (see [`presence`]): `pinfo`, `prefs`, `psids`
+    /// and `pdl`, in the order the presence scripts take them.
+    pub(crate) fn presence(&self, stream: &str) -> Vec<String> {
+        ["pinfo", "prefs", "psids", "pdl"].iter().map(|k| format!("{}:{{s:{stream}}}:{k}", self.prefix)).collect()
+    }
+
+    /// The presence expiry index (see [`presence`]), in one Redis Cluster
+    /// slot: `due`, `ver` and `seq`.
+    pub(crate) fn presence_index(&self) -> Vec<String> {
+        ["due", "ver", "seq"].iter().map(|k| format!("{}:{{presence}}:{k}", self.prefix)).collect()
     }
 }
 
@@ -368,15 +384,30 @@ fn token() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// The broker's Lua scripts. Each touches the keys of one stream (one Redis
-/// Cluster slot). Both take the Redis instance as their last argument; an
-/// empty one (a cluster connection) makes them read it on their node.
+/// The broker's Lua scripts. Each touches the keys of one stream, or those
+/// of the presence index (one Redis Cluster slot). Every call gets the Redis
+/// instance as its last argument; [`ADD_LUA`] and [`READ_LUA`] use it (an
+/// empty one, on a cluster connection, makes them read it on their node).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lua {
     /// See [`ADD_LUA`].
     Add,
     /// See [`READ_LUA`].
     Read,
+    /// See [`presence::JOIN_LUA`].
+    Join,
+    /// See [`presence::LEAVE_LUA`].
+    Leave,
+    /// See [`presence::TOUCH_LUA`].
+    Touch,
+    /// See [`presence::EXPIRE_LUA`].
+    Expire,
+    /// See [`presence::INDEX_LUA`].
+    Index,
+    /// See [`presence::CLAIM_LUA`].
+    Claim,
+    /// See [`presence::RECORD_LUA`].
+    Record,
 }
 
 /// The node's instance, read in a script. Two single-section `INFO` calls:
@@ -509,17 +540,30 @@ return {1, epoch, low, latest, out, 0}
 );
 
 impl Lua {
-    const ALL: [Lua; 2] = [Lua::Add, Lua::Read];
+    const ALL: [Lua; 9] =
+        [Lua::Add, Lua::Read, Lua::Join, Lua::Leave, Lua::Touch, Lua::Expire, Lua::Index, Lua::Claim, Lua::Record];
 
     fn body(self) -> &'static str {
         match self {
             Lua::Add => ADD_LUA,
             Lua::Read => READ_LUA,
+            Lua::Join => presence::JOIN_LUA,
+            Lua::Leave => presence::LEAVE_LUA,
+            Lua::Touch => presence::TOUCH_LUA,
+            Lua::Expire => presence::EXPIRE_LUA,
+            Lua::Index => presence::INDEX_LUA,
+            Lua::Claim => presence::CLAIM_LUA,
+            Lua::Record => presence::RECORD_LUA,
         }
     }
 
     fn index(self) -> usize {
         self as usize
+    }
+
+    /// Whether the script reads the Redis instance (its last argument).
+    fn takes_instance(self) -> bool {
+        matches!(self, Lua::Add | Lua::Read)
     }
 }
 
@@ -541,8 +585,8 @@ impl ReadMode {
     }
 }
 
-/// One command of an operation. A script call gets the instance appended
-/// as its last argument when it is sent.
+/// One command of an operation. A script call that reads the instance gets
+/// it appended as its last argument when it is sent.
 #[derive(Clone)]
 enum Call {
     Eval { lua: Lua, keys: Vec<String>, args: Vec<Vec<u8>> },
@@ -648,9 +692,11 @@ struct Inner {
     /// A connection was lost or failed since the last one opened.
     lost: AtomicBool,
     /// `SCRIPT LOAD` digests by [`Lua::index`]; unknown ones are sent with `EVAL`.
-    digests: [OnceLock<String>; 2],
+    digests: [OnceLock<String>; Lua::ALL.len()],
     metrics: Option<Arc<dyn Instrumenter>>,
     closed: AtomicBool,
+    /// When the last back-off failure was logged, and how many were not.
+    unavailable_logged: Mutex<(Option<Instant>, u64)>,
 }
 
 impl Inner {
@@ -683,7 +729,9 @@ impl Inner {
                 for a in args {
                     c.arg(a.as_slice());
                 }
-                c.arg(instance);
+                if lua.takes_instance() {
+                    c.arg(instance);
+                }
                 c
             }
         }
@@ -800,36 +848,68 @@ impl Inner {
         }
     }
 
-    /// Runs the calls in order: pipelined on one node, one after the other
-    /// in a cluster (their keys may be in different slots).
-    async fn exec_on(&self, conn: &mut Commands, calls: &[Call], instance: &str) -> redis::RedisResult<Vec<Value>> {
-        let mut out = Vec::with_capacity(calls.len());
-        if calls.len() == 1 || matches!(conn, Commands::Cluster(_)) {
-            for call in calls {
-                out.push(self.exec_one(conn, call, instance).await?);
-            }
-            return Ok(out);
-        }
-        let mut pipe = redis::pipe();
-        pipe.ignore_errors();
-        for call in calls {
-            pipe.add_command(self.command(call, true, instance));
-        }
-        let replies: Vec<redis::RedisResult<Value>> = pipe.query_async(conn).await?;
-        for (call, reply) in calls.iter().zip(replies) {
-            match reply {
-                // Not run: safe to send again with the script's body.
-                Err(e) if e.code() == Some("NOSCRIPT") => {
-                    out.push(self.command(call, false, instance).query_async(conn).await?)
+    /// Runs the calls: pipelined on one node; in a cluster (their keys may be
+    /// in different slots) one after the other, or all at once when
+    /// `parallel` (calls whose order does not matter). The replies come per
+    /// call; an error that concerns the connection (see
+    /// [`is_connection_error`]) or a timeout fails them all.
+    async fn exec_on(
+        &self,
+        conn: &mut Commands,
+        calls: &[Call],
+        instance: &str,
+        parallel: bool,
+    ) -> redis::RedisResult<Vec<redis::RedisResult<Value>>> {
+        let out = if calls.len() == 1 {
+            vec![self.exec_one(conn, &calls[0], instance).await]
+        } else if matches!(conn, Commands::Cluster(_)) {
+            if parallel {
+                let runs = calls.iter().map(|call| {
+                    let mut conn = conn.clone();
+                    async move { self.exec_one(&mut conn, call, instance).await }
+                });
+                futures_util::future::join_all(runs).await
+            } else {
+                // In order: a failed call stops the rest and fails them all.
+                let mut out = Vec::with_capacity(calls.len());
+                for call in calls {
+                    out.push(Ok(self.exec_one(conn, call, instance).await?));
                 }
-                other => out.push(other?),
+                out
             }
+        } else {
+            let mut pipe = redis::pipe();
+            pipe.ignore_errors();
+            for call in calls {
+                pipe.add_command(self.command(call, true, instance));
+            }
+            let replies: Vec<redis::RedisResult<Value>> = pipe.query_async(conn).await?;
+            let mut out = Vec::with_capacity(calls.len());
+            for (call, reply) in calls.iter().zip(replies) {
+                out.push(match reply {
+                    // Not run: safe to send again with the script's body.
+                    Err(e) if e.code() == Some("NOSCRIPT") => {
+                        self.command(call, false, instance).query_async(conn).await
+                    }
+                    other => other,
+                });
+            }
+            out
+        };
+        if let Some(e) = out.iter().find_map(|r| r.as_ref().err().filter(|e| is_connection_error(e) || e.is_timeout()))
+        {
+            return Err(e.clone());
         }
         Ok(out)
     }
 
     /// Runs the calls on `conn`, reading its instance first when it is due.
-    async fn exec_with(&self, conn: &mut Conn, calls: &[Call]) -> redis::RedisResult<Vec<Value>> {
+    async fn exec_with(
+        &self,
+        conn: &mut Conn,
+        calls: &[Call],
+        parallel: bool,
+    ) -> redis::RedisResult<Vec<redis::RedisResult<Value>>> {
         let instance = match conn.instance.take() {
             Some(i) => i,
             None => {
@@ -838,7 +918,7 @@ impl Inner {
                 i
             }
         };
-        self.exec_on(&mut conn.commands, calls, &instance).await
+        self.exec_on(&mut conn.commands, calls, &instance, parallel).await
     }
 
     /// Runs the calls. After a connection error the connection is dropped,
@@ -848,14 +928,14 @@ impl Inner {
     async fn exec(
         self: Arc<Self>,
         calls: Vec<Call>,
-        idempotent: bool,
+        mode: Mode,
         used: Arc<AtomicU64>,
-    ) -> Result<Vec<Value>, Failure> {
+    ) -> Result<Vec<redis::RedisResult<Value>>, Failure> {
         let mut retried = false;
         loop {
             let mut conn = self.connection(&used).await?;
             let generation = conn.generation;
-            match self.exec_with(&mut conn, &calls).await {
+            match self.exec_with(&mut conn, &calls, mode.parallel).await {
                 Err(e) if e.is_timeout() => return Err(Failure::Timeout(self.timeout)),
                 Err(e) if ran_nothing(&e) && (retried || conn.fresh) => {
                     self.back_off(generation);
@@ -863,7 +943,7 @@ impl Inner {
                 }
                 Err(e) if is_connection_error(&e) => {
                     self.forget(generation);
-                    if !retried && (idempotent || ran_nothing(&e)) {
+                    if !retried && (mode.idempotent || ran_nothing(&e)) {
                         retried = true;
                         continue;
                     }
@@ -873,108 +953,16 @@ impl Inner {
             }
         }
     }
-}
 
-/// The Redis broker (see the module docs): multi-node stream history and
-/// session cache in one Redis, shared by every node using the same key prefix.
-pub struct RedisBroker {
-    inner: Arc<Inner>,
-    broadcaster: Option<Arc<dyn Broadcaster>>,
-    /// Hands stored broadcasts to the broadcaster in offset order, unless
-    /// the script publishes them (D-144).
-    delivery: DeliveryOrder,
-    /// The broadcast script publishes what it stores ([`RedisBroker::publishing`]).
-    publishing: bool,
-    conf: Config,
-    tracker: StreamsTracker,
-    /// When the last rotation warning was logged (unix seconds, 0: never).
-    rotation_warned: AtomicU64,
-    /// When the last back-off failure was logged, and how many were not.
-    unavailable_logged: Mutex<(Option<Instant>, u64)>,
-    announce: String,
-}
-
-impl RedisBroker {
-    /// A broker on `redis` with `options`; nothing is sent to Redis before
-    /// [`Broker::start`]. Fails on invalid options or Redis settings.
-    pub fn new(
-        broadcaster: Option<Arc<dyn Broadcaster>>,
-        _presenter: Option<Arc<dyn Presenter>>,
-        config: &Config,
-        redis: &RedisConfig,
-        options: &RedisBrokerConfig,
-        metrics: Option<Arc<dyn Instrumenter>>,
-    ) -> Result<Self, BrokerError> {
-        options.validate()?;
-        let spec =
-            redis.connect_spec().map_err(|e| err(format!("failed to configure the Redis broker, cause: {e}")))?;
-        let mut resolved = redis.clone();
-        let _ = resolved.to_client_options();
-        let announce = format!(
-            "{} (key prefix: {}, history limit: {}, history ttl: {}s, sessions ttl: {}s)",
-            crate::redis::pubsub_start_message("Using Redis broker", &resolved),
-            options.key_prefix,
-            config.history_limit,
-            config.history_ttl,
-            config.sessions_ttl,
-        );
-        if let Some(m) = &metrics {
-            m.register_counter(METRIC_ERRORS, "The total number of failed Redis broker operations");
-            m.register_counter(METRIC_TIMEOUTS, "The total number of Redis broker operations that timed out");
-            m.register_counter(
-                METRIC_RECONNECTS,
-                "The total number of Redis broker connections opened again after a failure",
-            );
-            m.register_counter(
-                METRIC_EPOCH_ROTATIONS,
-                "The total number of streams the Redis broker gave a new epoch because their state was lost or their Redis instance changed",
-            );
-            m.register_gauge(METRIC_OPERATION_MS, "The duration of the last Redis broker operation (milliseconds)");
-        }
-        Ok(Self {
-            inner: Arc::new(Inner {
-                spec,
-                keys: Keys::new(&options.key_prefix),
-                timeout: Duration::from_secs(u64::try_from(options.timeout).unwrap_or(1)),
-                slot: Mutex::new(Slot::Idle),
-                generation: AtomicU64::new(0),
-                lost: AtomicBool::new(false),
-                digests: Default::default(),
-                metrics,
-                closed: AtomicBool::new(false),
-            }),
-            delivery: DeliveryOrder::new(broadcaster.clone()),
-            broadcaster,
-            publishing: false,
-            conf: config.clone(),
-            tracker: StreamsTracker::new(),
-            rotation_warned: AtomicU64::new(0),
-            unavailable_logged: Mutex::new((None, 0)),
-            announce,
-        })
-    }
-
-    /// Makes the broadcast script publish each message it stores on the
-    /// stream's Redis pub/sub channel, for Redis pub/sub on the same Redis
-    /// (the subscriber's channels are the stream names): every node then
-    /// gets a stream's messages in offset order, and a stored message is
-    /// published. The broadcaster still gets transient messages and remote
-    /// commands. The broker's user needs `PUBLISH` on the streams' channels.
-    pub fn publishing(mut self) -> Self {
-        self.publishing = true;
-        self
-    }
-
-    /// Runs the calls within the operation timeout.
-    fn run(&self, calls: Vec<Call>, idempotent: bool) -> Result<Vec<Value>, Failure> {
-        let inner = &self.inner;
-        if inner.closed.load(Ordering::SeqCst) {
+    /// Runs the calls within the operation timeout; the replies come per call.
+    fn run(self: &Arc<Self>, calls: Vec<Call>, mode: Mode) -> Result<Vec<redis::RedisResult<Value>>, Failure> {
+        if self.closed.load(Ordering::SeqCst) {
             return Err(Failure::Closed);
         }
-        let timeout = inner.timeout;
+        let timeout = self.timeout;
         let expected = calls.len();
         let used = Arc::new(AtomicU64::new(0));
-        let task = inner.clone().exec(calls, idempotent, used.clone());
+        let task = self.clone().exec(calls, mode, used.clone());
         let result = connect::wait_on(timeout + REPORT_GRACE, async move { tokio::time::timeout(timeout, task).await });
         let result = match result {
             Some(Ok(result)) => result,
@@ -986,41 +974,66 @@ impl RedisBroker {
                 Err(Failure::Reply(err(format!("expected {expected} replies from Redis, got {}", values.len()))))
             }
             Err(Failure::Timeout(d)) => {
-                inner.back_off(used.load(Ordering::SeqCst));
-                inner.count(METRIC_TIMEOUTS);
+                self.back_off(used.load(Ordering::SeqCst));
+                self.count(METRIC_TIMEOUTS);
                 Err(Failure::Timeout(d))
             }
             Err(f) => Err(f),
         }
     }
 
+    /// Reports a failure: logged, counted, and returned as `<what>, cause:
+    /// <reason>`.
+    fn failed(&self, what: impl FnOnce() -> String, failure: Failure) -> BrokerError {
+        if matches!(failure, Failure::Closed) {
+            return err(failure.to_string());
+        }
+        self.count(METRIC_ERRORS);
+        let message = format!("{}, cause: {failure}", what());
+        if matches!(failure, Failure::Unavailable) {
+            self.log_unavailable(&message);
+        } else {
+            log_error!(log(), &message);
+        }
+        err(message)
+    }
+
+    fn timed<T>(&self, started: Instant, result: T) -> T {
+        if let Some(m) = &self.metrics {
+            m.gauge_set(METRIC_OPERATION_MS, u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        }
+        result
+    }
+
     /// One operation: runs `calls`, parses the replies and reports failures
-    /// (logged, counted, and returned as `<what>, cause: <reason>`).
+    /// (see [`Inner::failed`]); one failed call fails the operation.
     fn op<T>(
-        &self,
+        self: &Arc<Self>,
         what: impl FnOnce() -> String,
         calls: Vec<Call>,
-        idempotent: bool,
+        mode: Mode,
         parse: impl FnOnce(&[Value]) -> Result<T, BrokerError>,
     ) -> Result<T, BrokerError> {
         let started = Instant::now();
-        let result = self.run(calls, idempotent).and_then(|values| parse(&values).map_err(Failure::Reply));
-        if let Some(m) = &self.inner.metrics {
-            m.gauge_set(METRIC_OPERATION_MS, u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-        }
-        result.map_err(|failure| {
-            if matches!(failure, Failure::Closed) {
-                return err(failure.to_string());
-            }
-            self.inner.count(METRIC_ERRORS);
-            let message = format!("{}, cause: {failure}", what());
-            if matches!(failure, Failure::Unavailable) {
-                self.log_unavailable(&message);
-            } else {
-                log_error!(log(), &message);
-            }
-            err(message)
-        })
+        let result = self.run(calls, mode).and_then(|replies| {
+            let values = replies.into_iter().collect::<redis::RedisResult<Vec<Value>>>().map_err(Failure::Redis)?;
+            parse(&values).map_err(Failure::Reply)
+        });
+        self.timed(started, result).map_err(|failure| self.failed(what, failure))
+    }
+
+    /// One operation whose calls succeed or fail each on its own (a batch):
+    /// the replies per call, each failed call reported as `<what>, cause:
+    /// ...`; a failure of the connection fails them all.
+    fn op_each(
+        self: &Arc<Self>,
+        what: impl Fn() -> String,
+        calls: Vec<Call>,
+        mode: Mode,
+    ) -> Result<Vec<Result<Value, BrokerError>>, BrokerError> {
+        let started = Instant::now();
+        let result = self.timed(started, self.run(calls, mode)).map_err(|failure| self.failed(&what, failure))?;
+        Ok(result.into_iter().map(|r| r.map_err(|e| self.failed(&what, Failure::Redis(e)))).collect())
     }
 
     /// Logs a failure during the back-off at most once a second, with the
@@ -1041,6 +1054,113 @@ impl RedisBroker {
         } else {
             log_error!(log(), &format!("{message} ({suppressed} more since the last record)"));
         }
+    }
+}
+
+/// How an operation's calls may run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Mode {
+    /// Safe to run again after a connection error.
+    pub idempotent: bool,
+    /// The calls' order does not matter: on a cluster they run at once.
+    pub parallel: bool,
+}
+
+impl Mode {
+    pub(crate) const RETRY: Mode = Mode { idempotent: true, parallel: false };
+    pub(crate) const ONCE: Mode = Mode { idempotent: false, parallel: false };
+}
+
+/// The Redis broker (see the module docs): multi-node stream history and
+/// session cache in one Redis, shared by every node using the same key prefix.
+pub struct RedisBroker {
+    inner: Arc<Inner>,
+    presence: Arc<presence::Presence>,
+    broadcaster: Option<Arc<dyn Broadcaster>>,
+    /// Hands stored broadcasts to the broadcaster in offset order, unless
+    /// the script publishes them (D-144).
+    delivery: DeliveryOrder,
+    /// The broadcast script publishes what it stores ([`RedisBroker::publishing`]).
+    publishing: bool,
+    conf: Config,
+    tracker: StreamsTracker,
+    /// When the last rotation warning was logged (unix seconds, 0: never).
+    rotation_warned: AtomicU64,
+    announce: String,
+}
+
+impl RedisBroker {
+    /// A broker on `redis` with `options`; nothing is sent to Redis before
+    /// [`Broker::start`]. Fails on invalid options or Redis settings.
+    pub fn new(
+        broadcaster: Option<Arc<dyn Broadcaster>>,
+        presenter: Option<Arc<dyn Presenter>>,
+        config: &Config,
+        redis: &RedisConfig,
+        options: &RedisBrokerConfig,
+        metrics: Option<Arc<dyn Instrumenter>>,
+    ) -> Result<Self, BrokerError> {
+        options.validate()?;
+        let spec =
+            redis.connect_spec().map_err(|e| err(format!("failed to configure the Redis broker, cause: {e}")))?;
+        let mut resolved = redis.clone();
+        let _ = resolved.to_client_options();
+        let announce = format!(
+            "{} (key prefix: {}, history limit: {}, history ttl: {}s, sessions ttl: {}s, presence ttl: {}s)",
+            crate::redis::pubsub_start_message("Using Redis broker", &resolved),
+            options.key_prefix,
+            config.history_limit,
+            config.history_ttl,
+            config.sessions_ttl,
+            config.presence_ttl,
+        );
+        let timeout = Duration::from_secs(u64::try_from(options.timeout).unwrap_or(1));
+        if let Some(m) = &metrics {
+            m.register_counter(METRIC_ERRORS, "The total number of failed Redis broker operations");
+            m.register_counter(METRIC_TIMEOUTS, "The total number of Redis broker operations that timed out");
+            m.register_counter(
+                METRIC_RECONNECTS,
+                "The total number of Redis broker connections opened again after a failure",
+            );
+            m.register_counter(
+                METRIC_EPOCH_ROTATIONS,
+                "The total number of streams the Redis broker gave a new epoch because their state was lost or their Redis instance changed",
+            );
+            m.register_gauge(METRIC_OPERATION_MS, "The duration of the last Redis broker operation (milliseconds)");
+        }
+        Ok(Self {
+            inner: Arc::new(Inner {
+                spec,
+                keys: Keys::new(&options.key_prefix),
+                timeout,
+                slot: Mutex::new(Slot::Idle),
+                generation: AtomicU64::new(0),
+                lost: AtomicBool::new(false),
+                digests: Default::default(),
+                metrics,
+                closed: AtomicBool::new(false),
+                unavailable_logged: Mutex::new((None, 0)),
+            }),
+            presence: Arc::new(presence::Presence::new(presenter, presence::Timing::new(config.presence_ttl, timeout))),
+            delivery: DeliveryOrder::new(broadcaster.clone()),
+            broadcaster,
+            publishing: false,
+            conf: config.clone(),
+            tracker: StreamsTracker::new(),
+            rotation_warned: AtomicU64::new(0),
+            announce,
+        })
+    }
+
+    /// Makes the broadcast script publish each message it stores on the
+    /// stream's Redis pub/sub channel, for Redis pub/sub on the same Redis
+    /// (the subscriber's channels are the stream names): every node then
+    /// gets a stream's messages in offset order, and a stored message is
+    /// published. The broadcaster still gets transient messages and remote
+    /// commands. The broker's user needs `PUBLISH` on the streams' channels.
+    pub fn publishing(mut self) -> Self {
+        self.publishing = true;
+        self
     }
 
     /// Counts a rotated epoch; warns at most once a minute.
@@ -1086,7 +1206,7 @@ impl RedisBroker {
             ],
         };
         let what = || format!("failed to read history from Redis: stream={stream}");
-        self.op(what, vec![call], true, |v| parse_snapshot(&v[0]))
+        self.inner.op(what, vec![call], Mode::RETRY, |v| parse_snapshot(&v[0]))
     }
 
     fn message(stream: &str, item: Item) -> StreamMessage {
@@ -1097,6 +1217,12 @@ impl RedisBroker {
         let mut c = redis::cmd(cmd);
         c.arg(self.inner.keys.session(sid));
         c
+    }
+}
+
+impl Drop for RedisBroker {
+    fn drop(&mut self) {
+        self.presence.stop();
     }
 }
 
@@ -1117,10 +1243,10 @@ impl Broker for RedisBroker {
             info.arg(section);
             calls.push(Call::Cmd(info));
         }
-        let (digests, info) = self.op(
+        let (digests, info) = self.inner.op(
             || "failed to start the Redis broker".to_owned(),
             calls,
-            true,
+            Mode::RETRY,
             |v| {
                 let digests = v[..Lua::ALL.len()]
                     .iter()
@@ -1140,12 +1266,14 @@ impl Broker for RedisBroker {
                 "Redis reports no run_id or master_replid: restart and failover detection is off, so offsets may repeat in an epoch after a restart from a snapshot or a failover"
             );
         }
+        self.presence.spawn(&self.inner)?;
         let publishing = if self.publishing { ", publishing to Redis pub/sub" } else { "" };
         log_info!(log(), &format!("Redis broker is ready (Redis {version}, epochs per stream{publishing})"));
         Ok(())
     }
 
     fn shutdown(&self) -> Result<(), BrokerError> {
+        self.presence.stop();
         self.inner.closed.store(true, Ordering::SeqCst);
         self.inner.close();
         log_debug!(log(), "Redis broker is shut down");
@@ -1186,7 +1314,7 @@ impl Broker for RedisBroker {
         // Not run again by the broker after a connection error (unless Redis
         // ran nothing): the broadcast may have been stored. A resend by the
         // Redis Cluster client carries the same token and is stored once.
-        let (offset, epoch, change) = self.op(what, vec![call], false, |v| parse_added(&v[0]))?;
+        let (offset, epoch, change) = self.inner.op(what, vec![call], Mode::ONCE, |v| parse_added(&v[0]))?;
         if change == EpochChange::Rotated {
             self.rotated(&msg.stream, &epoch);
         }
@@ -1240,15 +1368,15 @@ impl Broker for RedisBroker {
         let data = session.to_cache_entry().map_err(|e| err(format!("failed to serialize session, cause: {e}")))?;
         let mut c = self.session_call("SET", sid);
         c.arg(data).arg("EX").arg(ttl_secs(self.conf.sessions_ttl));
-        self.op(|| "failed to save session to Redis".to_owned(), vec![Call::Cmd(c)], true, |_| Ok(()))
+        self.inner.op(|| "failed to save session to Redis".to_owned(), vec![Call::Cmd(c)], Mode::RETRY, |_| Ok(()))
     }
 
     fn restore_session(&self, sid: &str) -> Result<Option<Vec<u8>>, BrokerError> {
         let c = self.session_call("GET", sid);
-        self.op(
+        self.inner.op(
             || "failed to restore session from Redis".to_owned(),
             vec![Call::Cmd(c)],
-            true,
+            Mode::RETRY,
             |v| match &v[0] {
                 Value::Nil => Ok(None),
                 other => bytes(other).map(|b| Some(b.to_vec())).ok_or_else(|| unexpected("session", other)),
@@ -1259,39 +1387,40 @@ impl Broker for RedisBroker {
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
         let mut c = self.session_call("EXPIRE", sid);
         c.arg(ttl_secs(self.conf.sessions_ttl));
-        self.op(|| "failed to touch session in Redis".to_owned(), vec![Call::Cmd(c)], true, |_| Ok(()))
+        self.inner.op(|| "failed to touch session in Redis".to_owned(), vec![Call::Cmd(c)], Mode::RETRY, |_| Ok(()))
     }
 
     fn delete_session(&self, sid: &str) -> Result<(), BrokerError> {
         let c = self.session_call("DEL", sid);
-        self.op(|| "failed to delete session from Redis".to_owned(), vec![Call::Cmd(c)], true, |_| Ok(()))
+        self.inner.op(|| "failed to delete session from Redis".to_owned(), vec![Call::Cmd(c)], Mode::RETRY, |_| Ok(()))
     }
 
-    /// Presence is not shared through Redis (yet): like the NATS broker, the
-    /// Redis broker has none.
+    /// Presence is shared through Redis (D-143, see [`presence`]).
     fn supports_presence(&self) -> bool {
-        false
+        true
     }
 
     fn presence_add(
         &self,
-        _stream: &str,
-        _sid: &str,
-        _pid: &str,
-        _info: serde_json::Value,
+        stream: &str,
+        sid: &str,
+        pid: &str,
+        info: serde_json::Value,
     ) -> Result<Option<PresenceEvent>, BrokerError> {
-        Err(err("presence not supported"))
+        self.presence.add(&self.inner, stream, sid, pid, info)
     }
 
-    fn presence_remove(&self, _stream: &str, _sid: &str) -> Result<Option<PresenceEvent>, BrokerError> {
-        Err(err("presence not supported"))
+    fn presence_remove(&self, stream: &str, sid: &str) -> Result<Option<PresenceEvent>, BrokerError> {
+        self.presence.remove(&self.inner, stream, sid)
     }
 
-    fn presence_info(&self, _stream: &str, _opts: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError> {
-        Err(err("presence not supported"))
+    fn presence_info(&self, stream: &str, opts: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError> {
+        self.presence.info(&self.inner, stream, opts)
     }
 
-    fn touch_presence(&self, _sid: &str) -> Result<(), BrokerError> {
+    /// Queues the touch: it is sent to Redis by the broker's touch thread.
+    fn touch_presence(&self, sid: &str) -> Result<(), BrokerError> {
+        self.presence.touch(sid);
         Ok(())
     }
 
@@ -1328,24 +1457,58 @@ mod tests {
         RedisBroker::new(None, None, &config, &RedisConfig::new(), options, metrics)
     }
 
-    /// Phase one has no presence: the Redis broker answers as the NATS broker
-    /// does, so the server treats both the same way (D-069).
+    /// Deviation D-143: the Redis broker keeps presence. A touch only queues
+    /// the session, and one without presence on this node is not even queued:
+    /// neither waits for Redis (here, none is running).
     #[test]
-    fn presence_is_not_supported_as_with_the_nats_broker() {
+    fn deviation_d143_presence_is_supported_and_touches_never_wait() {
         let broker = broker(&RedisBrokerConfig::new(), None).unwrap();
-        assert!(!broker.supports_presence());
-        let unsupported = err("presence not supported");
-        assert_eq!(unsupported, broker.presence_add("s", "sid", "pid", serde_json::Value::Null).unwrap_err());
-        assert_eq!(unsupported, broker.presence_remove("s", "sid").unwrap_err());
-        assert_eq!(unsupported, broker.presence_info("s", None).unwrap_err());
+        assert!(broker.supports_presence());
+        let started = Instant::now();
         assert_eq!(Ok(()), broker.touch_presence("sid"));
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    /// Deviation D-143: a stream's presence keys share its history's slot, and
+    /// the presence index is in one slot of its own, so no presence script
+    /// spans two slots.
+    #[test]
+    fn deviation_d143_presence_keys_share_the_streams_slot_and_the_index_its_own() {
+        let keys = Keys::new("app");
+        assert_eq!(
+            vec!["app:{s:chat/1}:pinfo", "app:{s:chat/1}:prefs", "app:{s:chat/1}:psids", "app:{s:chat/1}:pdl"],
+            keys.presence("chat/1")
+        );
+        assert_eq!(vec!["app:{presence}:due", "app:{presence}:ver", "app:{presence}:seq"], keys.presence_index());
+        for stream in ["", "a", "a}b", "{x}", "presence-room", "{presence}"] {
+            let slot = Slot::for_key(keys.meta(stream));
+            assert!(keys.presence(stream).iter().all(|k| Slot::for_key(k) == slot), "{stream:?}");
+        }
+        let index = keys.presence_index();
+        assert!(index.iter().all(|k| Slot::for_key(k) == Slot::for_key(&index[0])));
+    }
+
+    /// Deviation D-143: the times derived from `presence_ttl` and the
+    /// operation timeout.
+    #[test]
+    fn deviation_d143_presence_timing() {
+        let t = presence::Timing::new(15, Duration::from_secs(5));
+        assert_eq!(
+            "Timing { ttl_ms: 15000, lifetime_ms: 90000, lease_ms: 18000, stale: 40s, reindex: 15s }",
+            format!("{t:?}")
+        );
+        let t = presence::Timing::new(0, Duration::from_secs(1));
+        assert_eq!(
+            "Timing { ttl_ms: 0, lifetime_ms: 60000, lease_ms: 6000, stale: 10s, reindex: 1s }",
+            format!("{t:?}")
+        );
     }
 
     #[test]
     fn announce_names_the_redis_and_the_settings() {
         let broker = broker(&RedisBrokerConfig::new(), None).unwrap();
         assert_eq!(
-            "Using Redis broker: localhost:6379 (key prefix: __cabby__, history limit: 7, history ttl: 300s, sessions ttl: 300s)",
+            "Using Redis broker: localhost:6379 (key prefix: __cabby__, history limit: 7, history ttl: 300s, sessions ttl: 300s, presence ttl: 15s)",
             broker.announce()
         );
     }

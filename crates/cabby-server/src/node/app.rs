@@ -200,16 +200,28 @@ thread_local! {
 /// client learns the members from `subscription_succeeded`, and Pusher sends
 /// `member_added` to the other subscribers only. The broker reports a new
 /// member through [`Presenter::handle_join`] before `presence_add` returns, on
-/// the calling thread (the memory broker, and the brokers built on it); the
-/// exclusion then travels with the broadcast, through pub/sub to every node.
-/// Action Cable sessions get their own join, as in AnyCable.
-struct JoiningPusherSocket;
+/// the calling thread (the memory broker, the brokers built on it, and the
+/// Redis broker); the exclusion then travels with the broadcast, through
+/// pub/sub to every node. Action Cable sessions get their own join, as in
+/// AnyCable. A broker that reports a session's join again later, on another
+/// thread (the Redis broker adding back presence Redis lost, D-143), keeps the
+/// socket it read with [`joining_pusher_socket`] and enters it again around
+/// that report.
+pub(crate) struct JoiningPusherSocket;
 
 impl JoiningPusherSocket {
-    fn enter(sid: String) -> Self {
+    pub(crate) fn enter(sid: String) -> Self {
         JOINING_PUSHER_SOCKET.set(Some(sid));
         Self
     }
+}
+
+/// The socket a join reported on this thread now would skip (see
+/// [`JoiningPusherSocket`]), left in place.
+pub(crate) fn joining_pusher_socket() -> Option<String> {
+    let socket = JOINING_PUSHER_SOCKET.take();
+    JOINING_PUSHER_SOCKET.set(socket.clone());
+    socket
 }
 
 impl Drop for JoiningPusherSocket {
