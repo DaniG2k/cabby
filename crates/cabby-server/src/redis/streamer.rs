@@ -642,6 +642,20 @@ mod tests {
         assert!(claimed(Value::Array(vec![bulk("0-0")])).is_err());
     }
 
+    /// Redis 6.2's `XAUTOCLAIM` reply (taken from `redis:6.2-alpine`, 6.2.24,
+    /// after `XDEL` of a pending entry): two elements, and the deleted entry
+    /// is a bare nil among the claimed ones. It is skipped; Redis 6.2 keeps
+    /// it in the pending list and returns it as nil at every pass.
+    #[test]
+    fn redis_6_2_claim_replies_skip_deleted_entries() {
+        let entry = Value::Array(vec![bulk("2-0"), Value::Array(vec![bulk("payload"), bulk("b")])]);
+        let reply = Value::Array(vec![bulk("0-0"), Value::Array(vec![Value::Nil, entry])]);
+        let (next, got) = claimed(reply).unwrap();
+        assert_eq!("0-0", next);
+        assert_eq!(vec!["2-0"], got.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>());
+        assert_eq!(Some("b"), got[0].1.get("payload").map(String::as_str));
+    }
+
     /// Pins D-111: the retry step after `failures` in a row, when each
     /// reconnect opens a connection (`attempt` 1) and when none opens.
     #[test]
