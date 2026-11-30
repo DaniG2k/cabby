@@ -17,13 +17,19 @@
 //! * anywhere else (a plain thread, a current-thread runtime, where
 //!   `block_in_place` panics) the wait just runs.
 //!
+//! [`lock`] takes a mutex that may be held across such a wait the same way.
+//!
 //! Callers try the operation without waiting first and call [`wait`] only
 //! when they must wait, so the common path pays nothing for it.
 
 use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use tokio::runtime::{Handle, RuntimeFlavor};
+
+use crate::log_warn;
+use crate::logger::Logger;
 
 /// How often [`lock`] tries a held mutex again before it waits for it (as
 /// often as the standard mutex spins before it parks).
@@ -49,9 +55,12 @@ pub fn set_thread_hook(hook: Option<WaitHook>) {
 /// The runtime is the innermost one the calling thread has entered: its
 /// worker threads and its `block_on` thread, where `block_in_place` is
 /// allowed, or a thread that entered its handle without running it, where
-/// `block_in_place` runs `f` as it is. A thread that enters a multi-threaded
-/// runtime's handle from inside a current-thread runtime's task would make
-/// `block_in_place` panic; nothing in Cabby enters a handle there.
+/// `block_in_place` runs `f` as it is. A thread that runs a current-thread
+/// runtime's task and entered a multi-threaded runtime's handle there looks
+/// the same, but Tokio refuses `block_in_place` on it (with a panic, before
+/// running anything; no public API tells the two apart beforehand): the
+/// refusal is reported, by the panic hook and a warning that names the
+/// cause, and `f` runs as it is.
 pub fn wait<R>(f: impl FnOnce() -> R) -> R {
     let Some(hook) = HOOK.with(Cell::get) else { return off_runtime(f) };
     let (mut f, mut out) = (Some(f), None);
@@ -59,9 +68,26 @@ pub fn wait<R>(f: impl FnOnce() -> R) -> R {
     out.expect("a wait hook runs the wait")
 }
 
-/// Runs `f` through `block_in_place` on a multi-threaded runtime.
+/// Runs `f` through `block_in_place` on a multi-threaded runtime (see
+/// [`wait`] for the one case where Tokio refuses it).
 fn off_runtime<R>(f: impl FnOnce() -> R) -> R {
-    if on_multi_thread_runtime() { tokio::task::block_in_place(f) } else { f() }
+    if !on_multi_thread_runtime() {
+        return f();
+    }
+    let mut f = Some(f);
+    let placed = catch_unwind(AssertUnwindSafe(|| tokio::task::block_in_place(|| f.take().map(|f| f()))));
+    match (placed, f) {
+        (Ok(out), _) => out.expect("block_in_place runs the wait"),
+        // Refused before the wait ran.
+        (Err(_), Some(f)) => {
+            log_warn!(
+                Logger::default(),
+                "a synchronous wait runs on a thread that runs a current-thread Tokio runtime's task and entered a multi-threaded runtime's handle; it holds that thread meanwhile"
+            );
+            f()
+        }
+        (Err(panic), None) => resume_unwind(panic),
+    }
 }
 
 /// Whether the innermost Tokio runtime the calling thread has entered is a
@@ -104,6 +130,20 @@ mod tests {
         assert_eq!(5, multi.block_on(multi.spawn_blocking(|| wait(|| 5))).unwrap());
         let _entered = multi.enter();
         assert_eq!(6, wait(|| 6));
+    }
+
+    /// A thread that runs a current-thread runtime's task and entered a
+    /// multi-threaded runtime's handle looks multi-threaded, but Tokio
+    /// refuses `block_in_place` there: the wait runs as it is.
+    #[test]
+    fn a_wait_inside_a_current_thread_runtime_with_a_multi_threaded_handle_runs() {
+        let multi = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+        let current = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ran = current.block_on(async {
+            let _entered = multi.enter();
+            wait(|| 9)
+        });
+        assert_eq!(9, ran);
     }
 
     #[test]
