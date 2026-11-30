@@ -183,6 +183,15 @@ Differences from the AnyCable Go server are listed by ID in
   without disconnecting its sessions leaves them unrestorable until `--sessions_ttl` passes: their
   clients get new sessions, and history requests still bring back what they missed
   ([`docs/configuration.md`](docs/configuration.md#session-restore)).
+- The application's first join on a subscription replaces presence the client set there. A
+  client that joined a stream's presence with its own `join`, on a channel that enables presence,
+  before the application joined it, kept the id it chose: the application's join failed (`WRN
+  failed to process presence ... err="presence ID mismatch"`), and since 0.5.9 the client's own
+  `leave` was refused too, so that id stayed listed until the client unsubscribed. Now the
+  application's join removes the client's presence (members get its `leave` when the session was
+  its user's last) and adds the application's (members get its `join`), in that order, with the
+  memory, SQLite and Redis brokers (across servers with Redis). A later application join with
+  another id is refused as before.
 
 ### Fixed
 

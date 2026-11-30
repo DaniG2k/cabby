@@ -347,7 +347,10 @@ join or leave there), so the user is not announced as leaving; a leave whose mov
 leaves the presence to expire after the TTL, as after a failed leave. A subscription whose presence the application set (one of its answers joined it)
 keeps that rule on every node: the client's own `join` and `leave` change nothing on any node, also
 after its session is restored on another one, and the application's later joins and leaves reach
-every node once. A client that reconnects without restoring (a Pusher socket, `@cabby/web`'s
+every node once. The application's first join on a subscription replaces presence the client set
+there itself: one script removes the session's presence under the client's ID (its leave recorded
+when the session was its user's last) and joins it under the application's, so every node
+delivers the leave, then the join, numbered in that order. A client that reconnects without restoring (a Pusher socket, `@cabby/web`'s
 rejoin) joins again as another session of its user, so its user stays present while the old
 session expires. Removing presence a session never joined on that stream needs no round trip:
 its node answers with the memory broker's `presence info not found` or `presence record not
