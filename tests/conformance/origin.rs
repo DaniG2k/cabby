@@ -3,7 +3,7 @@
 //! what the Go reference answers (gorilla/websocket's origin rejection).
 
 use cabby_testkit::raw_http;
-use cabby_testkit::sut::Sut;
+use cabby_testkit::sut::{ConfigFile, Sut};
 
 fn status(sut: &Sut, origin: Option<&str>) -> u16 {
     let headers: Vec<(&str, &str)> = origin.map(|o| ("Origin", o)).into_iter().collect();
@@ -79,29 +79,6 @@ fn assert_cors_for_both_forms(sut: &Sut, port: u16, path: &str) {
 }
 
 const BOTH_FORMS: &str = "--allowed_origins=secure.origin,https://app.example.com";
-
-/// A configuration file under `target/tmp`, removed on drop.
-struct ConfigFile(std::path::PathBuf);
-
-impl ConfigFile {
-    fn new(tag: &str, toml: &str) -> Self {
-        let dir = cabby_testkit::workspace_root().join("target/tmp");
-        std::fs::create_dir_all(&dir).expect("creating target/tmp");
-        let path = dir.join(format!("conformance-{tag}-{}.toml", std::process::id()));
-        std::fs::write(&path, toml).expect("writing the configuration file");
-        Self(path)
-    }
-
-    fn flag(&self) -> String {
-        format!("--config-path={}", self.0.display())
-    }
-}
-
-impl Drop for ConfigFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 
 /// regression-for: ws/handler_test.go#TestCheckOrigin
 /// note: Deviation D-128: with `--allowed_origins=https://app.example.com,http://localhost:3000`, Cabby upgrades connections from those origins (`https://app.example.com:443` too) and refuses other schemes and ports with 403; Go compares each entry with the origin's host only, so it refuses every one of them.

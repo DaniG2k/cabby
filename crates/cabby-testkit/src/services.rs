@@ -554,6 +554,8 @@ fn parse_nats_addr(url: &str) -> Result<SocketAddr> {
 /// The NATS server named by `CABBY_TEST_NATS_URL` / `CABBY_TEST_NATS_MONITOR_URL`.
 pub struct NatsService {
     pub url: String,
+    /// The server's client address (for a proxy in front of it).
+    pub addr: SocketAddr,
     pub monitor: NatsMonitor,
 }
 
@@ -573,7 +575,7 @@ pub fn nats() -> &'static NatsService {
         monitor.get("/varz").unwrap_or_else(|e| {
             panic!("NATS monitoring at CABBY_TEST_NATS_MONITOR_URL={murl:?} is unreachable: {e:#}")
         });
-        NatsService { url, monitor }
+        NatsService { url, addr, monitor }
     })
 }
 

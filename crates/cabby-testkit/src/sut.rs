@@ -289,6 +289,30 @@ pub fn handshake_status(addr: SocketAddr, path: &str, headers: &[(&str, &str)]) 
     }
 }
 
+/// A configuration file under `target/tmp`, removed on drop.
+pub struct ConfigFile(PathBuf);
+
+impl ConfigFile {
+    pub fn new(tag: &str, toml: &str) -> Self {
+        let dir = workspace_root().join("target/tmp");
+        std::fs::create_dir_all(&dir).expect("creating target/tmp");
+        let path = dir.join(format!("conformance-{tag}-{}.toml", std::process::id()));
+        std::fs::write(&path, toml).expect("writing the configuration file");
+        Self(path)
+    }
+
+    /// `--config-path=<file>`.
+    pub fn flag(&self) -> String {
+        format!("--config-path={}", self.0.display())
+    }
+}
+
+impl Drop for ConfigFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

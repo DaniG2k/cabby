@@ -145,10 +145,12 @@ pub fn http_broadcast(sut: &Sut, stream: &str, data: &str) {
 }
 
 /// A message as a client received it: its offset (0 when the protocol
-/// carries none) and its data.
+/// carries none), its epoch and its data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Received {
     pub offset: u64,
+    /// Empty when the protocol carries none.
+    pub epoch: String,
     pub data: Value,
 }
 
@@ -183,14 +185,22 @@ pub fn receive_cable(client: &mut CableClient, count: usize) -> Vec<Received> {
         let m = client
             .receive_within(left)
             .unwrap_or_else(|e| panic!("{} of {count} messages within {RECEIVE_DEADLINE:?}: {e}", out.len()));
-        let Some(message) = m.get("message") else { continue };
-        let data = match message {
-            Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| message.clone()),
-            other => other.clone(),
-        };
-        out.push(Received { offset: m["offset"].as_u64().unwrap_or_default(), data });
+        if m.get("message").is_some() {
+            out.push(received(&m));
+        }
     }
     out
+}
+
+/// A broadcast as received (a frame with a `message`).
+pub fn received(m: &Value) -> Received {
+    let message = &m["message"];
+    let data = match message {
+        Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| message.clone()),
+        other => other.clone(),
+    };
+    let epoch = m["epoch"].as_str().unwrap_or_default().to_owned();
+    Received { offset: m["offset"].as_u64().unwrap_or_default(), epoch, data }
 }
 
 /// The offsets of `received`.

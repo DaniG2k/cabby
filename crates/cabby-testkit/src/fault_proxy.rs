@@ -19,6 +19,14 @@
 //! them, until the proxy is dropped. [`FaultProxy::start_dropping`] does it
 //! to every request until [`FaultProxy::stop_dropping`]: Redis runs none of
 //! them.
+//!
+//! [`FaultProxy::close_where`] closes, on both sides, every connection whose
+//! first bytes from the server contain given bytes (a Redis `SUBSCRIBE`, a
+//! NATS `SUB` of a given subject, a Postgres `application_name`): the server sees the
+//! connection end at once. [`FaultProxy::refuse_new`] closes every new
+//! connection as soon as it is accepted, until it is called with `false`: the
+//! server's reconnection attempts fail meanwhile, while its other connections
+//! go on.
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -26,12 +34,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// How many of the first bytes a connection's client sends are kept
+/// ([`FaultProxy::close_where`]).
+const TRANSCRIPT_LIMIT: usize = 16 * 1024;
+
 struct Conn {
     /// Writes towards Redis are serialized so injected commands never interleave
     /// with the client's own bytes.
     upstream: Mutex<Option<TcpStream>>,
+    /// The client's socket, for [`FaultProxy::close_where`].
+    client: TcpStream,
     subscriber: AtomicBool,
     severed: AtomicBool,
+    /// The first [`TRANSCRIPT_LIMIT`] bytes the client sent.
+    transcript: Mutex<Vec<u8>>,
 }
 
 pub struct FaultProxy {
@@ -47,6 +63,8 @@ pub struct FaultProxy {
     sever_every_on: Arc<Mutex<Option<Vec<u8>>>>,
     /// See [`FaultProxy::cut_after`]; taken when it happens.
     cut_after: Arc<Mutex<Option<Vec<u8>>>>,
+    /// See [`FaultProxy::refuse_new`].
+    refusing: Arc<AtomicBool>,
 }
 
 /// Waits while the proxy is frozen.
@@ -81,6 +99,18 @@ impl Conn {
             let _ = s.shutdown(Shutdown::Both);
         }
     }
+
+    /// Keeps the start of what the client sent.
+    fn record(&self, chunk: &[u8]) {
+        let mut transcript = self.transcript.lock().unwrap_or_else(|e| e.into_inner());
+        let room = TRANSCRIPT_LIMIT.saturating_sub(transcript.len());
+        transcript.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+
+    fn sent(&self, bytes: &[u8]) -> bool {
+        let transcript = self.transcript.lock().unwrap_or_else(|e| e.into_inner());
+        transcript.windows(bytes.len()).any(|w| w == bytes)
+    }
 }
 
 impl FaultProxy {
@@ -95,15 +125,20 @@ impl FaultProxy {
         let sever_on: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
         let sever_every_on: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
         let cut_after: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
+        let refusing = Arc::new(AtomicBool::new(false));
         let (c, st, fz) = (Arc::clone(&conns), Arc::clone(&stop), Arc::clone(&frozen));
         let (sv, se) = (Arc::clone(&sever_on), Arc::clone(&sever_every_on));
-        let (ca, dr) = (Arc::clone(&cut_after), Arc::clone(&dropping));
+        let (ca, dr, rf) = (Arc::clone(&cut_after), Arc::clone(&dropping), Arc::clone(&refusing));
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 if st.load(Ordering::SeqCst) {
                     break;
                 }
                 let Ok(client) = client else { continue };
+                if rf.load(Ordering::SeqCst) {
+                    let _ = client.shutdown(Shutdown::Both);
+                    continue;
+                }
                 hold(&fz);
                 let Ok(server) = TcpStream::connect_timeout(&upstream, Duration::from_secs(5)) else {
                     let _ = client.shutdown(Shutdown::Both);
@@ -111,8 +146,10 @@ impl FaultProxy {
                 };
                 let conn = Arc::new(Conn {
                     upstream: Mutex::new(Some(server.try_clone().expect("clone upstream"))),
+                    client: client.try_clone().expect("clone client"),
                     subscriber: AtomicBool::new(false),
                     severed: AtomicBool::new(false),
+                    transcript: Mutex::default(),
                 });
                 c.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&conn));
                 // client -> Redis
@@ -126,6 +163,7 @@ impl FaultProxy {
                         if cn.severed.load(Ordering::SeqCst) {
                             continue; // half-open: swallow everything
                         }
+                        cn.record(&buf[..n]);
                         if dr.load(Ordering::SeqCst)
                             || take_match(&sv, &buf[..n], true)
                             || take_match(&se, &buf[..n], false)
@@ -177,7 +215,7 @@ impl FaultProxy {
                 });
             }
         });
-        Self { addr, conns, stop, frozen, dropping, sever_on, sever_every_on, cut_after }
+        Self { addr, conns, stop, frozen, dropping, sever_on, sever_every_on, cut_after, refusing }
     }
 
     /// Stops forwarding on every connection, both ways, and holds new
@@ -290,6 +328,27 @@ impl FaultProxy {
             c.sever();
         }
         subs.len()
+    }
+
+    /// Closes both sides of every live connection whose first bytes from the
+    /// server contain `bytes`; returns how many were closed.
+    pub fn close_where(&self, bytes: &[u8]) -> usize {
+        assert!(!bytes.is_empty(), "close_where needs bytes to look for");
+        let matching: Vec<Arc<Conn>> = {
+            let conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+            conns.iter().filter(|c| !c.severed.load(Ordering::SeqCst) && c.sent(bytes)).cloned().collect()
+        };
+        for c in &matching {
+            c.sever();
+            let _ = c.client.shutdown(Shutdown::Both);
+        }
+        matching.len()
+    }
+
+    /// While `refuse` is true, every new connection is closed as soon as it
+    /// is accepted.
+    pub fn refuse_new(&self, refuse: bool) {
+        self.refusing.store(refuse, Ordering::SeqCst);
     }
 }
 
