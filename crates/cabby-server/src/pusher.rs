@@ -250,6 +250,14 @@ pub const SUBSCRIPTION_ERROR_TYPE: &str = "pusher_internal:subscription_error";
 pub const UNSUBSCRIBE_TYPE: &str = "pusher:unsubscribe";
 pub const EVENT_TYPE: &str = "pusher:event";
 pub const CLIENT_TYPE_PREFIX: &str = "client-";
+/// Prefixes of the channels a subscription needs a signature for:
+/// `private-` (with `private-encrypted-`) and `presence-`.
+pub const AUTHORIZED_CHANNEL_PREFIXES: [&str; 2] = ["private-", "presence-"];
+
+/// Whether subscribing to `channel` needs a signature ([`AUTHORIZED_CHANNEL_PREFIXES`]).
+pub fn requires_authorization(channel: &str) -> bool {
+    AUTHORIZED_CHANNEL_PREFIXES.iter().any(|p| channel.starts_with(p))
+}
 pub const PING_TYPE: &str = "pusher:ping";
 pub const PONG_TYPE: &str = "pusher:pong";
 pub const MEMBER_ADDED_TYPE: &str = "pusher_internal:member_added";
@@ -865,7 +873,7 @@ impl NodeController for Controller {
 
         // The executor verified the signature of a private or presence channel
         // (AnyCable 1.6.22).
-        if (stream.starts_with("private-") || stream.starts_with("presence-"))
+        if requires_authorization(&stream)
             && env.map(|e| e.get_channel_state_field(identifier, VERIFIED_STATE_FIELD)).as_deref() != Some("1")
         {
             return Outcome { result: Some(rejection()), error: None };
@@ -876,7 +884,7 @@ impl NodeController for Controller {
         let mut confirmation =
             Reply { kind: common::CONFIRMED_TYPE.to_owned(), identifier: identifier.to_owned(), ..Default::default() };
 
-        if stream.starts_with("private-") || stream.starts_with("presence-") {
+        if requires_authorization(&stream) {
             state.get_or_insert_with(StringMap::new).insert(common::WHISPER_STREAM_STATE.to_owned(), stream.clone());
         }
 
@@ -973,7 +981,7 @@ impl Executor {
     fn verify_private_channel(&self, s: &Arc<Session>, msg: &Message) -> Result<(), String> {
         let channel = identifier_to_channel(&msg.identifier).map_err(|e| e.0)?;
 
-        if channel.starts_with("private-") || channel.starts_with("presence-") {
+        if requires_authorization(&channel) {
             let data = msg
                 .data
                 .as_ref()

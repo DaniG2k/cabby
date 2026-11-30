@@ -618,6 +618,12 @@ fn finalize(state: State, emit: &mut dyn FnMut(&str)) -> Config {
         c.http_broadcast.port = if c.http_broadcast.is_secured() { c.server.port } else { 8090 };
     }
 
+    // Public streams never name the channels Pusher authorizes.
+    if c.pusher.enabled() {
+        c.streams.refused_public_prefixes =
+            crate::pusher::AUTHORIZED_CHANNEL_PREFIXES.iter().map(|p| (*p).to_owned()).collect();
+    }
+
     // Configure public mode and other insecure features
     if c.public_mode {
         c.skip_auth = true;

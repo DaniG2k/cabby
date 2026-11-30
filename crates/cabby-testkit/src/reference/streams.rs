@@ -55,6 +55,8 @@ impl From<GoConfig> for Config {
             turbo_secret: g.turbo_secret,
             cable_ready: g.cable_ready,
             cable_ready_secret: g.cable_ready_secret,
+            // Cabby only: Go's config has no such field.
+            refused_public_prefixes: Vec::new(),
         }
     }
 }

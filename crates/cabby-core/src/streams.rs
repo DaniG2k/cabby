@@ -34,6 +34,10 @@ pub struct Config {
     pub turbo_secret: String,
     pub cable_ready: bool,
     pub cable_ready_secret: String,
+    /// Prefixes of the names public (unsigned) streams refuse (Cabby; not a
+    /// configuration key): the names another endpoint authorizes, such as
+    /// Pusher's private and presence channels when it is mounted.
+    pub refused_public_prefixes: Vec<String>,
 }
 
 crate::toml_section!(Config, "streams.Config" {
@@ -176,6 +180,7 @@ impl StreamsController {
         let allow_public = conf.public;
         let whispers = conf.whisper;
         let presence = conf.presence;
+        let refused = conf.refused_public_prefixes.clone();
 
         let resolver = move |identifier: &str| {
             let [stream_name, signed_stream_name] =
@@ -184,6 +189,10 @@ impl StreamsController {
 
             if !allow_public && public_stream {
                 return Err(ControllerError::new("public streams are not allowed"));
+            }
+
+            if public_stream && refused.iter().any(|p| stream_name.starts_with(p.as_str())) {
+                return Err(ControllerError::new("public streams can't use the names of authorized Pusher channels"));
             }
 
             Ok(SubscribeRequest {
@@ -362,6 +371,31 @@ mod tests {
             let c = conf(secret, own);
             assert_eq!((want, want), (c.turbo_key(), c.cable_ready_key()), "secret {secret:?}, own {own:?}");
         }
+    }
+
+    /// Public names with a refused prefix are rejected; signed names of that
+    /// form, and public names without it, are not.
+    #[test]
+    fn public_streams_refuse_the_configured_prefixes() {
+        let conf = Config {
+            secret: "s".to_owned(),
+            public: true,
+            refused_public_prefixes: vec!["private-".to_owned(), "presence-".to_owned()],
+            ..Config::new()
+        };
+        let controller = StreamsController::for_config(&conf);
+        let public = |name: &str| serde_json::json!({"channel": "$pubsub", "stream_name": name}).to_string();
+        assert_eq!(
+            Err(ControllerError::new(
+                "invalid identifier, cause: public streams can't use the names of authorized Pusher channels"
+            )),
+            controller.verified_stream(&public("private-orders"))
+        );
+        assert!(controller.verified_stream(&public("presence-room")).is_err());
+        assert!(controller.verified_stream(&public("orders")).is_ok());
+        let signed = MessageVerifier::new("s").generate(&serde_json::json!("private-orders")).unwrap();
+        let identifier = serde_json::json!({"channel": "$pubsub", "signed_stream_name": signed}).to_string();
+        assert_eq!("private-orders", controller.verified_stream(&identifier).unwrap().1);
     }
 
     /// An empty key rejects every signed name.
