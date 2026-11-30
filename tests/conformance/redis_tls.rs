@@ -21,9 +21,10 @@ use std::time::{Duration, Instant};
 
 use cabby_testkit::cable_client::CableClient;
 use cabby_testkit::delivery_order as order;
+use cabby_testkit::fault_proxy::FaultProxy;
 use cabby_testkit::raw_http;
 use cabby_testkit::services::Resp;
-use cabby_testkit::sut::Sut;
+use cabby_testkit::sut::{ConfigFile, Sut};
 use cabby_testkit::tls_redis::{
     Announce, CLUSTER_NODES, MASTER_SET, TlsClusterOptions, TlsRedis, TlsRedisCluster, TlsRedisOptions,
 };
@@ -313,16 +314,8 @@ fn broker_start_error(redis: &[String], extra: &[&str], env: &[(&str, &str)]) ->
 /// past the presence TTL by the broker's touches (its background thread, on
 /// the broker's connection).
 fn publishing_broker(redis: &[String], extra: &[&str], env: &[(&str, &str)]) -> Sut {
-    let mut sut = Sut::try_start(&as_str(&broker_args(redis, extra)), env).unwrap_or_else(|e| panic!("{e:#}"));
-    let ready = sut
-        .process
-        .wait_output(DEADLINE, |out| {
-            out.lines().find(|l| l.contains("Redis broker is ready (Redis ")).map(str::to_owned)
-        })
-        .unwrap_or_else(|e| panic!("{e:#}"));
+    let (sut, ready) = broker_server(redis, extra, env);
     assert!(ready.contains(", publishing to Redis pub/sub)"), "{ready}");
-    let broadcasts = std::net::SocketAddr::from(([127, 0, 0, 1], sut.broadcast_port));
-    sut.process.wait_listening(broadcasts, DEADLINE).unwrap_or_else(|e| panic!("{e:#}"));
 
     let (stream, data) = ("d138-published", order::data("tls", 0, 1));
     let mut client = order::cable_subscriber(&sut, &order::pubsub_identifier(stream));
@@ -333,6 +326,21 @@ fn publishing_broker(redis: &[String], extra: &[&str], env: &[(&str, &str)]) -> 
     assert!(received[0].offset > 0, "the broker stored it: {received:?}");
     assert_presence_kept(&mut client, &order::pubsub_identifier(stream));
     sut
+}
+
+/// A server with [`broker_args`] once its broker is ready and its broadcast
+/// port listens, and the broker's ready line.
+fn broker_server(redis: &[String], extra: &[&str], env: &[(&str, &str)]) -> (Sut, String) {
+    let mut sut = Sut::try_start(&as_str(&broker_args(redis, extra)), env).unwrap_or_else(|e| panic!("{e:#}"));
+    let ready = sut
+        .process
+        .wait_output(DEADLINE, |out| {
+            out.lines().find(|l| l.contains("Redis broker is ready (Redis ")).map(str::to_owned)
+        })
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let broadcasts = std::net::SocketAddr::from(([127, 0, 0, 1], sut.broadcast_port));
+    sut.process.wait_listening(broadcasts, DEADLINE).unwrap_or_else(|e| panic!("{e:#}"));
+    (sut, ready)
 }
 
 /// Presence TTL of the servers with the Redis broker: touches every second.
@@ -702,4 +710,110 @@ fn deviation_d138_cluster_redirect_to_a_node_with_another_name_is_refused() {
     order::http_broadcast(&sut, &moved, &order::data("moved", 0, 1));
     assert_eq!(1, order::receive_cable(&mut client, 1)[0].offset);
     assert!(third_node_keys().is_some_and(|n| n > 0), "the broadcast is stored on the third node");
+}
+
+// --- Catch-up after a pub/sub outage (D-146) over verified TLS ---
+
+/// The stream of the catch-up scenarios.
+const CATCH_UP_STREAM: &str = "d138-catch-up";
+
+/// Two servers with the Redis broker on `broker_url` and Redis pub/sub, all
+/// over verified TLS (`env` names the test CA as the trust store). B's
+/// pub/sub reaches Redis through `proxy` (`proxied_url`, set in B's own
+/// `[redis_pubsub.Redis]` section); a subscriber on B, every broadcast
+/// through A. B's pub/sub connections are closed and refused for a second
+/// while A broadcasts 5 messages; once `resubscribed` says B listens to the
+/// stream again, A broadcasts one more. Returns the numbers and offsets of
+/// what B's subscriber received.
+fn caught_up_over_tls(
+    tag: &str,
+    broker_url: &str,
+    proxy: &FaultProxy,
+    proxied_url: &str,
+    resubscribed: impl Fn() -> bool,
+    env: &[(&str, &str)],
+) -> Vec<(u64, u64)> {
+    let (a, _) = broker_server(&redis_url(broker_url), &[], env);
+    // An adapter's own section starts from zero values: it gets the
+    // reconnection attempts and the keepalive of `[redis]`'s defaults.
+    let toml = format!(
+        "[redis_pubsub.Redis]\nurl = \"{proxied_url}\"\nmax_reconnect_attempts = 5\nkeepalive_ping_interval = 30\n"
+    );
+    let config = ConfigFile::new(tag, &toml);
+    let (b, _) = broker_server(&redis_url(broker_url), &[config.flag().as_str()], env);
+    let mut subscriber = order::cable_subscriber(&b, &order::pubsub_identifier(CATCH_UP_STREAM));
+    let broadcast = |n: usize| order::http_broadcast(&a, CATCH_UP_STREAM, &order::data("a", 0, n));
+    broadcast(1);
+    let mut received = order::receive_cable(&mut subscriber, 1);
+
+    proxy.refuse_new(true);
+    // TLS connections: the server's first bytes are a TLS handshake record.
+    assert!(proxy.close_where(&[0x16]) > 0, "B's pub/sub connection is open");
+    (2..=6).for_each(broadcast);
+    std::thread::sleep(Duration::from_secs(1));
+    proxy.refuse_new(false);
+    let deadline = Instant::now() + DEADLINE;
+    while !resubscribed() {
+        assert!(Instant::now() < deadline, "B did not subscribe again:\n{}", b.process.output());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    broadcast(7);
+    received.extend(order::receive_cable(&mut subscriber, 6));
+    received.iter().map(|r| (r.data["n"].as_u64().unwrap_or_default(), r.offset)).collect()
+}
+
+/// Whether a `PUBSUB NUMSUB <stream>` reply counts a subscriber.
+fn subscribed(reply: Option<Resp>) -> bool {
+    reply.is_some_and(|r| r.items().get(1).and_then(Resp::as_int).is_some_and(|n| n > 0))
+}
+
+/// Every message once, with the offsets 1 to 7.
+fn assert_caught_up(received: &[(u64, u64)]) {
+    let want: Vec<(u64, u64)> = (1..=7).map(|n| (n, n)).collect();
+    assert_eq!(want, received, "every message once, in offset order");
+}
+
+/// regression-for: pubsub/redis_test.go#TestRedisReconnect
+/// note: Deviation D-138 (with D-146): two servers with the Redis broker and Redis pub/sub on a Redis server over TLS, its certificate for 127.0.0.1 issued by a CA the trust store holds (SSL_CERT_FILE), verified by default; B's pub/sub reaches it through a proxy. B's pub/sub connections are closed and refused for a second while A broadcasts 5 messages; once B has subscribed again over a verified connection, A broadcasts one more: B's subscriber gets all 7 once, in offset order, the missed ones read from the broker over its verified connection.
+/// note: not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d138_catch_up_after_a_pubsub_outage_over_verified_tls() {
+    cabby_testkit::redis_broker::rust_only();
+    let redis = TlsRedis::start("d138-catch-up", &options(&["IP:127.0.0.1"]));
+    let ca = redis.pki.ca();
+    let proxy = FaultProxy::start(std::net::SocketAddr::from(([127, 0, 0, 1], redis.tls_port())));
+    let proxied = format!("rediss://{}", proxy.addr());
+    let resubscribed = || subscribed(redis.command(&["PUBSUB", "NUMSUB", CATCH_UP_STREAM]).ok());
+    let received = caught_up_over_tls(
+        "d138-catch-up",
+        &redis.url("127.0.0.1"),
+        &proxy,
+        &proxied,
+        resubscribed,
+        &[("SSL_CERT_FILE", &ca)],
+    );
+    assert_caught_up(&received);
+}
+
+/// regression-for: pubsub/redis_test.go#TestRedisReconnect
+/// regression-for: redis/config_test.go#TestCluster
+/// note: Deviation D-138 (with D-146): as `deviation_d138_catch_up_after_a_pubsub_outage_over_verified_tls`, on the three-node Redis Cluster over TLS (certificates for 127.0.0.1, the nodes' address), B's pub/sub through a proxy to the first node: B's subscriber gets all 7 once, in offset order.
+/// note: not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d138_catch_up_after_a_pubsub_outage_on_a_verified_tls_cluster() {
+    cabby_testkit::redis_broker::rust_only();
+    let cluster = TlsRedisCluster::start("d138-catch-up-cluster", &cluster_options(&["IP:127.0.0.1"]));
+    let ca = cluster.pki.ca();
+    let proxy = FaultProxy::start(std::net::SocketAddr::from(([127, 0, 0, 1], cluster.tls_port(0))));
+    let proxied = format!("rediss://{}", proxy.addr());
+    let resubscribed = || subscribed(cluster.node_command(0, &["PUBSUB", "NUMSUB", CATCH_UP_STREAM]).ok());
+    let received = caught_up_over_tls(
+        "d138-catch-up-cluster",
+        &cluster.urls("127.0.0.1"),
+        &proxy,
+        &proxied,
+        resubscribed,
+        &[("SSL_CERT_FILE", &ca)],
+    );
+    assert_caught_up(&received);
 }

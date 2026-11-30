@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 363
+      "cases": 365
     },
     "translation": {
       "reviewed": 919,
@@ -29610,6 +29610,25 @@
         "ef995afb:redis/config_test.go#TestTLS"
       ],
       "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::redis_tls::deviation_d138_catch_up_after_a_pubsub_outage_on_a_verified_tls_cluster",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisReconnect",
+        "ef995afb:redis/config_test.go#TestCluster"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::redis_tls::deviation_d138_catch_up_after_a_pubsub_outage_over_verified_tls",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisReconnect"
+      ],
+      "reference_status": "not_observable",
       "rust_status": "pass"
     },
     {
