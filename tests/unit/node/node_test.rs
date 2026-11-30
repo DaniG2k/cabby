@@ -488,6 +488,9 @@ mod test_whisper {
         // per stream name, not per identifier
         let _r1 = subscribe_session_to_stream(&session, &node, "test_channel", "test_whisper");
         let _r2 = subscribe_session_to_stream(&session2, &node, "test_channel_2", "test_whisper");
+        // The receiving subscription takes whispers on the stream: Cabby delivers
+        // a whisper only to such subscriptions.
+        session2.merge_channel_state("test_channel_2", &map(&[(WHISPER_STREAM_STATE, "test_whisper")]));
 
         let _hub = node.run_hub();
 
@@ -501,6 +504,7 @@ mod test_whisper {
     /// upstream: node/node_test.go#TestWhisper/When_whispering_stream_is_configured_for_sending_subscription
     /// upstream: node/node_test.go#TestWhisper
     /// note: on Go, subscribeSessionToStream uses node.Authenticated (hub.AddSession; both backends mark the session connected), RestoreFromCache (subscriptions), hub.SubscribeSession is the upstream call on node.hub (read by reflection), and the node's legacy broker kept by the bridge (node.broker.Subscribe).
+    /// note: the receiving subscription's whisper stream is set, as Cabby delivers a whisper only to subscriptions that take whispers on its stream.
     #[test]
     fn when_whispering_stream_is_configured_for_sending_subscription() {
         setup(|node, session, session2| {
@@ -523,6 +527,7 @@ mod test_whisper {
     /// upstream: node/node_test.go#TestWhisper
     /// note: configures the whisper stream first, as the preceding upstream subtest leaves it, so RemoveChannelState removes a real stream.
     /// note: on Go, subscribeSessionToStream uses node.Authenticated, RestoreFromCache, hub.SubscribeSession is the upstream call on node.hub (read by reflection), and the node's legacy broker kept by the bridge.
+    /// note: the receiving subscription's whisper stream is set, as Cabby delivers a whisper only to subscriptions that take whispers on its stream.
     #[test]
     fn when_whispering_stream_is_not_configured() {
         setup(|node, session, session2| {
@@ -544,6 +549,7 @@ mod test_whisper {
     /// upstream: node/node_test.go#TestWhisper/whispering_data_as_object
     /// upstream: node/node_test.go#TestWhisper
     /// note: on Go, subscribeSessionToStream uses node.Authenticated, RestoreFromCache, hub.SubscribeSession is the upstream call on node.hub (read by reflection), and the node's legacy broker kept by the bridge.
+    /// note: the receiving subscription's whisper stream is set, as Cabby delivers a whisper only to subscriptions that take whispers on its stream.
     #[test]
     fn whispering_data_as_object() {
         setup(|node, session, session2| {

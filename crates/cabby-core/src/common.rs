@@ -369,9 +369,28 @@ pub struct RemoteDisconnectMessage {
     pub reconnect: bool,
 }
 
+/// The remote command a whisper travels in between servers (Cabby): its
+/// payload is the whisper's stream message. A receiving server delivers it
+/// only to the subscriptions that take whispers on the stream; a server that
+/// does not know the command delivers it to nobody.
+pub const WHISPER_COMMAND: &str = "whisper";
+
 impl RemoteCommandMessage {
     pub fn to_remote_disconnect_message(&self) -> Result<RemoteDisconnectMessage, DecodeError> {
         json::decode_remote_disconnect(self.payload.as_bytes())
+    }
+
+    /// The [`WHISPER_COMMAND`] carrying `msg`.
+    pub fn whisper(msg: &StreamMessage) -> Self {
+        Self { command: WHISPER_COMMAND.to_owned(), payload: crate::gojson::to_string(msg) }
+    }
+
+    /// The stream message of a [`WHISPER_COMMAND`].
+    pub fn to_whisper_message(&self) -> Result<StreamMessage, DecodeError> {
+        match pub_sub_message_from_json(self.payload.as_bytes())? {
+            PubSubMessage::Stream(msg) => Ok(msg),
+            _ => Err(DecodeError("a whisper's payload is not a stream message".to_owned())),
+        }
     }
 }
 

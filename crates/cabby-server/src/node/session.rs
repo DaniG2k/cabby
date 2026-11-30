@@ -2060,6 +2060,13 @@ impl cabby_core::hub::HubSession for Session {
         cabby_core::hub::HubSession::send(self, msg);
         me.finish_disconnect_with_message(code);
     }
+
+    /// The subscription's whisper stream (`$w` in its channel state) is
+    /// `stream`: the state that lets it whisper there lets it receive
+    /// whispers there.
+    fn whispers_to(&self, identifier: &str, stream: &str) -> bool {
+        self.channel_state_field(identifier, cabby_core::common::WHISPER_STREAM_STATE) == stream
+    }
 }
 
 /// The cache entry: JSON with `ids`, `subs`, `cstate`, `istate` and

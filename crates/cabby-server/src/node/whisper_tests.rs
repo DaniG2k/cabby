@@ -332,3 +332,25 @@ fn a_whisper_travels_between_servers_as_a_command_older_servers_ignore() {
         payload
     );
 }
+
+/// A server that publishes a whisper as a broadcast to its stream (Cabby
+/// 0.5) sends what a broadcast
+/// with `exclude_socket` and `transient` is: every subscriber of the stream
+/// gets it, the excluded session aside. While such a server is in the
+/// cluster its whispers reach every subscriber, on every server.
+#[test]
+fn a_whisper_published_as_a_broadcast_reaches_every_subscriber() {
+    let cluster = Cluster::new(1);
+    let turbo = cluster.client(0, "turbo", &turbo());
+    let peer = cluster.client(0, "peer", &pubsub());
+    let old_form =
+        json!({"stream": STREAM, "data": "\"psst\"", "meta": {"exclude_socket": "sender", "transient": true}});
+
+    cluster.wire.deliver(old_form.to_string().into_bytes());
+    cluster.marker();
+
+    assert_eq!(
+        expected(&[("turbo", &[WHISPERED]), ("peer", &[WHISPERED])]),
+        received(&[("turbo", &turbo), ("peer", &peer)])
+    );
+}

@@ -12,8 +12,8 @@ use cabby_core::common::{
     PRESENCE_SET_BY_APPLICATION, PRESENCE_SET_BY_APPLICATION_STATE, PRESENCE_STREAM_STATE, PRESENCE_TYPE,
     PresenceEvent, PresenceInfo, PubSubMessage, RemoteCommandMessage, RemoteDisconnectMessage, Reply,
     SERVER_RESTART_REASON, SessionEnv, Status, StreamMessage, StreamMessageMetadata, StringMap, UNAUTHORIZED_REASON,
-    WELCOME_TYPE, WHISPER_STREAM_STATE, disconnection_message, filtered_identifier, pub_sub_message_from_json,
-    rejection_message,
+    WELCOME_TYPE, WHISPER_COMMAND, WHISPER_STREAM_STATE, disconnection_message, filtered_identifier,
+    pub_sub_message_from_json, rejection_message,
 };
 use cabby_core::encoders::{EncodedMessage, EncodedMessageJson};
 use cabby_core::logger::{LogValue, LogValuer, Logger, compact_value_bytes, error_value, filtered_map, filtered_url};
@@ -1462,9 +1462,11 @@ impl Node {
         Ok(backlog)
     }
 
-    /// Broadcasts the message to the session's whisper stream (from the channel
+    /// Sends the message to the session's whisper stream (from the channel
     /// state), excluding the sender; ignored without a whisper stream (upstream
-    /// `Whisper`).
+    /// `Whisper`). It is published as a [`WHISPER_COMMAND`], which every
+    /// server delivers only to the subscriptions that take whispers on the
+    /// stream (see [`Node::execute_remote_command`]).
     pub fn whisper(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
         let stream = s.channel_state_field(&msg.identifier, WHISPER_STREAM_STATE);
         if stream.is_empty() {
@@ -1480,7 +1482,7 @@ impl Node {
             ..Default::default()
         };
 
-        match self.broker().handle_broadcast(&broadcast) {
+        match self.broker().handle_command(&RemoteCommandMessage::whisper(&broadcast)) {
             Err(e) => log_error!(s.logger(), "failed to whisper", "stream" => &broadcast.stream, "err" => e.message),
             Ok(()) => log_debug!(s.logger(), "whispered", "stream" => &broadcast.stream),
         }
@@ -1551,6 +1553,10 @@ impl Node {
     }
 
     pub fn execute_remote_command(&self, msg: &RemoteCommandMessage) {
+        if msg.command == WHISPER_COMMAND {
+            self.deliver_whisper(msg);
+            return;
+        }
         self.metrics.counter_increment(METRICS_REMOTE_COMMANDS);
         if msg.command == "disconnect" {
             match msg.to_remote_disconnect_message() {
@@ -1562,6 +1568,22 @@ impl Node {
                     log_warn!(self.log, "failed to parse remote disconnect command",
                         "data" => msg.log_value(), "error" => e.to_string());
                 }
+            }
+        }
+    }
+
+    /// Delivers a [`WHISPER_COMMAND`] to the subscriptions that take whispers
+    /// on its stream, counted and logged as the broadcast a whisper used to be.
+    fn deliver_whisper(&self, cmd: &RemoteCommandMessage) {
+        match cmd.to_whisper_message() {
+            Ok(msg) => {
+                self.metrics.counter_increment(METRICS_BROADCAST_MSG);
+                log_debug!(self.log, "incoming broadcast message", "payload" => msg.log_value());
+                self.hub.whisper(msg);
+            }
+            Err(e) => {
+                self.metrics.counter_increment(METRICS_UNKNOWN_BROADCAST);
+                log_warn!(self.log, "failed to parse whisper", "data" => cmd.log_value(), "error" => e.to_string());
             }
         }
     }
