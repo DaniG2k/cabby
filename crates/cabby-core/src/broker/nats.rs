@@ -1713,6 +1713,125 @@ mod tests {
         assert_eq!(None, after_touch);
     }
 
+    /// Polls `f` every 50 ms until it gives a value or `timeout` passes.
+    fn eventually<T>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(v) = f() {
+                return Some(v);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn message(stream: &str, data: &str) -> StreamMessage {
+        StreamMessage { stream: stream.into(), data: data.into(), ..Default::default() }
+    }
+
+    /// The data and offset of every message in the broker's history of
+    /// `stream`, in the broker's epoch.
+    fn history(broker: &Nats, stream: &str) -> Vec<(String, u64)> {
+        let messages = broker.history_since(stream, 0).ok().flatten().unwrap_or_default();
+        let epoch = broker.epoch();
+        messages.into_iter().filter(|m| m.epoch == epoch).map(|m| (m.data, m.offset)).collect()
+    }
+
+    /// A started broker whose JetStream is ready, connected to `url`.
+    fn ready_broker(url: &str) -> Nats {
+        let broker = Nats::new(None, &Config::new(), &NatsConfig { servers: url.to_owned(), ..NatsConfig::new() });
+        broker.start().unwrap();
+        broker.ready(SERVER_START).unwrap();
+        broker
+    }
+
+    /// The names of the consumers NATS has on the JetStream stream of `stream`.
+    fn consumers(url: &str, stream: &str) -> Vec<String> {
+        let (url, name) = (url.to_owned(), format!("{STREAM_PREFIX}{stream}"));
+        block_on(async move {
+            let js = jetstream::new(async_nats::connect(url).await.unwrap());
+            let mut names = js.get_stream(name).await.unwrap().consumer_names();
+            let mut all = Vec::new();
+            while let Some(n) = names.next().await {
+                all.push(n.unwrap());
+            }
+            all
+        })
+    }
+
+    /// NATS deletes an ephemeral consumer that has had no pending pull for
+    /// its inactivity threshold (after a stalled link, say): the broker makes
+    /// the consumer again from the message after the last one it copied, so
+    /// its history has every message, none twice. It used to stop copying
+    /// without a word, and the history stayed without the later messages.
+    #[test]
+    fn a_consumer_nats_deleted_is_made_again_from_where_the_copy_stopped() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "consumer");
+        let url = server.url();
+        let broker = ready_broker(&url);
+        broker.subscribe("s");
+        for data in ["1", "2", "3"] {
+            broker.handle_broadcast(&message("s", data)).unwrap();
+        }
+        let copied = eventually(Duration::from_secs(10), || (history(&broker, "s").len() == 3).then_some(()));
+
+        let [consumer] = &consumers(&url, "s")[..] else { panic!("one consumer") };
+        let (deleted_url, deleted) = (url.clone(), consumer.clone());
+        block_on(async move {
+            let js = jetstream::new(async_nats::connect(deleted_url).await.unwrap());
+            js.delete_consumer_from_stream(deleted, format!("{STREAM_PREFIX}s")).await.unwrap();
+        });
+        for data in ["4", "5", "6"] {
+            broker.handle_broadcast(&message("s", data)).unwrap();
+        }
+        let expected: Vec<(String, u64)> = (1..=6).map(|n| (n.to_string(), n)).collect();
+        let complete = eventually(Duration::from_secs(10), || (history(&broker, "s") == expected).then_some(()));
+        let (got, left) = (history(&broker, "s"), consumers(&url, "s"));
+        broker.shutdown().unwrap();
+        drop(server);
+
+        assert!(copied.is_some(), "the first messages are copied");
+        assert!(complete.is_some(), "every message once, in order: {got:?}");
+        assert_eq!(1, left.len(), "one consumer again: {left:?}");
+    }
+
+    /// NATS restarted without its JetStream store: a broadcast to a stream
+    /// the broker had made makes the stream again and is stored, in a new
+    /// epoch (the store lost the epoch, and offsets start again at 1), and
+    /// the session cache works again. Every such broadcast used to fail
+    /// while the stream stayed in use.
+    #[test]
+    fn a_broadcast_to_a_stream_nats_lost_makes_it_again_in_a_new_epoch() {
+        let Some(bin) = nats_server_binary() else { return };
+        let port = unique_port();
+        let first = NatsProcess::start_on(&bin, true, "lost-store", port);
+        let broker = ready_broker(&first.url());
+        broker.subscribe("s");
+        broker.handle_broadcast(&message("s", "before")).unwrap();
+        let old_epoch = broker.epoch();
+        let copied = eventually(Duration::from_secs(10), || (history(&broker, "s").len() == 1).then_some(()));
+
+        // Stopped, its directory (and store) removed; a new server, empty.
+        drop(first);
+        let second = NatsProcess::start_on(&bin, true, "empty-store", port);
+        let stored = eventually(Duration::from_secs(30), || broker.handle_broadcast(&message("s", "after")).ok());
+        let epoch = broker.epoch();
+        let after = vec![("after".to_owned(), 1)];
+        let copy = eventually(Duration::from_secs(10), || (history(&broker, "s") == after).then_some(()));
+        let (got, sessions) = (history(&broker, "s"), broker.restore_session("sid"));
+        broker.shutdown().unwrap();
+        drop(second);
+
+        assert!(copied.is_some(), "the first message is copied");
+        assert!(stored.is_some(), "a broadcast is stored again");
+        assert_ne!(old_epoch, epoch, "a new epoch");
+        assert!(copy.is_some(), "the history holds the new stream's message, in the new epoch: {got:?}");
+        assert_eq!(Ok(None), sessions.map_err(|e| e.message), "the session cache answers");
+    }
+
     #[test]
     fn lru_reuses_values_and_evicts_expired_ones() {
         let lru = Lru::<u32>::new(Duration::from_millis(30));

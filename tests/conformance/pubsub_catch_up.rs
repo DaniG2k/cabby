@@ -665,3 +665,61 @@ fn deviation_d146_a_client_back_during_a_catch_up_gets_repeats_it_can_drop_by_of
     assert_eq!(vec![(2, 2), (3, 3), (4, 4), (5, 5), (6, 6)], repeats, "the missed messages again, as live ones");
     assert_eq!((2..=7).collect::<Vec<u64>>(), numbers(&receive_through(&mut stayed, broadcasts.n)));
 }
+
+/// How long B's link to NATS stalls: longer than NATS keeps a consumer that
+/// has no pending pull (a pull waits 30 s, then the consumer is deleted
+/// after 5 s without one).
+const LONG_STALL: Duration = Duration::from_secs(45);
+
+/// What a new extended-protocol client on `sut` gets when it subscribes to
+/// `identifier` asking for the history of the last 2 minutes: the messages
+/// and the history's answer (`confirm_history` or `reject_history`).
+fn history_of_the_last_minutes(sut: &Sut, identifier: &str) -> (Vec<Received>, String) {
+    let mut client = order::cable_client(sut);
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 120;
+    client.send(&serde_json::json!({"command": "subscribe", "identifier": identifier, "history": {"since": since}}));
+    let mut messages = Vec::new();
+    loop {
+        let m = client.receive_within(RECEIVE_DEADLINE).expect("the history's answer");
+        match m["type"].as_str() {
+            Some(answer @ ("confirm_history" | "reject_history")) => return (messages, answer.to_owned()),
+            _ if m.get("message").is_some() => messages.push(order::received(&m)),
+            _ => {}
+        }
+    }
+}
+
+/// regression-for: node/broker_integration_test.go#TestIntegrationHistory_NATS/Subscribe_+_History
+/// note: Two servers with the NATS broker and NATS pub/sub; B's link to NATS stalls for 45 s (nothing forwarded, the connections stay open), longer than NATS keeps B's consumer of the stream without a pending pull. 3 messages are broadcast through A before the stall, 3 during it and 3 after it: B's subscriber gets all 9 through pub/sub, and the history B serves afterwards is complete once B has made its consumer again; until then B rejects history requests for the stream. not_observable on Go (D-152).
+#[test]
+fn nats_broker_history_is_complete_after_its_link_stalls() {
+    if backend() == Backend::Go {
+        unimplemented!("not_observable: the case observes Cabby's history copy (D-152)");
+    }
+    let t = NatsPair::start();
+    let identifier = order::pubsub_identifier(&t.stream);
+    let mut live = order::cable_subscriber(&t.b, &identifier);
+    let mut broadcasts = Broadcasts { a: &t.a, stream: t.stream.clone(), n: 0 };
+    broadcasts.send(3);
+    order::receive_cable(&mut live, 3);
+
+    t.proxy.freeze();
+    broadcasts.send(3);
+    std::thread::sleep(LONG_STALL);
+    t.proxy.thaw();
+    broadcasts.send(3);
+    assert_eq!((4..=9).collect::<Vec<u64>>(), numbers(&receive_through(&mut live, 9)), "B's subscriber, live");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    let mut answers = Vec::new();
+    let (messages, answer) = loop {
+        let (messages, answer) = history_of_the_last_minutes(&t.b, &identifier);
+        answers.push(answer.clone());
+        if answer == "confirm_history" || std::time::Instant::now() >= deadline {
+            break (messages, answer);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    assert_eq!("confirm_history", answer, "answers: {answers:?}");
+    assert_eq!((1..=9).collect::<Vec<u64>>(), numbers(&messages), "B's history (answers: {answers:?})");
+}
