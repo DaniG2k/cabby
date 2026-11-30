@@ -20,6 +20,19 @@ Differences from the AnyCable Go server are listed by ID in
   has not been caught up when the connection breaks again keeps the live messages it holds and
   is read again from its position once the connection is back, and a NATS reconnect that is lost
   before its subscriptions are confirmed no longer counts as the connection coming back.
+- Messages broadcast by two servers right after a server's pub/sub connection came back are no
+  longer dropped there while it catches up (D-146). With the pairs that order each server's
+  messages only (the NATS and Postgres brokers, or the Redis broker with another pub/sub, D-144),
+  a message that arrived after one with a higher offset was taken for one already delivered and
+  never reached that server's clients, with nothing logged; it is now delivered, as it would be
+  outside a catch-up. A late copy of a message an earlier catch-up delivered is no longer
+  delivered a second time after a later one.
+- A stream whose position could not be read (the broker failed the request) is asked for again,
+  after 1, 2, 4 and 8 seconds, so it is caught up after a later pub/sub outage; after 5 failed
+  requests the server logs a warning. When the pub/sub connection comes back, one warning now
+  counts the subscribed streams that had no known position and so were not caught up (a stream
+  subscribed less than a second before, or again within a minute), and a catch-up interrupted
+  by another outage no longer logs that it delivered the missed messages of 0 streams.
 
 ## [0.5.10] - 2026-11-30
 
