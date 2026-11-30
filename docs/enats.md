@@ -57,17 +57,19 @@ This document is the packaging strategy. The Go runtime dependency it keeps is d
   exit status and the end of its output) and the runner exits 1 with that error (D-044):
   upstream's in-process server can't die and leave AnyCable running.
 - **Shutdown:** `shutdown` (and `Drop`) sends SIGINT for a graceful stop (JetStream
-  flushed) and kills the process if it hasn't exited after 10 s. Upstream disables
-  JetStream, then shuts the in-process server down.
+  flushed) and kills the process (SIGKILL) if it hasn't exited after 10 s. Cabby sends the
+  signals itself, with no `kill` program. Upstream disables JetStream, then shuts the
+  in-process server down.
 - **Signals:** the child runs in a process group of its own, so Ctrl-C in a terminal (SIGINT
   to Cabby's process group) reaches Cabby only, which stops the child after the components that
   use it, as upstream's in-process server (`NoSigs`) is.
-- **When Cabby is killed:** a watchdog, `sh` started next to the child (in its own process
-  group too), waits for the end of a pipe only Cabby holds open; the system closes it when Cabby
-  exits however it ends (SIGKILL included). The watchdog then sends the child SIGINT and removes
-  its configuration file. `shutdown`, and the supervision when the child exits on its own, end
-  the watchdog first, so it never signals a reused process ID. Without `/bin/sh` (an image
-  without a shell) there is no watchdog: the child outlives a killed Cabby, as before.
+- **When Cabby is killed:** a watchdog, the `cabby` executable started again next to the child
+  under the name `cabby-enats-watchdog` (in its own process group too), waits for the end of a
+  pipe only Cabby holds open; the system closes it when Cabby exits however it ends (SIGKILL
+  included). The watchdog then stops the child as `shutdown` does (SIGINT, then SIGKILL if it
+  is still running after 10 s) and removes its configuration file. It needs no shell, so it
+  runs in the distroless image too. `shutdown`, and the supervision when the child exits on its
+  own, end the watchdog first, so it never signals a reused process ID.
 
 ## Differences from upstream (disclosure)
 
@@ -75,7 +77,7 @@ This document is the packaging strategy. The Go runtime dependency it keeps is d
   separate process, not part of the Cabby binary.
 - If Cabby is killed with SIGKILL, the child server stops through its watchdog (see
   "When Cabby is killed"), shortly after rather than at once; Linux `PR_SET_PDEATHSIG`
-  would need `unsafe`. Without `/bin/sh` the child keeps running.
+  would need `unsafe`.
 - Startup failures report the server's exit status and output instead of
   `server.NewServer` errors.
 - JetStream readiness is probed over TCP instead of an in-process connection.

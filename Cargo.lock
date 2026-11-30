@@ -325,6 +325,7 @@ dependencies = [
  "hyper-util",
  "md-5",
  "redis",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",

@@ -3,14 +3,19 @@
 //! The process arguments and environment are read here only; the library takes
 //! them explicitly.
 
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 use cabby_core::utils::LocalTime;
-use cabby_server::cli;
 use cabby_server::config::EnvMap;
+use cabby_server::{cli, enats};
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    let args: Vec<OsString> = std::env::args_os().collect();
+    if let Some(code) = enats::watchdog_main(&args, std::env::current_exe().ok()) {
+        return code;
+    }
+    let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let env: EnvMap = std::env::vars_os()
         .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))

@@ -28,6 +28,13 @@ Differences from the AnyCable Go server are listed by ID in
     through different servers are not ordered with each other.
 
   See [Delivery order](docs/compatibility.md#delivery-order).
+- Embedded NATS (`--embed_nats`): the watchdog that stops the `nats-server` child when Cabby is
+  killed is now the `cabby` executable itself (it shows as `cabby-enats-watchdog`), no longer
+  `/bin/sh`, so it also runs in images without a shell, such as the distroless image. It stops
+  the child as a shutdown does: SIGINT, then SIGKILL if the child is still running after 10
+  seconds (before, a child that ignored SIGINT kept running). Cabby also signals the child
+  without the `kill` program: without one, a shutdown waited 10 seconds and then killed the
+  child instead of stopping it gracefully.
 - Graceful shutdown waits for TLS handshakes in progress: an HTTP connection counts as open from
   the moment it is accepted, no longer only once its TLS handshake is done, so a shutdown no
   longer finishes while a client is still completing one (handshakes stay bounded by 5 seconds).

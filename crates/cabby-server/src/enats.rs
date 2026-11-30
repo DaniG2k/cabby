@@ -7,11 +7,12 @@
 //! `CABBY_NATS_SERVER_BIN` (or `CABBY_NATS_SERVER`), next to the Cabby
 //! executable, or on `PATH`.
 
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use cabby_core::logger::{Level, Logger};
@@ -152,7 +153,8 @@ impl Config {
 /// Upstream `serverStartTimeout`: how long `start` waits for the server to
 /// accept connections.
 const SERVER_START_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long `shutdown` waits for a graceful exit before killing the server.
+/// How long `shutdown` (and the watchdog) waits for a graceful exit before
+/// killing the server.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -823,29 +825,131 @@ async fn async_connect(url: &str) -> Result<async_nats::Client, async_nats::Conn
     async_nats::ConnectOptions::new().connection_timeout(Duration::from_secs(1)).connect(url).await
 }
 
-/// Starts a process that stops the server (SIGINT, as [`Service::shutdown`]
-/// does) when this process ends without stopping it, for example when it is
-/// killed with SIGKILL, and removes its configuration file. Upstream's server
-/// runs in-process and ends with it.
+/// `argv[0]` of the watchdog process (see [`spawn_watchdog`]).
+const WATCHDOG_ARG0: &str = "cabby-enats-watchdog";
+
+/// The executable started as the watchdog, set by [`watchdog_main`]. Unset in
+/// a program that is not the `cabby` executable: it then starts no watchdog.
+static WATCHDOG_PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+
+/// For the `main` of the `cabby` executable, before anything else. When `args`
+/// are a watchdog's (see [`spawn_watchdog`]), runs the watchdog and returns its
+/// exit code. Otherwise `exe`, the running executable, becomes the program
+/// later watchdogs run, and `None` is returned.
+pub fn watchdog_main(args: &[OsString], exe: Option<PathBuf>) -> Option<ExitCode> {
+    if args.first().is_none_or(|arg0| arg0 != WATCHDOG_ARG0) {
+        if let Some(exe) = exe {
+            let _ = WATCHDOG_PROGRAM.set(exe);
+        }
+        return None;
+    }
+    let [_, pid, conf_path] = args else { return Some(ExitCode::FAILURE) };
+    let Some(server) = pid.to_str().and_then(|pid| pid.parse().ok()) else { return Some(ExitCode::FAILURE) };
+    watchdog(std::io::stdin().lock(), server, Path::new(conf_path), SHUTDOWN_TIMEOUT);
+    Some(ExitCode::SUCCESS)
+}
+
+/// Starts a process that stops the server (as [`Service::shutdown`] does: SIGINT,
+/// then SIGKILL if it has not exited after [`SHUTDOWN_TIMEOUT`]) when this
+/// process ends without stopping it, for example when it is killed with
+/// SIGKILL, and removes its configuration file. Upstream's server runs
+/// in-process and ends with it.
 ///
-/// `sh` waits for the end of its standard input: a pipe whose other end only
-/// this process holds (the standard library opens pipes close-on-exec, so other
+/// The watchdog is the `cabby` executable again, started under the name
+/// [`WATCHDOG_ARG0`] ([`watchdog_main`]), so it needs no shell or other program.
+/// It waits for the end of its standard input: a pipe whose other end only this
+/// process holds (the standard library opens pipes close-on-exec, so other
 /// children do not inherit it), and which the system closes when this process
-/// exits. This process never writes to it. `None` when `sh` cannot be started
-/// (an image without a shell): the server then keeps running after a SIGKILL.
+/// exits. This process never writes to it. `None` when it cannot be started
+/// (outside the `cabby` executable, or on a system without Unix signals): the
+/// server then keeps running after a SIGKILL.
 fn spawn_watchdog(server: u32, conf_path: &Path) -> Option<Child> {
-    let mut command = Command::new("/bin/sh");
-    command
-        .arg("-c")
-        .arg(r#"read -r _; kill -INT "$1" 2>/dev/null; rm -f "$2""#)
-        .arg("cabby-enats-watchdog")
-        .arg(server.to_string())
-        .arg(conf_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    own_process_group(&mut command);
-    command.spawn().ok()
+    #[cfg(unix)]
+    {
+        let mut command = Command::new(WATCHDOG_PROGRAM.get()?);
+        std::os::unix::process::CommandExt::arg0(&mut command, WATCHDOG_ARG0)
+            .arg(server.to_string())
+            .arg(conf_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        own_process_group(&mut command);
+        command.spawn().ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (server, conf_path);
+        None
+    }
+}
+
+/// The watchdog process's work: once `input` ends, stops `server` (SIGINT, then
+/// SIGKILL after `grace`) and removes `conf_path`. The server is not this
+/// process's child, so it is gone once no process has its ID; a reused ID is
+/// seen within [`PROBE_INTERVAL`] of the server's end only if the system hands
+/// out every other ID meanwhile.
+fn watchdog(mut input: impl Read, server: u32, conf_path: &Path, grace: Duration) {
+    let _ = std::io::copy(&mut input, &mut std::io::sink());
+    if !interrupt(server, grace, || !signals::exists(server)) {
+        let _ = signals::send(server, signals::Signal::KILL);
+    }
+    let _ = std::fs::remove_file(conf_path);
+}
+
+/// Asks process `pid` to stop gracefully (SIGINT: JetStream is flushed,
+/// lame-duck clients are told) and waits up to `grace` for `exited`. `false`
+/// when it has not exited by then (or cannot be signalled), so the caller kills
+/// it.
+fn interrupt(pid: u32, grace: Duration, mut exited: impl FnMut() -> bool) -> bool {
+    if signals::send(pid, signals::Signal::INT).is_ok() {
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if exited() {
+                return true;
+            }
+            std::thread::sleep(PROBE_INTERVAL);
+        }
+    }
+    exited()
+}
+
+/// Signals to processes by ID (`kill(2)`).
+#[cfg(unix)]
+mod signals {
+    pub(super) use rustix::process::Signal;
+    use rustix::process::{Pid, kill_process, test_kill_process};
+
+    fn pid(id: u32) -> std::io::Result<Pid> {
+        i32::try_from(id).ok().and_then(Pid::from_raw).ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
+    }
+
+    pub(super) fn send(id: u32, signal: Signal) -> std::io::Result<()> {
+        Ok(kill_process(pid(id)?, signal)?)
+    }
+
+    /// Whether a process with this ID exists and this process may signal it.
+    pub(super) fn exists(id: u32) -> bool {
+        pid(id).is_ok_and(|p| test_kill_process(p).is_ok())
+    }
+}
+
+/// Without Unix signals, a process can only be killed through its [`Child`].
+#[cfg(not(unix))]
+mod signals {
+    pub(super) struct Signal;
+
+    impl Signal {
+        pub(super) const INT: Self = Signal;
+        pub(super) const KILL: Self = Signal;
+    }
+
+    pub(super) fn send(_id: u32, _signal: Signal) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    pub(super) fn exists(_id: u32) -> bool {
+        false
+    }
 }
 
 /// Starts the child in a process group of its own, so that signals sent to
@@ -867,27 +971,16 @@ fn stop_watchdog(watchdog: &mut Option<Child>) {
     }
 }
 
+/// Stops the server: SIGINT, then SIGKILL if it has not exited after
+/// [`SHUTDOWN_TIMEOUT`].
 fn stop_child(child: &mut Child) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
     }
-    #[cfg(unix)]
-    {
-        let _ = Command::new("kill")
-            .arg("-INT")
-            .arg(child.id().to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-        while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            std::thread::sleep(PROBE_INTERVAL);
-        }
+    let pid = child.id();
+    if !interrupt(pid, SHUTDOWN_TIMEOUT, || matches!(child.try_wait(), Ok(Some(_)))) {
+        let _ = child.kill();
     }
-    let _ = child.kill();
     let _ = child.wait();
 }
 
@@ -1103,12 +1196,31 @@ mod tests {
         }
     }
 
-    /// When this process ends without stopping the server (its end of the
-    /// watchdog's pipe closes, as the system does for a killed process), the
-    /// watchdog stops the server, which then frees its port. The test closes
-    /// the pipe itself; the server's exit is reported as any other (D-044).
+    /// A configuration file of the watchdog's own, to see it removed.
+    fn watchdog_conf(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("cabby-enats-test-{name}-{}.conf", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        path
+    }
+
+    /// Waits up to `within` for `child` to exit.
+    fn exit_of(child: &mut Child, within: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + within;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                _ if Instant::now() >= deadline => return None,
+                _ => std::thread::sleep(PROBE_INTERVAL),
+            }
+        }
+    }
+
+    /// When its input ends (this process's end of the pipe closes, as the
+    /// system does for a killed process), the watchdog stops the server, which
+    /// then frees its port, and removes the configuration file. The server's
+    /// exit is reported as any other (D-044).
     #[test]
-    fn the_server_stops_when_the_watchdog_pipe_closes() {
+    fn the_watchdog_stops_the_server_when_its_input_ends() {
         let Some(bin) = test_server_binary() else { return };
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let config = Config { service_addr: format!("nats://127.0.0.1:{port}"), ..Config::new() };
@@ -1119,16 +1231,62 @@ mod tests {
             let _ = lock(&tx).send(e);
         });
         service.start_with(&bin).expect("start");
+        let server = lock(&service.running).as_ref().map(|r| r.child.id()).expect("running");
 
-        let pipe = lock(&service.running).as_mut().and_then(|r| r.watchdog.as_mut()?.stdin.take());
-        drop(pipe.expect("the watchdog's pipe"));
+        let conf = watchdog_conf("stops");
+        let (input, end) = std::io::pipe().unwrap();
+        let watching = std::thread::spawn({
+            let conf = conf.clone();
+            move || watchdog(input, server, &conf, SHUTDOWN_TIMEOUT)
+        });
+        drop(end);
 
         let err = rx.recv_timeout(Duration::from_secs(5)).expect("the server stopped");
         assert!(err.0.starts_with("embedded NATS server exited unexpectedly: "), "{err}");
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the port is free");
+        watching.join().unwrap();
+        assert!(!conf.exists(), "the configuration file is removed");
     }
 
-    /// A shutdown stops the watchdog without a signal from it.
+    /// A server that does not exit on SIGINT is killed once the grace period
+    /// is over. Before, the watchdog only sent SIGINT, and such a server kept
+    /// running.
+    #[cfg(unix)]
+    #[test]
+    fn the_watchdog_kills_a_server_that_ignores_sigint() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut server = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("trap '' INT; echo ready; while :; do sleep 1; done")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        BufReader::new(server.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+        assert_eq!("ready\n", ready, "SIGINT is ignored from here");
+
+        let conf = watchdog_conf("kills");
+        let (input, end) = std::io::pipe().unwrap();
+        let watching = std::thread::spawn({
+            let (conf, pid) = (conf.clone(), server.id());
+            move || watchdog(input, pid, &conf, Duration::from_millis(200))
+        });
+        drop(end);
+
+        let status = exit_of(&mut server, Duration::from_secs(5));
+        if status.is_none() {
+            let _ = server.kill();
+        }
+        assert_eq!(Some(signals::Signal::KILL.as_raw()), status.and_then(|s| s.signal()), "{status:?}");
+        watching.join().unwrap();
+        assert!(!conf.exists(), "the configuration file is removed");
+    }
+
+    /// A shutdown stops the watchdog without a signal from it. The unit tests
+    /// do not run the `cabby` executable, so a stand-in takes the watchdog's
+    /// place (the feature tests run the real one).
+    #[cfg(unix)]
     #[test]
     fn a_shutdown_stops_the_watchdog() {
         let Some(bin) = test_server_binary() else { return };
@@ -1136,13 +1294,23 @@ mod tests {
         let config = Config { service_addr: format!("nats://127.0.0.1:{port}"), ..Config::new() };
         let service = Service::new(&config);
         service.start_with(&bin).expect("start");
-        let watchdog = lock(&service.running).as_ref().and_then(|r| r.watchdog.as_ref().map(Child::id));
-        let watchdog = watchdog.expect("a watchdog");
+        let stand_in = Command::new("sleep").arg("30").spawn().expect("a stand-in watchdog");
+        let watchdog = stand_in.id();
+        lock(&service.running).as_mut().expect("running").watchdog = Some(stand_in);
 
         service.shutdown().expect("shutdown");
 
-        let alive = Command::new("kill").arg("-0").arg(watchdog.to_string()).stderr(Stdio::null()).status();
-        assert!(!alive.expect("kill -0").success(), "the watchdog has ended");
+        assert!(!signals::exists(watchdog), "the watchdog has ended");
+    }
+
+    /// Only a process started under the watchdog's name runs the watchdog.
+    #[test]
+    fn the_watchdog_runs_only_under_its_name() {
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(None, watchdog_main(&args(&["cabby", "--embed_nats"]), None));
+        assert_eq!(None, watchdog_main(&[], None));
+        assert_eq!(Some(ExitCode::FAILURE), watchdog_main(&args(&[WATCHDOG_ARG0]), None));
+        assert_eq!(Some(ExitCode::FAILURE), watchdog_main(&args(&[WATCHDOG_ARG0, "x", "/tmp/c.conf"]), None));
     }
 
     #[test]
