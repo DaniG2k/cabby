@@ -189,6 +189,15 @@ pub trait Broker: Send + Sync {
     fn history_since(&self, stream: &str, ts: i64) -> Result<Option<Vec<StreamMessage>>, BrokerError>;
     fn commit_session(&self, sid: &str, session: &dyn Cacheable) -> Result<(), BrokerError>;
     fn restore_session(&self, sid: &str) -> Result<Option<Vec<u8>>, BrokerError>;
+    /// Takes the session's state for a restore: returns it and removes it from
+    /// the cache in one step, so that of two restores of one session at most
+    /// one gets it. `take` is shown the state and says whether to take it;
+    /// when it says no (the session is still connected, say), the state stays
+    /// and `Ok(None)` is returned, as when nothing is cached. `take` is shown
+    /// the state again when it changed meanwhile, and must not call the broker.
+    fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
+        Ok(self.restore_session(sid)?.filter(|data| take(data)))
+    }
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError>;
     /// [`Broker::touch_session`] for several sessions, in one request where
     /// the broker can. The default touches them one by one and stops at the
@@ -1658,6 +1667,48 @@ mod tests {
         clock.advance(Duration::from_millis(400));
         broker.expire();
         assert_eq!(None, broker.restore_session("sid").unwrap());
+    }
+
+    /// A take for a restore returns the state and removes it, so it is taken
+    /// once; a take the caller refuses leaves it; nothing cached, nothing is
+    /// shown.
+    #[test]
+    fn memory_a_session_is_taken_once() {
+        let broker = Memory::new(None, None, &Config::new(), TestClock::new());
+        broker.commit_session_data("sid", b"state".to_vec());
+        broker.commit_session_data("refused", b"kept".to_vec());
+        let mut shown = Vec::new();
+        let mut record = |data: &[u8], answer: bool| {
+            shown.push(data.to_vec());
+            answer
+        };
+        assert_eq!(Some(b"state".to_vec()), broker.take_session("sid", &mut |d| record(d, true)).unwrap());
+        assert_eq!(None, broker.take_session("sid", &mut |d| record(d, true)).unwrap(), "taken once");
+        assert_eq!(None, broker.restore_session("sid").unwrap());
+        assert_eq!(1, broker.expiring_sessions(), "its expiry is gone with it");
+        assert_eq!(None, broker.take_session("refused", &mut |d| record(d, false)).unwrap());
+        assert_eq!(Some(b"kept".to_vec()), broker.restore_session("refused").unwrap());
+        assert_eq!(vec![b"state".to_vec(), b"kept".to_vec()], shown);
+    }
+
+    /// Takes of one session at the same moment: exactly one gets it.
+    #[test]
+    fn memory_a_session_taken_at_the_same_moment_is_taken_once() {
+        let broker = Memory::new(None, None, &Config::new(), TestClock::new());
+        broker.commit_session_data("sid", b"state".to_vec());
+        let barrier = std::sync::Barrier::new(8);
+        let taken = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        broker.take_session("sid", &mut |_| true).unwrap()
+                    })
+                })
+                .collect();
+            workers.into_iter().filter_map(|w| w.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(vec![b"state".to_vec()], taken);
     }
 
     #[test]

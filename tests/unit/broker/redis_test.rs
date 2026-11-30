@@ -24,6 +24,7 @@ use cabby_testkit::jwt::unix_from_now;
 use cabby_testkit::redis_broker::{self as rb, Recorder, RedisBroker};
 use cabby_testkit::reference::broker::{MockPresenter, PresenterMethod, TestCacheable, new_memory_broker};
 use cabby_testkit::services::{self, RedisScope};
+use cabby_testkit::session_take;
 
 /// The longest a test waits for Redis to expire a key.
 const EXPIRY_DEADLINE: Duration = Duration::from_secs(10);
@@ -353,6 +354,18 @@ fn sessions() {
     assert_eq!(Ok(()), broker.delete_session("test567"));
     assert_eq!(Ok(()), broker.delete_session("unknown"));
     assert_eq!(Ok(None), another_broker.restore_session("test567"));
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_RestoreSession
+/// note: A session's state is taken once for a restore: two brokers on one Redis, the take returns the state and removes it (no broker restores or takes it again), a take the caller refuses leaves it as it was, and of 8 takes at the same moment exactly one gets it. Cabby only (session restore is single use); not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn a_session_state_is_taken_once() {
+    rb::rust_only();
+    let scope = scope();
+    let config = Config::new();
+    let (a, b) = (started(&scope, &config), started(&scope, &config));
+    session_take::taken_once(&a, &b, "take");
+    session_take::taken_once_at_the_same_moment(&a, &b, "take", 8);
 }
 
 /// regression-for: broker/nats_test.go#TestNATSBroker_Sessions

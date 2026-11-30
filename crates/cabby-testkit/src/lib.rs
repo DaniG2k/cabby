@@ -13,6 +13,7 @@
 //! * [`ports`]: isolated local ports.
 //! * [`services`]: required external Redis/NATS services with per-test scopes.
 //! * [`sut`]: the server under test as an external process.
+//! * [`session_take`]: a session restored once, the same cases on every broker that keeps sessions (Cabby only).
 //! * [`sqlite_broker`]: the SQLite broker through the binary (Cabby only, D-065).
 //! * [`redis_broker`]: the Redis broker, in-process and through the binary (Cabby only, D-069).
 //! * [`delivery_order`]: concurrent broadcasts to one stream and the order subscribers get them in (D-144).
@@ -44,6 +45,7 @@ pub mod reference;
 pub mod rpc_doubles;
 pub mod runtime;
 pub mod services;
+pub mod session_take;
 pub mod sqlite_broker;
 pub mod sut;
 pub mod sync;

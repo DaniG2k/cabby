@@ -601,6 +601,29 @@ mod tests {
         assert!(broker.shutdown_within(Duration::from_secs(5)));
     }
 
+    /// A take for a restore removes the session at once and after a restart;
+    /// one the caller refuses stays.
+    #[test]
+    fn a_taken_session_is_gone_at_once_and_after_a_restart() {
+        let dir = TempDir::new();
+        let clock = TestClock::new();
+        let broker = open(&dir, &clock);
+        broker.start().unwrap();
+        broker.commit_session("taken", &Bytes(b"state".to_vec())).unwrap();
+        broker.commit_session("refused", &Bytes(b"kept".to_vec())).unwrap();
+        assert_eq!(Some(b"state".to_vec()), broker.take_session("taken", &mut |_| true).unwrap());
+        assert_eq!(None, broker.take_session("refused", &mut |_| false).unwrap());
+        assert_eq!(None, broker.restore_session("taken").unwrap());
+        assert_eq!(None, broker.take_session("taken", &mut |_| true).unwrap(), "taken once");
+        assert!(broker.shutdown_within(Duration::from_secs(5)));
+        drop(broker);
+
+        let broker = open(&dir, &clock);
+        assert_eq!(None, broker.restore_session("taken").unwrap());
+        assert_eq!(Some(b"kept".to_vec()), broker.restore_session("refused").unwrap());
+        assert!(broker.shutdown_within(Duration::from_secs(5)));
+    }
+
     #[test]
     fn dropping_the_broker_without_shutdown_rotates_the_epoch() {
         let dir = TempDir::new();

@@ -108,10 +108,17 @@ struct RecordingBroker {
     /// Whether calls wait, and how many are waiting.
     stall: Mutex<(bool, usize)>,
     stall_changed: Condvar,
+    /// Stands for a store every server shares (Redis, NATS, Postgres), not
+    /// one of this server's own (memory, SQLite).
+    shared: bool,
 }
 
 impl RecordingBroker {
     fn new() -> Arc<Self> {
+        Self::with_sharing(false)
+    }
+
+    fn with_sharing(shared: bool) -> Arc<Self> {
         Arc::new(Self {
             memory: Memory::new(None, None, &BrokerConfig::new(), Arc::new(BrokerClock)),
             writes: Mutex::new(Vec::new()),
@@ -119,6 +126,7 @@ impl RecordingBroker {
             batches: Mutex::new(Vec::new()),
             stall: Mutex::new((false, 0)),
             stall_changed: Condvar::new(),
+            shared,
         })
     }
 
@@ -255,6 +263,9 @@ impl Broker for RecordingBroker {
     }
     fn peak(&self, stream: &str) -> Result<Option<StreamMessage>, BrokerError> {
         self.memory.peak(stream)
+    }
+    fn shares_history(&self) -> bool {
+        self.shared
     }
 }
 
@@ -411,6 +422,11 @@ impl Client {
 }
 
 fn rig() -> Rig {
+    rig_on(RecordingBroker::new())
+}
+
+/// A node on `broker`, which other nodes may share.
+fn rig_on(broker: Arc<RecordingBroker>) -> Rig {
     let clock = ManualClock::new();
     let app = Arc::new(App::default());
     // No pings: the clients' frames are the node's replies only.
@@ -424,7 +440,6 @@ fn rig() -> Rig {
             NodeOption::Instrumenter(metrics.clone()),
         ],
     );
-    let broker = RecordingBroker::new();
     node.set_broker(broker.clone());
     node.set_sessions_ttl(SESSIONS_TTL);
     let (tx, teardowns) = channel();
@@ -944,4 +959,125 @@ fn deviation_d084_a_touch_queued_before_a_remote_disconnect_is_not_sent() {
     rig.broker.wait_for_write("touch alice-1");
     assert!(!rig.broker.batch_touched("bob-1"), "{:?}", lock(&rig.broker.batches));
     assert!(!rig.broker.writes_for("bob-1").iter().any(|w| w.starts_with("touch ")), "no touch of bob's entry at all");
+}
+
+/// A client with credentials of its own that asks to restore `prev_sid`
+/// while that session is connected, and its first frame.
+fn restore_while_connected(rig: &Rig, sid: &str, prev_sid: &str) -> (Client, String) {
+    rig.connect(sid, Some("mallory"), Some(prev_sid))
+}
+
+/// A connection that presents the id of a session still connected gets an
+/// ordinary new session: the application authenticates it (as itself), and
+/// nothing of the connected session is restored. Once that session has gone,
+/// its id restores it.
+#[test]
+fn a_session_is_not_restored_while_it_is_connected() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+
+    let (other, first) = restore_while_connected(&rig, "mallory-1", "alice-1");
+    assert_eq!(r#"{"type":"welcome","sid":"mallory-1"}"#, first);
+    assert_eq!(2, rig.app.authentications(), "the application authenticates the connection");
+    assert_eq!(r#"{"user":"mallory"}"#, other.session.get_identifiers());
+    assert!(other.session.subscriptions().channels().is_empty(), "nothing restored");
+    assert_eq!([0, 1], rig.restore_counters());
+    assert!(!alice.session.is_closed());
+
+    rig.drop_connection(&alice);
+    let (restored, first) = rig.connect("alice-2", None, Some("alice-1"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-2","restored":true,"restored_ids":["chat"]}"#, first);
+    assert_eq!(ALICE, restored.session.get_identifiers());
+    assert_eq!([1, 1], rig.restore_counters());
+}
+
+/// A session is restored from its id once: a later connection that presents
+/// the same id gets an ordinary new session, also after the restored session
+/// has gone.
+#[test]
+fn a_session_is_restored_once() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+    rig.drop_connection(&alice);
+
+    let (restored, first) = rig.connect("alice-2", None, Some("alice-1"));
+    assert!(is_restored(&first), "{first}");
+    assert_eq!([1, 0], rig.restore_counters());
+    rig.drop_connection(&restored);
+
+    let (again, first) = rig.connect("alice-3", None, Some("alice-1"));
+    assert!(!is_restored(&first), "{first}");
+    assert_eq!(disconnection_message(UNAUTHORIZED_REASON, false), first);
+    assert_eq!(2, rig.app.authentications(), "the application authenticates the connection");
+    again.until_close();
+    assert!(again.session.subscriptions().channels().is_empty());
+    assert_eq!([1, 1], rig.restore_counters());
+
+    let (_, first) = rig.connect("alice-4", None, Some("alice-2"));
+    assert!(is_restored(&first), "the restored session's own id restores it: {first}");
+    assert_eq!([2, 1], rig.restore_counters());
+}
+
+/// Two connections that present one id at the same moment: one restores the
+/// session, the other gets an ordinary new session; each counts once.
+#[test]
+fn two_restores_of_one_session_at_the_same_moment_restore_it_once() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+    rig.drop_connection(&alice);
+
+    let clients = [rig.client("alice-2", None, Some("alice-1")), rig.client("alice-3", None, Some("alice-1"))];
+    let barrier = std::sync::Barrier::new(clients.len());
+    let firsts: Vec<String> = std::thread::scope(|scope| {
+        let workers: Vec<_> = clients
+            .iter()
+            .map(|client| {
+                let (node, barrier, session) = (&rig.node, &barrier, &client.session);
+                scope.spawn(move || {
+                    barrier.wait();
+                    node.authenticate(session, &[]).expect("authenticate");
+                })
+            })
+            .collect();
+        workers.into_iter().for_each(|w| w.join().expect("a connection"));
+        clients.iter().map(Client::next).collect()
+    });
+    assert_eq!(1, firsts.iter().filter(|f| is_restored(f)).count(), "{firsts:?}");
+    assert_eq!(1, firsts.iter().filter(|f| **f == disconnection_message(UNAUTHORIZED_REASON, false)).count());
+    assert_eq!(2, rig.app.authentications());
+    assert_eq!([1, 1], rig.restore_counters());
+}
+
+/// With a store that every server shares, a session connected to another
+/// server is not restored either; once it has disconnected there, it is.
+#[test]
+fn a_session_connected_to_another_server_is_not_restored() {
+    let broker = RecordingBroker::with_sharing(true);
+    let (one, two) = (rig_on(broker.clone()), rig_on(broker));
+    let alice = alice_subscribed(&one, "alice-1");
+
+    let (_, first) = restore_while_connected(&two, "mallory-1", "alice-1");
+    assert_eq!(r#"{"type":"welcome","sid":"mallory-1"}"#, first);
+    assert_eq!([0, 1], two.restore_counters());
+
+    one.drop_connection(&alice);
+    let (restored, first) = two.connect("alice-2", None, Some("alice-1"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-2","restored":true,"restored_ids":["chat"]}"#, first);
+    assert_eq!(ALICE, restored.session.get_identifiers());
+    assert_eq!([1, 1], two.restore_counters());
+}
+
+/// With a store of the server's own (the SQLite broker's file), an entry
+/// written while the session was connected to an earlier run of the server
+/// (one that was killed, so its sessions never disconnected) is restored.
+#[test]
+fn an_entry_left_connected_by_an_earlier_run_of_the_server_is_restored() {
+    let broker = RecordingBroker::new();
+    let (earlier, now) = (rig_on(broker.clone()), rig_on(broker));
+    let _alice = alice_subscribed(&earlier, "alice-1");
+
+    let (restored, first) = now.connect("alice-2", None, Some("alice-1"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-2","restored":true,"restored_ids":["chat"]}"#, first);
+    assert_eq!(ALICE, restored.session.get_identifiers());
+    assert_eq!([1, 0], now.restore_counters());
 }

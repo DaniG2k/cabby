@@ -22,6 +22,7 @@ use cabby_server::postgres::{Metrics, PostgresBroadcaster, PostgresBroker, Postg
 use cabby_testkit::jwt::unix_from_now;
 use cabby_testkit::postgres::{PgScope, rust_only};
 use cabby_testkit::reference::broker::{TestCacheable, new_config};
+use cabby_testkit::session_take;
 
 /// Lets time pass on the database clock.
 fn let_server_ttl_elapse(d: Duration) {
@@ -285,6 +286,17 @@ fn deviation_d071_postgres_sessions() {
     broker.delete_session("test567").expect("delete");
     broker.delete_session("missing").expect("delete");
     assert_eq!(None, another_broker.restore_session("test567").expect("restore"));
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_RestoreSession
+/// note: A session's state is taken once for a restore: two nodes on one database, the take returns the state and removes it (no node restores or takes it again), a take the caller refuses leaves it as it was, and of 8 takes at the same moment exactly one gets it. Cabby only (session restore is single use).
+#[test]
+fn postgres_a_session_state_is_taken_once() {
+    let scope = scope();
+    let config = new_config();
+    let (a, b) = (broker(&scope, &config, None), broker(&scope, &config, None));
+    session_take::taken_once(&a, &b, "take");
+    session_take::taken_once_at_the_same_moment(&a, &b, "take", 8);
 }
 
 /// Polls until `sid` no longer restores (at most 10 s).

@@ -15,11 +15,12 @@ use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cabby_core::broker::Config;
+use cabby_core::broker::{Broker, Config, Nats};
 use cabby_core::common::StreamMessage;
 use cabby_testkit::jwt::unix_from_now;
 use cabby_testkit::nats::NatsServer;
 use cabby_testkit::reference::broker::*;
+use cabby_testkit::session_take;
 
 /// Upstream `jetstreamReadyTimeout` (unexported, broker/nats.go).
 const JETSTREAM_READY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -229,6 +230,28 @@ mod test_nats_broker_history_from {
         let history = f.broker.history_from("test", "unknown", f.offsets[1]);
         assert!(history.is_err(), "{history:?}");
     }
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_Sessions
+/// note: A session's state is taken once for a restore: two brokers on one NATS server, the take returns the state and removes it (no broker restores or takes it again), a take the caller refuses leaves it as it was, and of 8 takes at the same moment exactly one gets it. not_observable on Go: Cabby only (`Broker::take_session`).
+#[test]
+fn a_session_state_is_taken_once() {
+    if cabby_testkit::backend() == cabby_testkit::Backend::Go {
+        unimplemented!("not_observable: Broker::take_session is Cabby's");
+    }
+    let _serial = serial();
+    let server = NatsServer::start();
+    let started = || {
+        let broker = Nats::new(None, &new_config(), &nats_config(&server));
+        broker.start().expect("start");
+        broker.ready(JETSTREAM_READY_TIMEOUT).expect("ready");
+        broker
+    };
+    let (a, b) = (started(), started());
+    session_take::taken_once(&a, &b, "take");
+    session_take::taken_once_at_the_same_moment(&a, &b, "take", 8);
+    a.shutdown().expect("shutdown");
+    b.shutdown().expect("shutdown");
 }
 
 /// upstream: broker/nats_test.go#TestNATSBroker_Sessions
