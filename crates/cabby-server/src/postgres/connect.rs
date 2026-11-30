@@ -596,17 +596,13 @@ impl ConnectSpec {
 
     /// Opens a connection whose notifications go straight to `sink` from the
     /// task reading the socket (sinks never block), so they keep flowing while
-    /// a query on the connection is awaited. The token is cancelled when the
+    /// a query on the connection is awaited. [`Ended`] tells when and why the
     /// connection ends.
-    pub async fn connect_listening(
-        &self,
-        app: &str,
-        sink: Arc<dyn ListenSink>,
-    ) -> Result<(Client, CancellationToken), PgError> {
+    pub async fn connect_listening(&self, app: &str, sink: Arc<dyn ListenSink>) -> Result<(Client, Ended), PgError> {
         self.open(app, Some(sink)).await
     }
 
-    async fn open(&self, app: &str, sink: Option<Arc<dyn ListenSink>>) -> Result<(Client, CancellationToken), PgError> {
+    async fn open(&self, app: &str, sink: Option<Arc<dyn ListenSink>>) -> Result<(Client, Ended), PgError> {
         let mut config = self.config.clone();
         config.application_name(truncate(app, super::MAX_IDENTIFIER));
         config.connect_timeout(CONNECT_TIMEOUT);
@@ -620,10 +616,10 @@ impl ConnectSpec {
                 PgError(format!("timed out after {} connecting to {}", seconds(CONNECT_TIMEOUT), self.description))
             })?
             .map_err(|e| PgError(format!("failed to connect to {}: {}", self.description, error_text(&e))))?;
-        let closed = CancellationToken::new();
-        let ended = closed.clone();
+        let ended = Ended::default();
+        let end = ended.clone();
         runtime().spawn(async move {
-            let _ended = ended.drop_guard();
+            let _ended = end.token.clone().drop_guard();
             let mut conn = std::pin::pin!(&mut conn);
             while let Some(message) = std::future::poll_fn(|cx| conn.as_mut().poll_message(cx)).await {
                 match message {
@@ -633,11 +629,49 @@ impl ConnectSpec {
                         }
                     }
                     Ok(_) => {}
-                    Err(_) => break,
+                    Err(e) => {
+                        let _ = end.error.set(limit_text(&e, &[]));
+                        break;
+                    }
                 }
             }
         });
-        Ok((client, closed))
+        Ok((client, ended))
+    }
+}
+
+/// The end of a connection: its token is cancelled when the task reading
+/// the socket stops, and the error that stopped it is kept. That error is
+/// often the server's own message: a FATAL it sends before it closes the
+/// connection (an idle session or idle-in-transaction timeout, an
+/// administrator's `pg_terminate_backend`, a shutdown), which the queries
+/// on the connection only see as `connection closed`.
+#[derive(Clone, Default)]
+pub(crate) struct Ended {
+    token: CancellationToken,
+    error: Arc<OnceLock<String>>,
+}
+
+impl Ended {
+    /// Waits for the end; returns why the connection ended.
+    pub async fn wait(&self) -> String {
+        self.token.cancelled().await;
+        self.reason()
+    }
+
+    fn reason(&self) -> String {
+        self.error.get().cloned().unwrap_or_else(|| "connection closed".to_owned())
+    }
+
+    /// The text of `e`, a query's error on the connection: when the
+    /// connection is closed, why it ended (waiting a moment for its task to
+    /// stop).
+    pub async fn explain(&self, e: &tokio_postgres::Error) -> String {
+        if !e.is_closed() {
+            return limit_text(e, &[]);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.token.cancelled()).await;
+        self.reason()
     }
 }
 
@@ -1132,7 +1166,7 @@ async fn listen_loop(
             () = stop.cancelled() => return,
             c = spec.connect_listening(&app, sink.clone()) => c,
         };
-        let (client, closed) = match client {
+        let (client, ended) = match client {
             Ok(c) => c,
             Err(e) => {
                 metrics.error();
@@ -1154,7 +1188,7 @@ async fn listen_loop(
         }
         ever_connected = true;
 
-        let lost = serve(&client, &closed, &shared, sink.as_ref(), spec.keepalive, &stop, reconnected).await;
+        let lost = serve(&client, &ended, &shared, sink.as_ref(), spec.keepalive, &stop, reconnected).await;
         {
             let mut st = shared.lock();
             st.connected = false;
@@ -1191,7 +1225,7 @@ fn heartbeat_timed_out(wait: Duration) -> String {
 /// stopped).
 async fn serve(
     client: &Client,
-    closed: &CancellationToken,
+    ended: &Ended,
     shared: &ListenShared,
     sink: &dyn ListenSink,
     keepalive: Option<Duration>,
@@ -1205,7 +1239,7 @@ async fn serve(
         if !sql.is_empty() {
             match tokio::time::timeout(QUERY_TIMEOUT, client.batch_execute(&sql)).await {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => return Some(limit_text(&e, &[])),
+                Ok(Err(e)) => return Some(ended.explain(&e).await),
                 Err(_) => return Some(format!("LISTEN timed out after {}", seconds(QUERY_TIMEOUT))),
             }
         }
@@ -1229,13 +1263,13 @@ async fn serve(
         tokio::select! {
             biased;
             () = stop.cancelled() => return None,
-            () = closed.cancelled() => return Some("connection closed".to_owned()),
+            reason = ended.wait() => return Some(reason),
             () = shared.wake.notified() => {}
             () = ping => {
                 let wait = keepalive.unwrap_or(QUERY_TIMEOUT).min(QUERY_TIMEOUT);
                 match tokio::time::timeout(wait, client.simple_query("SELECT 1")).await {
                     Ok(Ok(_)) => {}
-                    Ok(Err(e)) => return Some(limit_text(&e, &[])),
+                    Ok(Err(e)) => return Some(ended.explain(&e).await),
                     Err(_) => return Some(heartbeat_timed_out(wait)),
                 }
                 next_ping = keepalive.map(|k| tokio::time::Instant::now() + k);

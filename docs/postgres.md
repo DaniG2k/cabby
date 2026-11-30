@@ -168,11 +168,14 @@ is (0 to 1).
 The `LISTEN` connection is checked with `SELECT 1` every `--postgres_keepalive_interval`, so a
 connection that died without closing is noticed. After any failure Cabby reconnects with backoff
 (250 ms, then about 2, 4, 8, ... seconds, at most 30 s; the delays start over once a
-connection has stayed up for 30 s) and listens again to every channel. Messages published
-while the `LISTEN` connection is down don't arrive through it. With a broker whose history all
-nodes share (`--broker=postgres`, `redis` or `nats`), the node reads them from the broker once it
-listens again and delivers them to its clients, once and in offset order; with the memory or
-SQLite broker they don't reach this node's clients ([After a pub/sub
+connection has stayed up for 30 s) and listens again to every channel. The record
+`LISTEN connection lost, reconnecting` gives the reason in `error=`: when the server ended the
+connection, its own message (`FATAL: terminating connection due to administrator command`, an
+idle-session timeout), otherwise what Cabby saw (`connection closed`, a heartbeat timeout).
+Messages published while the `LISTEN` connection is down don't arrive through it. With a broker
+whose history all nodes share (`--broker=postgres`, `redis` or `nats`), the node reads them from
+the broker once it listens again and delivers them to its clients, once and in offset order; with
+the memory or SQLite broker they don't reach this node's clients ([After a pub/sub
 outage](compatibility.md#after-a-pubsub-outage), D-146).
 
 Publications wait in a queue of 1024 per node; when Postgres is slower than the broadcasts, the

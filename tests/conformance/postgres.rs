@@ -161,3 +161,31 @@ fn md5_like(i: u64) -> u128 {
     x ^= x >> 29;
     x
 }
+
+/// regression-for: pubsub/redis_test.go#TestRedisCommon/Broadcast
+/// note: Deviation D-070: when the server ends the pub/sub LISTEN connection with an error (here pg_terminate_backend, an administrator command), the reconnect record shows the server's own message (`terminating connection due to administrator command`, SQLSTATE 57P01). Cabby 0.5.9 logged `error="connection closed"`.
+/// note: not_observable on Go: AnyCable rejects --pubsub=postgres.
+#[test]
+fn deviation_d070_a_listen_connection_the_server_ends_logs_its_message() {
+    rust_only();
+    let scope = PgScope::new("ended");
+    let config = scope.config();
+    let args = [
+        "--public".to_owned(),
+        "--broadcast_adapter=http".to_owned(),
+        "--pubsub=postgres".to_owned(),
+        format!("--postgres_url={}", config.url),
+        format!("--postgres_schema={}", config.schema),
+        format!("--postgres_channel={}", config.channel),
+    ];
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut sut = Sut::try_start(&args, &[]).unwrap_or_else(|e| panic!("{e:#}"));
+    let app = scope.pubsub_listener();
+    let old = scope.pids(&app);
+    assert_eq!(1, old.len(), "the LISTEN connection");
+    assert_eq!(1, scope.terminate(&app));
+    scope.wait_listening_again(&app, &old);
+    let output = sq::stop_gracefully(&mut sut);
+    let lost = output.lines().find(|l| l.contains("LISTEN connection lost")).unwrap_or_else(|| panic!("{output}"));
+    assert!(lost.contains("terminating connection due to administrator command"), "{lost}");
+}

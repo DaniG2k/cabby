@@ -122,6 +122,10 @@ Differences from the AnyCable Go server are listed by ID in
   `DBG Redis stream handler failed again` with its `id` at each later pass, instead of an error
   record at every pass (14 in 3 s with a 200 ms block time). The entry is still retried and stays
   pending, so nothing is dropped (D-148).
+- Postgres adapters: when the server ends the `LISTEN` connection with an error (an idle-session
+  or idle-in-transaction timeout, `pg_terminate_backend`, a shutdown), `LISTEN connection lost,
+  reconnecting` shows the server's message (`error="FATAL: terminating connection due to
+  administrator command"`) instead of `error="connection closed"`.
 
 ### Changed
 
