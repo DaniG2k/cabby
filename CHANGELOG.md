@@ -8,7 +8,11 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [0.5.9] - 2026-11-30
+
+Cabby 0.5.9 settles who sets presence on a channel the application runs: once the application
+has joined a subscription to presence, the client's own `join` and `leave` commands no longer
+change it.
 
 ### Changed
 
