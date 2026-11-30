@@ -130,7 +130,7 @@ server stay connected without being told. What happens next depends on the broke
 
 | Broker | Pub/sub | Messages broadcast while a server's pub/sub connection was down |
 |---|---|---|
-| Redis, NATS, Postgres | any | delivered to that server's clients once the connection is back: once, in offset order, before later messages |
+| Redis, NATS, Postgres | any | delivered to that server's clients once the connection is back: once, before later messages, and in the order of [Delivery order](#delivery-order) (each server's messages in offset order with the pairs that order per server only) |
 | memory, SQLite | Redis, NATS, Postgres | not delivered to that server's clients: each server keeps only its own history, so there is nothing to read them from |
 | memory, SQLite | none (one server) | nothing to miss: there is no pub/sub connection |
 
@@ -144,7 +144,8 @@ How, with a broker whose history all servers share:
 - When the connection breaks, those streams hold the messages that arrive live. Once the
   connection is back and every stream is subscribed again, each stream is read from the broker
   from its position, and what was read is delivered, followed by the held messages it did not
-  contain. Clients need nothing new: the missed messages arrive as ordinary messages.
+  contain, in the order they arrived. Clients need nothing new: the missed messages arrive as
+  ordinary messages.
 - Four streams are read at a time; a slow read holds back its own stream only. If the broker
   can't be read (with both on one Redis, it often answers a moment after pub/sub is back), the
   read is tried again for up to 10 seconds; after that the held messages are delivered without
@@ -162,9 +163,14 @@ broadcasts (presence join and leave events among them: the member list stays rig
 events published meanwhile don't reach that server's clients), and the legacy `redis` and `nats`
 broadcast adapters, which deliver without the broker. With the pairs that order messages per
 server only (the NATS and Postgres brokers, or Redis with another pub/sub), a message with a
-lower offset that had not arrived when the connection broke is not read back. With the memory
-and SQLite brokers, a server's own broadcasts made while its pub/sub connection is down don't
-reach its clients either, since they come back through pub/sub.
+lower offset that had not arrived when the connection broke is not read back. A stream with no
+known position when the connection breaks is not caught up: one subscribed less than a second
+earlier without a message, one subscribed again within a minute of its position being read, or
+one whose position could not be read (a failed request is made again after 1, 2, 4 and 8
+seconds, then given up with a warning); once the connection is back, the server logs one
+warning with how many such streams it has. With the memory and SQLite brokers, a server's own
+broadcasts made while its pub/sub connection is down don't reach its clients either, since they
+come back through pub/sub.
 
 **What it costs.** Delivery does one lookup and one uncontended lock per message. Learning a
 quiet stream's position is one small request per stream that keeps a subscriber for a second

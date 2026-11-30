@@ -9,8 +9,13 @@
 //! again ([`CatchUp::restored`]), each held stream is read from the broker
 //! from its position, and what was read is handed over, followed by the held
 //! messages that the read did not contain, in that order and under the
-//! stream's lock: every message once, in offset order. The missed messages
-//! reach clients as ordinary live messages.
+//! stream's lock: every message once. The read is in offset order; the held
+//! messages go in the order they arrived, as live ones do: in offset order
+//! when the broker and pub/sub order a stream's messages across servers, and
+//! otherwise each server's messages in offset order (D-144). A held message
+//! is dropped only when the read delivered it: one below the position is
+//! still handed over (another server's message that arrived after a higher
+//! offset). The missed messages reach clients as ordinary live messages.
 //!
 //! A loss before a stream is caught up sends it back to waiting: it keeps
 //! the messages it holds, what a read made before the loss returns is
@@ -40,12 +45,18 @@
 //! not asked for again within [`SEED_COOLDOWN`] (a page that subscribes and
 //! leaves again and again), and at most [`SEED_QUEUE_LIMIT`] streams wait
 //! (others are counted and not caught up unless they get a message). A
-//! broker without such a request tells nothing, and only streams that got a
-//! message are caught up.
+//! request that fails is made again for the streams it asked for, together,
+//! after a growing wait, up to [`SEED_TRIES`] requests (then one warning, at
+//! most once a minute). A broker without such a request tells nothing, and
+//! only streams that got a message are caught up. When the connection comes
+//! back, one warning counts the subscribed streams that had no position and
+//! so were not caught up.
 //!
-//! After a catch-up, a live copy of a message the read already delivered
-//! (a publication that was queued while the connection was down and sent
-//! late) is dropped: a stream remembers the offsets the read delivered.
+//! A held or live copy of a message a read already delivered (a publication
+//! that was queued while the connection was down and sent late) is dropped:
+//! a stream remembers the offsets its last [`RECOVERED_KEPT`] reads
+//! delivered. A message is known by its epoch and offset, so dropping a copy
+//! never drops another message.
 //!
 //! [`READERS`] threads read, one stream at a time each: a slow read holds
 //! back its own stream only. A read that fails is tried again, with growing
@@ -53,8 +64,9 @@
 //! stream still unread then (or holding more than [`HOLD_LIMIT`] messages)
 //! hands its held messages over without the missed ones. A catch-up logs one
 //! line when it is done, plus one warning for the streams whose missed
-//! messages are no longer all in the history (or which got a new epoch), and
-//! one error for the streams that could not be read.
+//! messages are no longer all in the history (or which got a new epoch), one
+//! error for the streams that could not be read, and one line for the
+//! streams the connection was lost again before (read by the next one).
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
@@ -86,6 +98,11 @@ pub const SEED_COOLDOWN: Duration = Duration::from_secs(60);
 pub const SEED_BATCH: usize = 100;
 /// The most streams waiting for their position.
 pub const SEED_QUEUE_LIMIT: usize = 10_000;
+/// The most requests for a stream's position when they fail; each one after
+/// the first waits twice as long as the one before, from [`SEED_DELAY`].
+pub const SEED_TRIES: u32 = 5;
+/// How many reads' ranges of delivered offsets a stream remembers.
+const RECOVERED_KEPT: usize = 8;
 /// Streams due within this time of the first one go out in the same request,
 /// so a burst of subscriptions (a page with many streams) is one request.
 const SEED_SLACK: Duration = Duration::from_millis(50);
@@ -181,8 +198,9 @@ struct LaneState {
     removed: bool,
     /// Waiting in the seed queue.
     seed_queued: bool,
-    /// The offsets the last catch-up delivered from its read, per epoch
-    /// (inclusive): a live copy of one of them is dropped.
+    /// The offsets each of the last [`RECOVERED_KEPT`] reads delivered, per
+    /// epoch (inclusive), oldest first: a held or live copy of one of them is
+    /// dropped.
     recovered: Vec<(String, u64, u64)>,
 }
 
@@ -192,23 +210,44 @@ struct Hold {
     held: Vec<StreamMessage>,
 }
 
+/// Why a read handed nothing over.
+enum Unread {
+    /// The connection was lost again: the stream is read once it is back.
+    Superseded,
+    /// The stream has no subscribers here any more, or handed its held
+    /// messages over without the missed ones (too many held).
+    Gone,
+}
+
 impl LaneState {
-    fn waits_for(&self, round: u64) -> bool {
-        !self.removed && self.hold.as_ref().is_some_and(|h| h.round == round)
+    fn waits_for(&self, round: u64) -> Result<(), Unread> {
+        match &self.hold {
+            Some(hold) if !self.removed && hold.round == round => Ok(()),
+            Some(_) if !self.removed => Err(Unread::Superseded),
+            _ => Err(Unread::Gone),
+        }
     }
 
-    /// Whether the last catch-up's read delivered `msg` already.
+    /// Whether a read delivered `msg` already.
     fn recovered(&self, msg: &StreamMessage) -> bool {
         place(msg).is_some_and(|(e, o)| self.recovered.iter().any(|(re, lo, hi)| re == e && (*lo..=*hi).contains(&o)))
     }
 
-    /// Notes that the read delivered `msg`.
-    fn note_recovered(&mut self, msg: &StreamMessage) {
+    /// Notes that the read delivered `msg`; `from` is the first range of
+    /// this read. A read's messages are every message of the stream between
+    /// its first and last offsets, so one range per epoch holds them exactly.
+    fn note_recovered(&mut self, msg: &StreamMessage, from: usize) {
         let Some((e, o)) = place(msg) else { return };
-        match self.recovered.iter_mut().find(|(re, _, _)| re == e) {
+        match self.recovered[from..].iter_mut().find(|(re, _, _)| re == e) {
             Some((_, lo, hi)) => (*lo, *hi) = ((*lo).min(o), (*hi).max(o)),
             None => self.recovered.push((e.to_owned(), o, o)),
         }
+    }
+
+    /// Forgets all but the last [`RECOVERED_KEPT`] ranges.
+    fn forget_old_recoveries(&mut self) {
+        let old = self.recovered.len().saturating_sub(RECOVERED_KEPT);
+        self.recovered.drain(..old);
     }
 }
 
@@ -238,6 +277,8 @@ struct Report {
     new_epoch: Tally,
     failed: Tally,
     error: Option<String>,
+    /// Streams the connection was lost again before.
+    superseded: Tally,
 }
 
 /// One catch-up: the streams held when the connection came back.
@@ -270,6 +311,29 @@ struct Seed {
     stream: Box<str>,
     lane: Arc<Lane>,
     due: Instant,
+    /// The requests for it that failed.
+    failed: u32,
+}
+
+/// Streams left out, counted, and logged at most once a minute.
+#[derive(Default)]
+struct LeftOut {
+    count: u64,
+    logged: u64,
+    logged_at: Option<Instant>,
+}
+
+impl LeftOut {
+    /// How many were left out since the last log, when one is due.
+    fn unlogged(&mut self) -> Option<u64> {
+        if self.count == self.logged || self.logged_at.is_some_and(|at| at.elapsed() < SEED_COOLDOWN) {
+            return None;
+        }
+        let n = self.count - self.logged;
+        self.logged = self.count;
+        self.logged_at = Some(Instant::now());
+        Some(n)
+    }
 }
 
 #[derive(Default)]
@@ -284,12 +348,21 @@ struct Seeds {
     waiting: VecDeque<Seed>,
     /// When each recently asked-for stream was asked for.
     asked: HashMap<Box<str>, Instant>,
-    /// Streams not queued because the queue was full, and how many of them
-    /// were logged.
-    dropped: u64,
-    dropped_logged: u64,
-    logged_at: Option<Instant>,
+    /// Streams not queued because the queue was full.
+    turned_away: LeftOut,
+    /// Streams no longer asked for after [`SEED_TRIES`] failed requests.
+    given_up: LeftOut,
     stopped: bool,
+}
+
+/// What [`Shared::scan`] found when the connection came back.
+#[derive(Default)]
+struct Scan {
+    held: Vec<(Box<str>, Arc<Lane>)>,
+    /// Streams without a position and not waiting for one.
+    unknown: Vec<(Box<str>, Arc<Lane>)>,
+    /// Every stream without a position: not caught up.
+    without_position: Tally,
 }
 
 /// What a stream's clients missed, oldest first.
@@ -464,22 +537,10 @@ impl CatchUp {
             return;
         }
         let id = shared.rounds.fetch_add(1, Ordering::AcqRel) + 1;
-        let (mut held, mut unknown) = (Vec::new(), Vec::new());
-        for (stream, lane) in shared.lanes.all() {
-            let mut st = lock(&lane.0);
-            let unknown_position = st.position == StreamPosition::Unknown && !st.seed_queued;
-            match &mut st.hold {
-                Some(hold) => {
-                    hold.round = id;
-                    drop(st);
-                    held.push((stream, lane));
-                }
-                None if unknown_position => {
-                    drop(st);
-                    unknown.push((stream, lane));
-                }
-                None => {}
-            }
+        let Scan { held, unknown, without_position } = shared.scan(id);
+        if without_position.count > 0 {
+            log_warn!(shared.log, "streams without a known position were not caught up after pub/sub was disconnected, the messages they missed meanwhile were not delivered",
+                "streams" => without_position.count, "stream" => without_position.example());
         }
         // Streams whose position was not read before the loss (or was read
         // across it) are asked for now.
@@ -549,11 +610,7 @@ impl Handler for CatchUp {
             let held = st.hold.take().map(|h| h.held).unwrap_or_default();
             shared.hand_over(&mut st, held);
         }
-        if st.recovered(msg) {
-            return;
-        }
-        st.position.advance(msg);
-        shared.node.broadcast(msg);
+        shared.deliver(&mut st, msg);
     }
 
     fn execute_remote_command(&self, cmd: &RemoteCommandMessage) {
@@ -574,6 +631,33 @@ impl Shared {
         self.lanes.get(stream)
     }
 
+    /// The streams to read for catch-up `id` (their holds now wait for it),
+    /// and those without a position.
+    fn scan(&self, id: u64) -> Scan {
+        let mut scan = Scan::default();
+        for (stream, lane) in self.lanes.all() {
+            let mut st = lock(&lane.0);
+            let unknown_position = st.position == StreamPosition::Unknown;
+            let ask = unknown_position && !st.seed_queued;
+            match &mut st.hold {
+                Some(hold) => {
+                    hold.round = id;
+                    drop(st);
+                    scan.held.push((stream, lane));
+                }
+                None if unknown_position => {
+                    drop(st);
+                    scan.without_position.add(&stream);
+                    if ask {
+                        scan.unknown.push((stream, lane));
+                    }
+                }
+                None => {}
+            }
+        }
+        scan
+    }
+
     /// Queues `stream` to have its position read once `due`, unless it was
     /// asked for within [`SEED_COOLDOWN`] or the queue is full.
     fn queue_seed(&self, stream: Box<str>, lane: Arc<Lane>, due: Instant) {
@@ -581,53 +665,62 @@ impl Shared {
         if seeds.stopped || seeds.asked.get(&stream).is_some_and(|at| at.elapsed() < SEED_COOLDOWN) {
             return;
         }
-        if seeds.waiting.len() >= SEED_QUEUE_LIMIT {
-            seeds.dropped += 1;
-            return;
-        }
-        lock(&lane.0).seed_queued = true;
-        let wake = seeds.waiting.is_empty();
-        seeds.waiting.push_back(Seed { stream, lane, due });
+        let first = Self::enqueue(&mut seeds, Seed { stream, lane, due, failed: 0 });
         drop(seeds);
-        if wake {
+        if first {
             self.seeding.notify_all();
         }
     }
 
-    /// Hands `messages` over, those after the stream's position only.
-    fn hand_over(&self, st: &mut LaneState, messages: Vec<StreamMessage>) -> usize {
-        let mut n = 0;
-        for msg in messages {
-            if st.position.precedes(&msg) {
-                st.position.advance(&msg);
-                self.node.broadcast(&msg);
-                n += 1;
-            }
+    /// Puts `seed` in the queue in the order of their due times, unless the
+    /// queue is full; true when it is the first one due.
+    fn enqueue(seeds: &mut Seeds, seed: Seed) -> bool {
+        if seeds.waiting.len() >= SEED_QUEUE_LIMIT {
+            seeds.turned_away.count += 1;
+            return false;
         }
-        n
+        lock(&seed.lane.0).seed_queued = true;
+        let at = seeds.waiting.partition_point(|s| s.due <= seed.due);
+        seeds.waiting.insert(at, seed);
+        at == 0
+    }
+
+    /// Hands `msg` over unless a read delivered it already (a late copy).
+    fn deliver(&self, st: &mut LaneState, msg: &StreamMessage) {
+        if !st.recovered(msg) {
+            st.position.advance(msg);
+            self.node.broadcast(msg);
+        }
+    }
+
+    /// Hands held `messages` over in the order they arrived, but the copies
+    /// of messages a read delivered.
+    fn hand_over(&self, st: &mut LaneState, messages: Vec<StreamMessage>) {
+        for msg in &messages {
+            self.deliver(st, msg);
+        }
     }
 
     /// Ends the stream's hold for `round`: the missed messages, then the
-    /// held ones the read did not contain. `None` when the stream no longer
-    /// waits for this round.
-    fn finish(&self, lane: &Lane, round: u64, missed: Vec<StreamMessage>) -> Option<usize> {
+    /// held ones the read did not contain; how many missed ones it handed
+    /// over.
+    fn finish(&self, lane: &Lane, round: u64, missed: Vec<StreamMessage>) -> Result<usize, Unread> {
         let mut st = lock(&lane.0);
-        if !st.waits_for(round) {
-            return None;
-        }
+        st.waits_for(round)?;
         let held = st.hold.take().map(|h| h.held).unwrap_or_default();
-        st.recovered.clear();
+        let this_read = st.recovered.len();
         let mut delivered = 0;
         for msg in missed {
             if st.position.precedes(&msg) {
-                st.note_recovered(&msg);
+                st.note_recovered(&msg, this_read);
                 st.position.advance(&msg);
                 self.node.broadcast(&msg);
                 delivered += 1;
             }
         }
+        st.forget_old_recoveries();
         self.hand_over(&mut st, held);
-        Some(delivered)
+        Ok(delivered)
     }
 
     fn work(&self) {
@@ -680,12 +773,20 @@ impl Shared {
                 continue;
             }
             let streams: Vec<&str> = batch.iter().map(|s| &*s.stream).collect();
-            let positions = broker.stream_positions(&streams).unwrap_or_else(|e| {
-                log_debug!(self.log, "failed to read streams' positions for pub/sub catch-up", "streams" => batch.len(), "error" => e.message);
-                Vec::new()
-            });
-            let mut answered = Vec::with_capacity(batch.len());
-            for (seed, position) in batch.into_iter().zip(positions) {
+            let (positions, error) = match broker.stream_positions(&streams) {
+                Ok(positions) => (positions, None),
+                Err(e) => {
+                    log_debug!(self.log, "failed to read streams' positions for pub/sub catch-up", "streams" => batch.len(), "error" => e.message.clone());
+                    (Vec::new(), Some(e.message))
+                }
+            };
+            let mut positions = positions.into_iter();
+            let (mut answered, mut unanswered) = (Vec::with_capacity(batch.len()), Vec::new());
+            for seed in batch {
+                let Some(position) = positions.next() else {
+                    unanswered.push(seed);
+                    continue;
+                };
                 let mut st = lock(&seed.lane.0);
                 // A position read across a loss of the connection may be past messages
                 // missed since: it is read again once the connection is back.
@@ -699,6 +800,37 @@ impl Shared {
             let mut seeds = lock(&self.seeds);
             seeds.asked.retain(|_, at| now.duration_since(*at) < SEED_COOLDOWN);
             seeds.asked.extend(answered.into_iter().map(|s| (s, now)));
+            self.ask_again(&mut seeds, unanswered, now, error.as_deref());
+        }
+    }
+
+    /// Queues the streams a failed request did not answer again, after twice
+    /// the wait of the time before, or gives up on them after [`SEED_TRIES`]
+    /// requests. Streams due at the same time go out together again.
+    fn ask_again(&self, seeds: &mut Seeds, unanswered: Vec<Seed>, now: Instant, error: Option<&str>) {
+        if seeds.stopped {
+            return;
+        }
+        let mut given_up = 0;
+        for mut seed in unanswered {
+            {
+                let st = lock(&seed.lane.0);
+                if st.removed || st.position != StreamPosition::Unknown {
+                    continue;
+                }
+            }
+            seed.failed += 1;
+            if seed.failed >= SEED_TRIES {
+                given_up += 1;
+                continue;
+            }
+            seed.due = now + self.seed_delay * 2u32.pow(seed.failed - 1);
+            Self::enqueue(seeds, seed);
+        }
+        seeds.given_up.count += given_up;
+        if let Some(n) = seeds.given_up.unlogged() {
+            log_warn!(self.log, "failed to read streams' positions for pub/sub catch-up, no longer asking; they are caught up only once they get a message",
+                "streams" => n, "tries" => SEED_TRIES, "error" => error.unwrap_or("no answer"));
         }
     }
 
@@ -722,21 +854,13 @@ impl Shared {
                 None => self.seeding.wait(seeds).unwrap_or_else(PoisonError::into_inner),
             };
         }
-        self.log_dropped(&mut seeds);
+        if let Some(n) = seeds.turned_away.unlogged() {
+            log_warn!(self.log, "too many new streams to read their positions for pub/sub catch-up; those left out are caught up only once they get a message",
+                "streams" => n, "queue" => SEED_QUEUE_LIMIT);
+        }
         let now = Instant::now();
         let due = seeds.waiting.iter().take(SEED_BATCH).take_while(|s| s.due <= now + SEED_SLACK).count();
         Some(seeds.waiting.drain(..due).collect())
-    }
-
-    /// Logs the streams the full seed queue turned away, at most once a minute.
-    fn log_dropped(&self, seeds: &mut Seeds) {
-        if seeds.dropped == seeds.dropped_logged || seeds.logged_at.is_some_and(|at| at.elapsed() < SEED_COOLDOWN) {
-            return;
-        }
-        log_warn!(self.log, "too many new streams to read their positions for pub/sub catch-up; those left out are caught up only once they get a message",
-            "streams" => seeds.dropped - seeds.dropped_logged, "queue" => SEED_QUEUE_LIMIT);
-        seeds.dropped_logged = seeds.dropped;
-        seeds.logged_at = Some(Instant::now());
     }
 
     fn catch_up(&self, Read { stream, lane, round }: Read) {
@@ -745,7 +869,7 @@ impl Shared {
         let outcome = loop {
             let from = {
                 let st = lock(&lane.0);
-                if !st.waits_for(round.id) {
+                if st.waits_for(round.id).is_err() {
                     break None;
                 }
                 st.position.clone()
@@ -773,7 +897,7 @@ impl Shared {
         {
             let mut report = lock(&round.report);
             match (delivered, result) {
-                (Some(n), Some(Ok(gap))) => {
+                (Ok(n), Some(Ok(gap))) => {
                     report.streams += 1;
                     report.messages += n;
                     match gap {
@@ -782,10 +906,11 @@ impl Shared {
                         None => {}
                     }
                 }
-                (Some(_), Some(Err(e))) => {
+                (Ok(_), Some(Err(e))) => {
                     report.failed.add(&stream);
                     report.error.get_or_insert(e.message);
                 }
+                (Err(Unread::Superseded), _) => report.superseded.add(&stream),
                 _ => {}
             }
         }
@@ -798,8 +923,14 @@ impl Shared {
     fn report(&self, round: &Round) {
         let r = lock(&round.report);
         let took = i64::try_from(round.started.elapsed().as_millis()).unwrap_or(i64::MAX);
-        log_info!(self.log, "delivered the messages missed while pub/sub was disconnected",
-            "streams" => r.streams, "messages" => r.messages, "took_ms" => took);
+        if r.streams > 0 || r.superseded.count == 0 {
+            log_info!(self.log, "delivered the messages missed while pub/sub was disconnected",
+                "streams" => r.streams, "messages" => r.messages, "took_ms" => took);
+        }
+        if r.superseded.count > 0 {
+            log_info!(self.log, "pub/sub was disconnected again before these streams were caught up, they are read once it is back",
+                "streams" => r.superseded.count, "stream" => r.superseded.example());
+        }
         if r.trimmed.count > 0 {
             log_warn!(self.log, "some messages missed while pub/sub was disconnected are no longer in the history, the rest were delivered (raise --history_limit or --history_ttl to keep more)",
                 "streams" => r.trimmed.count, "stream" => r.trimmed.example());
@@ -1652,7 +1783,7 @@ mod tests {
         for i in 1..=SEED_QUEUE_LIMIT + 5 {
             f.catch_up.subscribed(&format!("s{i}"));
         }
-        assert_eq!(5, lock(&f.catch_up.shared.seeds).dropped);
+        assert_eq!(5, lock(&f.catch_up.shared.seeds).turned_away.count);
         f.broker.unblock("s0");
         wait_until("the queue drains", || f.broker.position_requests().iter().sum::<usize>() == 1 + SEED_QUEUE_LIMIT);
     }
@@ -2120,15 +2251,64 @@ mod tests {
     }
 
     #[test]
-    fn deviation_d146_streams_asked_for_again_after_a_failure_are_asked_for_together() {
+    fn deviation_d146_streams_asked_for_again_after_a_failure_go_in_full_requests() {
         let f = Fixture::new();
         f.broker.failures.store(1, Ordering::SeqCst);
         for i in 0..SEED_BATCH + 50 {
             f.catch_up.subscribed(&format!("s{i}"));
         }
         wait_until("every stream is asked for", || f.broker.position_requests().len() == 3);
-        assert_eq!(vec![SEED_BATCH, 50, SEED_BATCH], f.broker.position_requests());
+        // The 100 of the failed request are due right after the other 50, so
+        // they fill the next request up.
+        assert_eq!(vec![SEED_BATCH, SEED_BATCH, 50], f.broker.position_requests());
         let lane = f.catch_up.shared.lane("s0").expect("a lane");
         wait_until("the position is known", || lock(&lane.0).position != StreamPosition::Unknown);
+    }
+
+    #[test]
+    fn deviation_d146_position_requests_that_keep_failing_stop_after_a_few_tries() {
+        let f = Fixture::new();
+        f.broker.failures.store(usize::MAX, Ordering::SeqCst);
+        f.catch_up.subscribed("s");
+        wait_until("every try is made", || f.broker.position_requests().len() == SEED_TRIES as usize);
+        // The waits double from the seed delay: 1, 2, 4, 8 times it.
+        std::thread::sleep(SEED_DELAY_IN_TESTS * 20);
+        assert_eq!(SEED_TRIES as usize, f.broker.position_requests().len());
+        assert_eq!(1, lock(&f.catch_up.shared.seeds).given_up.count);
+        let lane = f.catch_up.shared.lane("s").expect("a lane");
+        assert_eq!(StreamPosition::Unknown, lock(&lane.0).position);
+    }
+
+    #[test]
+    fn deviation_d146_streams_without_a_position_are_counted_when_the_connection_is_back() {
+        let f = Fixture::manual();
+        f.follow("known");
+        f.catch_up.subscribed("new");
+        f.catch_up.subscribed("left");
+        f.catch_up.unsubscribed("left");
+        f.catch_up.lost();
+        let scan = f.catch_up.shared.scan(1);
+        let held: Vec<&str> = scan.held.iter().map(|(s, _)| &**s).collect();
+        assert_eq!((vec!["known"], 1, "new"), (held, scan.without_position.count, scan.without_position.example()));
+    }
+
+    #[test]
+    fn deviation_d146_a_catch_up_the_connection_was_lost_again_before_reports_no_delivery() {
+        let f = Fixture::manual();
+        f.follow("s");
+        f.catch_up.lost();
+        f.broker.store("s", "2");
+        f.restore();
+        let round = Arc::clone(&lock(&f.catch_up.shared.queue).reads.front().expect("a read").round);
+        let reader = f.start_read().expect("the stream is read");
+        f.catch_up.lost();
+        assert!(f.finish_read(reader, true).is_none());
+        {
+            let report = lock(&round.report);
+            assert_eq!((0, 0, 1), (report.streams, report.failed.count, report.superseded.count));
+        }
+        f.restore();
+        f.read_all();
+        assert_eq!(vec!["1", "2"], f.handed("s"));
     }
 }
