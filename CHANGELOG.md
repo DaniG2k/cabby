@@ -81,6 +81,25 @@ Differences from the AnyCable Go server are listed by ID in
   `[redis_stream_broadcast.redis]`, `[redis_pubsub_broadcast.redis]`) turns verification off,
   naming the section (D-081, D-138).
 
+### Changed
+
+- The Postgres broker (`--broker=postgres`) gives each stream an epoch of its own, stored in a new
+  `epoch` column of `cabby_streams`. The first upgraded server to start adds the column; with
+  `--postgres_auto_migrate=false`, run the statement in
+  [Upgrading from 0.5](docs/postgres.md#upgrading-from-05) first, or the server stops at startup
+  naming it. Streams that exist at the upgrade keep their epoch. Restart every server within one
+  upgrade: while both versions run, a stream first written by an upgraded server carries two
+  epochs, and clients moving between them are told their position is unknown.
+
+### Fixed
+
+- With the Postgres broker, a stream that got no message for 10 × `--history_ttl` and then got
+  messages again reused the offsets of its earlier messages, so one position named two messages: a
+  client returning with an earlier position was sent the new messages as its missed history, and
+  a server catching up after a pub/sub outage could miss the stream's messages or drop live ones.
+  Such a stream now starts again at offset 1 in a new epoch, and earlier positions are reported
+  as unknown. History rows left from an earlier run of a stream are never served.
+
 ### Fixed (new defaults)
 
 - With Sentinel and `--redis_tls_verify=false`, the client certificate

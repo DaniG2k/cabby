@@ -307,11 +307,18 @@ node resumes its session and catches up on what it missed.
   clients in the order their nodes published them, which can differ from their offsets
   ([Delivery order](compatibility.md#delivery-order)).
 - **History** follows `--history_limit` and `--history_ttl`, with the same answers as the memory
-  broker (unknown epoch, missing stream, an offset older than the oldest kept one, an offset past
-  the latest). A stream keeps its offsets for 10 times `--history_ttl` after its last message.
+  broker (missing stream, unknown epoch, an offset older than the oldest kept one, an offset past
+  the latest). A stream keeps its offsets for 10 times `--history_ttl` after its last message;
+  its next message after that starts again at offset 1 in a new epoch, so a position never names
+  two messages. A client that comes back with a position from before is told its position is
+  unknown (its history request is rejected) instead of being sent the new messages as its
+  history.
 - **Sessions** are kept for `--sessions_ttl` after the last commit or touch.
 - **Time** is the database's clock, so nodes with skewed clocks agree on what has expired.
-- **Epoch.** The first node to start stores a random epoch in `cabby_meta`; every node uses it.
+- **Epochs.** Each stream has its own, 6 characters, stored in `cabby_streams` when the stream is
+  first written and deleted with it; nothing is kept for a stream that is pruned. Streams first
+  written by Cabby 0.5 use the epoch the first node to start stored in `cabby_meta` (4
+  characters), on every node.
 - **Pruning.** Every 30 seconds one node (holding an advisory lock) deletes expired history,
   streams and sessions and trims history beyond `--history_limit`, 10000 rows per transaction,
   so a large backlog is cleared over a few passes. The four steps share 20 seconds per pass.
@@ -335,6 +342,33 @@ node resumes its session and catches up on what it missed.
   HTTP request the app sends again), it is stored twice, with two offsets.
 - **Presence** is not supported with `--broker=postgres` (as with `--broker=nats`).
 
+### Upgrading from 0.5
+
+The first upgraded server to start adds a column to `cabby_streams`:
+
+```sql
+ALTER TABLE "public"."cabby_streams" ADD COLUMN epoch TEXT;
+```
+
+It changes only the catalog (the table is not rewritten), but it needs the table's lock for a
+moment: the start waits at most 5 seconds for it, and broadcasts wait behind it meanwhile. Later
+starts find the column and take no lock. With `--postgres_auto_migrate=false`, run the statement
+yourself (with your schema and prefix) before the upgrade; an upgraded server that finds the
+column missing stops at startup with:
+
+```text
+failed to start broker, cause: failed to start Postgres broker, cause: column epoch of table public.cabby_streams is missing: run ALTER TABLE "public"."cabby_streams" ADD COLUMN epoch TEXT or set --postgres_auto_migrate=true
+```
+
+Servers of 0.5 keep working with the column, and streams that exist at the upgrade keep their
+epoch, so connected clients don't resync. While servers of both versions run, a stream first
+written by an upgraded server has two epochs: the messages stored through an upgraded server carry
+the stream's own, those stored through a 0.5 server the shared one. A client whose last message
+came through the other kind of server is told that its position is unknown when it reconnects
+(its history request is rejected), and a server that catches up after a pub/sub outage delivers the
+messages still kept for such a stream a second time. No message is lost. Restart every server
+within one upgrade; don't leave a mixed set running.
+
 ### `UNLOGGED` tables
 
 By default every table but the outbox is `UNLOGGED`: writes skip the write-ahead log, which makes
@@ -343,6 +377,22 @@ The epoch goes with them, so after a database crash Cabby creates a new epoch an
 cleanly instead of resuming from offsets that no longer exist. `UNLOGGED` tables are not copied to
 streaming replicas. With `--postgres_unlogged=false` Cabby creates regular tables; to switch
 existing ones, run `ALTER TABLE ... SET LOGGED` (or `SET UNLOGGED`).
+
+With regular tables, a restore to an earlier point (a point-in-time restore, or a failover to a
+replica that had not received the newest writes) can bring a stream's offsets back while its epoch
+stays: its next messages then take offsets that already named other messages, and clients and
+servers holding the newer positions miss them. After such a restore, empty the stream tables and
+delete the shared epoch (the servers may keep running):
+
+```sql
+TRUNCATE "public"."cabby_streams", "public"."cabby_history";
+DELETE FROM "public"."cabby_meta" WHERE key = 'epoch';
+```
+
+Every stream then starts again at offset 1 in a new epoch, and clients holding older positions
+resync. The history is gone; sessions are kept. Deleting the shared epoch alone is not enough:
+a stream's own epoch is stored in its row. With the default `UNLOGGED` tables there is nothing to
+do: a restored database or a promoted replica has them empty.
 
 ## Creating the tables yourself
 

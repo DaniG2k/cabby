@@ -1319,7 +1319,7 @@ fn deviation_d071_postgres_a_missing_epoch_column_fails_the_start_without_auto_m
         "column epoch of table {}.cabby_streams is missing: run {statement} or set --postgres_auto_migrate=true",
         scope.schema
     );
-    assert!(err.message.ends_with(&expected), "{}", err.message);
+    assert_eq!(format!("failed to start Postgres broker, cause: {expected}"), err.message);
 
     scope.execute(&statement);
     broker.start().expect("start once the column exists");
