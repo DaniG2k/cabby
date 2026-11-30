@@ -48,6 +48,11 @@ pub struct StreamMessageMetadata {
     pub exclude_socket: String,
     pub broadcast_type: String,
     pub transient: bool,
+    /// The message is a whisper (Cabby): the hub delivers it only to the
+    /// subscriptions that take whispers on its stream. Not a JSON field:
+    /// between servers a whisper is the [`WHISPER_COMMAND`] carrying the
+    /// message ([`crate::pubsub::stream_publication`]).
+    pub whisper: bool,
     /// The sequence number of a presence announcement recorded by a broker
     /// shared by several nodes (D-143, [`crate::broker::DeliveredPresence`]);
     /// 0 for none.
@@ -385,10 +390,13 @@ impl RemoteCommandMessage {
         Self { command: WHISPER_COMMAND.to_owned(), payload: crate::gojson::to_string(msg) }
     }
 
-    /// The stream message of a [`WHISPER_COMMAND`].
+    /// The stream message of a [`WHISPER_COMMAND`], marked as a whisper.
     pub fn to_whisper_message(&self) -> Result<StreamMessage, DecodeError> {
         match pub_sub_message_from_json(self.payload.as_bytes())? {
-            PubSubMessage::Stream(msg) => Ok(msg),
+            PubSubMessage::Stream(mut msg) => {
+                msg.meta.get_or_insert_with(StreamMessageMetadata::default).whisper = true;
+                Ok(msg)
+            }
             _ => Err(DecodeError("a whisper's payload is not a stream message".to_owned())),
         }
     }

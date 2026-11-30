@@ -246,7 +246,9 @@ impl Subscriber for RedisSubscriber {
     }
 
     fn broadcast(&self, msg: &StreamMessage) {
-        self.publish(&self.prefix.channel(&msg.stream), Published::Stream(msg), cabby_core::gojson::to_vec(msg));
+        cabby_core::pubsub::stream_publication(msg, |published, json| {
+            self.publish(&self.prefix.channel(&msg.stream), published, json)
+        });
     }
 
     fn broadcast_command(&self, cmd: &RemoteCommandMessage) {
@@ -362,7 +364,7 @@ impl Subscriber for NatsSubscriber {
     }
 
     fn broadcast(&self, msg: &StreamMessage) {
-        self.publish(&msg.stream, Published::Stream(msg), gojson::to_vec(msg));
+        cabby_core::pubsub::stream_publication(msg, |published, json| self.publish(&msg.stream, published, json));
     }
 
     fn broadcast_command(&self, cmd: &RemoteCommandMessage) {

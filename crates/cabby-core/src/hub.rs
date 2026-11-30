@@ -78,8 +78,8 @@ pub trait HubSession: Send + Sync {
     fn disconnect_with_message(&self, msg: &EncodedMessage, code: &str);
 
     /// Whether the session's subscription `identifier` takes whispers on
-    /// `stream` (its whisper stream is `stream`): [`Hub::whisper`] delivers
-    /// only to those. None by default.
+    /// `stream` (its whisper stream is `stream`): a whisper (`meta.whisper`)
+    /// is delivered only to those. None by default.
     fn whispers_to(&self, _identifier: &str, _stream: &str) -> bool {
         false
     }
@@ -161,17 +161,8 @@ pub fn build_message(msg: &StreamMessage, identifier: &str) -> EncodedMessage {
 
 // ---------------------------------------------------------------- gate ---
 
-/// Who of a stream's subscribers a message is for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Audience {
-    /// Every subscriber.
-    All,
-    /// The subscriptions that take whispers on the stream ([`HubSession::whispers_to`]).
-    Whispers,
-}
-
 enum GateCommand {
-    Broadcast(StreamMessage, Audience),
+    Broadcast(StreamMessage),
     Stop,
 }
 
@@ -286,13 +277,16 @@ struct GateShared<S: ?Sized> {
 type Garbage<S> = (Option<Subscriber<S>>, Option<StreamSubscribers<S>>, Option<Arc<Snapshot<S>>>);
 
 impl<S: ?Sized + HubSession> GateShared<S> {
-    fn perform_broadcast(&self, msg: &StreamMessage, audience: Audience) {
+    /// Delivers `msg` to the stream's subscribers; a whisper only to those
+    /// that take whispers on the stream ([`HubSession::whispers_to`]).
+    fn perform_broadcast(&self, msg: &StreamMessage) {
         let snapshot = match read(&self.streams).get(&msg.stream) {
             Some(subs) => subs.snapshot(),
             None => return,
         };
 
         let exclude = msg.meta.as_ref().map_or("", |m| m.exclude_socket.as_str());
+        let whisper = msg.meta.as_ref().is_some_and(|m| m.whisper);
         let shared_template = snapshot.groups.len() > 1;
         let mut template: Option<Reply> = None;
 
@@ -302,7 +296,7 @@ impl<S: ?Sized + HubSession> GateShared<S> {
                 if !exclude.is_empty() && *member.sid == *exclude {
                     continue;
                 }
-                if audience == Audience::Whispers && !member.session.whispers_to(&group.identifier, &msg.stream) {
+                if whisper && !member.session.whispers_to(&group.identifier, &msg.stream) {
                     continue;
                 }
                 let encoded = encoded.get_or_insert_with(|| {
@@ -333,8 +327,8 @@ fn gate_loop<S: ?Sized + HubSession>(shared: Arc<GateShared<S>>, queue: Receiver
         match cmd {
             // A panicking session must not end the gate's deliveries for every other
             // stream it serves (D-013; a Go panic would end the process).
-            GateCommand::Broadcast(msg, audience) => {
-                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| shared.perform_broadcast(&msg, audience)));
+            GateCommand::Broadcast(msg) => {
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| shared.perform_broadcast(&msg)));
             }
             GateCommand::Stop => return,
         }
@@ -381,22 +375,12 @@ impl<S: ?Sized + HubSession> Gate<S> {
     /// queued before this returns, so one caller's messages enter the queue in
     /// the order it sent them.
     pub fn broadcast(&self, msg: StreamMessage) {
-        self.enqueue(msg, Audience::All);
-    }
-
-    /// [`Gate::broadcast`] for the subscriptions that take whispers on the
-    /// stream ([`HubSession::whispers_to`]).
-    pub fn whisper(&self, msg: StreamMessage) {
-        self.enqueue(msg, Audience::Whispers);
-    }
-
-    fn enqueue(&self, msg: StreamMessage, audience: Audience) {
         log_debug!(self.log, "schedule broadcast", "stream" => &msg.stream, "message" => msg.log_value());
         if !read(&self.shared.streams).contains_key(&msg.stream) {
             log_debug!(self.log, "no sessions", "stream" => &msg.stream);
             return;
         }
-        match self.queue.try_send(GateCommand::Broadcast(msg, audience)) {
+        match self.queue.try_send(GateCommand::Broadcast(msg)) {
             // Disconnected only when the loop has ended (context cancelled): the
             // message is dropped.
             Ok(()) | Err(TrySendError::Disconnected(_)) => {}
@@ -654,16 +638,11 @@ impl<S: ?Sized + HubSession> Hub<S> {
         });
     }
 
-    /// Enqueues a pre-built stream message.
+    /// Enqueues a pre-built stream message. A whisper (`meta.whisper`) reaches
+    /// only the subscriptions that take whispers on its stream
+    /// ([`HubSession::whispers_to`]).
     pub fn broadcast_message(&self, msg: StreamMessage) {
         self.inner.gate(&msg.stream).broadcast(msg);
-    }
-
-    /// Enqueues a whisper: delivered only to the subscriptions that take
-    /// whispers on its stream ([`HubSession::whispers_to`]), never to the
-    /// session its `exclude_socket` names.
-    pub fn whisper(&self, msg: StreamMessage) {
-        self.inner.gate(&msg.stream).whisper(msg);
     }
 
     /// Number of registered sessions.
@@ -1390,9 +1369,13 @@ mod tests {
         subscribe("no-whispers", &[], "a");
         subscribe("whispers-elsewhere", &[("a", "t")], "a");
 
-        let meta =
-            common::StreamMessageMetadata { exclude_socket: "sender".into(), transient: true, ..Default::default() };
-        hub.whisper(StreamMessage {
+        let meta = common::StreamMessageMetadata {
+            exclude_socket: "sender".into(),
+            transient: true,
+            whisper: true,
+            ..Default::default()
+        };
+        hub.broadcast_message(StreamMessage {
             stream: "s".into(),
             data: "\"psst\"".into(),
             meta: Some(meta),

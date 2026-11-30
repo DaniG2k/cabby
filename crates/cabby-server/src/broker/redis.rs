@@ -1789,6 +1789,7 @@ mod tests {
             broadcast_type: "whisper".into(),
             transient: false,
             presence_seq: 0,
+            ..Default::default()
         };
         for meta in [None, Some(meta)] {
             let msg = StreamMessage { stream: "s<1>".into(), data: "{\"a\":\"&\"}".into(), meta, ..Default::default() };

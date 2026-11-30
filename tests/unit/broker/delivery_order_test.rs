@@ -206,6 +206,7 @@ fn deviation_d144_redis_broker_publishes_from_its_script_in_offset_order() {
         broadcast_type: "whisper".into(),
         transient: false,
         presence_seq: 0,
+        ..Default::default()
     };
     let with_meta = StreamMessage { meta: Some(meta), ..msg(&stream, 0, 0) };
     broker.handle_broadcast(&with_meta).expect("broadcast");

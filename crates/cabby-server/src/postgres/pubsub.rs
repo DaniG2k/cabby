@@ -659,8 +659,10 @@ impl Subscriber for PostgresSubscriber {
     }
 
     fn broadcast(&self, msg: &StreamMessage) {
-        let envelope = encode("s", &cabby_core::gojson::to_vec(msg));
-        self.publish(self.names.stream_channel(&msg.stream), Published::Stream(msg), envelope);
+        cabby_core::pubsub::stream_publication(msg, |published, json| {
+            let kind = if matches!(published, Published::Command(_)) { "c" } else { "s" };
+            self.publish(self.names.stream_channel(&msg.stream), published, encode(kind, &json));
+        });
     }
 
     fn broadcast_command(&self, cmd: &RemoteCommandMessage) {

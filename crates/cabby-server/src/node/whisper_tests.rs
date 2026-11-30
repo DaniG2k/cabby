@@ -62,8 +62,9 @@ impl Wire {
 }
 
 impl Broadcaster for Wire {
+    /// As the Redis subscriber publishes on the stream's channel.
     fn broadcast(&self, msg: &StreamMessage) {
-        self.deliver(cabby_core::gojson::to_vec(msg));
+        cabby_core::pubsub::stream_publication(msg, |_, json| self.deliver(json));
     }
     fn broadcast_command(&self, msg: &RemoteCommandMessage) {
         self.deliver(cabby_core::gojson::to_vec(msg));
@@ -311,9 +312,10 @@ fn pubsub_peers_on_two_servers_whisper_to_each_other() {
 }
 
 /// Between servers a whisper is the remote command `whisper` with the stream
-/// message as its payload: a server that does not know the command (Cabby
-/// 0.5 handles `disconnect` only) delivers it to nobody, so it never reaches
-/// that server's other subscribers as a broadcast.
+/// message as its payload, published on the stream's channel (in order with
+/// the stream's other messages): a server that does not know the command
+/// (Cabby 0.5 handles `disconnect` only) delivers it to nobody, so it never
+/// reaches that server's other subscribers as a broadcast.
 #[test]
 fn a_whisper_travels_between_servers_as_a_command_older_servers_ignore() {
     let cluster = Cluster::new(1);

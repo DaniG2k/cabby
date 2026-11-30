@@ -1464,10 +1464,10 @@ impl Node {
 
     /// Sends the message to the session's whisper stream (from the channel
     /// state), excluding the sender; ignored without a whisper stream (upstream
-    /// `Whisper`). It is published as a [`WHISPER_COMMAND`], which every
-    /// server delivers only to the subscriptions that take whispers on the
-    /// stream (see [`Node::execute_remote_command`]); with
-    /// `whisper_to_all_subscribers`, as a broadcast to the stream, which
+    /// `Whisper`). It is marked as a whisper, so every server delivers it only
+    /// to the subscriptions that take whispers on the stream (between servers
+    /// it is a [`WHISPER_COMMAND`] on the stream's channel); with
+    /// `whisper_to_all_subscribers`, it is a broadcast to the stream, which
     /// reaches every subscriber.
     pub fn whisper(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
         let stream = s.channel_state_field(&msg.identifier, WHISPER_STREAM_STATE);
@@ -1480,16 +1480,16 @@ impl Node {
         let broadcast = StreamMessage {
             stream,
             data: data_json(&msg.data),
-            meta: Some(StreamMessageMetadata { exclude_socket: s.get_id(), transient: true, ..Default::default() }),
+            meta: Some(StreamMessageMetadata {
+                exclude_socket: s.get_id(),
+                transient: true,
+                whisper: !self.config.whisper_to_all_subscribers,
+                ..Default::default()
+            }),
             ..Default::default()
         };
 
-        let published = if self.config.whisper_to_all_subscribers {
-            self.broker().handle_broadcast(&broadcast)
-        } else {
-            self.broker().handle_command(&RemoteCommandMessage::whisper(&broadcast))
-        };
-        match published {
+        match self.broker().handle_broadcast(&broadcast) {
             Err(e) => log_error!(s.logger(), "failed to whisper", "stream" => &broadcast.stream, "err" => e.message),
             Ok(()) => log_debug!(s.logger(), "whispered", "stream" => &broadcast.stream),
         }
@@ -1540,7 +1540,9 @@ impl Node {
         self.handle_presence_reply(s, &msg.identifier, PRESENCE_LEAVE_TYPE, msg.presence.as_ref(), PresenceBy::Client)
     }
 
-    /// Delivers a stream message to local sessions (upstream `Broadcast`).
+    /// Delivers a stream message to local sessions (upstream `Broadcast`); a
+    /// whisper (`meta.whisper`) reaches only the subscriptions that take
+    /// whispers on its stream.
     /// A numbered presence announcement (D-143) that this node delivered
     /// already, or that is older than one it delivered for the same member,
     /// is dropped.
@@ -1579,15 +1581,11 @@ impl Node {
         }
     }
 
-    /// Delivers a [`WHISPER_COMMAND`] to the subscriptions that take whispers
-    /// on its stream, counted and logged as the broadcast a whisper used to be.
+    /// Delivers a [`WHISPER_COMMAND`] from pub/sub as the whisper it carries
+    /// (see [`Node::broadcast`]).
     fn deliver_whisper(&self, cmd: &RemoteCommandMessage) {
         match cmd.to_whisper_message() {
-            Ok(msg) => {
-                self.metrics.counter_increment(METRICS_BROADCAST_MSG);
-                log_debug!(self.log, "incoming broadcast message", "payload" => msg.log_value());
-                self.hub.whisper(msg);
-            }
+            Ok(msg) => self.broadcast(&msg),
             Err(e) => {
                 self.metrics.counter_increment(METRICS_UNKNOWN_BROADCAST);
                 log_warn!(self.log, "failed to parse whisper", "data" => cmd.log_value(), "error" => e.to_string());
@@ -1721,6 +1719,7 @@ impl Node {
                 broadcast_type: PRESENCE_TYPE.to_owned(),
                 transient: true,
                 presence_seq: seq,
+                ..Default::default()
             }),
             ..Default::default()
         });
