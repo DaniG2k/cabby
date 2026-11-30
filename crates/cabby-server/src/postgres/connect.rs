@@ -1023,8 +1023,10 @@ impl Listener {
         }
     }
 
+    /// Stops listening to `channel`; waits for it to be listened to end.
     pub fn unlisten(&self, channel: &str) {
         if self.shared.lock().desired.remove(channel) {
+            self.shared.changed.notify_all();
             self.shared.wake.notify_one();
         }
     }
@@ -1506,6 +1508,35 @@ mod tests {
         let only_a: BTreeSet<String> = ["a".to_owned()].into();
         assert_eq!(only_a, st.confirmed, "b is no longer reported as listened to");
         assert_eq!(only_a, desired);
+    }
+
+    /// Unlistening a channel wakes whoever waits for it to be listened to:
+    /// the wait ends at once, the channel being no longer wanted, even while
+    /// the connection is down. Before, the wait went on until the connection
+    /// was back or for its whole timeout.
+    #[test]
+    fn an_unlisten_ends_the_waits_for_the_channel() {
+        struct Ignore;
+        impl ListenSink for Ignore {
+            fn notification(&self, _channel: &str, _payload: &str) {}
+        }
+        // Nothing listens on the port: the connection stays down.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut c = PostgresConfig::new();
+        c.url = format!("postgres://u@127.0.0.1:{port}/db?sslmode=disable");
+        let spec = Arc::new(ConnectSpec::from_config(&c, "test").unwrap());
+        let listener =
+            Listener::start(spec, "test", ["a".to_owned()], Arc::new(Ignore), Metrics::none(), Logger::default());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = listener.waiter();
+        std::thread::spawn(move || tx.send(waiter.wait_listening("a", Duration::from_secs(60))));
+        // Gives the waiter time to start waiting: had it not yet, it would
+        // return at once and the test would show nothing.
+        std::thread::sleep(Duration::from_millis(200));
+        listener.unlisten("a");
+
+        assert_eq!(Ok(false), rx.recv_timeout(Duration::from_secs(5)), "the wait ends: `a` is not wanted");
     }
 
     #[test]
