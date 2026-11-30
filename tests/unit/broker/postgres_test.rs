@@ -16,6 +16,8 @@ use std::time::Duration;
 
 use cabby_core::broker::{Broadcaster, Broker, Config};
 use cabby_core::common::{RemoteCommandMessage, StreamMessage, StreamMessageMetadata};
+use cabby_core::logger::Logger;
+use cabby_core::pubsub::{CatchUp, Handler};
 use cabby_server::postgres::{Metrics, PostgresBroadcaster, PostgresBroker, PostgresConfig, PostgresSubscriber};
 use cabby_testkit::jwt::unix_from_now;
 use cabby_testkit::postgres::{PgScope, rust_only};
@@ -972,4 +974,176 @@ fn deviation_d071_postgres_epoch_is_checked_while_a_prune_waits() {
         "the pass still waits"
     );
     holder.execute("ROLLBACK;");
+}
+
+/// A stream that got no message for 10 x `history_ttl`: its deadline and its
+/// history entries are moved into the past (the database clock can't be
+/// advanced) and a pruning pass deletes its row.
+fn prune_quiet_stream(scope: &PgScope, broker: &PostgresBroker, stream: &str) {
+    scope.execute(&format!(
+        "UPDATE {} SET deadline_sec = 0 WHERE stream = '{stream}'; UPDATE {} SET ts_sec = 0 WHERE stream = '{stream}';",
+        scope.table("streams"),
+        scope.table("history"),
+    ));
+    assert!(broker.prune().expect("prune"), "this node held the pruning lock");
+    let left = scope.scalar(&format!("SELECT count(*) FROM {} WHERE stream = '{stream}'", scope.table("streams")));
+    assert_eq!(Some("0".to_owned()), left, "the stream's row is pruned");
+}
+
+/// Broadcasts `data` to `stream` through `broker` and returns the message as
+/// it was fanned out (with its epoch and offset).
+fn stored(broker: &PostgresBroker, rec: &Recorder, stream: &str, data: &str) -> StreamMessage {
+    broker.handle_broadcast(&msg(stream, data)).unwrap();
+    rec.messages().into_iter().find(|m| m.data == data).expect("fanned out")
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_Expire
+/// note: Deviation D-071: a stream whose row was pruned (10 x history_ttl after its last message) and that gets messages again never repeats a position: no (epoch, offset) of its earlier messages names one of the new ones. The prune is driven by moving the stream's deadline into the past.
+#[test]
+fn deviation_d071_postgres_a_stream_pruned_and_written_again_repeats_no_position() {
+    let scope = scope();
+    let rec = Arc::new(Recorder::default());
+    let broker = broker(&scope, &new_config(), Some(rec.clone()));
+    let before: BTreeSet<(String, u64)> =
+        ["a1", "a2", "a3"].iter().map(|d| stored(&broker, &rec, "s", d)).map(|m| (m.epoch, m.offset)).collect();
+    prune_quiet_stream(&scope, &broker, "s");
+
+    for data in ["b1", "b2", "b3"] {
+        let m = stored(&broker, &rec, "s", data);
+        assert!(
+            !before.contains(&(m.epoch.clone(), m.offset)),
+            "{data} at {}:{} repeats a position of {before:?}",
+            m.epoch,
+            m.offset
+        );
+    }
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_FromOffset/With_unknown_epoch
+/// note: Deviation D-071: a client that comes back with a position from before its stream was pruned and written again is told that position is gone (an error), not handed the new messages as the history after it; a position of the new messages is served.
+#[test]
+fn deviation_d071_postgres_a_position_from_before_a_prune_is_not_found() {
+    let scope = scope();
+    let rec = Arc::new(Recorder::default());
+    let broker = broker(&scope, &new_config(), Some(rec.clone()));
+    let old = stored(&broker, &rec, "s", "a1");
+    stored(&broker, &rec, "s", "a2");
+    prune_quiet_stream(&scope, &broker, "s");
+    let new = stored(&broker, &rec, "s", "b1");
+    stored(&broker, &rec, "s", "b2");
+    stored(&broker, &rec, "s", "b3");
+
+    let history = broker.history_from("s", &old.epoch, old.offset);
+    assert!(history.is_err(), "a position from before the prune: {history:?}");
+
+    let history = broker.history_from("s", &new.epoch, new.offset).expect("history after b1");
+    assert_eq!(vec!["b2", "b3"], history.iter().map(|m| m.data.as_str()).collect::<Vec<_>>());
+}
+
+/// The node behind a pub/sub catch-up: records the data it is handed.
+struct CatchUpNode {
+    broker: Arc<PostgresBroker>,
+    handed: Mutex<Vec<String>>,
+}
+
+impl Handler for CatchUpNode {
+    fn broadcast(&self, msg: &StreamMessage) {
+        self.handed.lock().unwrap().push(msg.data.clone());
+    }
+    fn execute_remote_command(&self, _cmd: &RemoteCommandMessage) {}
+    fn shared_history(&self) -> Option<Arc<dyn Broker>> {
+        Some(self.broker.clone())
+    }
+}
+
+/// A server's pub/sub catch-up on `broker`; the messages that `rec` records
+/// are what another server stores.
+struct CatchUpFixture {
+    scope: PgScope,
+    broker: Arc<PostgresBroker>,
+    rec: Arc<Recorder>,
+    node: Arc<CatchUpNode>,
+    catch_up: Arc<CatchUp>,
+}
+
+impl CatchUpFixture {
+    fn new() -> Self {
+        let scope = scope();
+        let rec = Arc::new(Recorder::default());
+        let broker = Arc::new(broker(&scope, &new_config(), Some(rec.clone())));
+        let node = Arc::new(CatchUpNode { broker: broker.clone(), handed: Mutex::default() });
+        let catch_up = CatchUp::new(node.clone(), Logger::default());
+        catch_up.start();
+        assert!(catch_up.is_enabled());
+        Self { scope, broker, rec, node, catch_up }
+    }
+
+    /// A message stored by another server, not delivered here (yet).
+    fn store(&self, data: &str) -> StreamMessage {
+        stored(&self.broker, &self.rec, "s", data)
+    }
+
+    /// A message stored by another server and delivered here live.
+    fn live(&self, data: &str) {
+        self.catch_up.broadcast(&self.store(data));
+    }
+
+    fn handed(&self) -> Vec<String> {
+        self.node.handed.lock().unwrap().clone()
+    }
+
+    /// Waits (at most 5 s) until as many messages as `expected` were handed
+    /// over, then compares them.
+    fn assert_handed(&self, expected: &[&str]) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while self.handed().len() < expected.len() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(expected, self.handed());
+    }
+}
+
+impl Drop for CatchUpFixture {
+    fn drop(&mut self) {
+        self.catch_up.shutdown();
+    }
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_FromOffset/With_current_epoch
+/// note: Deviation D-146: with the Postgres broker, a stream that kept its subscriber here while its row was pruned and that gets messages again is caught up after a later loss of the pub/sub connection: the messages stored meanwhile through another server are delivered after the ones received live. not_observable on Go: AnyCable has no Postgres broker (D-071).
+#[test]
+fn deviation_d146_postgres_messages_missed_after_a_prune_are_caught_up() {
+    let f = CatchUpFixture::new();
+    f.catch_up.subscribed("s");
+    for data in ["a1", "a2", "a3", "a4", "a5"] {
+        f.live(data);
+    }
+    prune_quiet_stream(&f.scope, &f.broker, "s");
+    f.live("b1");
+    f.live("b2");
+    f.catch_up.lost();
+    f.store("b3");
+    f.store("b4");
+    f.catch_up.restored();
+    f.assert_handed(&["a1", "a2", "a3", "a4", "a5", "b1", "b2", "b3", "b4"]);
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_FromOffset/With_current_epoch
+/// note: Deviation D-146: with the Postgres broker, the offsets a catch-up recovered before a stream's row was pruned don't hide the live messages the stream gets once it is written again. not_observable on Go: AnyCable has no Postgres broker (D-071).
+#[test]
+fn deviation_d146_postgres_live_messages_after_a_prune_are_delivered() {
+    let f = CatchUpFixture::new();
+    f.catch_up.subscribed("s");
+    f.live("a1");
+    f.catch_up.lost();
+    f.store("a2");
+    f.store("a3");
+    f.catch_up.restored();
+    f.assert_handed(&["a1", "a2", "a3"]);
+
+    prune_quiet_stream(&f.scope, &f.broker, "s");
+    for data in ["b1", "b2", "b3", "b4"] {
+        f.live(data);
+    }
+    f.assert_handed(&["a1", "a2", "a3", "b1", "b2", "b3", "b4"]);
 }

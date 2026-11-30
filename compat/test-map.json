@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 365
+      "cases": 369
     },
     "translation": {
       "reviewed": 919,
@@ -27788,10 +27788,28 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::postgres_test::deviation_d071_postgres_a_position_from_before_a_prune_is_not_found",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_FromOffset/With_unknown_epoch"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::postgres_test::deviation_d071_postgres_a_slot_that_cannot_connect_does_not_fail_the_pool",
       "relation": "regression",
       "links": [
         "ef995afb:broker/nats_test.go#TestNATSBroker_Sessions"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::postgres_test::deviation_d071_postgres_a_stream_pruned_and_written_again_repeats_no_position",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Expire"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
@@ -27993,6 +28011,24 @@
       "relation": "regression",
       "links": [
         "ef995afb:broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::postgres_test::deviation_d146_postgres_live_messages_after_a_prune_are_delivered",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_FromOffset/With_current_epoch"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::postgres_test::deviation_d146_postgres_messages_missed_after_a_prune_are_caught_up",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_FromOffset/With_current_epoch"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
