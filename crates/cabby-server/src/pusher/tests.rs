@@ -122,9 +122,9 @@ fn served_api(body_timeout: std::time::Duration) -> (Config, Arc<HttpServer>, So
     (conf, server, addr, recorded)
 }
 
-/// D-TBD-large-head on the Pusher REST API's server.
+/// D-150 on the Pusher REST API's server.
 #[test]
-fn deviation_dtbd_a_large_head_closes_the_connection_on_the_api_server() {
+fn deviation_d150_a_large_head_closes_the_connection_on_the_api_server() {
     let (_, server, addr, _) = served_api(crate::server::BODY_READ_TIMEOUT);
     let prefix = "POST /apps/app/events HTTP/1.1\r\nHost: x\r\nContent-Length: 0";
     crate::server::tests::support::assert_closes_after_a_large_head(addr, prefix, 401);

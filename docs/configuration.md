@@ -185,7 +185,7 @@ The Pusher REST API keeps its own `max_body_size` key under `[pusher]` (no flag)
 
 A request's head (the request line and headers) may take up to 1 MiB + 4 KiB. After a request
 whose head is over 64 KiB, the response says `Connection: close` and the server closes the
-connection; WebSocket upgrades are not affected (D-TBD-large-head).
+connection; WebSocket upgrades are not affected (D-150).
 Accepted connections have TCP keep-alive: the first probe after 15 s without traffic, then one
 every 15 s, and the connection is closed after 9 unanswered probes.
 

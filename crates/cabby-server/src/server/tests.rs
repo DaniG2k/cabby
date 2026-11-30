@@ -177,7 +177,7 @@ pub(crate) mod support {
         assert_eq!(ACCEPTED_KEEP_ALIVE, server_socket_options(&mut connect(addr)));
     }
 
-    /// Pins D-TBD-large-head on the server at `addr`, for the request `prefix`
+    /// Pins D-150 on the server at `addr`, for the request `prefix`
     /// (answered `status`): after a head of [`LARGE_HEAD_BYTES`] bytes the connection
     /// serves another request; after a head one byte longer, the response says
     /// `Connection: close` and the server closes the connection.
@@ -650,15 +650,15 @@ fn accepts_net_http_sized_headers() {
     server.shutdown();
 }
 
-// --- Connections after a large request head (D-TBD-large-head) -----------------
+// --- Connections after a large request head (D-150) -----------------
 
-/// Pins D-TBD-large-head: a request whose head is over 64 KiB is answered,
+/// Pins D-150: a request whose head is over 64 KiB is answered,
 /// then the connection is closed instead of being kept for another request;
 /// smaller heads keep the connection, also when a large head is still
 /// accepted. The API server and the other listeners are pinned in their
 /// modules.
 #[test]
-fn deviation_dtbd_a_large_head_closes_the_connection_after_its_response() {
+fn deviation_d150_a_large_head_closes_the_connection_after_its_response() {
     let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
     server.setup_handler("/health", health_endpoint());
     let addr = start(&server);
@@ -677,7 +677,7 @@ fn deviation_dtbd_a_large_head_closes_the_connection_after_its_response() {
 /// The size is each request's own: many requests whose heads add up to far
 /// more than the limit, none of them large, keep their connection.
 #[test]
-fn deviation_dtbd_small_heads_that_add_up_past_the_limit_keep_the_connection() {
+fn deviation_d150_small_heads_that_add_up_past_the_limit_keep_the_connection() {
     let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
     server.setup_handler("/health", health_endpoint());
     let addr = start(&server);
@@ -692,9 +692,9 @@ fn deviation_dtbd_small_heads_that_add_up_past_the_limit_keep_the_connection() {
     server.shutdown();
 }
 
-/// D-TBD-large-head on the API server, as the CLI mounts it.
+/// D-150 on the API server, as the CLI mounts it.
 #[test]
-fn deviation_dtbd_a_large_head_closes_the_connection_on_the_api_server() {
+fn deviation_d150_a_large_head_closes_the_connection_on_the_api_server() {
     let (server, addr, _) = api_support::api_server("sekret", crate::api::DEFAULT_MAX_BODY_SIZE);
     assert_closes_after_a_large_head(addr, "POST /api/publish HTTP/1.1\r\nHost: x\r\nContent-Length: 0", 401);
     server.shutdown();
@@ -704,7 +704,7 @@ fn deviation_dtbd_a_large_head_closes_the_connection_on_the_api_server() {
 /// a large head is written whole, as to any request, and the connection is
 /// closed once it ends; after a small head it is kept, as before.
 #[test]
-fn deviation_dtbd_a_streamed_response_to_a_large_head_is_written_whole_then_closed() {
+fn deviation_d150_a_streamed_response_to_a_large_head_is_written_whole_then_closed() {
     use futures_util::StreamExt as _;
 
     let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
@@ -734,7 +734,7 @@ fn deviation_dtbd_a_streamed_response_to_a_large_head_is_written_whole_then_clos
 /// A WebSocket-style upgrade with a large head is upgraded as before: the
 /// `101` keeps its `Connection: upgrade` and the socket is handed over.
 #[test]
-fn deviation_dtbd_an_upgrade_with_a_large_head_is_upgraded() {
+fn deviation_d150_an_upgrade_with_a_large_head_is_upgraded() {
     let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
     server.setup_handler("/echo", echo_upgrade());
     let addr = start(&server);

@@ -705,9 +705,9 @@ mod tests {
         server.shutdown();
     }
 
-    /// D-TBD-large-head on the broadcast endpoint's server.
+    /// D-150 on the broadcast endpoint's server.
     #[test]
-    fn deviation_dtbd_a_large_head_closes_the_connection() {
+    fn deviation_d150_a_large_head_closes_the_connection() {
         let (server, addr, _) = served(crate::server::BODY_READ_TIMEOUT);
         let prefix = "POST /_broadcast HTTP/1.1\r\nHost: x\r\nContent-Length: 0";
         crate::server::tests::support::assert_closes_after_a_large_head(addr, prefix, 401);

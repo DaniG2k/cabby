@@ -615,9 +615,9 @@ mod dedicated_server_tests {
         assert_eq!(7, server.max_conn());
     }
 
-    /// D-TBD-large-head on the dedicated metrics server.
+    /// D-150 on the dedicated metrics server.
     #[test]
-    fn deviation_dtbd_a_large_head_closes_the_connection_on_the_dedicated_server() {
+    fn deviation_d150_a_large_head_closes_the_connection_on_the_dedicated_server() {
         let metrics = Metrics::new(Vec::new(), 0);
         let server = metrics.dedicated_server("127.0.0.1", 0, "/metrics", &ServerDefaults::default()).unwrap();
         let addr = start(&server);

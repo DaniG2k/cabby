@@ -95,7 +95,7 @@ const MAX_HEADERS: usize = 1024;
 
 /// A request whose head took more than this many bytes to read is answered
 /// with `Connection: close`, and the connection is closed after the response
-/// (D-TBD-large-head). hyper's read buffer grows to hold the head it reads and
+/// (D-150). hyper's read buffer grows to hold the head it reads and
 /// keeps that capacity for the life of the connection, and a keep-alive
 /// connection may stay open indefinitely: closing after a large head keeps an
 /// idle connection's buffer to about twice this size instead of
