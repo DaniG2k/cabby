@@ -504,7 +504,7 @@ fn deviation_d138_cluster_node_certificates_for_their_addresses_connect() {
 
 /// regression-for: redis/config_test.go#TestCluster
 /// regression-for: redis/config_test.go#TestTLS
-/// note: Deviation D-138: every node's certificate is issued for DNS:redis.test only, not for 127.0.0.1, the address in --redis_url (by the CA given with --redis_tls_ca_cert_path). Cabby refuses it at startup: pub/sub and the Redis broadcaster fail to connect (error="invalid peer certificate: certificate not valid for name \"127.0.0.1\"; certificate is only valid for DnsName(\"redis.test\")"), and so does the Redis Streams broadcaster, whose cluster connection prefixes the text with "Failed to create initial connections - Io: "; all three keep retrying. The Redis broker stops the server (failed to start broker, cause: failed to start the Redis broker, cause: ...). Go connects without verifying.
+/// note: Deviation D-138: every node's certificate is issued for DNS:redis.test only, not for 127.0.0.1, the address in --redis_url (by the CA given with --redis_tls_ca_cert_path). Cabby refuses it at startup: pub/sub and the Redis broadcaster fail to connect (error="invalid peer certificate: certificate not valid for name \"127.0.0.1\"; certificate is only valid for DnsName(\"redis.test\")"); all three keep retrying. The Redis Streams broadcaster's error names the node and the name its certificate must carry (error="Redis Cluster node 127.0.0.1:<port>: invalid peer certificate: ...; its certificate must be valid for 127.0.0.1, the host of its --redis_url address"), and the Redis broker stops the server with the same text (failed to start broker, cause: failed to start the Redis broker, cause: Redis Cluster node ...). Go connects without verifying.
 /// note: With --redis_tls_verify=false both servers connect and warn that the certificate is not verified, and Cabby's Redis broker is ready, publishes and keeps a member's presence. With --redis_tls_verify=true Go refuses it too (x509: cannot validate certificate for 127.0.0.1 because it doesn't contain any IP SANs).
 #[test]
 fn deviation_d138_cluster_certificate_for_another_name_is_refused() {
@@ -515,7 +515,11 @@ fn deviation_d138_cluster_certificate_for_another_name_is_refused() {
 
     let (sut, outcomes) = three_connections(&cluster, &urls, &[ca_flag.as_str()], &[]);
     let refused = Failed(mismatch.to_owned());
-    let cluster_refused = Failed(format!("Failed to create initial connections - Io: {mismatch}"));
+    let named = format!(
+        "Redis Cluster node 127.0.0.1:{}: {mismatch}; its certificate must be valid for 127.0.0.1, the host of its --redis_url address",
+        cluster.tls_port(0)
+    );
+    let cluster_refused = Failed(named.clone());
     let expected =
         if cabby() { [refused.clone(), refused, cluster_refused] } else { [Connected, Connected, Connected] };
     assert_eq!(expected, outcomes, "{}", sut.process.output());
@@ -531,9 +535,8 @@ fn deviation_d138_cluster_certificate_for_another_name_is_refused() {
     } else {
         let failed = broker_start_error(&redis_url(&urls), &[ca_flag.as_str()], &[]);
         assert!(
-            failed.contains(&format!(
-                "failed to start broker, cause: failed to start the Redis broker, cause: Failed to create initial connections - Io: {mismatch}"
-            )),
+            failed
+                .contains(&format!("failed to start broker, cause: failed to start the Redis broker, cause: {named}")),
             "{failed}"
         );
     }
@@ -545,6 +548,37 @@ fn deviation_d138_cluster_certificate_for_another_name_is_refused() {
     if cabby() {
         let sut = publishing_broker(&redis_url(&urls), &[ca_flag.as_str(), "--redis_tls_verify=false"], &[]);
         assert!(warns(&sut), "{}", sut.process.output());
+    }
+}
+
+/// regression-for: redis/config_test.go#TestCluster
+/// regression-for: redis/config_test.go#TestTLS
+/// note: Deviation D-138: every node's certificate is issued for DNS:localhost only, the host in --redis_url (rediss://localhost:<port> for each node), while the nodes announce 127.0.0.1. Cabby checks a node the cluster names against the address it announces: pub/sub and the Redis broadcaster, which use the nodes of the URL, connect; the Redis Streams broadcaster fails to connect, and keeps retrying, with error="Redis Cluster node 127.0.0.1:<port>: invalid peer certificate: certificate not valid for name \"127.0.0.1\"; certificate is only valid for DnsName(\"localhost\"); its certificate must be valid for 127.0.0.1, the address the node announces", and the Redis broker stops the server with the same text.
+/// note: On Go the case runs with --redis_tls_verify=true.
+#[test]
+fn deviation_d138_cluster_node_certificate_for_the_url_host_only() {
+    let cluster = TlsRedisCluster::start("d138-cluster-url-host", &cluster_options(&["DNS:localhost"]));
+    let ca_flag = format!("--redis_tls_ca_cert_path={}", cluster.pki.ca());
+    let urls = cluster.urls("localhost");
+    let named = format!(
+        "Redis Cluster node 127.0.0.1:{}: invalid peer certificate: certificate not valid for name \"127.0.0.1\"; certificate is only valid for DnsName(\"localhost\"); its certificate must be valid for 127.0.0.1, the address the node announces",
+        cluster.tls_port(0)
+    );
+    let verify = if cabby() { None } else { Some("--redis_tls_verify=true") };
+    let extra: Vec<&str> = [Some(ca_flag.as_str()), verify].into_iter().flatten().collect();
+    let (sut, outcomes) = three_connections(&cluster, &urls, &extra, &[]);
+    let expected =
+        if cabby() { [Connected, Connected, Failed(named.clone())] } else { [Connected, Connected, Connected] };
+    assert_eq!(expected, outcomes, "{}", sut.process.output());
+    drop(sut);
+
+    if cabby() {
+        let failed = broker_start_error(&redis_url(&urls), &[ca_flag.as_str()], &[]);
+        assert!(
+            failed
+                .contains(&format!("failed to start broker, cause: failed to start the Redis broker, cause: {named}")),
+            "{failed}"
+        );
     }
 }
 
@@ -605,7 +639,7 @@ fn broker_error_for(sut: &Sut, stream: &str, data: &str) -> String {
 /// regression-for: redis/config_test.go#TestCluster
 /// regression-for: redis/config_test.go#TestTLS
 /// note: Deviation D-138 (with D-069): a cluster whose first two nodes hold every slot, with certificates for 127.0.0.1, and a third node with none, whose certificate is issued for DNS:redis.test only (all by the CA given with --redis_tls_ca_cert_path). The Redis broker (--redis_broker_timeout=2) starts and stores broadcasts; then the slot of a stream moves to the third node, so the broker's next broadcast to it is redirected there (MOVED).
-/// note: Cabby refuses the third node's certificate, and the Redis client keeps retrying until the broker's operation times out: the broadcast is answered 501 and not stored anywhere (failed to add message to Redis stream: stream=..., cause: operation timed out after 2s; the line does not name the certificate). Broadcasts to the other nodes' streams are stored and delivered again once the broker's short back-off after a failure is over. With --redis_tls_verify=false the redirected broadcast is stored on the third node and delivered.
+/// note: Cabby refuses the third node's certificate, and the Redis client keeps retrying until the broker's operation times out: the broadcast is answered 501 and not stored anywhere (failed to add message to Redis stream: stream=..., cause: operation timed out after 2s; the line does not name the certificate). The server also logs, once for the node however many broadcasts fail, ERR Redis Cluster node refused ... context=redis node=127.0.0.1:<port> error="invalid peer certificate: certificate not valid for name \"127.0.0.1\"; certificate is only valid for DnsName(\"redis.test\"); its certificate must be valid for 127.0.0.1, the address the node announces". Broadcasts to the other nodes' streams are stored and delivered again once the broker's short back-off after a failure is over. With --redis_tls_verify=false the redirected broadcast is stored on the third node and delivered.
 /// note: not_observable on Go: AnyCable rejects --broker=redis (Unsupported broker adapter: redis).
 #[test]
 fn deviation_d138_cluster_redirect_to_a_node_with_another_name_is_refused() {
@@ -624,6 +658,21 @@ fn deviation_d138_cluster_redirect_to_a_node_with_another_name_is_refused() {
     let line = broker_error_for(&sut, moved, &order::data("moved", 0, 1));
     assert!(line.contains("cause: operation timed out after 2s"), "{line}");
     assert_eq!(Some(0), third_node_keys(), "nothing is stored on the third node");
+    // The node is named, once, by a check of the nodes' certificates.
+    let node = format!("node=127.0.0.1:{}", cluster.tls_port(CLUSTER_NODES - 1));
+    let refusals = || -> Vec<String> {
+        let out = sut.process.output();
+        let refused = |l: &&str| l.contains("ERR Redis Cluster node refused ") && l.contains(&node);
+        out.lines().filter(refused).map(str::to_owned).collect()
+    };
+    let deadline = Instant::now() + DEADLINE;
+    while refusals().is_empty() {
+        assert!(Instant::now() < deadline, "no refusal of {node}:\n{}", sut.process.output());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let line = &refusals()[0];
+    let reason = r#"error="invalid peer certificate: certificate not valid for name \"127.0.0.1\"; certificate is only valid for DnsName(\"redis.test\"); its certificate must be valid for 127.0.0.1, the address the node announces""#;
+    assert!(line.contains(reason), "{line}");
     // The other nodes' streams are stored and delivered as before, once the
     // broker's short back-off after a failure is over.
     let mut client = order::cable_subscriber(&sut, &order::pubsub_identifier("d138-published"));
@@ -633,6 +682,11 @@ fn deviation_d138_cluster_redirect_to_a_node_with_another_name_is_refused() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(2, order::receive_cable(&mut client, 1)[0].offset);
+    // Another broadcast to the moved stream fails the same way; the node is
+    // reported once.
+    assert_eq!(501, broadcast_status(&sut, moved, &order::data("moved", 0, 2)));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(1, refusals().len(), "{}", sut.process.output());
     drop(sut);
 
     let sut = publishing_broker(&redis_url(&urls), &[ca_flag.as_str(), "--redis_tls_verify=false"], &[]);

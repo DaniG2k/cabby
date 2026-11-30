@@ -478,6 +478,11 @@ impl TlsRedisCluster {
         self.nodes.iter().map(|(tls, _)| format!("rediss://{host}:{tls}")).collect::<Vec<_>>().join(",")
     }
 
+    /// Node `node`'s TLS port (the same on the host and in the container).
+    pub fn tls_port(&self, node: usize) -> u16 {
+        self.nodes[node].0.get()
+    }
+
     /// Runs a command on node `node`'s plain port.
     pub fn node_command(&self, node: usize, args: &[&str]) -> Result<Resp> {
         RespConn::connect(local(&self.nodes[node].1), None, 0)?.command(args)
