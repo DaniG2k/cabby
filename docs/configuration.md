@@ -276,6 +276,29 @@ that reconnects with its previous session id gets that session back without the 
 A rolling restart restores sessions as before: each server disconnects its sessions on
 shutdown, which releases their entries, before the clients come back.
 
+## Public streams
+
+`--public_streams` (`CABBY_PUBLIC_STREAMS`, `public` under `[streams]`) lets a client subscribe
+to an unsigned stream name: `{"channel":"$pubsub","stream_name":"..."}` over WebSocket, `?stream=`
+with SSE, a Durable Streams URL without a signed name. `--public` turns public streams on too,
+along with accepting every connection and taking broadcasts without a key.
+
+A public stream is readable by anyone who can name it. There is one namespace of stream names:
+a public subscriber of `chat_42` receives everything broadcast to `chat_42`, whatever channel or
+signed name the stream was meant for (a Turbo Streams name, an application channel's stream),
+live and from its history. Public subscribers always have whispers and presence: they can
+whisper to each other, and join a stream's presence under any id and info they choose. A whisper
+reaches only the stream's subscriptions that take whispers (see [Whispers](#whispers)), so it
+does not reach a Turbo Streams or CableReady subscriber or an application channel without
+whispers on that stream.
+
+What is refused: with the Pusher endpoint configured (`--pusher_app_id` and `--pusher_app_key`),
+public names that start with `private-` (which includes `private-encrypted-`) or `presence-`, the
+channels Pusher subscribers need a signature for; the subscription is rejected (WebSocket and SSE)
+or answered `401` (Durable Streams). A signed name of that form is accepted, and without the
+Pusher endpoint such names are public streams like any other. Use public streams only for data
+every client may read and write; sign stream names otherwise.
+
 ## Whispers
 
 A whisper reaches the subscriptions that take whispers on its stream, and never the client that

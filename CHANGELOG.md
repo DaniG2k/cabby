@@ -232,7 +232,6 @@ Differences from the AnyCable Go server are listed by ID in
   previous session back, announced a join, and kept it until it expired (D-143). The restore now
   records the previous session for 2 x `presence_ttl` + 60 seconds, and a late touch of it adds
   nothing; the server it left stops touching it.
-
 - With the Postgres broker, a stream that got no message for 10 × `--history_ttl` and then got
   messages again reused the offsets of its earlier messages, so one position named two messages: a
   client returning with an earlier position was sent the new messages as its missed history, and
@@ -275,6 +274,12 @@ Differences from the AnyCable Go server are listed by ID in
   background thread (one pipelined operation with the Redis broker), so a broker that does not
   answer cannot delay pings. While the broker does not keep up, at most 8,192 touches wait;
   further ones are dropped and logged at most once every 10 seconds.
+- With `--public_streams` (or `--public`) and the Pusher endpoint configured, public stream names
+  that start with `private-` (including `private-encrypted-`) or `presence-` are refused on
+  WebSocket and SSE `$pubsub` subscriptions and Durable Streams reads; before, a client could
+  subscribe to `private-orders` without a signature, receive that Pusher private channel's events
+  and whisper into it. Signed names of that form are accepted as before. `docs/configuration.md`
+  says what public streams allow ([Public streams](docs/configuration.md#public-streams)).
 
 ### Fixed (new defaults)
 

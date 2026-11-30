@@ -58,8 +58,8 @@ curl -X POST localhost:8090/_broadcast -H 'Content-Type: application/json' \
   -d '{"stream":"demo","data":"{\"text\":\"hello\"}"}'
 ```
 
-Clients connect to `ws://localhost:8080/cable`. `--public` skips authentication, so use it only
-locally. For a Rails app, add the [`cabby-rails`](https://github.com/DaniG2k/cabby-rails) gem
+Clients connect to `ws://localhost:8080/cable`. `--public` skips authentication and makes every
+stream readable by anyone who can name it, so use it only locally. For a Rails app, add the [`cabby-rails`](https://github.com/DaniG2k/cabby-rails) gem
 (`bundle add cabby-rails`, then `bin/rails g cabby:setup`) and start
 `cabby --rpc_host=http://localhost:3000/_cabby --secret=…`; apps on `anycable-rails` keep working
 unchanged. In the browser, `@rails/actioncable` works as it is, and

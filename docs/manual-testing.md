@@ -23,7 +23,9 @@ target/release/cabby --public --broadcast_adapter=http --http_broadcast_port=808
   --metrics_http=/metrics --sse
 ```
 
-- `--public` accepts every connection and subscription without a Rails app (for testing only).
+- `--public` accepts every connection and subscription without a Rails app (for testing only):
+  any client can read, whisper to and join the presence of any stream it can name (see
+  [Public streams](configuration.md#public-streams)).
 - `--broadcast_adapter=http --http_broadcast_port=8080` takes broadcasts as HTTP requests on the
   main port, so no Redis is needed.
 - `--metrics_http=/metrics` and `--sse` turn on the Prometheus endpoint and Server-Sent Events.
