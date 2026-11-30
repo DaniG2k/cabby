@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 331
+      "cases": 332
     },
     "translation": {
       "reviewed": 919,
@@ -28570,6 +28570,15 @@
       "relation": "regression",
       "links": [
         "ef995afb:pubsub/nats_test.go#TestNATSCommon/Broadcast"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::brokers::redis_cluster_connections_get_the_client_name",
+      "relation": "regression",
+      "links": [
+        "ef995afb:redis/config_test.go#TestCluster"
       ],
       "reference_status": "pass",
       "rust_status": "pass"

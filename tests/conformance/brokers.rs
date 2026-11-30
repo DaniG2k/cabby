@@ -276,6 +276,23 @@ fn redis_cluster_publishes_every_broadcast() {
     }
 }
 
+/// regression-for: redis/config_test.go#TestCluster
+/// note: `?client_name=` in the URL of a Redis Cluster names the connections: every PUBLISH the fake cluster gets comes from a connection named with it (rueidis sends the name in HELLO; Cabby with CLIENT SETNAME once its cluster connection is open). Cabby 0.5.9 named only the subscriber's connection.
+#[test]
+fn redis_cluster_connections_get_the_client_name() {
+    let cluster = FakeRedisCluster::start(Duration::ZERO);
+    let port = cluster.addr().port();
+    let url = format!("--redis_url=redis://127.0.0.1:{port}?client_name=cabby-node,redis://localhost:{port}");
+    let sut = public_server(&["--pubsub=redis", &url]);
+    let missing = missing_cluster_deliveries(&sut, "named", 5);
+    assert!(missing.is_empty(), "not delivered: {missing:?}\nSUT output:\n{}", sut.process.output());
+    let names = cluster.publisher_names();
+    assert!(
+        !names.is_empty() && names.iter().all(|n| n.as_deref() == Some("cabby-node")),
+        "names of the publishing connections: {names:?}"
+    );
+}
+
 /// regression-for: redis/config_test.go#TestBasic
 /// note: Review finding M9: with a single Redis URL, rueidis probes the server with CLUSTER SLOTS (CLUSTER SHARDS from Redis 7) and uses a cluster client when it is a cluster node; Cabby always used a plain connection.
 #[test]

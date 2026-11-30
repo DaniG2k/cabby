@@ -381,16 +381,23 @@ impl ConnectSpec {
         for client in clients {
             match client.get_multiplexed_async_connection_with_config(config).await {
                 Ok(mut conn) => {
-                    if !self.client_name.is_empty() {
-                        let _: RedisResult<Value> =
-                            redis::cmd("CLIENT").arg("SETNAME").arg(&self.client_name).query_async(&mut conn).await;
-                    }
+                    self.set_name(&mut conn).await;
                     return Ok(conn);
                 }
                 Err(e) => last = Some(e),
             }
         }
         Err(last.unwrap_or_else(|| redis::RedisError::from((redis::ErrorKind::Io, "no Redis address to connect to"))))
+    }
+
+    /// Names the connection with the URL's `client_name`, if any (on a
+    /// cluster connection, the connection to each node it holds). A failure
+    /// leaves the connection unnamed.
+    async fn set_name(&self, conn: &mut impl ConnectionLike) {
+        if !self.client_name.is_empty() {
+            let _: RedisResult<Value> =
+                redis::cmd("CLIENT").arg("SETNAME").arg(&self.client_name).query_async(conn).await;
+        }
     }
 
     /// A dedicated RESP3 connection whose pushes (messages, subscription
@@ -446,7 +453,11 @@ impl ConnectSpec {
             builder = builder.certs(certs);
         }
         let client = builder.build()?;
-        Ok(Commands::Cluster(client.get_async_connection().await?))
+        let mut conn = client.get_async_connection().await?;
+        // The `redis` crate sends `CLIENT SETNAME` to every node it is
+        // connected to; a node it connects to later is not named.
+        self.set_name(&mut conn).await;
+        Ok(Commands::Cluster(conn))
     }
 }
 

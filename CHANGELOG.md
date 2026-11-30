@@ -107,6 +107,10 @@ Differences from the AnyCable Go server are listed by ID in
   so it reconnected every 10 s. Connections to Redis send TCP keepalive probes every
   `--redis_keepalive_interval`, so a dead connection is still noticed. Shutdown no longer waits
   for such a read: it removes the consumer on a new connection (D-147).
+- Redis Cluster: `?client_name=` in the Redis URL names the commands connection too (publishing,
+  Redis Streams, the Redis broker), with `CLIENT SETNAME` to every node once it is connected; only
+  the pub/sub subscriber's connection was named. A node the connection reaches later (after a
+  topology change) is not named until Cabby opens the connection again.
 
 ### Changed
 

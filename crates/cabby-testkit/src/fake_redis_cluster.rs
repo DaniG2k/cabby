@@ -1,7 +1,8 @@
 //! A fake single-node Redis Cluster for pub/sub: it owns every slot, answers
 //! the connection handshakes of the `redis` crate and rueidis (RESP2 and
 //! RESP3), `CLUSTER SLOTS`, `PING`, `SUBSCRIBE`/`UNSUBSCRIBE` and `PUBLISH`
-//! (delivered to its subscribers), and records every `PUBLISH`.
+//! (delivered to its subscribers), and records every `PUBLISH` with the name
+//! of the connection that sent it (`CLIENT SETNAME`, or `SETNAME` in `HELLO`).
 //!
 //! A real cluster node routes keyed commands by slot; clients check that a
 //! pipeline stays within one slot. That client-side check is what the fake
@@ -20,6 +21,7 @@ type Writer = Arc<Mutex<TcpStream>>;
 struct Client {
     writer: Writer,
     resp3: bool,
+    name: Option<String>,
 }
 
 #[derive(Default)]
@@ -28,6 +30,8 @@ struct State {
     subscribers: HashMap<Vec<u8>, Vec<u64>>,
     clients: HashMap<u64, Client>,
     published: Vec<String>,
+    /// The name of the connection of each of `published`.
+    publishers: Vec<Option<String>>,
     /// Command names (with the subcommand for `CLUSTER` and `CLIENT`).
     commands: Vec<String>,
 }
@@ -100,6 +104,11 @@ impl FakeRedisCluster {
         lock(&self.state).published.clone()
     }
 
+    /// The client name of the connection of every `PUBLISH`, in arrival order.
+    pub fn publisher_names(&self) -> Vec<Option<String>> {
+        lock(&self.state).publishers.clone()
+    }
+
     /// Every command received (`CLUSTER SLOTS`, `PUBLISH`, ...), in arrival order.
     pub fn commands(&self) -> Vec<String> {
         lock(&self.state).commands.clone()
@@ -108,7 +117,7 @@ impl FakeRedisCluster {
 
 fn serve(id: u64, conn: TcpStream, addr: SocketAddr, state: &Mutex<State>, publish_delay: Duration) {
     let writer: Writer = Arc::new(Mutex::new(conn.try_clone().expect("clone fake cluster connection")));
-    lock(state).clients.insert(id, Client { writer: Arc::clone(&writer), resp3: false });
+    lock(state).clients.insert(id, Client { writer: Arc::clone(&writer), resp3: false, name: None });
     let mut reader = BufReader::new(conn);
     while let Some(args) = read_command(&mut reader) {
         let Some(name) = args.first().map(|a| a.to_ascii_uppercase()) else { continue };
@@ -128,8 +137,12 @@ fn serve(id: u64, conn: TcpStream, addr: SocketAddr, state: &Mutex<State>, publi
         match name.as_slice() {
             b"HELLO" => {
                 let v3 = args.get(1).is_some_and(|v| v == b"3");
+                let name = args.iter().position(|a| a.eq_ignore_ascii_case(b"SETNAME")).and_then(|i| args.get(i + 1));
                 if let Some(c) = lock(state).clients.get_mut(&id) {
                     c.resp3 = v3;
+                    if let Some(name) = name {
+                        c.name = Some(String::from_utf8_lossy(name).into_owned());
+                    }
                 }
                 // 6.2: rueidis probes with CLUSTER SLOTS (CLUSTER SHARDS from 7.0).
                 out.extend_from_slice(if v3 { b"%3\r\n" } else { b"*6\r\n" });
@@ -139,6 +152,12 @@ fn serve(id: u64, conn: TcpStream, addr: SocketAddr, state: &Mutex<State>, publi
                 }
                 bulk(&mut out, b"proto");
                 out.extend_from_slice(if v3 { b":3\r\n" } else { b":2\r\n" });
+            }
+            b"CLIENT" if args.get(1).is_some_and(|a| a.eq_ignore_ascii_case(b"SETNAME")) => {
+                if let (Some(c), Some(name)) = (lock(state).clients.get_mut(&id), args.get(2)) {
+                    c.name = Some(String::from_utf8_lossy(name).into_owned());
+                }
+                out.extend_from_slice(b"+OK\r\n");
             }
             b"AUTH" | b"SELECT" | b"READONLY" | b"READWRITE" | b"CLIENT" => out.extend_from_slice(b"+OK\r\n"),
             b"PING" => out.extend_from_slice(b"+PONG\r\n"),
@@ -173,6 +192,8 @@ fn serve(id: u64, conn: TcpStream, addr: SocketAddr, state: &Mutex<State>, publi
                 std::thread::sleep(publish_delay);
                 let mut st = lock(state);
                 st.published.push(String::from_utf8_lossy(&args[1]).into_owned());
+                let name = st.clients.get(&id).and_then(|c| c.name.clone());
+                st.publishers.push(name);
                 let ids = st.subscribers.get(&args[1]).cloned().unwrap_or_default();
                 for sid in &ids {
                     let Some(c) = st.clients.get(sid) else { continue };
