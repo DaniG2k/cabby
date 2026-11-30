@@ -2,11 +2,14 @@
 //! check the server's certificate unless `--redis_tls_verify=false`. AnyCable
 //! does not check it unless `--redis_tls_verify` is set.
 //!
-//! Each scenario runs a Redis server that accepts TLS, in a container of its
-//! own, with certificates made for the test (`cabby_testkit::tls_redis`), and
+//! Each scenario runs a Redis server that accepts TLS (alone, behind a
+//! Sentinel, or as a three-node Redis Cluster), in a container of its own,
+//! with certificates made for the test (`cabby_testkit::tls_redis`), and
 //! observes Redis pub/sub, the Redis broadcaster (`redis`) and the Redis
 //! Streams broadcaster (`redisx`) through the server's log and the server's
-//! state in Redis. The certificate verification of each server is the one its
+//! state in Redis. On Cabby, the Redis broker is observed too: it publishes
+//! what it stores (D-144), and its background thread keeps a member's
+//! presence, on the broker's own connection. The certificate verification of each server is the one its
 //! defaults or the scenario's settings give; on Go the default does not
 //! verify, so the Go arm expects connections that Cabby refuses.
 //!
@@ -16,8 +19,15 @@
 
 use std::time::{Duration, Instant};
 
+use cabby_testkit::cable_client::CableClient;
+use cabby_testkit::delivery_order as order;
+use cabby_testkit::raw_http;
+use cabby_testkit::services::Resp;
 use cabby_testkit::sut::Sut;
-use cabby_testkit::tls_redis::{Announce, MASTER_SET, TlsRedis, TlsRedisOptions};
+use cabby_testkit::tls_redis::{
+    Announce, CLUSTER_NODES, MASTER_SET, TlsClusterOptions, TlsRedis, TlsRedisCluster, TlsRedisOptions,
+};
+use serde_json::json;
 
 const DEADLINE: Duration = Duration::from_secs(20);
 
@@ -104,12 +114,33 @@ fn broadcaster(sut: &Sut) -> Outcome {
     wait(sut, "the Redis broadcaster", |out| outcome_in(out, "provider=redis", Some("subscribed to Redis channel")))
 }
 
+/// A TLS Redis server or cluster, observed through its plain ports.
+trait Observed {
+    fn command(&self, args: &[&str]) -> Option<Resp>;
+
+    /// Whether the Redis Streams broadcaster's consumer group has a consumer.
+    fn streams_consumer(&self) -> bool {
+        self.command(&["XINFO", "CONSUMERS", "__anycable__", "bx"]).is_some_and(|c| !c.items().is_empty())
+    }
+}
+
+impl Observed for TlsRedis {
+    fn command(&self, args: &[&str]) -> Option<Resp> {
+        TlsRedis::command(self, args).ok()
+    }
+}
+
+impl Observed for TlsRedisCluster {
+    fn command(&self, args: &[&str]) -> Option<Resp> {
+        TlsRedisCluster::command(self, args).ok()
+    }
+}
+
 /// How the Redis Streams broadcaster (`redisx`) connected: its consumer in
 /// Redis, or its error in the log.
-fn streams_broadcaster(sut: &Sut, redis: &TlsRedis) -> Outcome {
+fn streams_broadcaster(sut: &Sut, redis: &impl Observed) -> Outcome {
     wait(sut, "the Redis Streams broadcaster", |out| {
-        let consumers = redis.command(&["XINFO", "CONSUMERS", "__anycable__", "bx"]).ok();
-        if consumers.is_some_and(|c| !c.items().is_empty()) {
+        if redis.streams_consumer() {
             return Some(Connected);
         }
         outcome_in(out, "provider=redisx", None)
@@ -118,7 +149,7 @@ fn streams_broadcaster(sut: &Sut, redis: &TlsRedis) -> Outcome {
 
 /// The outcomes of pub/sub, the Redis broadcaster and the Redis Streams
 /// broadcaster of a server started with `extra`.
-fn three_connections(redis: &TlsRedis, url: &str, extra: &[&str], env: &[(&str, &str)]) -> (Sut, [Outcome; 3]) {
+fn three_connections(redis: &impl Observed, url: &str, extra: &[&str], env: &[(&str, &str)]) -> (Sut, [Outcome; 3]) {
     let mut args = vec![format!("--redis_url={url}"), "--broadcast_adapter=redis,redisx".to_owned()];
     args.extend(extra.iter().map(|s| (*s).to_owned()));
     let sut = start(&args, &[], env);
@@ -224,6 +255,7 @@ fn deviation_d138_mutual_tls_with_verification_on_and_off() {
 
 /// regression-for: redis/config_test.go#TestTLS
 /// note: Deviation D-138 (with D-069): the Redis broker verifies the certificate by default. A certificate no trusted CA signed stops the server at startup (failed to start broker, cause: failed to start the Redis broker, cause: invalid peer certificate: UnknownIssuer); with --redis_tls_ca_cert_path the broker is ready, and with --redis_tls_verify=false it is ready and the server warns that the certificate is not verified.
+/// note: With Redis pub/sub on the same Redis, the broker's broadcast script publishes what it stores (D-144) over the broker's verified connection: a broadcast reaches a subscriber with its offset, and the subscriber's presence is listed and kept past the presence TTL by the broker's touches, with --redis_tls_ca_cert_path and with --redis_tls_verify=false.
 /// note: not_observable on Go: AnyCable rejects --broker=redis (Unsupported broker adapter: redis).
 #[test]
 fn deviation_d138_the_redis_broker_verifies_by_default() {
@@ -231,31 +263,102 @@ fn deviation_d138_the_redis_broker_verifies_by_default() {
     let redis = TlsRedis::start("d138-broker", &options(&["DNS:localhost"]));
     let other = redis.pki.other_ca();
     let env = [("SSL_CERT_FILE", other.as_str())];
-    let args = |extra: &[&str]| {
-        let mut args = vec![
-            format!("--redis_url={}", redis.url("localhost")),
-            "--broker=redis".to_owned(),
-            "--broadcast_adapter=http".to_owned(),
-        ];
-        args.extend(extra.iter().map(|s| (*s).to_owned()));
-        args
-    };
+    let url = redis.url("localhost");
 
-    let failed = Sut::try_start(&as_str(&args(&[])), &env).map(|_| ()).expect_err("the server stops at startup");
-    let failed = format!("{failed:#}");
+    let failed = broker_start_error(&redis_url(&url), &[], &env);
     assert!(
         failed.contains("failed to start broker, cause: failed to start the Redis broker, cause: invalid peer certificate: UnknownIssuer"),
         "{failed}"
     );
 
     let ca_flag = format!("--redis_tls_ca_cert_path={}", redis.pki.ca());
-    for extra in [vec![ca_flag.as_str()], vec!["--redis_tls_verify=false"]] {
-        let mut sut = Sut::try_start(&as_str(&args(&extra)), &env).unwrap_or_else(|e| panic!("{e:#}"));
-        sut.process
-            .wait_output(DEADLINE, |out| out.contains("Redis broker is ready (Redis ").then_some(()))
-            .unwrap_or_else(|e| panic!("{e:#}"));
-        assert_eq!(extra[0] == "--redis_tls_verify=false", warns(&sut), "{}", sut.process.output());
+    for extra in [ca_flag.as_str(), "--redis_tls_verify=false"] {
+        let sut = publishing_broker(&redis_url(&url), &[extra], &env);
+        assert_eq!(extra == "--redis_tls_verify=false", warns(&sut), "{}", sut.process.output());
     }
+}
+
+/// The arguments of a server with the Redis broker and Redis pub/sub on the
+/// Redis of `redis`, HTTP broadcasts, public streams and a short presence
+/// TTL, plus `extra`.
+fn broker_args(redis: &[String], extra: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = redis.to_vec();
+    args.extend([
+        "--broker=redis".to_owned(),
+        "--pubsub=redis".to_owned(),
+        "--broadcast_adapter=http".to_owned(),
+        "--norpc".to_owned(),
+        "--noauth".to_owned(),
+        "--public_streams".to_owned(),
+        PRESENCE_TTL.to_owned(),
+    ]);
+    args.extend(extra.iter().map(|s| (*s).to_owned()));
+    args
+}
+
+/// `--redis_url=<url>`.
+fn redis_url(url: &str) -> Vec<String> {
+    vec![format!("--redis_url={url}")]
+}
+
+/// The error of a server with [`broker_args`] that stops at startup.
+fn broker_start_error(redis: &[String], extra: &[&str], env: &[(&str, &str)]) -> String {
+    let failed = Sut::try_start(&as_str(&broker_args(redis, extra)), env).map(|_| ());
+    format!("{:#}", failed.expect_err("the server stops at startup"))
+}
+
+/// A server with [`broker_args`] whose broker is ready and publishes to
+/// Redis pub/sub (D-144): a broadcast reaches a subscriber with the offset the
+/// broker stored it at, and the subscriber's presence is listed and kept
+/// past the presence TTL by the broker's touches (its background thread, on
+/// the broker's connection).
+fn publishing_broker(redis: &[String], extra: &[&str], env: &[(&str, &str)]) -> Sut {
+    let mut sut = Sut::try_start(&as_str(&broker_args(redis, extra)), env).unwrap_or_else(|e| panic!("{e:#}"));
+    let ready = sut
+        .process
+        .wait_output(DEADLINE, |out| {
+            out.lines().find(|l| l.contains("Redis broker is ready (Redis ")).map(str::to_owned)
+        })
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(ready.contains(", publishing to Redis pub/sub)"), "{ready}");
+    let broadcasts = std::net::SocketAddr::from(([127, 0, 0, 1], sut.broadcast_port));
+    sut.process.wait_listening(broadcasts, DEADLINE).unwrap_or_else(|e| panic!("{e:#}"));
+
+    let (stream, data) = ("d138-published", order::data("tls", 0, 1));
+    let mut client = order::cable_subscriber(&sut, &order::pubsub_identifier(stream));
+    order::http_broadcast(&sut, stream, &data);
+    let received = order::receive_cable(&mut client, 1);
+    let want = serde_json::from_str::<serde_json::Value>(&data).expect("JSON");
+    assert_eq!(&want, &received[0].data, "{received:?}");
+    assert!(received[0].offset > 0, "the broker stored it: {received:?}");
+    assert_presence_kept(&mut client, &order::pubsub_identifier(stream));
+    sut
+}
+
+/// Presence TTL of the servers with the Redis broker: touches every second.
+const PRESENCE_TTL: &str = "--presence_ttl=2";
+
+/// The users the client's server lists in `identifier`'s presence.
+fn presence_users(client: &mut CableClient, identifier: &str) -> Vec<String> {
+    client.send(&json!({"command": "presence", "identifier": identifier}));
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let m = client.receive_within(deadline.saturating_duration_since(Instant::now())).expect("presence reply");
+        if m["type"] == "presence" && m["message"]["type"] == "info" {
+            let records = m["message"]["records"].as_array().map(Vec::as_slice).unwrap_or_default();
+            return records.iter().filter_map(|r| r["id"].as_str().map(str::to_owned)).collect();
+        }
+    }
+}
+
+/// Joins `identifier`'s presence and checks that the server lists the user,
+/// and still does after twice the presence TTL.
+fn assert_presence_kept(client: &mut CableClient, identifier: &str) {
+    let join = json!({"command": "join", "identifier": identifier, "presence": {"id": "alice", "info": {}}});
+    client.send(&join);
+    assert_eq!(vec!["alice"], presence_users(client, identifier));
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(vec!["alice"], presence_users(client, identifier), "kept by the broker's touches");
 }
 
 fn as_str(args: &[String]) -> Vec<&str> {
@@ -266,18 +369,22 @@ fn as_str(args: &[String]) -> Vec<&str> {
 /// addressed as `rediss://<sentinel_host>:<port>` (plain to the Sentinel, TLS
 /// to the master), with pub/sub only.
 fn through_sentinel(redis: &TlsRedis, sentinel_host: &str, extra: &[&str]) -> Sut {
-    let args = [
-        format!("--redis_sentinels={}", redis.sentinels_url(sentinel_host)),
-        format!("--redis_url=redis://{MASTER_SET}"),
-    ];
     let mut all = vec!["--broadcast_adapter=http"];
     all.extend_from_slice(extra);
-    start(&args, &all, &[])
+    start(&sentinel_args(redis, sentinel_host), &all, &[])
+}
+
+/// `--redis_sentinels=rediss://<sentinel_host>:<port>` and the master's name.
+fn sentinel_args(redis: &TlsRedis, sentinel_host: &str) -> Vec<String> {
+    vec![
+        format!("--redis_sentinels={}", redis.sentinels_url(sentinel_host)),
+        format!("--redis_url=redis://{MASTER_SET}"),
+    ]
 }
 
 /// regression-for: redis/config_test.go#TestSentinel
 /// note: Deviation D-138: a real Redis Sentinel (plain) gives its master's address as 127.0.0.1; the master's certificate is issued for DNS:localhost, the host of the first --redis_sentinels address (rediss://localhost:<port>), by the CA given with --redis_tls_ca_cert_path.
-/// note: Cabby verifies the master's certificate by default and accepts it for the first Sentinel's host (it is not valid for the address the Sentinel gives); Go does not check it by default. Pub/sub connects on both, in both cases.
+/// note: Cabby verifies the master's certificate by default and accepts it for the first Sentinel's host (it is not valid for the address the Sentinel gives); Go does not check it by default. Pub/sub connects on both, in both cases. On Cabby the Redis broker reaches the master the same way: it is ready and publishes, and a member's presence is listed and kept by its touches.
 #[test]
 fn deviation_d138_sentinel_master_certificate_for_the_first_sentinel_host() {
     let redis = TlsRedis::start(
@@ -288,6 +395,10 @@ fn deviation_d138_sentinel_master_certificate_for_the_first_sentinel_host() {
     for extra in [vec![ca_flag.as_str()], vec![ca_flag.as_str(), "--redis_tls_verify=true"]] {
         let sut = through_sentinel(&redis, "localhost", &extra);
         assert_eq!(Connected, pubsub(&sut), "{extra:?}: {}", sut.process.output());
+        drop(sut);
+        if cabby() {
+            drop(publishing_broker(&sentinel_args(&redis, "localhost"), &extra, &[]));
+        }
     }
 }
 
@@ -338,7 +449,7 @@ fn deviation_d138_sentinel_master_certificate_for_another_name_is_refused() {
 
 /// regression-for: redis/config_test.go#TestTLSFullMutualTLS
 /// regression-for: redis/config_test.go#TestSentinel
-/// note: Deviation D-138: through a real Redis Sentinel, a master that requires a client certificate gets the one of --redis_tls_client_cert_path/--redis_tls_client_key_path with --redis_tls_verify=false as with verification on (Cabby's default; --redis_tls_verify=true on Go): pub/sub connects on both servers in both cases.
+/// note: Deviation D-138: through a real Redis Sentinel, a master that requires a client certificate gets the one of --redis_tls_client_cert_path/--redis_tls_client_key_path with --redis_tls_verify=false as with verification on (Cabby's default; --redis_tls_verify=true on Go): pub/sub connects on both servers in both cases, and on Cabby the Redis broker is ready, publishes and keeps a member's presence.
 #[test]
 fn deviation_d138_sentinel_master_mutual_tls_with_verification_on_and_off() {
     let redis = TlsRedis::start(
@@ -355,5 +466,186 @@ fn deviation_d138_sentinel_master_mutual_tls_with_verification_on_and_off() {
         let extra: Vec<&str> = flags.iter().map(String::as_str).chain([verify]).collect();
         let sut = through_sentinel(&redis, "localhost", &extra);
         assert_eq!(Connected, pubsub(&sut), "{verify}: {}", sut.process.output());
+        drop(sut);
+        if cabby() {
+            drop(publishing_broker(&sentinel_args(&redis, "localhost"), &extra, &[]));
+        }
     }
+}
+
+// --- Redis Cluster ---
+
+/// Cluster options with every node's certificate issued for `names`.
+fn cluster_options(names: &[&str]) -> TlsClusterOptions {
+    let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+    TlsClusterOptions { node_names: std::array::from_fn(|_| names.clone()), ..TlsClusterOptions::default() }
+}
+
+/// regression-for: redis/config_test.go#TestCluster
+/// regression-for: redis/config_test.go#TestTLS
+/// note: Deviation D-138: a three-node Redis Cluster over TLS (the nodes announce 127.0.0.1 and give TLS clients their TLS ports; the cluster bus uses TLS), each node's certificate issued for DNS:localhost and IP:127.0.0.1 by a CA the system trust store holds (SSL_CERT_FILE names the test CA), and --redis_url naming the three nodes by address. Redis pub/sub, the Redis broadcaster and the Redis Streams broadcaster connect on both servers with no TLS setting.
+/// note: Cabby verifies each node's certificate, against the address in the URL for the nodes it is given and against the address a node announces for the nodes the cluster names, and logs no TLS warning; Go does not verify (its default) and warns. On Cabby the Redis broker on the cluster is ready and publishes to Redis pub/sub: a broadcast reaches a subscriber with its offset, and the subscriber's presence is listed and kept past the presence TTL by the broker's touches.
+#[test]
+fn deviation_d138_cluster_node_certificates_for_their_addresses_connect() {
+    let cluster = TlsRedisCluster::start("d138-cluster", &cluster_options(&["DNS:localhost", "IP:127.0.0.1"]));
+    let ca = cluster.pki.ca();
+    let env = [("SSL_CERT_FILE", ca.as_str())];
+    let urls = cluster.urls("127.0.0.1");
+    let (sut, outcomes) = three_connections(&cluster, &urls, &[], &env);
+    assert_eq!([Connected, Connected, Connected], outcomes, "{}", sut.process.output());
+    assert_eq!(!cabby(), warns(&sut), "{}", sut.process.output());
+    drop(sut);
+
+    if cabby() {
+        let sut = publishing_broker(&redis_url(&urls), &[], &env);
+        assert!(!warns(&sut), "{}", sut.process.output());
+    }
+}
+
+/// regression-for: redis/config_test.go#TestCluster
+/// regression-for: redis/config_test.go#TestTLS
+/// note: Deviation D-138: every node's certificate is issued for DNS:redis.test only, not for 127.0.0.1, the address in --redis_url (by the CA given with --redis_tls_ca_cert_path). Cabby refuses it at startup: pub/sub and the Redis broadcaster fail to connect (error="invalid peer certificate: certificate not valid for name \"127.0.0.1\"; certificate is only valid for DnsName(\"redis.test\")"), and so does the Redis Streams broadcaster, whose cluster connection prefixes the text with "Failed to create initial connections - Io: "; all three keep retrying. The Redis broker stops the server (failed to start broker, cause: failed to start the Redis broker, cause: ...). Go connects without verifying.
+/// note: With --redis_tls_verify=false both servers connect and warn that the certificate is not verified, and Cabby's Redis broker is ready, publishes and keeps a member's presence. With --redis_tls_verify=true Go refuses it too (x509: cannot validate certificate for 127.0.0.1 because it doesn't contain any IP SANs).
+#[test]
+fn deviation_d138_cluster_certificate_for_another_name_is_refused() {
+    let cluster = TlsRedisCluster::start("d138-cluster-other", &cluster_options(&["DNS:redis.test"]));
+    let ca_flag = format!("--redis_tls_ca_cert_path={}", cluster.pki.ca());
+    let urls = cluster.urls("127.0.0.1");
+    let mismatch = "invalid peer certificate: certificate not valid for name \"127.0.0.1\"; certificate is only valid for DnsName(\"redis.test\")";
+
+    let (sut, outcomes) = three_connections(&cluster, &urls, &[ca_flag.as_str()], &[]);
+    let refused = Failed(mismatch.to_owned());
+    let cluster_refused = Failed(format!("Failed to create initial connections - Io: {mismatch}"));
+    let expected =
+        if cabby() { [refused.clone(), refused, cluster_refused] } else { [Connected, Connected, Connected] };
+    assert_eq!(expected, outcomes, "{}", sut.process.output());
+    drop(sut);
+
+    let verify = if cabby() { None } else { Some("--redis_tls_verify=true") };
+    if let Some(verify) = verify {
+        let (sut, outcomes) = three_connections(&cluster, &urls, &[ca_flag.as_str(), verify], &[]);
+        let go_refused = Failed(
+            "tls: failed to verify certificate: x509: cannot validate certificate for 127.0.0.1 because it doesn't contain any IP SANs".to_owned(),
+        );
+        assert_eq!(go_refused, outcomes[0], "{}", sut.process.output());
+    } else {
+        let failed = broker_start_error(&redis_url(&urls), &[ca_flag.as_str()], &[]);
+        assert!(
+            failed.contains(&format!(
+                "failed to start broker, cause: failed to start the Redis broker, cause: Failed to create initial connections - Io: {mismatch}"
+            )),
+            "{failed}"
+        );
+    }
+
+    let (sut, outcomes) = three_connections(&cluster, &urls, &[ca_flag.as_str(), "--redis_tls_verify=false"], &[]);
+    assert_eq!([Connected, Connected, Connected], outcomes, "{}", sut.process.output());
+    assert!(warns(&sut), "{}", sut.process.output());
+    drop(sut);
+    if cabby() {
+        let sut = publishing_broker(&redis_url(&urls), &[ca_flag.as_str(), "--redis_tls_verify=false"], &[]);
+        assert!(warns(&sut), "{}", sut.process.output());
+    }
+}
+
+/// regression-for: redis/config_test.go#TestCluster
+/// regression-for: redis/config_test.go#TestTLSFullMutualTLS
+/// note: Deviation D-138: every node of the cluster requires a client certificate signed by the test CA. With --redis_tls_client_cert_path/--redis_tls_client_key_path and the CA, pub/sub and both Redis broadcasters connect on both servers with verification on (--redis_tls_verify=true on Go; Cabby's default) and with --redis_tls_verify=false, and Cabby's Redis broker is ready, publishes and keeps a member's presence; without a client certificate, pub/sub fails to connect on both.
+#[test]
+fn deviation_d138_cluster_mutual_tls_with_verification_on_and_off() {
+    let options = TlsClusterOptions { client_auth: true, ..cluster_options(&["DNS:localhost", "IP:127.0.0.1"]) };
+    let cluster = TlsRedisCluster::start("d138-cluster-mtls", &options);
+    let (cert, key) = cluster.pki.client();
+    let flags = [
+        format!("--redis_tls_ca_cert_path={}", cluster.pki.ca()),
+        format!("--redis_tls_client_cert_path={cert}"),
+        format!("--redis_tls_client_key_path={key}"),
+    ];
+    let urls = cluster.urls("127.0.0.1");
+    for verify in ["--redis_tls_verify=true", "--redis_tls_verify=false"] {
+        let extra: Vec<&str> = flags.iter().map(String::as_str).chain([verify]).collect();
+        let (sut, outcomes) = three_connections(&cluster, &urls, &extra, &[]);
+        assert_eq!([Connected, Connected, Connected], outcomes, "{verify}: {}", sut.process.output());
+        drop(sut);
+        if cabby() {
+            drop(publishing_broker(&redis_url(&urls), &extra, &[]));
+        }
+    }
+
+    let sut = start(&[format!("--redis_url={urls}"), flags[0].clone()], &["--broadcast_adapter=http"], &[]);
+    assert!(matches!(pubsub(&sut), Failed(_)), "{}", sut.process.output());
+}
+
+/// The node that holds a stream's keys in the Redis broker: the one serving
+/// the slot of its hash tag (`{s:<stream>}`).
+fn stream_slot(cluster: &TlsRedisCluster, stream: &str) -> u16 {
+    cluster.keyslot(&format!("{{s:{stream}}}"))
+}
+
+/// The status of a broadcast of `data` to `stream` over the server's HTTP
+/// broadcast endpoint: 201, or 501 when the broker fails to store it.
+fn broadcast_status(sut: &Sut, stream: &str, data: &str) -> u16 {
+    let body = serde_json::json!({"stream": stream, "data": data}).to_string();
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], sut.broadcast_port));
+    let headers = [("Content-Type", "application/json")];
+    raw_http::request(addr, "POST", "/_broadcast", &headers, Some(body.as_bytes()))
+        .unwrap_or_else(|e| panic!("broadcast request: {e:#}\nOutput:\n{}", sut.process.output()))
+        .status
+}
+
+/// Broadcasts `data` to `stream`, which the broker fails to store (the
+/// endpoint answers 501); returns the server's error line for it.
+fn broker_error_for(sut: &Sut, stream: &str, data: &str) -> String {
+    assert_eq!(501, broadcast_status(sut, stream, data), "{}", sut.process.output());
+    let marker = format!("failed to add message to Redis stream: stream={stream}");
+    let out = sut.process.output();
+    out.lines().find(|l| l.contains(&marker)).map(str::to_owned).unwrap_or_else(|| panic!("no {marker:?}:\n{out}"))
+}
+
+/// regression-for: redis/config_test.go#TestCluster
+/// regression-for: redis/config_test.go#TestTLS
+/// note: Deviation D-138 (with D-069): a cluster whose first two nodes hold every slot, with certificates for 127.0.0.1, and a third node with none, whose certificate is issued for DNS:redis.test only (all by the CA given with --redis_tls_ca_cert_path). The Redis broker (--redis_broker_timeout=2) starts and stores broadcasts; then the slot of a stream moves to the third node, so the broker's next broadcast to it is redirected there (MOVED).
+/// note: Cabby refuses the third node's certificate, and the Redis client keeps retrying until the broker's operation times out: the broadcast is answered 501 and not stored anywhere (failed to add message to Redis stream: stream=..., cause: operation timed out after 2s; the line does not name the certificate). Broadcasts to the other nodes' streams are stored and delivered again once the broker's short back-off after a failure is over. With --redis_tls_verify=false the redirected broadcast is stored on the third node and delivered.
+/// note: not_observable on Go: AnyCable rejects --broker=redis (Unsupported broker adapter: redis).
+#[test]
+fn deviation_d138_cluster_redirect_to_a_node_with_another_name_is_refused() {
+    cabby_testkit::redis_broker::rust_only();
+    let mut options = cluster_options(&["IP:127.0.0.1"]);
+    options.node_names[CLUSTER_NODES - 1] = vec!["DNS:redis.test".to_owned()];
+    options.third_node_empty = true;
+    let cluster = TlsRedisCluster::start("d138-cluster-moved", &options);
+    let ca_flag = format!("--redis_tls_ca_cert_path={}", cluster.pki.ca());
+    let urls = cluster.urls("127.0.0.1");
+    let third_node_keys = || cluster.node_command(CLUSTER_NODES - 1, &["DBSIZE"]).ok().and_then(|r| r.as_int());
+
+    let sut = publishing_broker(&redis_url(&urls), &[ca_flag.as_str(), "--redis_broker_timeout=2"], &[]);
+    let moved = "d138-moved-verified";
+    cluster.move_slot_to_third_node(stream_slot(&cluster, moved));
+    let line = broker_error_for(&sut, moved, &order::data("moved", 0, 1));
+    assert!(line.contains("cause: operation timed out after 2s"), "{line}");
+    assert_eq!(Some(0), third_node_keys(), "nothing is stored on the third node");
+    // The other nodes' streams are stored and delivered as before, once the
+    // broker's short back-off after a failure is over.
+    let mut client = order::cable_subscriber(&sut, &order::pubsub_identifier("d138-published"));
+    let deadline = Instant::now() + DEADLINE;
+    while broadcast_status(&sut, "d138-published", &order::data("tls", 0, 2)) != 201 {
+        assert!(Instant::now() < deadline, "broadcasts are still refused:\n{}", sut.process.output());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(2, order::receive_cable(&mut client, 1)[0].offset);
+    drop(sut);
+
+    let sut = publishing_broker(&redis_url(&urls), &[ca_flag.as_str(), "--redis_tls_verify=false"], &[]);
+    let moved = (0..)
+        .map(|i| format!("d138-moved-unverified-{i}"))
+        .find(|s| {
+            let slot = stream_slot(&cluster, s);
+            slot != stream_slot(&cluster, "d138-moved-verified") && slot != stream_slot(&cluster, "d138-published")
+        })
+        .expect("a stream on another slot");
+    cluster.move_slot_to_third_node(stream_slot(&cluster, &moved));
+    let mut client = order::cable_subscriber(&sut, &order::pubsub_identifier(&moved));
+    order::http_broadcast(&sut, &moved, &order::data("moved", 0, 1));
+    assert_eq!(1, order::receive_cable(&mut client, 1)[0].offset);
+    assert!(third_node_keys().is_some_and(|n| n > 0), "the broadcast is stored on the third node");
 }

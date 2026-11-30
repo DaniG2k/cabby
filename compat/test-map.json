@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 358
+      "cases": 362
     },
     "translation": {
       "reviewed": 919,
@@ -29610,6 +29610,46 @@
         "ef995afb:redis/config_test.go#TestTLS"
       ],
       "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::redis_tls::deviation_d138_cluster_certificate_for_another_name_is_refused",
+      "relation": "regression",
+      "links": [
+        "ef995afb:redis/config_test.go#TestCluster",
+        "ef995afb:redis/config_test.go#TestTLS"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::redis_tls::deviation_d138_cluster_mutual_tls_with_verification_on_and_off",
+      "relation": "regression",
+      "links": [
+        "ef995afb:redis/config_test.go#TestCluster",
+        "ef995afb:redis/config_test.go#TestTLSFullMutualTLS"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::redis_tls::deviation_d138_cluster_node_certificates_for_their_addresses_connect",
+      "relation": "regression",
+      "links": [
+        "ef995afb:redis/config_test.go#TestCluster",
+        "ef995afb:redis/config_test.go#TestTLS"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::redis_tls::deviation_d138_cluster_redirect_to_a_node_with_another_name_is_refused",
+      "relation": "regression",
+      "links": [
+        "ef995afb:redis/config_test.go#TestCluster",
+        "ef995afb:redis/config_test.go#TestTLS"
+      ],
+      "reference_status": "not_observable",
       "rust_status": "pass"
     },
     {
