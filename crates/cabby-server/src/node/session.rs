@@ -449,6 +449,10 @@ struct CacheEntryOut<'a> {
     /// Cabby only (D-084); Go ignores unknown fields when it restores an entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     authenticated_at: Option<i64>,
+    /// Cabby only: the run of the server the session is connected to
+    /// ([`Node::instance`]); left out by the write of its disconnect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live: Option<&'a str>,
 }
 
 /// A decoded cache entry.
@@ -461,6 +465,9 @@ pub(super) struct CacheEntryIn {
     disconnectable: bool,
     pub(super) unrecoverable: bool,
     pub(super) authenticated_at: Option<i64>,
+    /// The run of the server the session was connected to when the entry
+    /// was written, if it was.
+    pub(super) live: Option<String>,
 }
 
 /// Upstream `RestoreFromCache`'s error for an entry marked unrecoverable.
@@ -475,8 +482,8 @@ fn json_error(e: impl std::fmt::Display) -> NodeError {
 /// unknown fields are ignored. `Disconnectable`, the key of entries written by
 /// AnyCable 1.6.21 and Cabby 0.5.3 and earlier, is read as `disc` (D-125).
 pub(super) fn decode_cache_entry(cached: &[u8]) -> Result<CacheEntryIn, NodeError> {
-    const FIELDS: [&str; 8] =
-        ["ids", "subs", "cstate", "istate", "disc", "authenticated_at", "unrec", "disconnectable"];
+    const FIELDS: [&str; 9] =
+        ["ids", "subs", "cstate", "istate", "disc", "authenticated_at", "unrec", "disconnectable", "live"];
     let value: Value = serde_json::from_slice(cached).map_err(json_error)?;
     let mut entry = CacheEntryIn::default();
     let Value::Object(map) = value else {
@@ -503,6 +510,7 @@ pub(super) fn decode_cache_entry(cached: &[u8]) -> Result<CacheEntryIn, NodeErro
             Some(4 | 7) => entry.disconnectable = serde_json::from_value(v).map_err(json_error)?,
             Some(5) => entry.authenticated_at = serde_json::from_value(v).map_err(json_error)?,
             Some(6) => entry.unrecoverable = serde_json::from_value(v).map_err(json_error)?,
+            Some(8) => entry.live = Some(serde_json::from_value(v).map_err(json_error)?),
             _ => {}
         }
     }
@@ -2058,10 +2066,12 @@ impl cabby_core::hub::HubSession for Session {
 /// `Disconnectable` (upstream `ToCacheEntry`).
 impl Cacheable for Session {
     fn to_cache_entry(&self) -> Result<Vec<u8>, BrokerError> {
-        let (disconnectable, unrecoverable, authenticated_at) = {
+        let (disconnectable, unrecoverable, authenticated_at, closed) = {
             let l = lock(&self.lifecycle);
-            (l.disconnect_interest, l.unrecoverable, l.authenticated_at)
+            (l.disconnect_interest, l.unrecoverable, l.authenticated_at, l.closed)
         };
+        // A closed session no longer holds its entry (its disconnect writes it).
+        let node = if closed { None } else { self.settings().node.upgrade() };
         let subs: BTreeMap<String, Vec<String>> = self.subscriptions.to_map().into_iter().collect();
         let env = lock(&self.env);
         let entry = CacheEntryOut {
@@ -2077,6 +2087,7 @@ impl Cacheable for Session {
             disconnectable,
             unrecoverable,
             authenticated_at,
+            live: node.as_deref().map(Node::instance),
         };
         Ok(cabby_core::gojson::to_vec(&entry))
     }

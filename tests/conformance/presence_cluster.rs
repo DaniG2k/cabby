@@ -308,12 +308,8 @@ fn deviation_d143_a_restored_session_keeps_its_presence_across_servers() {
     scope.wait_numsub(&stream, 2, DEADLINE).unwrap_or_else(|e| panic!("{e:#}"));
     join(&mut alice, &id, "alice", "Alice");
     assert_eq!(joined(&id, "alice", "Alice"), next_event(&mut watcher, DEADLINE));
-    let session_key = format!("{}:sess:{old_sid}", scope.prefix);
-    services::wait_until("the session is cached", DEADLINE, || {
-        (scope.command(&["EXISTS", &session_key]).ok()?.as_int() == Some(1)).then_some(())
-    })
-    .unwrap_or_else(|e| panic!("{e:#}"));
     alice.close(true);
+    rb::await_session_released(&scope, &old_sid);
 
     let (mut restored, welcome) = ext::connect(&two, Some(&old_sid));
     assert_eq!(Some(true), welcome["restored"].as_bool(), "{welcome}");
@@ -750,12 +746,8 @@ fn deviation_d143_a_restored_session_keeps_presence_set_by_the_application() {
     let id = subscribe_to(&mut client, "Joined");
     assert_eq!(joined(&id2, "1", "one"), next_event(&mut obs2, DEADLINE));
     assert_eq!(joined(&id1, "1", "one"), next_event(&mut obs1, DEADLINE));
-    let session_key = format!("{}:sess:{old_sid}", scope.prefix);
-    services::wait_until("the session is cached", DEADLINE, || {
-        (scope.command(&["EXISTS", &session_key]).ok()?.as_int() == Some(1)).then_some(())
-    })
-    .unwrap_or_else(|e| panic!("{e:#}"));
     client.close(true);
+    rb::await_session_released(&scope, &old_sid);
 
     let (mut restored, welcome) = ext::connect(&two, Some(&old_sid));
     assert_eq!(Some(true), welcome["restored"].as_bool(), "{welcome}");

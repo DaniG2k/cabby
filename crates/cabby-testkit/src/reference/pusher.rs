@@ -407,6 +407,10 @@ impl Broker for StubBroker {
         unexpected(&format!("RestoreSession({sid:?})"))
     }
 
+    fn take_session(&self, sid: &str, _: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
+        unexpected(&format!("TakeSession({sid:?})"))
+    }
+
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
         unexpected(&format!("TouchSession({sid:?})"))
     }

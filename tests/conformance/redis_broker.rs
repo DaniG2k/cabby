@@ -44,11 +44,7 @@ fn deviation_d069_two_nodes_share_history_and_sessions_through_redis() {
     ext::broadcast(&b, &stream, "m2");
     ext::broadcast(&b, &stream, "m3");
     ext::receive_message(&mut witness, "m3");
-    let session_key = format!("{}:sess:{sid}", scope.prefix);
-    services::wait_until("node A caches the session in Redis", DEADLINE, || {
-        (scope.command(&["EXISTS", &session_key]).ok()?.as_int() == Some(1)).then_some(())
-    })
-    .unwrap_or_else(|e| panic!("{e:#}"));
+    rb::await_session_released(&scope, &sid);
     let connects = fake.call_count(Method::Connect);
 
     // On node B: the session restores and catches up from its offset.

@@ -687,6 +687,9 @@ impl Broker for MockBroker {
     fn restore_session(&self, sid: &str) -> Result<Option<Vec<u8>>, BrokerError> {
         Err(self.forbid(format!("RestoreSession({sid:?})")))
     }
+    fn take_session(&self, sid: &str, _: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
+        Err(self.forbid(format!("TakeSession({sid:?})")))
+    }
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
         Err(self.forbid(format!("TouchSession({sid:?})")))
     }

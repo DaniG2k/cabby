@@ -24,7 +24,7 @@ use cabby_core::{log_debug, log_error, log_info, log_warn};
 use super::call_context::with_close_context;
 use super::disconnect_queue::context_done;
 use super::revocations::Revocations;
-use super::session::{NOT_RECOVERABLE, decode_cache_entry, go_value_text};
+use super::session::{CacheEntryIn, NOT_RECOVERABLE, decode_cache_entry, go_value_text};
 use super::touches::Touches;
 use super::*;
 use crate::cli::SubscriberHandler;
@@ -104,6 +104,49 @@ pub enum AuthOption {
     DisconnectOnFailure(bool),
 }
 
+/// Why a previous session is not restored.
+enum Unrestored {
+    /// Nothing is cached for it (expired, never cached, or restored already).
+    NotFound,
+    FetchFailed(String),
+    Undecodable(String),
+    Unrecoverable,
+    /// Its identifiers were disconnected remotely since (D-084).
+    Revoked,
+    /// It is still connected.
+    Connected,
+}
+
+impl Unrestored {
+    fn log(&self, s: &Session, prev_sid: &str) {
+        let failed = "failed to restore session from cache";
+        match self {
+            Unrestored::NotFound => log_debug!(s.logger(), "session not found in cache", "old_sid" => prev_sid),
+            Unrestored::FetchFailed(e) => {
+                log_error!(s.logger(), "failed to fetch session cache", "old_sid" => prev_sid, "error" => e.as_str());
+            }
+            Unrestored::Undecodable(e) => log_error!(s.logger(), failed, "old_sid" => prev_sid, "error" => e.as_str()),
+            Unrestored::Unrecoverable => {
+                log_error!(s.logger(), failed, "old_sid" => prev_sid, "error" => NOT_RECOVERABLE);
+            }
+            Unrestored::Revoked => {
+                log_debug!(s.logger(), "session not restored: disconnected remotely", "old_sid" => prev_sid);
+            }
+            Unrestored::Connected => {
+                log_debug!(s.logger(), "session not restored: still connected", "old_sid" => prev_sid);
+            }
+        }
+    }
+}
+
+/// How long a restore waits, before each further try, for a session whose
+/// entry still says it is connected: one disconnecting at that moment writes
+/// its entry again within a broker round trip. 100 ms in all.
+const RELEASE_WAITS: [Duration; 3] = [Duration::from_millis(10), Duration::from_millis(30), Duration::from_millis(60)];
+
+/// Characters of [`Node::instance`]: 96 random bits.
+const INSTANCE_LENGTH: usize = 16;
+
 // Process-wide gauges upstream registers alongside the node's (Go runtime stats).
 const METRICS_GOROUTINES: &str = "goroutines_num";
 const METRICS_MEM_SYS: &str = "mem_sys_bytes";
@@ -144,6 +187,9 @@ impl Broker for UnsetBroker {
         Ok(())
     }
     fn restore_session(&self, _sid: &str) -> Result<Option<Vec<u8>>, BrokerError> {
+        Ok(None)
+    }
+    fn take_session(&self, _sid: &str, _: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
         Ok(None)
     }
     fn touch_session(&self, _sid: &str) -> Result<(), BrokerError> {
@@ -364,6 +410,9 @@ fn nothing_to_remove(e: &BrokerError) -> bool {
 /// `node.Node`).
 pub struct Node {
     id: String,
+    /// Names this run of the server in the cache entries of its connected
+    /// sessions (random, made at start; see [`Node::instance`]).
+    instance: String,
     /// Upstream `n.log`: the runner's logger with `context=node`.
     log: Logger,
     config: Config,
@@ -428,6 +477,7 @@ impl Node {
         let registered = metrics.is_some();
         let node = Arc::new(Node {
             id,
+            instance: crate::config::nanoid(INSTANCE_LENGTH),
             log,
             config,
             metrics: metrics.unwrap_or_else(|| Arc::new(NoopMetrics)),
@@ -799,6 +849,12 @@ impl Node {
         Duration::from_millis(self.sessions_ttl_ms.load(Ordering::Relaxed))
     }
 
+    /// This run of the server: the cache entry of a session connected to it
+    /// says so, until the session's disconnect writes it again.
+    pub(super) fn instance(&self) -> &str {
+        &self.instance
+    }
+
     pub fn lookup_session(&self, identifiers: &str) -> Option<Arc<Session>> {
         self.hub.find_by_identifier(identifiers)
     }
@@ -967,18 +1023,69 @@ impl Node {
         restored
     }
 
+    /// The entry of a previous session, when it can be restored now: not
+    /// marked unrecoverable, not of identifiers disconnected remotely since
+    /// (D-084), and not of a session still connected. A session connected to
+    /// this server says so in its entry until its disconnect writes it
+    /// again; with a broker that every server shares, so does a session
+    /// connected to another server (and the entries of a server stopped
+    /// without disconnecting its sessions, until they expire). With a broker
+    /// of the server's own, an entry that names another run of the server is
+    /// from before a restart.
+    fn restorable(&self, broker: &dyn Broker, entry: CacheEntryIn) -> Result<CacheEntryIn, Unrestored> {
+        if entry.unrecoverable {
+            return Err(Unrestored::Unrecoverable);
+        }
+        if self.revocations.refuses(&entry.ids, entry.authenticated_at, self.clock.now()) {
+            return Err(Unrestored::Revoked);
+        }
+        if entry.live.as_deref().is_some_and(|run| run == self.instance || broker.shares_history()) {
+            return Err(Unrestored::Connected);
+        }
+        Ok(entry)
+    }
+
+    /// Takes the entry of `prev_sid` from the cache when it can be restored
+    /// ([`Node::restorable`]); one that cannot stays as it is (for its
+    /// session, while that is still connected).
+    fn take_restorable(&self, broker: &dyn Broker, prev_sid: &str) -> Result<CacheEntryIn, Unrestored> {
+        let mut verdict = None;
+        let taken = broker
+            .take_session(prev_sid, &mut |data| {
+                let checked = decode_cache_entry(data)
+                    .map_err(|e| Unrestored::Undecodable(e.0))
+                    .and_then(|entry| self.restorable(broker, entry));
+                let take = checked.is_ok();
+                verdict = Some(checked);
+                take
+            })
+            .map_err(|e| Unrestored::FetchFailed(e.message))?;
+        match (taken, verdict) {
+            (Some(_), Some(checked)) => checked,
+            (None, Some(Err(refusal))) => Err(refusal),
+            // Nothing cached, or taken by another restore meanwhile.
+            _ => Err(Unrestored::NotFound),
+        }
+    }
+
     fn restore_from_cache(&self, s: &Arc<Session>, prev_sid: String) -> bool {
         let sid = s.get_id();
         let broker = self.broker();
-        let cached = match broker.restore_session(&prev_sid) {
-            Ok(Some(cached)) => cached,
-            Ok(None) => {
-                log_debug!(s.logger(), "session not found in cache", "old_sid" => &prev_sid);
-                return false;
-            }
-            Err(e) => {
-                log_error!(s.logger(), "failed to fetch session cache", "old_sid" => &prev_sid, "error" => e.message);
-                return false;
+        let mut waits = RELEASE_WAITS.iter();
+        let entry = loop {
+            let why = match self.take_restorable(broker.as_ref(), &prev_sid) {
+                Ok(entry) => break entry,
+                Err(why) => why,
+            };
+            // Its client may have closed and come back at once, before the
+            // session's disconnect wrote its entry again.
+            let wait = matches!(why, Unrestored::Connected).then(|| waits.next()).flatten();
+            match wait.filter(|_| !s.is_closed()) {
+                Some(wait) => std::thread::sleep(*wait),
+                None => {
+                    why.log(s, &prev_sid);
+                    return false;
+                }
             }
         };
 
@@ -986,18 +1093,6 @@ impl Node {
             log_debug!(s.logger(), "skip restore result: closed");
             return false;
         }
-
-        let entry = match decode_cache_entry(&cached) {
-            Ok(entry) if entry.unrecoverable => {
-                log_error!(s.logger(), "failed to restore session from cache", "old_sid" => &prev_sid, "error" => NOT_RECOVERABLE);
-                return false;
-            }
-            Ok(entry) => entry,
-            Err(e) => {
-                log_error!(s.logger(), "failed to restore session from cache", "old_sid" => &prev_sid, "error" => e.0);
-                return false;
-            }
-        };
 
         {
             let _reg = s.registration();
@@ -1491,9 +1586,9 @@ impl Node {
             // Closed by a remote disconnect: the entry must not be restored.
             let _ = broker.delete_session(&sid);
         } else {
-            self.write_session_cache(s, || {
-                let _ = broker.touch_session(&sid);
-            });
+            // Written again rather than touched: the entry no longer says
+            // that the session is connected, so it can be restored.
+            self.commit_session(s);
         }
         let _ = broker.touch_presence(&sid);
 

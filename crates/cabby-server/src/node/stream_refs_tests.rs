@@ -186,6 +186,9 @@ impl Broker for Renaming {
     fn restore_session(&self, sid: &str) -> Result<Option<Vec<u8>>, BrokerError> {
         self.0.restore_session(sid)
     }
+    fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
+        self.0.take_session(sid, take)
+    }
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
         self.0.touch_session(sid)
     }

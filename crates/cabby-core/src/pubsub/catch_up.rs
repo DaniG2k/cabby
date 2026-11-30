@@ -1270,6 +1270,9 @@ mod tests {
         fn restore_session(&self, _sid: &str) -> Result<Option<Vec<u8>>, BrokerError> {
             Ok(None)
         }
+        fn take_session(&self, _: &str, _: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
+            Ok(None)
+        }
         fn touch_session(&self, _sid: &str) -> Result<(), BrokerError> {
             Ok(())
         }

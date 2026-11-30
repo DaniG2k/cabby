@@ -279,7 +279,7 @@ cabby_core::toml_section!(Config, "config.Config" {
 pub struct ConfigError(pub String);
 
 /// A random URL-friendly ID (go-nanoid `Nanoid(size)`).
-fn nanoid(size: usize) -> String {
+pub(crate) fn nanoid(size: usize) -> String {
     const ALPHABET: &[u8; 64] = b"_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let mut bytes = vec![0u8; size];
     // Upstream ignores generator errors too (the ID is then empty); the OS

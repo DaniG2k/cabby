@@ -101,7 +101,7 @@ const UNIX_START_MICROS: i64 = 1_800_000_000_000_000;
 struct RecordingBroker {
     memory: Memory,
     writes: Mutex<Vec<String>>,
-    /// Runs once when the next entry is fetched, before it is returned.
+    /// Runs once when the next entry is taken, before it is returned.
     on_restore: Mutex<Option<Callback>>,
     /// The sessions of each batch of touches (the node's sender thread).
     batches: Mutex<Vec<Vec<String>>>,
@@ -219,7 +219,11 @@ impl Broker for RecordingBroker {
     }
     fn restore_session(&self, sid: &str) -> Result<Option<Vec<u8>>, BrokerError> {
         self.call();
-        let entry = self.memory.restore_session(sid);
+        self.memory.restore_session(sid)
+    }
+    fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
+        self.call();
+        let entry = self.memory.take_session(sid, take);
         if let Some(f) = lock(&self.on_restore).take() {
             f();
         }
@@ -1080,4 +1084,21 @@ fn an_entry_left_connected_by_an_earlier_run_of_the_server_is_restored() {
     assert_eq!(r#"{"type":"welcome","sid":"alice-2","restored":true,"restored_ids":["chat"]}"#, first);
     assert_eq!(ALICE, restored.session.get_identifiers());
     assert_eq!([1, 0], now.restore_counters());
+}
+
+/// A client that closes and comes back at once may present its id before
+/// the session's disconnect has written its entry again: the restore waits
+/// for it (briefly) and restores the session.
+#[test]
+fn a_session_disconnecting_meanwhile_is_restored() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+    let leaving = alice.session.clone();
+    // Runs after the first take, which finds the session connected.
+    *lock(&rig.broker.on_restore) = Some(Box::new(move || leaving.disconnect("", CLOSE_ABNORMAL_CLOSURE)));
+
+    let (restored, first) = rig.connect("alice-2", None, Some("alice-1"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-2","restored":true,"restored_ids":["chat"]}"#, first);
+    assert_eq!(ALICE, restored.session.get_identifiers());
+    assert_eq!([1, 0], rig.restore_counters());
 }

@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 
 use cabby_core::broker::{
     Broadcaster, Broker, BrokerError, Cacheable, Config as BrokerConfig, DeliveryOrder, PresenceInfoOptions,
-    StreamPosition, StreamsTracker,
+    StreamPosition, StreamsTracker, take_by_compare,
 };
 use cabby_core::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use cabby_core::logger::Logger;
@@ -126,6 +126,9 @@ struct Sql {
     positions: String,
     commit: String,
     restore: String,
+    /// `$1`: the session, `$2`: its state as read. Deletes it while it still
+    /// holds that state; returns a row when it did.
+    take: String,
     touch: String,
     delete: String,
     prune: Vec<Prune>,
@@ -229,6 +232,9 @@ impl Sql {
                  ON CONFLICT (sid) DO UPDATE SET data = EXCLUDED.data, expires_at_ms = EXCLUDED.expires_at_ms"
             ),
             restore: format!("SELECT data FROM {sessions} WHERE sid = $1 AND expires_at_ms > {NOW_MS}"),
+            take: format!(
+                "DELETE FROM {sessions} WHERE sid = $1 AND data = $2 AND expires_at_ms > {NOW_MS} RETURNING sid"
+            ),
             touch: format!(
                 "UPDATE {sessions} SET expires_at_ms = {NOW_MS} + $2 WHERE sid = $1 AND expires_at_ms > {NOW_MS}"
             ),
@@ -789,6 +795,22 @@ impl Broker for PostgresBroker {
             Ok(rows.first().map(|r| r.get::<_, Vec<u8>>(0)))
         })
         .map_err(|e| decorate("failed to restore session from Postgres", &e))
+    }
+
+    /// A read, then a delete of the row while it still holds what was read.
+    fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
+        take_by_compare(
+            take,
+            || Ok(self.restore_session(sid)?.map(|data| (data, ()))),
+            |data, ()| {
+                let params: Params = vec![Box::new(sid.to_owned()), Box::new(data.to_vec())];
+                run(
+                    &self.inner,
+                    |inner| async move { Ok(!inner.pool.query(&inner.sql.take, &params).await?.is_empty()) },
+                )
+                .map_err(|e| decorate("failed to take session from Postgres", &e))
+            },
+        )
     }
 
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {

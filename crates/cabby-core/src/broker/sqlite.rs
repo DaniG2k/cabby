@@ -331,6 +331,14 @@ impl Broker for SqliteBroker {
         self.memory.restore_session(sid)
     }
 
+    fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
+        let taken = self.memory.take_session(sid, take)?;
+        if taken.is_some() {
+            self.enqueue(WriteOp::SessionDelete { sid: sid.to_owned() });
+        }
+        Ok(taken)
+    }
+
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
         if let Some(expires_at_ms) = self.memory.touch_session_deadline(sid) {
             self.enqueue(WriteOp::SessionTouch { sid: sid.to_owned(), expires_at_ms });

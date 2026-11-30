@@ -123,3 +123,18 @@ pub fn start(scope: &RedisScope, extra: &[&str]) -> Sut {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     Sut::try_start(&args, &[]).unwrap_or_else(|e| panic!("{e:#}"))
 }
+
+/// Waits (bounded) until the cache entry of the session `sid` is in Redis and
+/// no longer says that the session is connected: a server writes it again
+/// when the session disconnects, and only then is it restored.
+pub fn await_session_released(scope: &RedisScope, sid: &str) {
+    let key = format!("{}:sess:{sid}", scope.prefix);
+    crate::services::wait_until("the session's entry, released by its disconnect", RELEASE_DEADLINE, || {
+        let entry = scope.command(&["GET", &key]).ok()?.as_text()?;
+        (!entry.contains(r#""live":"#)).then_some(())
+    })
+    .unwrap_or_else(|e| panic!("{e:#}"));
+}
+
+/// How long [`await_session_released`] waits.
+const RELEASE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);

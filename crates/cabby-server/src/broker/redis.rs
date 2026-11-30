@@ -50,7 +50,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cabby_core::broker::{
     Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, PresenceInfoOptions, Presenter, StreamPosition,
-    StreamsTracker,
+    StreamsTracker, take_by_compare,
 };
 use cabby_core::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use cabby_core::logger::Logger;
@@ -413,8 +413,8 @@ fn token() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// The broker's Lua scripts. Each touches the keys of one stream, or those
-/// of the presence index (one Redis Cluster slot). Every call gets the Redis
+/// The broker's Lua scripts. Each touches the keys of one stream, those of
+/// the presence index, or one session's key (one Redis Cluster slot). Every call gets the Redis
 /// instance as its last argument; [`ADD_LUA`] and [`READ_LUA`] use it (an
 /// empty one, on a cluster connection, makes them read it on their node).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -441,6 +441,8 @@ enum Lua {
     Claim,
     /// See [`presence::RECORD_LUA`].
     Record,
+    /// See [`TAKE_LUA`].
+    Take,
 }
 
 /// The node's instance, read in a script. Two single-section `INFO` calls:
@@ -572,8 +574,21 @@ return {1, epoch, low, latest, out, 0}
 "#
 );
 
+/// A session's state taken for a restore. KEYS: the session. ARGV: the
+/// state as read. Deletes the key while it still holds that state and
+/// returns 1; 0 when it holds another one, or none (written or taken
+/// meanwhile). Run again after a lost reply, it finds the key gone: the take
+/// then fails, and the client gets a new session.
+pub const TAKE_LUA: &str = r#"
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('DEL', KEYS[1])
+  return 1
+end
+return 0
+"#;
+
 impl Lua {
-    const ALL: [Lua; 11] = [
+    const ALL: [Lua; 12] = [
         Lua::Add,
         Lua::Read,
         Lua::Join,
@@ -585,6 +600,7 @@ impl Lua {
         Lua::Index,
         Lua::Claim,
         Lua::Record,
+        Lua::Take,
     ];
 
     fn body(self) -> &'static str {
@@ -600,6 +616,7 @@ impl Lua {
             Lua::Index => presence::INDEX_LUA,
             Lua::Claim => presence::CLAIM_LUA,
             Lua::Record => presence::RECORD_LUA,
+            Lua::Take => TAKE_LUA,
         }
     }
 
@@ -1496,6 +1513,22 @@ impl Broker for RedisBroker {
         )
     }
 
+    /// A `GET`, then [`TAKE_LUA`] with what it read.
+    fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
+        take_by_compare(
+            take,
+            || Ok(self.restore_session(sid)?.map(|data| (data, ()))),
+            |data, ()| {
+                let call =
+                    Call::Eval { lua: Lua::Take, keys: vec![self.inner.keys.session(sid)], args: vec![data.to_vec()] };
+                let what = || "failed to take session from Redis".to_owned();
+                self.inner.op(what, vec![call], Mode::RETRY, |v| {
+                    int(&v[0]).map(|n| n == 1).ok_or_else(|| unexpected("session take", &v[0]))
+                })
+            },
+        )
+    }
+
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
         self.inner.op(
             || "failed to touch session in Redis".to_owned(),
@@ -1677,7 +1710,7 @@ mod tests {
         for (i, lua) in Lua::ALL.iter().enumerate() {
             assert_eq!(i, lua.index(), "{lua:?}");
         }
-        assert_eq!(Lua::ALL.len(), Lua::Record.index() + 1);
+        assert_eq!(Lua::ALL.len(), Lua::Take.index() + 1);
     }
 
     #[test]

@@ -343,6 +343,9 @@ impl cabby_core::broker::Broker for MockBroker {
     fn restore_session(&self, _sid: &str) -> Result<Option<Vec<u8>>, BrokerError> {
         self.unexpected("RestoreSession")
     }
+    fn take_session(&self, _sid: &str, _: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
+        self.unexpected("TakeSession")
+    }
     fn touch_session(&self, _sid: &str) -> Result<(), BrokerError> {
         self.unexpected("TouchSession")
     }

@@ -34,7 +34,7 @@ use tokio_stream::StreamExt;
 
 use super::{
     Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, Memory, NatsConfig, PresenceInfoOptions,
-    StreamPosition, StreamsTracker, SystemClock, lock, nanoid, read, write,
+    StreamPosition, StreamsTracker, SystemClock, lock, nanoid, read, take_by_compare, write,
 };
 use crate::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use crate::logger::{Level, Logger};
@@ -1216,10 +1216,15 @@ impl SessionKv for kv::Store {
         match kv::Store::update(self, key, value, revision).await {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => Ok(false),
-            // The publish error says more than the kind ("failed getting entry").
-            Err(e) => Err(std::error::Error::source(&e).map_or_else(|| e.to_string(), ToString::to_string)),
+            Err(e) => Err(write_error(&e)),
         }
     }
+}
+
+/// What a failed conditional write says: the publish error it wraps says more
+/// than its kind ("failed getting entry").
+fn write_error(e: &kv::UpdateError) -> String {
+    std::error::Error::source(e).map_or_else(|| e.to_string(), ToString::to_string)
 }
 
 /// Upstream `TouchSession`: writes the session's value back to restart its
@@ -1245,6 +1250,16 @@ async fn write_back_session(
     revision: u64,
 ) -> Result<(), BrokerError> {
     kv.update(key, value, revision).await.map(|_| ()).map_err(|e| decorate("failed to touch session in NATS", e))
+}
+
+/// Deletes `key` if `revision` is still its latest revision; `Ok(false)` when
+/// it is not (the key was written, deleted or expired meanwhile).
+async fn delete_at_revision(kv: &kv::Store, key: &str, revision: u64) -> Result<bool, BrokerError> {
+    match kv.delete_expect_revision(key, Some(revision)).await {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == kv::DeleteErrorKind::WrongLastRevision => Ok(false),
+        Err(e) => Err(decorate("failed to take session from NATS", write_error(&e))),
+    }
 }
 
 /// Upstream `fetchBucketWithTTL`: creates the bucket, or reuses an existing
@@ -1422,6 +1437,26 @@ impl Broker for Nats {
         block_on(async move { js.kv.get(key).await })
             .map(|v| v.map(|b| b.to_vec()))
             .map_err(|e| decorate("failed to restore session from NATS", e))
+    }
+
+    /// A read and a delete at the revision read (JetStream's expected last
+    /// subject sequence).
+    fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
+        let kv = self.inner.js_ready()?.kv;
+        let key = format!("{SESSIONS_PREFIX}{sid}");
+        take_by_compare(
+            take,
+            || {
+                let (kv, key) = (kv.clone(), key.clone());
+                block_on(async move { kv.latest(&key).await })
+                    .map(|v| v.map(|(data, revision)| (data.to_vec(), revision)))
+                    .map_err(|e| decorate("failed to restore session from NATS", e))
+            },
+            |_, revision| {
+                let (kv, key) = (kv.clone(), key.clone());
+                block_on(async move { delete_at_revision(&kv, &key, revision).await })
+            },
+        )
     }
 
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {

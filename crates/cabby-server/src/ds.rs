@@ -2544,6 +2544,9 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         fn restore_session(&self, sid: &str) -> Result<Option<Vec<u8>>, BrokerError> {
             self.memory.restore_session(sid)
         }
+        fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
+            self.memory.take_session(sid, take)
+        }
         fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
             self.memory.touch_session(sid)
         }

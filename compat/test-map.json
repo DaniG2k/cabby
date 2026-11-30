@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 391
+      "cases": 394
     },
     "translation": {
       "reviewed": 919,
@@ -27808,6 +27808,15 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::nats_test::a_session_state_is_taken_once",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/nats_test.go#TestNATSBroker_Sessions"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::postgres_test::deviation_d071_postgres_a_failing_pruning_step_does_not_stop_the_others",
       "relation": "regression",
       "links": [
@@ -28117,6 +28126,15 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::postgres_test::postgres_a_session_state_is_taken_once",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_RestoreSession"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::postgres_test::test_postgres_broker_history_from::when_no_new_messages",
       "relation": "regression",
       "links": [
@@ -28225,6 +28243,15 @@
       "links": [
         "ef995afb:broker/memory_test.go#TestMemory_FromOffset/With_unknown_epoch",
         "ef995afb:broker/nats_test.go#TestNATSBroker_Epoch"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::a_session_state_is_taken_once",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_RestoreSession"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"

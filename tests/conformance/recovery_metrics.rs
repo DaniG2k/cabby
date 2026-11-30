@@ -4,7 +4,10 @@
 
 use std::time::{Duration, Instant};
 
+use cabby_core::protos;
+use cabby_testkit::fake_rpc::Method;
 use cabby_testkit::raw_http::{self, EventStream};
+use cabby_testkit::services;
 use cabby_testkit::sqlite_broker as sq;
 use cabby_testkit::sut::Sut;
 use cabby_testkit::{Backend, backend};
@@ -44,11 +47,13 @@ fn await_counters(sut: &Sut, want: [Option<u64>; 5]) -> [Option<u64>; 5] {
 
 /// external-for: node/node_test.go#TestHistory
 /// external-for: node/node_test.go#TestRestoreSession
-/// note: Deviation D-145: with the memory broker, a WebSocket client asks for history after m1 (m2 comes back) and from an unknown epoch (reject_history); an SSE client subscribes with history_since (m1 and m2); a Durable Streams catch-up read from the start (m1 and m2). A restore of the WebSocket session succeeds and one of an unknown session does not.
+/// note: Deviation D-145: with the memory broker, a WebSocket client asks for history after m1 (m2 comes back) and from an unknown epoch (reject_history); an SSE client subscribes with history_since (m1 and m2); a Durable Streams catch-up read from the start (m1 and m2). Once the WebSocket client has gone (the application's Disconnect call says the server has let it go), a restore of its session succeeds and one of an unknown session does not.
 /// note: Cabby counts 4 history requests, 1 rejected, 5 messages from history, 1 restored session and 1 failed restore; Go has none of these metrics.
 #[test]
 fn deviation_d145_recovery_counters_over_every_transport() {
     let fake = sq::session_app();
+    fake.on(Method::Disconnect)
+        .reply(protos::DisconnectResponse { status: protos::Status::Success as i32, ..Default::default() });
     let rpc_host = format!("--rpc_host={}", fake.http_url());
     let sut = Sut::start(&[
         rpc_host.as_str(),
@@ -57,7 +62,7 @@ fn deviation_d145_recovery_counters_over_every_transport() {
         "--broadcast_adapter=http",
         "--sse",
         "--ds",
-        "--disconnect_mode=never",
+        "--disconnect_mode=always",
         "--metrics_http=/metrics",
     ]);
     let none = [None; 5];
@@ -104,7 +109,13 @@ fn deviation_d145_recovery_counters_over_every_transport() {
     let ds = raw_http::request(sut.addr(), "GET", "/ds/recovery?offset=-1", &[], None).expect("DS read");
     assert_eq!((200, r#"["m1","m2"]"#), (ds.status, String::from_utf8_lossy(&ds.body).as_ref()));
 
-    // Restores: the WebSocket session, then one the server never had.
+    // Restores: the WebSocket session once it has gone (a session still
+    // connected is not restored), then one the server never had.
+    client.close(true);
+    services::wait_until("the server lets the WebSocket session go", DEADLINE, || {
+        (fake.call_count(Method::Disconnect) == 1).then_some(())
+    })
+    .unwrap_or_else(|e| panic!("{e:#}"));
     let (_restored, welcome) = sq::connect(&sut, Some(&sid));
     assert_eq!(Some(true), welcome["restored"].as_bool(), "{welcome}");
     let (_new, welcome) = sq::connect(&sut, Some("never-seen"));

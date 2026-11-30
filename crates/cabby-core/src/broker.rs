@@ -195,9 +195,7 @@ pub trait Broker: Send + Sync {
     /// when it says no (the session is still connected, say), the state stays
     /// and `Ok(None)` is returned, as when nothing is cached. `take` is shown
     /// the state again when it changed meanwhile, and must not call the broker.
-    fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
-        Ok(self.restore_session(sid)?.filter(|data| take(data)))
-    }
+    fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError>;
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError>;
     /// [`Broker::touch_session`] for several sessions, in one request where
     /// the broker can. The default touches them one by one and stops at the
@@ -243,6 +241,32 @@ pub trait Broker: Send + Sync {
     fn stream_positions(&self, streams: &[&str]) -> Result<Vec<StreamPosition>, BrokerError> {
         Ok(vec![StreamPosition::Unknown; streams.len()])
     }
+}
+
+/// How many times [`take_by_compare`] reads an entry written again between its
+/// read and its delete before it gives up.
+const TAKE_ATTEMPTS: usize = 3;
+
+/// [`Broker::take_session`] for a store that deletes an entry only while it
+/// still is what was read: `read` returns the entry and its version (`None`
+/// when there is none), `delete` deletes it if it still has that version and
+/// says whether it did. An entry written again meanwhile is read and shown to
+/// `take` again, [`TAKE_ATTEMPTS`] times at most; then nothing is taken.
+pub fn take_by_compare<V>(
+    take: &mut dyn FnMut(&[u8]) -> bool,
+    mut read: impl FnMut() -> Result<Option<(Vec<u8>, V)>, BrokerError>,
+    mut delete: impl FnMut(&[u8], V) -> Result<bool, BrokerError>,
+) -> Result<Option<Vec<u8>>, BrokerError> {
+    for _ in 0..TAKE_ATTEMPTS {
+        let Some((data, version)) = read()? else { return Ok(None) };
+        if !take(&data) {
+            return Ok(None);
+        }
+        if delete(&data, version)? {
+            return Ok(Some(data));
+        }
+    }
+    Ok(None)
 }
 
 /// Where a stream is ([`Broker::stream_positions`]).
@@ -1186,6 +1210,18 @@ impl Broker for Memory {
         Ok(lock(&self.inner.sessions).entries.get(sid).map(|e| e.data.clone()))
     }
 
+    fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
+        let mut guard = lock(&self.inner.sessions);
+        let st = &mut *guard;
+        if !st.entries.get(sid).is_some_and(|e| take(&e.data)) {
+            return Ok(None);
+        }
+        Ok(st.entries.remove(sid).map(|entry| {
+            st.expiration.remove(entry.expiration);
+            entry.data
+        }))
+    }
+
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
         self.touch_session_deadline(sid);
         Ok(())
@@ -1401,6 +1437,9 @@ impl Broker for Legacy {
         Ok(())
     }
     fn restore_session(&self, _sid: &str) -> Result<Option<Vec<u8>>, BrokerError> {
+        Ok(None)
+    }
+    fn take_session(&self, _sid: &str, _take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
         Ok(None)
     }
     fn touch_session(&self, _sid: &str) -> Result<(), BrokerError> {
@@ -1689,6 +1728,43 @@ mod tests {
         assert_eq!(None, broker.take_session("refused", &mut |d| record(d, false)).unwrap());
         assert_eq!(Some(b"kept".to_vec()), broker.restore_session("refused").unwrap());
         assert_eq!(vec![b"state".to_vec(), b"kept".to_vec()], shown);
+    }
+
+    /// A store that deletes by version: an entry written again between the
+    /// read and the delete is read and shown again; one taken meanwhile is
+    /// gone; one written again on every attempt is not taken.
+    #[test]
+    fn take_by_compare_reads_an_entry_written_meanwhile_again() {
+        let versions = Mutex::new(vec![(b"v1".to_vec(), 1), (b"v2".to_vec(), 2)]);
+        let mut shown = Vec::new();
+        let taken = take_by_compare(
+            &mut |data| {
+                shown.push(data.to_vec());
+                true
+            },
+            || Ok(lock(&versions).first().cloned()),
+            |_, version| {
+                let mut versions = lock(&versions);
+                let current = versions.remove(0).1 == version && versions.is_empty();
+                Ok(current)
+            },
+        );
+        assert_eq!(Ok(Some(b"v2".to_vec())), taken);
+        assert_eq!(vec![b"v1".to_vec(), b"v2".to_vec()], shown);
+
+        let gone = take_by_compare(&mut |_| true, || Ok(None::<(Vec<u8>, ())>), |_, ()| Ok(true));
+        assert_eq!(Ok(None), gone);
+
+        let attempts = std::cell::Cell::new(0);
+        let busy = take_by_compare(
+            &mut |_| true,
+            || {
+                attempts.set(attempts.get() + 1);
+                Ok(Some((b"busy".to_vec(), ())))
+            },
+            |_, ()| Ok(false),
+        );
+        assert_eq!((Ok(None), TAKE_ATTEMPTS), (busy, attempts.get()));
     }
 
     /// Takes of one session at the same moment: exactly one gets it.
