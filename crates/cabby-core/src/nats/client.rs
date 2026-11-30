@@ -29,6 +29,7 @@
 //!
 //! No lock is held across an `.await` or a blocking wait.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -92,12 +93,28 @@ pub fn server_addrs(servers: &str) -> Result<Vec<ServerAddr>, NatsError> {
         .map(|(s, shown)| (s.trim(), shown))
         .filter(|(s, _)| !s.is_empty())
         .map(|(s, shown)| {
-            s.parse::<ServerAddr>().map_err(|e| {
+            with_local_host(s).parse::<ServerAddr>().map_err(|e| {
                 let shown = shown.map_or_else(|| redact_refused_url(s), |t| t.trim().to_owned());
                 NatsError(format!("nats: invalid server URL {shown:?}: {e}"))
             })
         })
         .collect()
+}
+
+/// `url` with the loopback address as its host when it has none
+/// (`nats://:4222`, `:4222`): an empty host names this machine, as it does for
+/// a TCP dial in Go. Other URLs are returned as they are, a malformed one too.
+fn with_local_host(url: &str) -> Cow<'_, str> {
+    let authority_start = url.find("://").map_or(0, |i| i + 3);
+    let rest = &url[authority_start..];
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let user_info = authority.rfind('@').map_or(0, |at| at + 1);
+    let host_and_port = &authority[user_info..];
+    if !host_and_port.is_empty() && !host_and_port.starts_with(':') {
+        return Cow::Borrowed(url);
+    }
+    let (before, after) = url.split_at(authority_start + user_info);
+    Cow::Owned(format!("{before}127.0.0.1{after}"))
 }
 
 /// Connects as upstream does (`RetryOnFailedConnect(true)`,
@@ -453,6 +470,29 @@ mod tests {
         let addrs = server_addrs("nats://a:4222, nats://b:4223").unwrap();
         assert_eq!(2, addrs.len());
         assert!(server_addrs("nats://a:4222,::bad::").is_err());
+    }
+
+    /// A URL without a host names this machine, as an empty host does for a
+    /// TCP dial in Go: the client connects to the loopback address. Before,
+    /// the URL was refused ("empty host"), so `--enats_addr=nats://:4222` with
+    /// NATS pub/sub, broadcasts or the NATS broker stopped Cabby at startup.
+    #[test]
+    fn a_url_without_a_host_connects_to_this_machine() {
+        for (servers, port) in [
+            ("nats://:4223", 4223),
+            (":4223", 4223),
+            ("nats://user:pass@:4223", 4223),
+            ("nats://:4223/", 4223),
+            ("nats://", 4222),
+        ] {
+            let addrs = server_addrs(servers).unwrap_or_else(|e| panic!("{servers}: {e}"));
+            let [addr] = &addrs[..] else { panic!("{servers}: {addrs:?}") };
+            assert_eq!(("127.0.0.1", port), (addr.host(), addr.port()), "{servers}");
+        }
+        let addrs = server_addrs("nats://user:pass@:4223").unwrap();
+        assert!(addrs[0].has_user_pass(), "credentials are kept");
+        let addrs = server_addrs("nats://a:4222, nats://:4223").unwrap();
+        assert_eq!(vec!["a", "127.0.0.1"], addrs.iter().map(ServerAddr::host).collect::<Vec<_>>());
     }
 
     /// Pins D-080: errors leave out the user and password, wherever the URL is cut.

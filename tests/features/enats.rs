@@ -282,6 +282,32 @@ fn enats_broker() {
     });
 }
 
+/// An embedded server written without a host (`--enats_addr=nats://:PORT`,
+/// every interface) serves NATS pub/sub and broadcasts: the NATS client
+/// connects to a URL without a host on this machine. Before, Cabby exited at
+/// startup (`failed to start subscriber, cause: nats: invalid server URL
+/// "nats://:PORT": NATS server URL is invalid: empty host`).
+/// regression-for: features/enats_broker.testfile#scenario
+#[test]
+fn an_embedded_server_without_a_host_serves_pubsub_and_broadcasts() {
+    let lease = cabby_testkit::ports::reserve();
+    let port = lease.get();
+    let enats_addr = format!("--enats_addr=nats://:{port}");
+    let sut = launch(&["--public", "--embed_nats", &enats_addr, "--pubsub=nats", "--broadcast_adapter=nats"], &[]);
+    let stream = cabby_testkit::services::unique("enats_no_host");
+    let params = [("stream_name", json!(stream))];
+    let mut client = step(wsd(&ws_url(&sut, "/cable"), Protocol::ActionCable, Connection::default())).unwrap();
+    step(client.subscribe("$pubsub", &params)).unwrap();
+
+    // Published until the broadcast subscription, made in the background, is up.
+    let broadcast = json!({"stream": stream, "data": json!({"text": "hi"}).to_string()}).to_string();
+    await_ready("a broadcast over the embedded NATS server", READY_DEADLINE, || {
+        publish::nats_publish(local(port), "__anycable__", &broadcast).map_err(|e| format!("{e:#}"))?;
+        let expected = Expect::Exact(json!({"identifier": identifier("$pubsub", &params), "message": {"text": "hi"}}));
+        client.receive_within(&expected, Duration::from_millis(300)).map(drop).map_err(|e| e.to_string())
+    });
+}
+
 /// When the server process is killed (SIGKILL, no shutdown), its embedded NATS
 /// server stops too and frees its port, as an in-process server does. Cabby's
 /// `nats-server` child is stopped by a watchdog process that sees the killed

@@ -45,7 +45,9 @@ This document is the packaging strategy. The Go runtime dependency it keeps is d
   (`nats://[::1]:4222`); the file holds the bare host, and routes and gateway URLs as given.
 - **Startup:** `start` spawns `nats-server -c <file>` and waits up to 5 s
   (upstream `serverStartTimeout`) for the port to accept TCP connections (on `127.0.0.1` when
-  the host is empty, which listens on every interface). If the process
+  the host is empty, which listens on every interface). The NATS broker and pub/sub connect to
+  such an address (`--enats_addr=nats://:4222`) on `127.0.0.1` too: a NATS server URL without a
+  host, in `--nats_servers` as well, names this machine. If the process
   exits early, the error includes its output. As upstream does, `start` doesn't wait for
   JetStream: `wait_jetstream_ready(max_seconds)` polls JetStream's account info over a
   regular client connection.

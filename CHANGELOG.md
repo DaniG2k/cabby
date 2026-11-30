@@ -28,6 +28,11 @@ Differences from the AnyCable Go server are listed by ID in
     through different servers are not ordered with each other.
 
   See [Delivery order](docs/compatibility.md#delivery-order).
+- A NATS server URL without a host (`nats://:4222`) connects to this machine (`127.0.0.1`)
+  instead of being refused. With `--embed_nats`, `--enats_addr=nats://:4222` (the embedded
+  server on every interface) and NATS pub/sub, broadcasts or the NATS broker, Cabby exited at
+  startup: `failed to start subscriber, cause: nats: invalid server URL "nats://:4222": NATS
+  server URL is invalid: empty host`. The same holds for such a URL in `--nats_servers`.
 - Embedded NATS (`--embed_nats`): the watchdog that stops the `nats-server` child when Cabby is
   killed is now the `cabby` executable itself (it shows as `cabby-enats-watchdog`), no longer
   `/bin/sh`, so it also runs in images without a shell, such as the distroless image. It stops
