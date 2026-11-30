@@ -1536,14 +1536,28 @@ impl Session {
             PushResult::Ok => true,
             PushResult::Closed => false,
             PushResult::Overflow => {
-                self.max_pending_size.store(0, Ordering::Release);
-                log_debug!(self.logger(), "slow client detected, disconnecting", "max" => max_pending);
-                self.metrics().counter_increment(METRICS_DISCONNECTED_SLOW_CLIENTS);
-                self.me()
-                    .disconnect_with_message(&DisconnectMessage::new(SLOW_CLIENT_REASON, true), SLOW_CLIENT_REASON);
+                self.disconnect_slow_client(max_pending);
                 false
             }
         }
+    }
+
+    /// Disconnects a client whose queue went over `max_pending` bytes, on the
+    /// producer's thread (a hub gate, which delivers other streams' messages
+    /// too): the session closes and queues the disconnect message and the
+    /// close frame at once, so it takes no further message, and detaches from
+    /// the node (the hub, the broker, the Disconnect call, which may each wait
+    /// on the network) on the command pool, so that the producer's other
+    /// deliveries are not held meanwhile.
+    #[cold]
+    #[inline(never)]
+    fn disconnect_slow_client(&self, max_pending: u64) {
+        self.max_pending_size.store(0, Ordering::Release);
+        log_debug!(self.logger(), "slow client detected, disconnecting", "max" => max_pending);
+        self.metrics().counter_increment(METRICS_DISCONNECTED_SLOW_CLIENTS);
+        let me = self.me();
+        me.close_with_message(&DisconnectMessage::new(SLOW_CLIENT_REASON, true), SLOW_CLIENT_REASON);
+        super::tasks::execute(Box::new(move || me.disconnect_from_node()));
     }
 
     /// Queues a close frame, closes the session and detaches it from the node
@@ -1557,14 +1571,27 @@ impl Session {
     /// Sends `msg`, then disconnects with the WebSocket code matching `code`
     /// (upstream `DisconnectWithMessage`).
     pub fn disconnect_with_message(self: &Arc<Self>, msg: &dyn EncodedMessageJson, code: &str) {
+        self.close_with_message(msg, code);
+        self.disconnect_from_node();
+    }
+
+    /// The session's part of [`Session::disconnect_with_message`]: closes,
+    /// then queues `msg` and the close frame for `code`.
+    fn close_with_message(&self, msg: &dyn EncodedMessageJson, code: &str) {
         // Closed before the message is queued, so whoever reads the message
         // sees a closed session (upstream closes right after queuing).
         self.close();
         self.send(msg);
-        self.finish_disconnect_with_message(code);
+        self.send_close_for(code);
     }
 
     fn finish_disconnect_with_message(self: &Arc<Self>, code: &str) {
+        self.send_close_for(code);
+        self.disconnect_from_node();
+    }
+
+    /// Queues the close frame for the disconnect reason `code`.
+    fn send_close_for(&self, code: &str) {
         let (reason, ws_code) = match code {
             SERVER_RESTART_REASON => ("Server restart", CLOSE_GOING_AWAY),
             REMOTE_DISCONNECT_REASON => {
@@ -1573,7 +1600,7 @@ impl Session {
             }
             _ => ("", CLOSE_NORMAL_CLOSURE),
         };
-        self.disconnect(reason, ws_code);
+        self.send_close(reason, ws_code);
     }
 
     /// A remote disconnect: the session's cache entry is rewritten marked

@@ -14,7 +14,7 @@ use cabby_core::common::{
 };
 use cabby_core::pubsub::{Activations, Handler};
 
-use super::{Config, Connection, ConnectionError, Node, NodeOption, Session};
+use super::{Config, Connection, ConnectionError, Node, NodeOption, Session, SessionOption};
 
 /// How long a test waits for something it requires.
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -233,16 +233,21 @@ pub(super) struct Fixture {
 impl Fixture {
     /// A node without history (legacy broker) over the pub/sub double.
     pub fn new() -> Self {
-        Self::build(false)
+        Self::build(Config::new(), false)
     }
 
     /// A node with the memory broker (history) over the pub/sub double.
     pub fn with_history() -> Self {
-        Self::build(true)
+        Self::build(Config::new(), true)
     }
 
-    fn build(history: bool) -> Self {
-        let node = Node::new(Config::new(), vec![NodeOption::Controller(Arc::new(StreamController))]);
+    /// [`Fixture::new`] with `config`.
+    pub fn with_config(config: Config) -> Self {
+        Self::build(config, false)
+    }
+
+    fn build(config: Config, history: bool) -> Self {
+        let node = Node::new(config, vec![NodeOption::Controller(Arc::new(StreamController))]);
         let pubsub = Arc::new(PubSub {
             node: Arc::downgrade(&node),
             activations: Handler::activations(node.as_ref()),
@@ -266,7 +271,12 @@ impl Fixture {
     pub fn session(&self, sid: &str) -> Arc<Session> {
         let rec = Arc::new(Rec::default());
         lock(&self.conns).insert(sid.to_owned(), rec.clone());
-        let s = Session::new(&self.node, Arc::new(RecConn(rec)), "/cable", None, sid, Vec::new());
+        self.session_over(sid, Arc::new(RecConn(rec)), Vec::new())
+    }
+
+    /// An authenticated session `sid` over `conn`, with `opts`.
+    pub fn session_over(&self, sid: &str, conn: Arc<dyn Connection>, opts: Vec<SessionOption>) -> Arc<Session> {
+        let s = Session::new(&self.node, conn, "/cable", None, sid, opts);
         self.node.authenticated(&s, sid);
         s
     }

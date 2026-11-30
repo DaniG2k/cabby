@@ -28,6 +28,13 @@ Differences from the AnyCable Go server are listed by ID in
     through different servers are not ordered with each other.
 
   See [Delivery order](docs/compatibility.md#delivery-order).
+- A slow client's disconnect no longer holds up other broadcasts. When a session's queue went
+  over `--max_pending_size`, the hub thread delivering the broadcast (each delivers the messages
+  of many streams) also ran the rest of the disconnect: the session cache and presence writes (a
+  round trip with the NATS, Redis or PostgreSQL broker) and, during a shutdown, the Disconnect
+  RPC, and delivered nothing else meanwhile. The
+  session still closes and queues its disconnect message and close frame on the spot, so it
+  takes no further message; the rest now runs on the node's command pool.
 - A NATS server URL without a host (`nats://:4222`) connects to this machine (`127.0.0.1`)
   instead of being refused. With `--embed_nats`, `--enats_addr=nats://:4222` (the embedded
   server on every interface) and NATS pub/sub, broadcasts or the NATS broker, Cabby exited at
