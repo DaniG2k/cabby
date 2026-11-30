@@ -134,9 +134,7 @@ pub(crate) mod support {
         None
     }
 
-    /// The largest request head after which the server keeps the connection
-    /// for another request (D-TBD-large-head).
-    pub(crate) const LARGE_HEAD: usize = 64 * 1024;
+    pub(crate) use crate::server::http_server::LARGE_HEAD_BYTES;
 
     /// `prefix` (a request line and headers, without the final blank line)
     /// with an `X-Pad` header that makes the whole head `len` bytes long.
@@ -146,23 +144,23 @@ pub(crate) mod support {
     }
 
     /// Pins D-TBD-large-head on the server at `addr`, for the request `prefix`
-    /// (answered `status`): after a head of [`LARGE_HEAD`] bytes the connection
+    /// (answered `status`): after a head of [`LARGE_HEAD_BYTES`] bytes the connection
     /// serves another request; after a head one byte longer, the response says
     /// `Connection: close` and the server closes the connection.
     pub(crate) fn assert_closes_after_a_large_head(addr: SocketAddr, prefix: &str, status: u16) {
         let mut kept = connect(addr);
-        kept.write_all(head_of_len(prefix, LARGE_HEAD).as_bytes()).unwrap();
+        kept.write_all(head_of_len(prefix, LARGE_HEAD_BYTES).as_bytes()).unwrap();
         let resp = read_response(&mut kept);
         assert_eq!(status, resp.status, "{prefix}");
-        assert_eq!(None, resp.header("connection"), "a head of {LARGE_HEAD} bytes: {prefix}");
+        assert_eq!(None, resp.header("connection"), "a head of {LARGE_HEAD_BYTES} bytes: {prefix}");
         write!(kept, "{prefix}\r\n\r\n").unwrap();
         assert_eq!(status, read_response(&mut kept).status, "a second request on the connection: {prefix}");
 
         let mut closed = connect(addr);
-        closed.write_all(head_of_len(prefix, LARGE_HEAD + 1).as_bytes()).unwrap();
+        closed.write_all(head_of_len(prefix, LARGE_HEAD_BYTES + 1).as_bytes()).unwrap();
         let resp = read_response(&mut closed);
         assert_eq!(status, resp.status, "{prefix}");
-        assert_eq!(Some("close"), resp.header("connection"), "a head of {} bytes: {prefix}", LARGE_HEAD + 1);
+        assert_eq!(Some("close"), resp.header("connection"), "a head of {} bytes: {prefix}", LARGE_HEAD_BYTES + 1);
         let (_, rest) = closed_within(&mut closed, IO_DEADLINE).unwrap_or_else(|| panic!("left open: {prefix}"));
         assert!(rest.is_empty(), "nothing after the response: {rest:?}");
     }
@@ -638,11 +636,11 @@ fn deviation_dtbd_a_streamed_response_to_a_large_head_is_written_whole_then_clos
 
     let prefix = "GET /stream HTTP/1.1\r\nHost: x";
     let streamed = "\r\n\r\n5\r\nfirst\r\n6\r\nsecond\r\n0\r\n\r\n";
-    let large = exchange(addr, head_of_len(prefix, LARGE_HEAD + 1).as_bytes());
+    let large = exchange(addr, head_of_len(prefix, LARGE_HEAD_BYTES + 1).as_bytes());
     assert!(large.contains("\r\nConnection: close\r\n"), "{large}");
     assert!(large.ends_with(&format!("{streamed}<EOF>")), "{large}");
 
-    let small = exchange(addr, head_of_len(prefix, LARGE_HEAD).as_bytes());
+    let small = exchange(addr, head_of_len(prefix, LARGE_HEAD_BYTES).as_bytes());
     assert!(!small.contains("Connection:"), "{small}");
     assert!(small.ends_with(streamed), "kept open: {small}");
     server.shutdown();

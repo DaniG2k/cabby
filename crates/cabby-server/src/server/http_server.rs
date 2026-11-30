@@ -17,7 +17,10 @@
 //!   keep-alive connection stays open.
 //! * **Header limits.** net/http's: the request line and headers may take up to
 //!   1 MiB + 4 KiB (`DefaultMaxHeaderBytes` plus its slack); hyper also needs a
-//!   header count limit (see `MAX_HEADERS`).
+//!   header count limit (see `MAX_HEADERS`). A connection whose request head
+//!   took more than [`LARGE_HEAD_BYTES`] to read is closed after its response,
+//!   so that hyper's read buffer, which keeps the size the head needed, does
+//!   not stay that large on an idle keep-alive connection.
 //! * **Routing.** Exact paths, plus `prefix/*` patterns (chi's wildcard). The route
 //!   table is copy-on-write behind an `ArcSwap`: registering takes a lock,
 //!   dispatching a request is a lock-free load. Unknown paths get Go's
@@ -85,6 +88,17 @@ const MAX_HEADER_BYTES: usize = (1 << 20) + 4096;
 /// hyper also limits the number of header fields (net/http does not); this
 /// many fit in the byte limit only when they are a few bytes each.
 const MAX_HEADERS: usize = 1024;
+
+/// A request whose head took more than this many bytes to read is answered
+/// with `Connection: close`, and the connection is closed after the response
+/// (D-TBD-large-head). hyper's read buffer grows to hold the head it reads and
+/// keeps that capacity for the life of the connection, and a keep-alive
+/// connection may stay open indefinitely: closing after a large head keeps an
+/// idle connection's buffer to about twice this size instead of
+/// [`MAX_HEADER_BYTES`]. 64 KiB is above what common proxies forward (nginx
+/// 32 KiB by default, AWS load balancers 64 KiB) and several times what
+/// browsers send, so clients rarely see the close.
+pub(crate) const LARGE_HEAD_BYTES: usize = 64 * 1024;
 
 /// A boxed error carried by response bodies.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -644,6 +658,7 @@ where
     let io = HeaderTimeout::new(io, Arc::clone(&state), idle_timeout);
     let service = service_fn(move |mut req: Request| {
         state.phase.store(PHASE_REQUEST, Ordering::Release);
+        let large_head = state.head_bytes.swap(0, Ordering::Relaxed) > LARGE_HEAD_BYTES;
         req.extensions_mut().insert(info);
         let bodyless = hyper::body::Body::is_end_stream(req.body());
         req.extensions_mut().insert(ClientClosed(state.next_request(bodyless)));
@@ -663,6 +678,10 @@ where
                 return Ok::<_, Infallible>(response);
             }
             let chunked = go_framing(&mut response, http10_keep_alive);
+            if large_head {
+                // Not kept for another request with the buffer this head needed.
+                response.headers_mut().insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+            }
             Ok(response.map(|body| ResponseBody { inner: body, conn: conn_state, chunked }.boxed()))
         }
     });
@@ -704,6 +723,10 @@ const PHASE_UPGRADED: u8 = 3;
 /// What a connection's reader shares with its requests.
 struct ConnState {
     phase: AtomicU8,
+    /// Bytes read while waiting for or reading a request head, since the last
+    /// head was parsed: what hyper's read buffer had to hold for the head (it
+    /// may include bytes sent after the head in the same reads).
+    head_bytes: AtomicUsize,
     /// Cancelled when the client closes its side or the connection fails
     /// while the current request is served (Go cancels the request context
     /// when its background read sees EOF).
@@ -721,6 +744,7 @@ impl Default for ConnState {
     fn default() -> Self {
         Self {
             phase: AtomicU8::new(PHASE_HEAD),
+            head_bytes: AtomicUsize::new(0),
             closed: Mutex::new(CancellationToken::new()),
             hide_eof: AtomicBool::new(false),
             reader: Mutex::new(None),
@@ -867,6 +891,9 @@ impl<I: AsyncRead + Unpin> AsyncRead for HeaderTimeout<I> {
         let eof = matches!(r, Poll::Ready(Ok(()))) && buf.remaining() > 0 && buf.filled().len() == before;
         if eof || matches!(r, Poll::Ready(Err(_))) {
             this.conn.client_closed();
+        }
+        if let (PHASE_HEAD | PHASE_IDLE, Poll::Ready(Ok(()))) = (phase, &r) {
+            this.conn.head_bytes.fetch_add(buf.filled().len() - before, Ordering::Relaxed);
         }
         if eof && phase == PHASE_REQUEST && this.conn.hide_eof.load(Ordering::Acquire) {
             this.eof = true;
