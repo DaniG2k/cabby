@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 362
+      "cases": 363
     },
     "translation": {
       "reviewed": 919,
@@ -29628,6 +29628,16 @@
       "links": [
         "ef995afb:redis/config_test.go#TestCluster",
         "ef995afb:redis/config_test.go#TestTLSFullMutualTLS"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::redis_tls::deviation_d138_cluster_node_certificate_for_the_url_host_only",
+      "relation": "regression",
+      "links": [
+        "ef995afb:redis/config_test.go#TestCluster",
+        "ef995afb:redis/config_test.go#TestTLS"
       ],
       "reference_status": "pass",
       "rust_status": "pass"

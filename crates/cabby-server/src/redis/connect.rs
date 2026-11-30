@@ -7,15 +7,26 @@
 //! certificate is accepted for the address the Sentinel gives or for the host
 //! of the first Sentinel address, and the client certificate is presented
 //! whether verification is on or off.
+//!
+//! The `redis` crate's cluster client checks every node's certificate itself
+//! (against the host in the URL for the nodes given there, against the address
+//! a node announces for the others), but a node it cannot reach ends in a
+//! timeout or `ClusterConnectionNotFound`. With verification on, Cabby checks
+//! the certificates of the cluster's masters once more with the same rule
+//! when a cluster connection is made and when a command is slow, so that a
+//! refused certificate is reported with the node it belongs to (D-138): it
+//! fails the first connection, and is logged once afterwards.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use redis::aio::{ConnectionLike, MultiplexedConnection};
 use redis::cluster::ClusterClientBuilder;
 use redis::cluster_async::ClusterConnection;
+use redis::cluster_routing::RoutingInfo;
 use redis::io::tcp::{TcpSettings, socket2};
 use redis::{
     AsyncConnectionConfig, Client, ClientTlsConfig, Cmd, ConnectionAddr, ConnectionInfo, ErrorKind, IntoConnectionInfo,
@@ -191,6 +202,45 @@ pub(crate) struct ConnectSpec {
     pub tls: Option<TlsSpec>,
     pub dial_timeout: Option<Duration>,
     pub client_name: String,
+    /// What the cluster connections made with this spec (and its clones)
+    /// found out about the nodes' certificates.
+    pub reports: NodeReports,
+}
+
+/// The node checks' findings, shared by a spec's clones: whether a cluster
+/// connection was made, and the refused nodes already reported. Not part of
+/// what a spec says, so every two compare equal.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NodeReports(Arc<NodeReportsInner>);
+
+#[derive(Debug, Default)]
+struct NodeReportsInner {
+    connected: AtomicBool,
+    reported: Mutex<HashSet<String>>,
+}
+
+impl PartialEq for NodeReports {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for NodeReports {}
+
+impl NodeReports {
+    /// Logs each refused node not reported yet.
+    fn report(&self, refused: Vec<Refusal>) {
+        for r in refused {
+            if self.0.reported.lock().unwrap_or_else(PoisonError::into_inner).insert(r.node.clone()) {
+                super::log(
+                    cabby_core::logger::Level::Error,
+                    "redis",
+                    "Redis Cluster node refused",
+                    &[("node", r.node), ("error", r.reason)],
+                );
+            }
+        }
+    }
 }
 
 impl TlsSpec {
@@ -228,14 +278,51 @@ fn connection_addr(addr: &Addr, tls: Option<&TlsSpec>) -> ConnectionAddr {
 #[derive(Clone)]
 pub(crate) enum Commands {
     Single(MultiplexedConnection),
-    Cluster(ClusterConnection),
+    Cluster(ClusterCommands),
+}
+
+/// A cluster connection, and the check of its nodes' certificates when TLS
+/// is verified.
+#[derive(Clone)]
+pub(crate) struct ClusterCommands {
+    conn: ClusterConnection,
+    check: Option<Arc<NodeCheck>>,
+}
+
+impl ClusterCommands {
+    /// [`ClusterConnection::route_command`], watched as every command on the
+    /// connection is ([`watched`]).
+    pub(crate) fn route_command(&mut self, cmd: Cmd, routing: RoutingInfo) -> RedisFuture<'_, Value> {
+        let check = self.check.clone();
+        watched(check, Box::pin(self.conn.route_command(cmd, routing)))
+    }
+}
+
+/// How long a command on a cluster connection runs before the nodes'
+/// certificates are checked: a command redirected to a node whose
+/// certificate is refused is retried by the `redis` crate until the caller's
+/// timeout.
+const SLOW_CLUSTER_COMMAND: Duration = Duration::from_secs(1);
+
+/// `fut`, which starts `check` once it has run for [`SLOW_CLUSTER_COMMAND`].
+fn watched<'a, T: Send + 'a>(check: Option<Arc<NodeCheck>>, mut fut: RedisFuture<'a, T>) -> RedisFuture<'a, T> {
+    let Some(check) = check else { return fut };
+    Box::pin(async move {
+        tokio::select! {
+            result = &mut fut => result,
+            () = tokio::time::sleep(SLOW_CLUSTER_COMMAND) => {
+                check.start();
+                fut.await
+            }
+        }
+    })
 }
 
 impl ConnectionLike for Commands {
     fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
         match self {
             Commands::Single(c) => c.req_packed_command(cmd),
-            Commands::Cluster(c) => c.req_packed_command(cmd),
+            Commands::Cluster(c) => watched(c.check.clone(), c.conn.req_packed_command(cmd)),
         }
     }
 
@@ -247,15 +334,153 @@ impl ConnectionLike for Commands {
     ) -> RedisFuture<'a, Vec<Value>> {
         match self {
             Commands::Single(c) => c.req_packed_commands(cmd, offset, count),
-            Commands::Cluster(c) => c.req_packed_commands(cmd, offset, count),
+            Commands::Cluster(c) => watched(c.check.clone(), c.conn.req_packed_commands(cmd, offset, count)),
         }
     }
 
     fn get_db(&self) -> i64 {
         match self {
             Commands::Single(c) => c.get_db(),
-            Commands::Cluster(c) => c.get_db(),
+            Commands::Cluster(c) => c.conn.get_db(),
         }
+    }
+}
+
+/// A node whose certificate the check refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Refusal {
+    /// `host:port`.
+    node: String,
+    /// The certificate error, and the name the certificate must be valid for.
+    reason: String,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Redis Cluster node {}: {}", self.node, self.reason)
+    }
+}
+
+impl From<Refusal> for RedisError {
+    fn from(r: Refusal) -> Self {
+        RedisError::from(std::io::Error::new(std::io::ErrorKind::InvalidData, r.to_string()))
+    }
+}
+
+/// Which name a node's certificate is checked against, as the `redis` crate
+/// checks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeName {
+    /// A node given in `--redis_url`: the host there.
+    Url,
+    /// A node the cluster names: the address it announces.
+    Announced,
+}
+
+impl NodeName {
+    fn rule(self) -> &'static str {
+        match self {
+            NodeName::Url => "the host of its --redis_url address",
+            NodeName::Announced => "the address the node announces",
+        }
+    }
+}
+
+/// The refusal for a failed handshake with `host:port`, when the failure is
+/// the server's certificate (anything else, such as a node that is down, is
+/// not about certificates and is left to the connection's own errors).
+fn refusal(host: &str, port: u16, name: NodeName, e: &std::io::Error) -> Option<Refusal> {
+    let tls = e.get_ref()?.downcast_ref::<rustls::Error>()?;
+    let rustls::Error::InvalidCertificate(cert) = tls else { return None };
+    let names = match cert {
+        CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
+            format!("; its certificate must be valid for {host}, {}", name.rule())
+        }
+        _ => String::new(),
+    };
+    let node = super::url::join_host_port(host, &port.to_string());
+    Some(Refusal { node, reason: format!("{tls}{names}") })
+}
+
+/// The masters a `CLUSTER SLOTS` reply names, in the order of their slots
+/// (an empty or unknown endpoint, `""` or `?`, is left out).
+fn cluster_masters(slots: &Value) -> Vec<(String, u16)> {
+    let text = |v: &Value| match v {
+        Value::BulkString(b) => Some(String::from_utf8_lossy(b).into_owned()),
+        Value::SimpleString(s) => Some(s.clone()),
+        _ => None,
+    };
+    let mut masters: Vec<(String, u16)> = Vec::new();
+    let Value::Array(ranges) = slots else { return masters };
+    for range in ranges {
+        let Value::Array(items) = range else { continue };
+        let Some(Value::Array(master)) = items.get(2) else { continue };
+        let (Some(host), Some(Value::Int(port))) = (master.first().and_then(text), master.get(1)) else { continue };
+        let Ok(port) = u16::try_from(*port) else { continue };
+        if !host.is_empty() && host != "?" && !masters.contains(&(host.clone(), port)) {
+            masters.push((host, port));
+        }
+    }
+    masters
+}
+
+/// Checks the certificates of a cluster's masters with the rule the `redis`
+/// crate applies; a refused node is reported once per spec
+/// ([`NodeReports`]).
+pub(crate) struct NodeCheck {
+    spec: ConnectSpec,
+    /// Verifies the server's certificate against the trusted CAs and the
+    /// name the connection is made with; presents the client certificate.
+    tls: Arc<ClientConfig>,
+    running: AtomicBool,
+}
+
+impl NodeCheck {
+    /// A check for `spec`'s cluster, when TLS is verified.
+    fn new(spec: &ConnectSpec) -> RedisResult<Option<Arc<Self>>> {
+        let Some(tls) = spec.tls.as_ref().filter(|t| !t.insecure) else { return Ok(None) };
+        let tls = spec.tls_client_config(tls, |inner| inner)?;
+        Ok(Some(Arc::new(NodeCheck { spec: spec.clone(), tls, running: AtomicBool::new(false) })))
+    }
+
+    /// The first refused node among `nodes`.
+    async fn first_refusal(&self, nodes: &[(String, u16)], name: NodeName) -> Option<Refusal> {
+        for (host, port) in nodes {
+            if let Err(e) = self.spec.tls_handshake(&self.tls, host, *port).await
+                && let Some(r) = refusal(host, *port, name, &e)
+            {
+                return Some(r);
+            }
+        }
+        None
+    }
+
+    /// The refused masters of the cluster, as a node given in the URL lists
+    /// them (`CLUSTER SLOTS`).
+    async fn refused_masters(&self) -> Vec<Refusal> {
+        let config = self.spec.connection_config(Some(self.spec.connect_timeout()));
+        let Ok(mut conn) = self.spec.first_node(ProtocolVersion::RESP2, &config).await else { return Vec::new() };
+        let Ok(slots) = redis::cmd("CLUSTER").arg("SLOTS").query_async::<Value>(&mut conn).await else {
+            return Vec::new();
+        };
+        let mut refused = Vec::new();
+        for node in cluster_masters(&slots) {
+            refused.extend(self.first_refusal(std::slice::from_ref(&node), NodeName::Announced).await);
+        }
+        refused
+    }
+
+    /// Starts a check in the background (one at a time) that logs each
+    /// refused master once.
+    fn start(self: &Arc<Self>) {
+        if self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let check = Arc::clone(self);
+        tokio::spawn(async move {
+            check.spec.reports.report(check.refused_masters().await);
+            check.running.store(false, Ordering::SeqCst);
+        });
     }
 }
 
@@ -445,8 +670,24 @@ impl ConnectSpec {
                 .set_tcp_settings(self.tcp_settings());
             return Client::open(info)?.get_multiplexed_async_connection_with_config(config).await;
         };
+        let stream = self.tls_handshake(tls_config, host, port).await?;
+        let (conn, driver) =
+            MultiplexedConnection::new_with_config(&self.redis_info(protocol), stream, config.clone()).await?;
+        // The driver ends when the last handle of the connection is dropped.
+        tokio::spawn(driver);
+        Ok(conn)
+    }
+
+    /// A TLS connection to `host:port` with `tls_config`, checked against
+    /// `host`, within the dial timeout.
+    async fn tls_handshake(
+        &self,
+        tls_config: &Arc<ClientConfig>,
+        host: &str,
+        port: u16,
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
         let name = ServerName::try_from(host.to_owned()).map_err(|e| {
-            RedisError::from((ErrorKind::InvalidClientConfig, "invalid TLS server name", format!("{host:?}: {e}")))
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("invalid TLS server name {host:?}: {e}"))
         })?;
         let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls_config));
         let connect = async {
@@ -455,16 +696,11 @@ impl ConnectSpec {
             if let Some(keepalive) = self.tcp_keepalive() {
                 let _ = socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive);
             }
-            let stream = connector.connect(name, tcp).await?;
-            let (conn, driver) =
-                MultiplexedConnection::new_with_config(&self.redis_info(protocol), stream, config.clone()).await?;
-            // The driver ends when the last handle of the connection is dropped.
-            tokio::spawn(driver);
-            Ok(conn)
+            connector.connect(name, tcp).await
         };
         tokio::time::timeout(self.connect_timeout(), connect)
             .await
-            .unwrap_or_else(|_| Err(RedisError::from(std::io::Error::from(std::io::ErrorKind::TimedOut))))
+            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
     }
 
     /// The TLS settings of connections to a sentinel-managed master: the CA
@@ -472,6 +708,19 @@ impl ConnectSpec {
     /// with verification on, nothing with it off; the client certificate in
     /// both cases (D-138).
     fn master_tls_config(&self, tls: &TlsSpec) -> RedisResult<Arc<ClientConfig>> {
+        let first_sentinel = self.first_sentinel_name();
+        self.tls_client_config(tls, |inner| Arc::new(MasterVerifier { inner, first_sentinel }))
+    }
+
+    /// TLS settings from `tls`: with verification on, the verifier `verifier`
+    /// makes of a check against the CA (or the system trust store) and the
+    /// connection's name; none with it off. The client certificate in both
+    /// cases.
+    fn tls_client_config(
+        &self,
+        tls: &TlsSpec,
+        verifier: impl FnOnce(Arc<WebPkiServerVerifier>) -> Arc<dyn ServerCertVerifier>,
+    ) -> RedisResult<Arc<ClientConfig>> {
         let invalid = |what: &'static str, e: String| RedisError::from((ErrorKind::InvalidClientConfig, what, e));
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let builder = ClientConfig::builder_with_provider(provider.clone())
@@ -497,7 +746,7 @@ impl ConnectSpec {
             let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
                 .build()
                 .map_err(|e| invalid("failed to build the TLS verifier", e.to_string()))?;
-            Arc::new(MasterVerifier { inner, first_sentinel: self.first_sentinel_name() })
+            verifier(inner)
         };
         let builder = builder.dangerous().with_custom_certificate_verifier(verifier);
         let config = match &tls.client {
@@ -626,11 +875,40 @@ impl ConnectSpec {
             builder = builder.certs(certs);
         }
         let client = builder.build()?;
-        let mut conn = client.get_async_connection().await?;
+        let check = NodeCheck::new(self)?;
+        let mut conn = match client.get_async_connection().await {
+            Ok(conn) => conn,
+            Err(e) => {
+                // A node given in the URL whose certificate is refused, named.
+                let given: Vec<(String, u16)> = addrs
+                    .iter()
+                    .filter_map(|a| match a {
+                        Addr::Tcp(host, port) => Some((host.clone(), *port)),
+                        Addr::Unix(_) => None,
+                    })
+                    .collect();
+                let refused = match &check {
+                    Some(check) => check.first_refusal(&given, NodeName::Url).await,
+                    None => None,
+                };
+                return Err(refused.map_or(e, RedisError::from));
+            }
+        };
+        if let Some(check) = &check {
+            let refused = check.refused_masters().await;
+            // Before the first connection (at startup) a refused master fails
+            // the connection; afterwards (the cluster changed meanwhile) it is
+            // reported, and the other masters keep serving.
+            match refused.first() {
+                Some(first) if !self.reports.0.connected.load(Ordering::SeqCst) => return Err(first.clone().into()),
+                _ => self.reports.report(refused),
+            }
+        }
         // The `redis` crate sends `CLIENT SETNAME` to every node it is
         // connected to; a node it connects to later is not named.
         self.set_name(&mut conn).await;
-        Ok(Commands::Cluster(conn))
+        self.reports.0.connected.store(true, Ordering::SeqCst);
+        Ok(Commands::Cluster(ClusterCommands { conn, check }))
     }
 }
 
@@ -810,6 +1088,59 @@ mod tests {
             refused.starts_with("invalid peer certificate: certificate not valid for name \"10.1.2.3\""),
             "{refused}"
         );
+    }
+
+    /// D-138: a failed handshake is reported with the node when it is the
+    /// server's certificate; a name mismatch says which name the certificate
+    /// must carry. Other failures are left to the connection's own errors.
+    #[test]
+    fn refused_node_certificates_name_the_node() {
+        let io = |e: rustls::Error| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+        let mismatch = rustls::Error::InvalidCertificate(CertificateError::NotValidForNameContext {
+            expected: ServerName::try_from("127.0.0.1").unwrap().to_owned(),
+            presented: vec!["DnsName(\"redis.test\")".to_owned()],
+        });
+        let r = refusal("127.0.0.1", 7000, NodeName::Announced, &io(mismatch)).unwrap();
+        assert_eq!(
+            "Redis Cluster node 127.0.0.1:7000: invalid peer certificate: certificate not valid for name \"127.0.0.1\"; certificate is only valid for DnsName(\"redis.test\"); its certificate must be valid for 127.0.0.1, the address the node announces",
+            r.to_string()
+        );
+        let r = refusal(
+            "::1",
+            7001,
+            NodeName::Url,
+            &io(rustls::Error::InvalidCertificate(CertificateError::NotValidForName)),
+        )
+        .unwrap();
+        assert_eq!(
+            "Redis Cluster node [::1]:7001: invalid peer certificate: NotValidForName; its certificate must be valid for ::1, the host of its --redis_url address",
+            r.to_string()
+        );
+        let r = refusal("h", 1, NodeName::Url, &io(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)));
+        assert_eq!("Redis Cluster node h:1: invalid peer certificate: UnknownIssuer", r.unwrap().to_string());
+        assert_eq!(None, refusal("h", 1, NodeName::Url, &std::io::ErrorKind::ConnectionRefused.into()));
+        assert_eq!(None, refusal("h", 1, NodeName::Url, &io(rustls::Error::HandshakeNotComplete)));
+    }
+
+    #[test]
+    fn cluster_slots_name_the_masters() {
+        let bulk = |s: &str| Value::BulkString(s.as_bytes().to_vec());
+        let node = |host: &str, port: i64| Value::Array(vec![bulk(host), Value::Int(port), bulk("id")]);
+        let range = |from: i64, to: i64, master: Value, replicas: Vec<Value>| {
+            let mut items = vec![Value::Int(from), Value::Int(to), master];
+            items.extend(replicas);
+            Value::Array(items)
+        };
+        let slots = Value::Array(vec![
+            range(0, 99, node("10.0.0.1", 7000), vec![node("10.0.0.9", 7009)]),
+            range(100, 199, node("10.0.0.2", 7000), vec![]),
+            range(200, 299, node("10.0.0.1", 7000), vec![]),
+            range(300, 399, node("", 7003), vec![]),
+            range(400, 499, node("?", 7004), vec![]),
+            range(500, 599, node("10.0.0.5", 70000), vec![]),
+        ]);
+        assert_eq!(vec![("10.0.0.1".to_owned(), 7000), ("10.0.0.2".to_owned(), 7000)], cluster_masters(&slots));
+        assert!(cluster_masters(&Value::Nil).is_empty());
     }
 
     #[test]

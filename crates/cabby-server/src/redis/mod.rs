@@ -312,6 +312,7 @@ impl RedisConfig {
             tls: master_tls,
             dial_timeout: (!options.dial_timeout.is_zero()).then_some(options.dial_timeout),
             client_name: parsed.client_name,
+            reports: connect::NodeReports::default(),
         };
         Ok((options, spec))
     }
