@@ -41,6 +41,10 @@ Differences from the AnyCable Go server are listed by ID in
   `restored_sessions_total` (sessions restored from the session cache) and
   `failed_session_restores_total` (restores asked for that did not happen). They carry the metrics
   namespace like the others; see [Recovery metrics](docs/configuration.md#recovery-metrics).
+- Postgres pub/sub: `postgres_unpublished_total` counts the messages of publish batches that
+  failed and were dropped (no connection, a timeout, a server error). A failed batch was counted
+  as one error in `postgres_errors_total`, whatever its size; it still is, and it is still not
+  sent again, since a retry could publish some of its messages twice.
 
 ### Fixed
 

@@ -179,7 +179,11 @@ the memory or SQLite broker they don't reach this node's clients ([After a pub/s
 outage](compatibility.md#after-a-pubsub-outage), D-146).
 
 Publications wait in a queue of 1024 per node; when Postgres is slower than the broadcasts, the
-broadcasting caller waits for room, so memory stays bounded.
+broadcasting caller waits for room, so memory stays bounded. They are sent in batches; a batch
+that fails (no connection, a timeout, an error from the server) is logged as `failed to publish
+messages` with its `count` and is not sent again, and each of its messages is counted in
+`postgres_unpublished_total`. A retry could publish a message twice: a `pg_notify` whose reply
+was lost has been committed.
 
 ## Broadcasting from SQL (`--broadcast_adapter=postgres`)
 
@@ -424,6 +428,7 @@ connects as needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` on them and `USAGE` 
 | `postgres_claimed_broadcasts_total` | counter | Rows from `cabby_broadcasts` handed to the broker |
 | `postgres_broadcast_retries_total` | counter | Outbox rows retried after the broker failed to take them |
 | `postgres_dropped_total` | counter | Received messages dropped because the node was not keeping up |
+| `postgres_unpublished_total` | counter | Pub/sub messages not published because sending them failed (each message of a failed batch) |
 
 With Prometheus they have the usual `anycable_go_` prefix (`cabby_` with
 `--metrics_namespace=cabby`).

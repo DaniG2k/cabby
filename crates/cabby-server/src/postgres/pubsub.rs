@@ -356,6 +356,12 @@ impl Dispatcher {
 
 /// Sends queued publications: pipelined `pg_notify` calls, or an overflow
 /// insert plus notification for large envelopes, in queue order.
+///
+/// A batch that fails is logged with its size and dropped, and each of its
+/// messages is counted as unpublished; it is not sent again. The pool has
+/// already replaced a connection found closed before the batch is sent, so a
+/// retry would only help after a failure mid-batch, where it may publish
+/// twice: a `pg_notify` whose reply was lost has been committed.
 async fn publish_loop(
     pool: Arc<Pool>,
     notify_sql: String,
@@ -383,6 +389,7 @@ async fn publish_loop(
             Ok(c) => c,
             Err(e) => {
                 metrics.error();
+                metrics.unpublished(batch.len());
                 log_error!(log, "failed to publish messages", "count" => batch.len(), "error" => e.0);
                 continue;
             }
@@ -397,6 +404,7 @@ async fn publish_loop(
         .await;
         if !matches!(prepared, Ok(Ok(_))) {
             metrics.error();
+            metrics.unpublished(batch.len());
             let error = match prepared {
                 Ok(Err(e)) => limit_text(&e, &[]),
                 _ => no_answer("preparing the publish statements", connect::QUERY_TIMEOUT, &pool.description()).0,
@@ -425,6 +433,7 @@ async fn publish_loop(
                     for _ in &failed {
                         metrics.error();
                     }
+                    metrics.unpublished(failed.len());
                     log_error!(log, "failed to publish messages", "count" => failed.len(), "error" => first.clone());
                     if conn.client.is_closed() {
                         pool.discard(&conn);
@@ -432,7 +441,10 @@ async fn publish_loop(
                 }
             }
             Err(_) => {
+                // Some of the batch may have been published: the timeout
+                // doesn't tell which, so all of it is counted.
                 metrics.error();
+                metrics.unpublished(batch.len());
                 let error = no_answer("publishing", connect::QUERY_TIMEOUT, &pool.description()).0;
                 log_error!(log, "failed to publish messages", "count" => batch.len(), "error" => error);
                 pool.discard(&conn);
@@ -729,6 +741,43 @@ impl cabby_core::broker::Broadcaster for PostgresSubscriber {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every message of a batch that can't be published is counted in
+    /// `postgres_unpublished_total`; `postgres_errors_total` counts the
+    /// failed operation.
+    #[test]
+    fn unpublished_messages_are_counted() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let config =
+            PostgresConfig { url: format!("postgres://u@{closed}/db?sslmode=disable"), ..PostgresConfig::new() };
+        let spec = Arc::new(ConnectSpec::from_config(&config, "--pubsub=postgres").unwrap());
+        let registry = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
+        let metrics = Metrics::register(registry.clone());
+        let pool = Pool::new(spec, "test", 1, metrics.clone());
+        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+        for i in 0..5 {
+            tx.try_send(("c".to_owned(), format!("m{i}"))).unwrap();
+        }
+        let stop = CancellationToken::new();
+        let log = super::super::logger("pubsub");
+        connect::runtime().spawn(publish_loop(
+            pool,
+            "SELECT 1".into(),
+            "SELECT 1".into(),
+            rx,
+            metrics,
+            log,
+            stop.clone(),
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let unpublished = || registry.counter(super::super::UNPUBLISHED).map_or(0, |c| c.value());
+        while unpublished() < 5 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stop.cancel();
+        assert_eq!(5, unpublished());
+        assert!(registry.counter(super::super::ERRORS).unwrap().value() >= 1);
+    }
 
     #[test]
     fn small_envelopes_go_inline() {

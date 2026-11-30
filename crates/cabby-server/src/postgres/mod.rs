@@ -380,6 +380,7 @@ pub(crate) const RECONNECTS: &str = "postgres_reconnects_total";
 pub(crate) const CLAIMED: &str = "postgres_claimed_broadcasts_total";
 pub(crate) const DROPPED: &str = "postgres_dropped_total";
 pub(crate) const BROADCAST_RETRIES: &str = "postgres_broadcast_retries_total";
+pub(crate) const UNPUBLISHED: &str = "postgres_unpublished_total";
 
 /// The Postgres adapters' metrics (shared by every adapter of a server).
 #[derive(Clone, Default)]
@@ -397,6 +398,10 @@ impl Metrics {
         metrics.register_counter(
             BROADCAST_RETRIES,
             "The total number of outbox broadcasts retried after the node failed to handle them",
+        );
+        metrics.register_counter(
+            UNPUBLISHED,
+            "The total number of pub/sub messages not published because sending them to Postgres failed",
         );
         metrics.register_counter(
             DROPPED,
@@ -450,6 +455,13 @@ impl Metrics {
     pub(crate) fn dropped(&self) {
         if let Some(m) = &self.0 {
             m.counter_increment(DROPPED);
+        }
+    }
+
+    /// `n` pub/sub messages were not published.
+    pub(crate) fn unpublished(&self, n: usize) {
+        if let Some(m) = &self.0 {
+            m.counter_add(UNPUBLISHED, u64::try_from(n).unwrap_or(u64::MAX));
         }
     }
 
