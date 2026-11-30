@@ -19,9 +19,10 @@
 //!
 //! No thread is tied to a connection. Transports push client messages to a
 //! [`SessionReader`], which executes them in order on the command pool
-//! ([`execute`]); a command blocked in an RPC call gives its pool seat up
-//! ([`blocking`]), so it never delays other sessions' commands; session writes
-//! drain on a shared task pool; timers share one timer thread.
+//! ([`execute`]); a command blocked in an RPC call or waiting for the broker
+//! gives its pool seat up ([`blocking`]), so it never delays other sessions'
+//! commands; session writes drain on a shared task pool; timers share one
+//! timer thread, and session cache touches are sent by a background thread.
 
 mod activation;
 mod app;

@@ -23,30 +23,40 @@
 //! The command pool has a bounded number of *seats*
 //! ([`set_command_concurrency`]): a task needs a seat to start, and tasks
 //! waiting for one start in FIFO order. A seat stands for a thread doing work,
-//! not for a thread waiting: a controller call that may block (an RPC) runs
-//! inside [`blocking`], which gives the seat up for the duration of the call, as
-//! Go's scheduler hands a blocked goroutine's processor over. The next queued
-//! task starts right away, on an idle worker or a new thread. So a command waits
-//! only for its own session's earlier commands and, if it calls the controller,
-//! for an RPC slot (bounded by `rpc_wait_timeout`, as upstream): other sessions'
-//! RPC backlog never delays it. Otherwise every seat could be held by sessions
-//! queued at the RPC barrier, and commands that need no RPC (a public stream
-//! subscription, a no-auth welcome) would wait behind them.
+//! not for a thread waiting: a call that may block runs inside [`blocking`],
+//! which gives the seat up for the duration of the call, as Go's scheduler
+//! hands a blocked goroutine's processor over. Such calls are the controller's
+//! (an RPC) and every wait that goes through
+//! [`cabby_core::utils::blocking::wait`], which command pool workers route to
+//! [`blocking`]: a broker request over the network (a session commit, restore
+//! or touch, a history read, a presence call), a pub/sub publish waiting for
+//! room, a full hub gate. The next queued task starts right away, on an idle
+//! worker or a new thread. So a command waits only for its own session's
+//! earlier commands and for what it calls itself: an RPC slot (bounded by
+//! `rpc_wait_timeout`, as upstream), the broker (bounded by its timeout).
+//! Other sessions' RPC backlog, or a broker that stopped answering, never
+//! delays it. Otherwise every seat could be held by sessions queued at the RPC
+//! barrier or waiting for the broker, and commands that need neither (a public
+//! stream subscription, a welcome on the plain protocol) would wait behind
+//! them.
 //!
 //! When the call returns, the thread takes its seat back, even if that puts the
 //! pool over its limit for a moment; the session's reader then hands the rest of
 //! its messages back to the queue ([`should_yield`]) and the surplus thread
 //! retires, so work outside blocking calls stays bounded by the seats.
 //!
-//! The trade-off: one thread per session that is *inside* an RPC call (waiting
-//! for a slot or for the response), where upstream has a goroutine. Their number
-//! is the RPC backlog: at most the RPC concurrency in flight plus the callers
-//! queued for a slot, each for at most the wait timeout. Idle sessions, and
-//! sessions running commands that need no RPC, hold no thread of their own. A
+//! The trade-off: one thread per session that is *inside* such a call (waiting
+//! for an RPC slot or response, or for the broker), where upstream has a
+//! goroutine. Their number is the RPC backlog plus the sessions waiting for the
+//! broker: at most the RPC concurrency in flight plus the callers queued for a
+//! slot, each for at most the wait timeout, and the sessions whose command
+//! waits for the broker, each for at most its timeout. Idle sessions, and
+//! sessions running commands that call neither, hold no thread of their own. A
 //! parked thread costs the touched pages of its stack (a few KiB), but threads
-//! are a process-wide resource: past [`MAX_BLOCKED`] blocked threads, callers
-//! keep their seat (the pool then queues commands like a plain bounded pool)
-//! rather than exhaust the OS thread limit the rest of the server relies on.
+//! are a process-wide resource: past [`MAX_BLOCKED`] blocked threads (RPC and
+//! broker waits together), callers keep their seat (the pool then queues
+//! commands like a plain bounded pool) rather than exhaust the OS thread limit
+//! the rest of the server relies on.
 //! The alternatives were an asynchronous controller interface (every node
 //! command path, the controllers and their test facades would become async) or
 //! taking the RPC slot before a command is scheduled (which needs to know
@@ -70,7 +80,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_COMMAND_CONCURRENCY: usize = 64;
 
 /// At most this many command pool threads give their seat up while blocked in
-/// a controller call (see the module docs).
+/// a controller call or a broker request (see the module docs).
 pub const MAX_BLOCKED: usize = 8192;
 
 /// At most this many task pool threads. Short tasks (writes to WebSocket
@@ -160,10 +170,11 @@ pub fn command_concurrency() -> usize {
     command_pool().max.load(Ordering::Relaxed)
 }
 
-/// Runs `call`, a controller call that may wait for a long time (an RPC), with
-/// the current command pool seat given up meanwhile, so queued commands of
-/// other sessions start without waiting for it (see the module docs). On any
-/// other thread (or nested in another `blocking` call) it just runs `call`.
+/// Runs `call`, a call that may wait for a long time (an RPC, a broker
+/// request), with the current command pool seat given up meanwhile, so queued
+/// commands of other sessions start without waiting for it (see the module
+/// docs). On any other thread (or nested in another `blocking` call) it just
+/// runs `call`.
 pub fn blocking<R>(call: impl FnOnce() -> R) -> R {
     /// Takes the seat back when the call returns (or panics: the worker loop
     /// catches panics and must find its seat).
@@ -188,6 +199,11 @@ pub fn blocking<R>(call: impl FnOnce() -> R) -> R {
         Retake(p)
     });
     call()
+}
+
+/// [`blocking`] as a [`cabby_core::utils::blocking::WaitHook`].
+fn give_seat_up(wait: &mut dyn FnMut()) {
+    blocking(wait);
 }
 
 /// Whether the current command pool task should hand the rest of its work back
@@ -242,6 +258,11 @@ fn dispatch(pool: &'static Pool, mut state: MutexGuard<'_, State>) {
 
 fn worker(pool: &'static Pool) {
     WORKER_OF.with(|w| w.set(Some(pool)));
+    if pool.max_blocked > 0 {
+        // Every wait on the network (a broker, a pub/sub publish, a full hub
+        // gate) gives the seat up, as the controller's RPC calls do.
+        cabby_core::utils::blocking::set_thread_hook(Some(give_seat_up));
+    }
     loop {
         let task = {
             let mut state = lock(pool);

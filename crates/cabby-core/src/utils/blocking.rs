@@ -5,15 +5,22 @@
 //! plain threads and from the workers of Tokio runtimes. A worker that parks
 //! in a synchronous wait runs none of its runtime's other tasks meanwhile; as
 //! many of them as the runtime has workers stop every connection on it. A
-//! caller that may wait for long therefore goes through [`wait`], which runs
-//! the wait through `tokio::task::block_in_place` on a multi-threaded
-//! runtime, so the runtime hands its other tasks to another thread for the
-//! duration. Anywhere else (a plain thread, a current-thread runtime, where
-//! `block_in_place` panics) the wait just runs.
+//! caller that may wait for long therefore goes through [`wait`], which tells
+//! the owner of the calling thread first:
+//!
+//! * a thread whose owner installed a hook ([`set_thread_hook`]) runs the
+//!   wait through it: the node's command pool gives the thread's seat up
+//!   meanwhile, so other sessions' commands start (deviation D-036);
+//! * on a multi-threaded runtime, the wait runs through
+//!   `tokio::task::block_in_place`, so the runtime hands its other tasks to
+//!   another thread for the duration;
+//! * anywhere else (a plain thread, a current-thread runtime, where
+//!   `block_in_place` panics) the wait just runs.
 //!
 //! Callers try the operation without waiting first and call [`wait`] only
 //! when they must wait, so the common path pays nothing for it.
 
+use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -22,8 +29,22 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 /// often as the standard mutex spins before it parks).
 const LOCK_SPINS: u32 = 100;
 
-/// Runs `f`, a synchronous wait, so that it holds no thread a Tokio runtime
-/// needs for its other tasks (see the module docs).
+/// Runs a wait on behalf of the owner of the calling thread: it calls its
+/// argument once, around which the owner gives up and takes back what the
+/// thread holds.
+pub type WaitHook = fn(&mut dyn FnMut());
+
+thread_local! {
+    static HOOK: Cell<Option<WaitHook>> = const { Cell::new(None) };
+}
+
+/// Installs (or, with `None`, removes) the calling thread's [`WaitHook`].
+pub fn set_thread_hook(hook: Option<WaitHook>) {
+    HOOK.with(|h| h.set(hook));
+}
+
+/// Runs `f`, a synchronous wait, so that it holds no thread or seat that
+/// other work needs meanwhile (see the module docs).
 ///
 /// The runtime is the innermost one the calling thread has entered: its
 /// worker threads and its `block_on` thread, where `block_in_place` is
@@ -32,6 +53,14 @@ const LOCK_SPINS: u32 = 100;
 /// runtime's handle from inside a current-thread runtime's task would make
 /// `block_in_place` panic; nothing in Cabby enters a handle there.
 pub fn wait<R>(f: impl FnOnce() -> R) -> R {
+    let Some(hook) = HOOK.with(Cell::get) else { return off_runtime(f) };
+    let (mut f, mut out) = (Some(f), None);
+    hook(&mut || out = f.take().map(off_runtime));
+    out.expect("a wait hook runs the wait")
+}
+
+/// Runs `f` through `block_in_place` on a multi-threaded runtime.
+fn off_runtime<R>(f: impl FnOnce() -> R) -> R {
     if on_multi_thread_runtime() { tokio::task::block_in_place(f) } else { f() }
 }
 
@@ -75,6 +104,22 @@ mod tests {
         assert_eq!(5, multi.block_on(multi.spawn_blocking(|| wait(|| 5))).unwrap());
         let _entered = multi.enter();
         assert_eq!(6, wait(|| 6));
+    }
+
+    #[test]
+    fn a_thread_hook_runs_the_wait() {
+        thread_local! {
+            static AROUND: Cell<usize> = const { Cell::new(0) };
+        }
+        fn hook(wait: &mut dyn FnMut()) {
+            AROUND.with(|a| a.set(a.get() + 1));
+            wait();
+        }
+        set_thread_hook(Some(hook));
+        assert_eq!(7, wait(|| 7));
+        set_thread_hook(None);
+        assert_eq!(8, wait(|| 8));
+        assert_eq!(1, AROUND.with(Cell::get));
     }
 
     #[test]
