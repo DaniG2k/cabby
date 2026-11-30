@@ -450,25 +450,48 @@ fn read_resp_command(r: &mut impl std::io::BufRead) -> Option<Vec<String>> {
 }
 
 /// A Redis stand-in that answers every command with `+OK` (subscriptions with
-/// their confirmation) but rejects `PUBLISH` like a read-only replica.
-fn read_only_redis() -> u16 {
+/// their confirmation, `HELLO` with the protocol asked for) and `PUBLISH` with
+/// `publish_reply`. While `up` is false it closes every connection it accepts.
+/// Returns its port and the number of `PUBLISH`es received.
+fn redis_stand_in(
+    publish_reply: &'static str,
+    up: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use std::io::{BufReader, Write};
+    use std::sync::atomic::Ordering;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
+    let published = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = published.clone();
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(conn) = conn else { continue };
+            if !up.load(Ordering::SeqCst) {
+                continue;
+            }
+            let counted = counted.clone();
             std::thread::spawn(move || {
                 let mut w = conn.try_clone().expect("clone");
                 let mut r = BufReader::new(conn);
+                let mut resp3 = false;
                 while let Some(args) = read_resp_command(&mut r) {
                     let cmd = args.first().map(|c| c.to_ascii_uppercase()).unwrap_or_default();
                     let reply = match cmd.as_str() {
-                        "PUBLISH" => "-READONLY You can't write against a read only replica.\r\n".to_owned(),
+                        "PUBLISH" => {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            publish_reply.to_owned()
+                        }
+                        "HELLO" => {
+                            resp3 = args.get(1).is_some_and(|v| v == "3");
+                            let proto = if resp3 { 3 } else { 2 };
+                            let head = if resp3 { "%1" } else { "*2" };
+                            format!("{head}\r\n$5\r\nproto\r\n:{proto}\r\n")
+                        }
                         "SUBSCRIBE" | "UNSUBSCRIBE" => {
                             let ch = args.get(1).cloned().unwrap_or_default();
                             let kind = cmd.to_ascii_lowercase();
-                            format!("*3\r\n${}\r\n{kind}\r\n${}\r\n{ch}\r\n:1\r\n", kind.len(), ch.len())
+                            let head = if resp3 { ">3" } else { "*3" };
+                            format!("{head}\r\n${}\r\n{kind}\r\n${}\r\n{ch}\r\n:1\r\n", kind.len(), ch.len())
                         }
                         "PING" => "+PONG\r\n".to_owned(),
                         _ => "+OK\r\n".to_owned(),
@@ -480,7 +503,13 @@ fn read_only_redis() -> u16 {
             });
         }
     });
-    port
+    (port, published)
+}
+
+/// A Redis stand-in that rejects `PUBLISH` like a read-only replica.
+fn read_only_redis() -> u16 {
+    let up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    redis_stand_in("-READONLY You can't write against a read only replica.\r\n", up).0
 }
 
 /// regression-for: pubsub/redis_test.go#TestRedisCommon/Broadcast
@@ -500,6 +529,57 @@ fn deviation_d052_rejected_redis_publications_are_logged() {
             broadcast(&sut, &json!({"stream": "s1", "data": "\"y\""}));
             let output = stop(sut);
             assert!(!output.contains("failed to publish"), "SUT output:\n{output}");
+        }
+    }
+}
+
+/// regression-for: pubsub/redis_test.go#TestRedisCommon/Broadcast
+/// note: Deviation D-052: while the Redis of --pubsub=redis closes every connection, 200 broadcasts are sent: Cabby logs `ERR failed to connect to Redis` (`context=pubsub`) once for its publishing connection, and once Redis answers again, the first batch published is logged as `INF Redis publishing restored` with `dropped=<n>`, where n plus the PUBLISHes Redis got is the number of broadcasts. The pub/sub subscriber's own connection failures (a few, at its retry pace) are logged as before. Go ignores the errors of rueidis' `Do` and logs neither.
+#[test]
+fn deviation_d052_an_unreachable_redis_is_logged_once_until_publishing_is_restored() {
+    use std::sync::atomic::Ordering;
+    let up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (port, published) = redis_stand_in(":0\r\n", up.clone());
+    let url = format!("--redis_url=redis://127.0.0.1:{port}");
+    let sut = Sut::start(&["--public", "--broadcast_adapter=http", "--pubsub=redis", &url]);
+    let mut sent = 0;
+    for i in 0..200 {
+        broadcast(&sut, &json!({"stream": "s1", "data": format!("\"{i}\"")}));
+        sent += 1;
+    }
+    up.store(true, Ordering::SeqCst);
+    match cabby_testkit::backend() {
+        cabby_testkit::Backend::Rust => {
+            let restored = |l: &str| l.contains("INF Redis publishing restored ") && l.contains("context=pubsub");
+            let deadline = Instant::now() + DEADLINE;
+            while !sut.process.output().lines().any(restored) {
+                assert!(Instant::now() < deadline, "nothing published\nSUT output:\n{}", sut.process.output());
+                broadcast(&sut, &json!({"stream": "s1", "data": "\"last\""}));
+                sent += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let output = sut.process.output();
+            let line = output.lines().find(|l| restored(l)).expect("the restored line");
+            let dropped: usize = line
+                .split_once("dropped=")
+                .and_then(|(_, n)| n.split(' ').next()?.parse().ok())
+                .unwrap_or_else(|| panic!("no dropped count: {line}"));
+            assert!(dropped > 0, "{line}");
+            // The broadcasts queued after the first one published reach Redis too.
+            while dropped + published.load(Ordering::SeqCst) < sent {
+                assert!(Instant::now() < deadline, "{line}: not all published\nSUT output:\n{output}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let output = stop(sut);
+            assert_eq!(sent, dropped + published.load(Ordering::SeqCst), "{line}\nSUT output:\n{output}");
+            let failures = output.lines().filter(|l| l.contains("failed to connect to Redis")).count();
+            // One for the publishing connection, the rest the subscriber's.
+            assert!((1..10).contains(&failures), "{failures} connection failures logged\nSUT output:\n{output}");
+        }
+        cabby_testkit::Backend::Go => {
+            broadcast(&sut, &json!({"stream": "s1", "data": "\"last\""}));
+            let output = stop(sut);
+            assert!(!output.contains("publishing restored"), "SUT output:\n{output}");
         }
     }
 }

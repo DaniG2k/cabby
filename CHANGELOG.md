@@ -98,6 +98,10 @@ Differences from the AnyCable Go server are listed by ID in
 - Graceful shutdown waits for TLS handshakes in progress: an HTTP connection counts as open from
   the moment it is accepted, no longer only once its TLS handshake is done, so a shutdown no
   longer finishes while a client is still completing one (handshakes stay bounded by 5 seconds).
+- Redis pub/sub publishing while Redis can't be reached logs `ERR failed to connect to Redis`
+  once, not once per dropped batch (200 broadcasts gave 200 records), and the first batch Redis
+  takes again logs `INF Redis publishing restored` with `dropped=<n>`, the number of messages
+  dropped meanwhile (D-052).
 
 ### Changed
 

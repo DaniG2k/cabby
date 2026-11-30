@@ -14,6 +14,10 @@
 //! In a Redis Cluster, `PUBLISH` is routed by the channel's slot and a
 //! pipeline must stay within one slot, so a batch is split into one pipeline
 //! per slot (sent concurrently; the order of each channel is kept).
+//!
+//! While Redis can't be reached, the dropped batches are logged once, when
+//! publishing starts failing, and publishing again is logged with the number
+//! of messages dropped meanwhile ([`Outage`]).
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -68,12 +72,47 @@ fn log_error(context: &'static str, msg: &str, err: &redis::RedisError) {
     super::log(Level::Error, context, msg, &[("error", err.to_string())]);
 }
 
+/// Batches dropped because Redis could not be reached: the first failure is
+/// logged, the following ones are counted, and the next batch that is sent
+/// logs the number of messages dropped since.
+#[derive(Debug, Default)]
+struct Outage {
+    /// Messages dropped since the first failure; `None` while publishing works.
+    dropped: Option<usize>,
+}
+
+impl Outage {
+    /// `count` messages were dropped after `err`; `msg` is logged when
+    /// publishing worked until now.
+    fn dropped(&mut self, context: &'static str, msg: &str, err: &redis::RedisError, count: usize) {
+        match &mut self.dropped {
+            Some(n) => *n += count,
+            None => {
+                log_error(context, msg, err);
+                self.dropped = Some(count);
+            }
+        }
+    }
+
+    /// A batch reached Redis.
+    fn published(&mut self, context: &'static str) {
+        if let Some(n) = self.dropped.take() {
+            super::log(Level::Info, context, "Redis publishing restored", &[("dropped", n.to_string())]);
+        }
+    }
+}
+
 /// A batch split into pipelines that can each be sent as one request.
 struct Batch {
     pipes: Vec<redis::Pipeline>,
 }
 
 impl Batch {
+    /// The number of messages in the batch.
+    fn len(&self) -> usize {
+        self.pipes.iter().map(redis::Pipeline::len).sum()
+    }
+
     fn new(messages: Vec<Publication>, cluster: bool) -> Self {
         let pipe = |msgs: &mut dyn Iterator<Item = Publication>| {
             let mut p = redis::pipe();
@@ -104,6 +143,7 @@ impl Batch {
 
 async fn run(spec: ConnectSpec, context: &'static str, mut rx: Receiver<Publication>, stop: CancellationToken) {
     let mut conn: Option<Commands> = None;
+    let mut outage = Outage::default();
     loop {
         let idle_check = async {
             match spec.keepalive {
@@ -141,7 +181,8 @@ async fn run(spec: ConnectSpec, context: &'static str, mut rx: Receiver<Publicat
         // One retry on a fresh connection, then the batch is dropped (upstream
         // ignores publish failures).
         let mut pending: Option<Batch> = None;
-        for attempt in 0..2 {
+        let mut failure = None;
+        for _ in 0..2 {
             if conn.is_none() {
                 let opened = tokio::select! {
                     () = stop.cancelled() => return,
@@ -150,7 +191,7 @@ async fn run(spec: ConnectSpec, context: &'static str, mut rx: Receiver<Publicat
                 match opened {
                     Ok(c) => conn = Some(c),
                     Err(e) => {
-                        log_error(context, "failed to connect to Redis", &e);
+                        failure = Some(("failed to connect to Redis", e));
                         break;
                     }
                 }
@@ -160,22 +201,35 @@ async fn run(spec: ConnectSpec, context: &'static str, mut rx: Receiver<Publicat
                 Some(b) => b,
                 None => Batch::new(std::mem::take(&mut messages), matches!(c, Commands::Cluster(_))),
             };
-            let failed = tokio::select! {
+            let (failed, error) = tokio::select! {
                 () = stop.cancelled() => return,
-                f = send(c, batch, spec.write_timeout, context, attempt == 1) => f,
+                f = send(c, batch, spec.write_timeout, context) => f,
             };
-            if failed.pipes.is_empty() {
+            let Some(error) = error else {
+                failure = None;
+                outage.published(context);
                 break;
-            }
+            };
             conn = None;
             pending = Some(failed);
+            failure = Some(("failed to publish", error));
+        }
+        if let Some((msg, e)) = failure {
+            let count = pending.as_ref().map_or(messages.len(), Batch::len);
+            outage.dropped(context, msg, &e, count);
         }
     }
 }
 
 /// Sends every pipeline of `batch`; returns those that failed because of the
-/// connection (to retry), logging them when `last` or when Redis rejected them.
-async fn send(conn: &Commands, batch: Batch, timeout: Duration, context: &'static str, last: bool) -> Batch {
+/// connection (to retry) with the first such error. Pipelines Redis rejected
+/// are logged and not retried.
+async fn send(
+    conn: &Commands,
+    batch: Batch,
+    timeout: Duration,
+    context: &'static str,
+) -> (Batch, Option<redis::RedisError>) {
     let requests = batch.pipes.into_iter().map(|pipe| {
         let mut c = conn.clone();
         async move {
@@ -185,19 +239,18 @@ async fn send(conn: &Commands, batch: Batch, timeout: Duration, context: &'stati
         }
     });
     let mut failed = Vec::new();
+    let mut error = None;
     for (pipe, sent) in futures_util::future::join_all(requests).await {
         match sent {
             Ok(()) => {}
             Err(e) if e.code().is_some() && !e.is_io_error() => log_error(context, "failed to publish", &e),
             Err(e) => {
-                if last {
-                    log_error(context, "failed to publish", &e);
-                }
+                error.get_or_insert(e);
                 failed.push(pipe);
             }
         }
     }
-    Batch { pipes: failed }
+    (Batch { pipes: failed }, error)
 }
 
 fn timeout_error() -> redis::RedisError {
