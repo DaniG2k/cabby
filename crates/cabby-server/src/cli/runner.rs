@@ -1146,10 +1146,32 @@ warning",
         .collect()
 }
 
+/// Upstream's public mode warning.
+const PUBLIC_MODE_WARNING: &str = "Server is running in the public mode";
+
+/// The warning when the WebSocket endpoint accepts every origin: a browser
+/// sends the user's cookies with a WebSocket upgrade whatever page opens it,
+/// and only `allowed_origins` turns other sites' pages away.
+const EVERY_ORIGIN_WARNING: &str = "allowed_origins allows every origin: pages on any site can open WebSocket \
+connections in a user's browser, with the user's cookies. Set allowed_origins (--allowed_origins, \
+CABBY_ALLOWED_ORIGINS) to your application's origins to silence this warning";
+
+/// [`PUBLIC_MODE_WARNING`] when every origin is allowed too.
+const PUBLIC_MODE_EVERY_ORIGIN_WARNING: &str = "Server is running in the public mode; allowed_origins allows every \
+origin, so pages on any site can open WebSocket connections too (set allowed_origins to limit them)";
+
 /// The startup warning about who may connect, with whether it carries
-/// `context=config`: upstream's public mode line.
+/// `context=config`: upstream's public mode line, which also says when every
+/// origin is allowed, or else [`EVERY_ORIGIN_WARNING`] when every origin is.
 fn access_warning(c: &Config) -> Option<(&'static str, bool)> {
-    c.public_mode.then_some(("Server is running in the public mode", false))
+    let every_origin =
+        !c.ws.paths.is_empty() && server::AllowedOrigins::new(&c.server.allowed_origins).allows_every_site();
+    match (c.public_mode, every_origin) {
+        (true, true) => Some((PUBLIC_MODE_EVERY_ORIGIN_WARNING, false)),
+        (true, false) => Some((PUBLIC_MODE_WARNING, false)),
+        (false, true) => Some((EVERY_ORIGIN_WARNING, true)),
+        (false, false) => None,
+    }
 }
 
 /// The log record of a start-up note (D-060, D-061, D-086). An environment conflict

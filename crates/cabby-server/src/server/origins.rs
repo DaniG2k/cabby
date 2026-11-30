@@ -88,7 +88,11 @@ impl AllowedOrigins {
     /// Whether pages on every site are allowed: the setting is empty, or an
     /// entry's host is `*` (`*`, `https://*`).
     pub fn allows_every_site(&self) -> bool {
-        self.allows_any()
+        self.entries.as_ref().is_none_or(|entries| {
+            entries.iter().any(|entry| match entry {
+                Entry::Host(host) | Entry::Origin { name: host, .. } => matches!(host.wildcard, Wildcard::Any),
+            })
+        })
     }
 
     /// Whether an `Origin` header value (empty when absent) is allowed.
