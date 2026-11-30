@@ -71,7 +71,10 @@ This document is the packaging strategy. The Go runtime dependency it keeps is d
   included). The watchdog then stops the child as `shutdown` does (SIGINT, then SIGKILL if it
   is still running after 10 s) and removes its configuration file. It needs no shell, so it
   runs in the distroless image too. `shutdown`, and the supervision when the child exits on its
-  own, end the watchdog first, so it never signals a reused process ID.
+  own, end the watchdog first, so it never signals a reused process ID. A program that embeds
+  Cabby as a library has this watchdog only if its `main` calls
+  `cabby_server::enats::watchdog_main` first, as the `cabby` executable does; without that call
+  the child outlives a killed parent.
 
 ## Differences from upstream (disclosure)
 
