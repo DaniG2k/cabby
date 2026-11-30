@@ -99,7 +99,7 @@ compat/scripts/vendor-mruby.sh refreshes the vendored tree from the reference bu
   mruby-env is MIT (© 2012 Internet Initiative Japan Inc., `compat/licenses/mruby-env-LICENSE`).
   go-mruby is MIT (© 2017 Mitchell Hashimoto, `compat/licenses/go-mruby-LICENSE`): Cabby
   copies none of its code, but the API is modeled on it and the translated tests carry its
-  notice. The final parity claim must disclose the remaining C dependency (statically
+  notice. The final compatibility claim must disclose the remaining C dependency (statically
   linked mruby).
 
 ### Memory-safety model

@@ -1,4 +1,4 @@
-# Logging parity
+# Log output
 
 Cabby writes the log lines Go writes: same level, message, attributes, attribute order
 and context attributes (`nodeid`, `context=…`, `sid=…`, `component=hub`, `provider=…`,

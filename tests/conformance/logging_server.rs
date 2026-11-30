@@ -1,4 +1,4 @@
-//! Log lines of the server periphery (review finding H7, logging parity): the
+//! Log lines of the server periphery (review finding H7, log output): the
 //! RPC controller, the WebSocket, SSE, Durable Streams and API handlers, the
 //! streams controller, the JWT identifier and the metrics writers. Every
 //! scenario runs against both servers and asserts the same lines (time, node
