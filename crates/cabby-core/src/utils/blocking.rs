@@ -31,9 +31,10 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 use crate::log_warn;
 use crate::logger::Logger;
 
-/// How often [`lock`] tries a held mutex again before it waits for it (as
-/// often as the standard mutex spins before it parks).
-const LOCK_SPINS: u32 = 100;
+/// How long [`lock`] spins on a runtime worker or a hooked thread between
+/// its tries of a held mutex (in spin-loop hints, doubling): 7 more tries
+/// over about 127 hints before it waits.
+const LOCK_BACKOFF: [u32; 7] = [1, 2, 4, 8, 16, 32, 64];
 
 /// Runs a wait on behalf of the owner of the calling thread: it calls its
 /// argument once, around which the owner gives up and takes back what the
@@ -96,21 +97,40 @@ fn on_multi_thread_runtime() -> bool {
     Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread)
 }
 
-/// Locks `mutex` (poisoning ignored, as elsewhere), waiting through [`wait`]
-/// when it stays held: for mutexes held across a hand-off that may wait for
-/// long (a hub gate's queue), so that the threads queued behind the holder
-/// leave their runtime too. A mutex held only for a moment is taken as with
-/// `Mutex::lock`: one atomic operation when it is free, a short spin when it
-/// is held.
+/// Locks `mutex` (poisoning ignored, as elsewhere), for mutexes held across
+/// a hand-off that may wait for long (a hub gate's queue), so that the
+/// threads queued behind the holder leave their runtime too.
+///
+/// A free mutex costs one atomic operation, as with `Mutex::lock`. A held one
+/// is taken with `Mutex::lock` (which spins briefly, then parks) on a thread
+/// that nothing else needs. On a multi-threaded runtime's worker or a thread
+/// with a [`WaitHook`] (a command pool thread), whose wait costs a hand-off
+/// (of the worker's other tasks, of the seat), the mutex is tried a few more
+/// times with a doubling backoff first, so that a mutex held for a moment is
+/// taken without one; then it is waited for through [`wait`].
 pub fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    for _ in 0..LOCK_SPINS {
-        match mutex.try_lock() {
-            Ok(guard) => return guard,
-            Err(TryLockError::Poisoned(e)) => return e.into_inner(),
-            Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
+    if let Some(guard) = try_lock(mutex) {
+        return guard;
+    }
+    if HOOK.with(Cell::get).is_none() && !on_multi_thread_runtime() {
+        return mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    }
+    for spins in LOCK_BACKOFF {
+        (0..spins).for_each(|_| std::hint::spin_loop());
+        if let Some(guard) = try_lock(mutex) {
+            return guard;
         }
     }
     wait(|| mutex.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// `Mutex::try_lock`, poisoning ignored.
+fn try_lock<T: ?Sized>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 #[cfg(test)]
