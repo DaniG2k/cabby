@@ -200,7 +200,7 @@ arrive when it moves again. Redis pub/sub sends `PING` every 5 seconds and treat
 that doesn't answer within 5 seconds as broken, then reconnects after 250 ms, then after about 2
 to 4, 4 to 8, ... seconds. PostgreSQL's `LISTEN` connection is checked every
 `--postgres_keepalive_interval`; a NATS connection notices a dead server through the client's
-pings.
+pings, and reconnects as [`docs/nats.md`](nats.md) describes.
 
 ## Presence across servers
 

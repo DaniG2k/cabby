@@ -80,6 +80,24 @@ Differences from the AnyCable Go server are listed by ID in
   own Redis section in a configuration file (`[redis_pubsub.Redis]`,
   `[redis_stream_broadcast.redis]`, `[redis_pubsub_broadcast.redis]`) turns verification off,
   naming the section (D-081, D-138).
+- **Breaking:** a server that loses NATS keeps trying to reconnect, without a limit:
+  `[nats] max_reconnect_attempts` is now `-1` by default (it was 5). The broker, NATS pub/sub and
+  the legacy NATS broadcaster try again at once, then after 250 ms, 2-4 s, 4-8 s, ..., at most
+  30 s apart, and each logs its recovery once (`connection restored`); the messages clients missed
+  meanwhile are delivered as after a short outage (D-146). A positive `max_reconnect_attempts`
+  still limits the attempts in a row, and a server that uses them up now exits 1 with
+  `failed to reconnect to NATS: attempts exceeded`, as it does when Redis pub/sub runs out of
+  attempts. Before, a connection made 5 attempts, 0 to 2 s apart, and then stayed closed: after
+  an outage of about 10 s, broadcasts with the NATS broker answered `501` until a restart, and
+  nothing was logged after `connection failed`. A first connection that fails at startup now logs
+  `connection failed` once (D-151).
+
+  Who is affected: anyone whose configuration sets `max_reconnect_attempts` in `[nats]`,
+  including a file written by `--print-config`, which holds `max_reconnect_attempts = 5`: such a
+  server now exits after 15 to 30 seconds without NATS instead of running on without it; and
+  anyone who relied on a server running on without NATS once its attempts ran out. To keep trying
+  for ever, remove the setting or set it to `-1`; to limit the attempts and let a supervisor
+  restart the server, set a positive number ([`docs/nats.md`](docs/nats.md)).
 
 ### Changed
 

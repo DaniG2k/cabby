@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 375
+      "cases": 378
     },
     "translation": {
       "reviewed": 919,
@@ -28683,6 +28683,24 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "conformance::brokers::nats_server_exits_once_its_reconnect_attempts_run_out",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/nats_test.go#TestNATSReconnect"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::brokers::nats_server_reconnects_after_a_long_outage",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/nats_test.go#TestNATSReconnect"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "conformance::brokers::redis_cluster_connections_get_the_client_name",
       "relation": "regression",
       "links": [
@@ -29427,6 +29445,15 @@
       "relation": "regression",
       "links": [
         "ef995afb:pubsub/redis_test.go#TestRedisReconnect"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pubsub_catch_up::nats_pubsub_reconnects_after_a_long_outage_and_catches_up",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/nats_test.go#TestNATSReconnect"
       ],
       "reference_status": "pass",
       "rust_status": "pass"

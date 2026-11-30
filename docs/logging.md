@@ -74,7 +74,9 @@ Lines Cabby logs that Go does not, all recorded: the D-003 Redis resubscription 
 D-044's `embedded NATS server exited unexpectedly`, D-052's publishing failures and
 `Redis publishing restored`,
 D-056's dropped deep messages, D-140's `no presence to remove` (debug, in place of an error line), D-117's `shutdown step panicked` (error, with `error=` the
-panic message; a Go process ends at the panic).
+panic message; a Go process ends at the panic), and D-151's
+`next NATS reconnect attempt in …` (debug) and `connection failed` for a first NATS connection
+that fails.
 
 ## Coverage
 
