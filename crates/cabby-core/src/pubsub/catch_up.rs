@@ -1851,7 +1851,10 @@ mod tests {
     /// A step of [`losses_restores_and_reads`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Step {
-        Publish,
+        /// A server stores a message and publishes it.
+        Publish(usize),
+        /// The next message a server published reaches this one.
+        Deliver(usize),
         Lose,
         Connect,
         Restore,
@@ -1861,38 +1864,55 @@ mod tests {
         Fail,
     }
 
-    /// One stream through a random run of publications, losses, connections,
-    /// restores (some reported late, after a later loss), and reads that
-    /// start, read the history, fail or return in any order. What has been
-    /// handed over is always every message up to some offset, once and in
-    /// order; once the connection is back and every read is done, it is every
-    /// message.
-    fn losses_restores_and_reads(seed: u64) {
+    /// One stream through a random run of publications by `servers` servers,
+    /// deliveries, losses, connections, restores (some reported late, after a
+    /// later loss), and reads that start, read the history, fail or return in
+    /// any order. Each server's messages reach this one in the order they
+    /// were stored; the servers' messages interleave in any order. A message
+    /// on its way when the connection breaks is lost on it, and one with a
+    /// lower offset than a message already handed over is not read back (the
+    /// documented limit of pairs that order each server's messages only).
+    ///
+    /// What has been handed over is always each message once at most, each
+    /// server's in order (with one server: every message up to some offset,
+    /// in order); once the connection is back, every read is done and every
+    /// publication has arrived, it is every message but those of the limit.
+    fn losses_restores_and_reads(seed: u64, servers: usize) {
         const STEPS: usize = 60;
         let mut rng = Rng(seed);
         let may_fail = rng.below(4) == 0;
         let f = Fixture::manual();
-        let (mut published, mut up, mut pending, mut readers) = (0, true, Vec::new(), Vec::<Reader>::new());
+        let (mut up, mut pending, mut readers) = (true, Vec::new(), Vec::<Reader>::new());
+        let mut in_flight: Vec<VecDeque<StreamMessage>> = vec![VecDeque::new(); servers];
+        // The server of each message, by its number (its data).
+        let mut origin: Vec<usize> = Vec::new();
+        let mut not_read_back: HashSet<usize> = HashSet::new();
         let mut trace = Vec::new();
-        let publish = |published: &mut usize, up: bool| {
-            let m = f.broker.store("s", &published.to_string());
-            if up {
-                f.catch_up.broadcast(&m);
-            }
-            *published += 1;
+        let handed = || -> Vec<usize> { f.handed("s").iter().map(|d| d.parse().expect("a number")).collect() };
+        let check = |origin: &[usize], trace: &[Step]| {
+            let handed = handed();
+            let once = handed.iter().collect::<HashSet<_>>().len() == handed.len();
+            let in_order = (0..servers).all(|server| {
+                let own: Vec<usize> = handed.iter().copied().filter(|&n| origin[n] == server).collect();
+                own.is_sorted()
+            });
+            let prefix = servers > 1 || handed.iter().copied().eq(0..handed.len());
+            assert!(once && in_order && prefix, "seed {seed}: {handed:?} of {} after {trace:?}", origin.len());
         };
-        let check = |published: usize, trace: &[Step]| {
-            let handed = f.handed("s");
-            let expected: Vec<String> = (0..handed.len()).map(|n| n.to_string()).collect();
-            assert!(
-                handed == expected && handed.len() <= published,
-                "seed {seed}: {handed:?} of {published} after {trace:?}"
-            );
+        let publish = |server: usize, up: bool, origin: &mut Vec<usize>, in_flight: &mut [VecDeque<StreamMessage>]| {
+            let m = f.broker.store("s", &origin.len().to_string());
+            origin.push(server);
+            if up {
+                in_flight[server].push_back(m);
+            }
         };
         f.catch_up.subscribed("s");
-        publish(&mut published, up);
+        publish(0, up, &mut origin, &mut in_flight);
+        f.catch_up.broadcast(&in_flight[0].pop_front().expect("the first message"));
         for _ in 0..STEPS {
-            let mut steps = vec![Step::Publish, if up { Step::Lose } else { Step::Connect }];
+            let mut steps: Vec<Step> = (0..servers).map(Step::Publish).collect();
+            steps.extend((0..servers).filter(|&s| !in_flight[s].is_empty()).flat_map(|s| [Step::Deliver(s); 2]));
+            steps.push(if up { Step::Lose } else { Step::Connect });
             if !pending.is_empty() {
                 steps.push(Step::Restore);
             }
@@ -1912,9 +1932,19 @@ mod tests {
             }
             let step = steps[rng.below(steps.len())];
             match step {
-                Step::Publish => publish(&mut published, up),
+                Step::Publish(server) => publish(server, up, &mut origin, &mut in_flight),
+                Step::Deliver(server) => {
+                    f.catch_up.broadcast(&in_flight[server].pop_front().expect("a message on its way"));
+                }
                 Step::Lose => {
                     up = false;
+                    let last = handed().into_iter().max().unwrap_or_default();
+                    for m in in_flight.iter_mut().flat_map(std::mem::take) {
+                        let n: usize = m.data.parse().expect("a number");
+                        if n < last {
+                            not_read_back.insert(n);
+                        }
+                    }
                     f.catch_up.lost();
                 }
                 Step::Connect => {
@@ -1933,38 +1963,172 @@ mod tests {
                 }
             }
             trace.push(step);
-            check(published, &trace);
+            check(&origin, &trace);
         }
         // The connection comes back and every restore is reported; every
-        // read returns.
+        // read returns and every publication arrives, in any order.
         if !up {
             pending.push(f.catch_up.generation());
         }
         while !pending.is_empty() {
             f.catch_up.restored(pending.remove(rng.below(pending.len())));
         }
-        while f.queued_reads() > 0 || !readers.is_empty() {
-            if f.queued_reads() > 0 && (readers.is_empty() || rng.below(2) == 0) {
-                readers.extend(f.start_read());
-            } else {
-                let reader = readers.swap_remove(rng.below(readers.len()));
-                readers.extend(f.finish_read(reader, true));
+        loop {
+            let mut steps = Vec::new();
+            if f.queued_reads() > 0 {
+                steps.push(Step::StartRead);
+            }
+            if !readers.is_empty() {
+                steps.push(Step::Return);
+            }
+            steps.extend((0..servers).filter(|&s| !in_flight[s].is_empty()).map(Step::Deliver));
+            if steps.is_empty() {
+                break;
+            }
+            match steps[rng.below(steps.len())] {
+                Step::StartRead => readers.extend(f.start_read()),
+                Step::Deliver(server) => {
+                    f.catch_up.broadcast(&in_flight[server].pop_front().expect("a message on its way"));
+                }
+                _ => {
+                    let reader = readers.swap_remove(rng.below(readers.len()));
+                    readers.extend(f.finish_read(reader, true));
+                }
             }
         }
-        publish(&mut published, true);
-        check(published, &trace);
-        assert_eq!(published, f.handed("s").len(), "seed {seed}: every message after {trace:?}");
+        for server in 0..servers {
+            publish(server, true, &mut origin, &mut in_flight);
+            f.catch_up.broadcast(&in_flight[server].pop_front().expect("the last message"));
+        }
+        check(&origin, &trace);
+        let handed: HashSet<usize> = handed().into_iter().collect();
+        let missing: Vec<usize> =
+            (0..origin.len()).filter(|n| !handed.contains(n) && !not_read_back.contains(n)).collect();
+        assert!(missing.is_empty(), "seed {seed}: {missing:?} never handed over after {trace:?}");
         assert_eq!(None, f.held("s"), "seed {seed}");
     }
 
-    #[test]
-    fn deviation_d146_every_message_once_in_order_whatever_the_losses_restores_and_reads() {
+    /// Runs [`losses_restores_and_reads`] for 512 fixed seeds, 8 at a time.
+    fn random_runs(servers: usize) {
         const SEEDS: u64 = 512;
         const THREADS: u64 = 8;
         std::thread::scope(|scope| {
             for first in 0..THREADS {
-                scope.spawn(move || (first..SEEDS).step_by(THREADS as usize).for_each(losses_restores_and_reads));
+                scope.spawn(move || {
+                    (first..SEEDS).step_by(THREADS as usize).for_each(|seed| losses_restores_and_reads(seed, servers));
+                });
             }
         });
+    }
+
+    #[test]
+    fn deviation_d146_every_message_once_in_order_whatever_the_losses_restores_and_reads() {
+        random_runs(1);
+    }
+
+    #[test]
+    fn deviation_d146_two_servers_messages_once_each_servers_in_order_whatever_the_losses_restores_and_reads() {
+        random_runs(2);
+    }
+
+    // --- Held messages that arrive out of offset order (two servers) ---
+
+    /// Two servers' messages stored after the read took the history, the
+    /// higher offset arriving first.
+    fn stored_after_the_read_arriving_in_reverse(f: &Fixture) -> Reader {
+        f.follow("s");
+        f.catch_up.lost();
+        f.restore();
+        let mut reader = f.start_read().expect("the stream is read");
+        reader.read_history();
+        let (two, three) = (f.broker.store("s", "2"), f.broker.store("s", "3"));
+        f.catch_up.broadcast(&three);
+        f.catch_up.broadcast(&two);
+        assert_eq!(Some(2), f.held("s"));
+        reader
+    }
+
+    #[test]
+    fn deviation_d146_held_messages_out_of_offset_order_are_all_delivered() {
+        let f = Fixture::manual();
+        let reader = stored_after_the_read_arriving_in_reverse(&f);
+        assert!(f.finish_read(reader, true).is_none());
+        assert_eq!(vec!["1", "3", "2"], f.handed("s"), "as without a catch-up");
+    }
+
+    #[test]
+    fn deviation_d146_shutting_down_hands_held_messages_out_of_offset_order_over() {
+        let f = Fixture::manual();
+        let reader = stored_after_the_read_arriving_in_reverse(&f);
+        f.catch_up.shutdown();
+        assert_eq!(vec!["1", "3", "2"], f.handed("s"));
+        assert!(f.finish_read(reader, true).is_none());
+        assert_eq!(vec!["1", "3", "2"], f.handed("s"), "the read delivers nothing after shutdown");
+    }
+
+    #[test]
+    fn deviation_d146_held_copies_of_what_the_read_delivered_are_dropped_in_any_order() {
+        let f = Fixture::manual();
+        f.follow("s");
+        f.catch_up.lost();
+        let (two, three) = (f.broker.store("s", "2"), f.broker.store("s", "3"));
+        f.restore();
+        let mut reader = f.start_read().expect("the stream is read");
+        reader.read_history();
+        let four = f.broker.store("s", "4");
+        // Late copies of what the read has, around a message it lacks.
+        for m in [&three, &four, &two] {
+            f.catch_up.broadcast(m);
+        }
+        assert!(f.finish_read(reader, true).is_none());
+        assert_eq!(vec!["1", "2", "3", "4"], f.handed("s"));
+    }
+
+    #[test]
+    fn deviation_d146_a_copy_of_what_an_earlier_catch_up_delivered_is_dropped() {
+        let f = Fixture::manual();
+        f.follow("s");
+        f.catch_up.lost();
+        let two = f.broker.store("s", "2");
+        f.restore();
+        f.read_all();
+        f.catch_up.lost();
+        f.restore();
+        let reader = f.start_read().expect("the stream is read");
+        f.catch_up.broadcast(&two);
+        f.live("s", "3");
+        assert!(f.finish_read(reader, true).is_none());
+        f.catch_up.broadcast(&two);
+        assert_eq!(vec!["1", "2", "3"], f.handed("s"));
+    }
+
+    // --- Streams without a position ---
+
+    #[test]
+    fn deviation_d146_a_failed_position_request_is_tried_again() {
+        let f = Fixture::new();
+        f.broker.store("s", "1");
+        f.broker.failures.store(1, Ordering::SeqCst);
+        f.subscribe("s");
+        assert_eq!(vec![1, 1], f.broker.position_requests());
+        f.catch_up.lost();
+        f.broker.store("s", "missed");
+        f.restore();
+        f.wait_handed("s", &["missed"]);
+        f.live("s", "later");
+        f.wait_handed("s", &["missed", "later"]);
+    }
+
+    #[test]
+    fn deviation_d146_streams_asked_for_again_after_a_failure_are_asked_for_together() {
+        let f = Fixture::new();
+        f.broker.failures.store(1, Ordering::SeqCst);
+        for i in 0..SEED_BATCH + 50 {
+            f.catch_up.subscribed(&format!("s{i}"));
+        }
+        wait_until("every stream is asked for", || f.broker.position_requests().len() == 3);
+        assert_eq!(vec![SEED_BATCH, 50, SEED_BATCH], f.broker.position_requests());
+        let lane = f.catch_up.shared.lane("s0").expect("a lane");
+        wait_until("the position is known", || lock(&lane.0).position != StreamPosition::Unknown);
     }
 }
