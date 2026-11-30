@@ -133,6 +133,12 @@ Differences from the AnyCable Go server are listed by ID in
 - Configuration files: in the list of unknown keys and in the "last key" of a decoding error, a
   key that is not a bare key is quoted with `\b` and `\f` instead of `\u0008` and `\u000C`, with
   lowercase hexadecimal (`\u001f`), and with U+0080 to U+009F as they are.
+- Pusher REST API: a request whose path or query values are not valid UTF-8 once decoded is
+  signed over its decoded bytes; such a path was signed in its encoded form and such a value
+  taken as missing, so the request failed with `401`. The users of a presence channel whose name
+  is not UTF-8 are answered `400` (D-149).
+- SSE: a `Last-Event-ID` whose stream name is not valid UTF-8 fails the request with `400`; it
+  was read with U+FFFD for the invalid bytes, which could name another stream (D-149).
 
 ### Changed
 

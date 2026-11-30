@@ -9,8 +9,13 @@ use md5::{Digest, Md5};
 use sha2::Sha256;
 
 pub fn hmac_sha256_hex(secret: &str, input: &str) -> String {
+    hmac_sha256_hex_bytes(secret, input.as_bytes())
+}
+
+/// [`hmac_sha256_hex`] of bytes that need not be UTF-8.
+pub fn hmac_sha256_hex_bytes(secret: &str, input: &[u8]) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("any key length");
-    mac.update(input.as_bytes());
+    mac.update(input);
     hex::encode(mac.finalize().into_bytes())
 }
 

@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 339
+      "cases": 341
     },
     "translation": {
       "reviewed": 919,
@@ -29461,6 +29461,15 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "conformance::pusher::deviation_d149_rest_api_paths_that_are_not_utf8_are_signed_as_bytes",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pusher/http_test.go#TestHttpHandler/Handles_broadcasts"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "conformance::pusher::presence_subscription",
       "relation": "external",
       "links": [
@@ -29487,6 +29496,15 @@
       "relation": "external",
       "links": [
         "ef995afb:pusher/encoder_test.go#TestPusherEncode/Reply_with_event_and_data",
+        "ef995afb:pusher/http_test.go#TestHttpHandler/Handles_broadcasts"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pusher::rest_api_query_values_that_are_not_utf8_are_signed_as_bytes",
+      "relation": "regression",
+      "links": [
         "ef995afb:pusher/http_test.go#TestHttpHandler/Handles_broadcasts"
       ],
       "reference_status": "pass",

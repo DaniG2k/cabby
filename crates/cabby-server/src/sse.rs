@@ -606,8 +606,8 @@ fn name_param(req: &Request, key: &str) -> Result<String, Error> {
 }
 
 /// Go `r.Header.Get(name)`: the value's bytes as they arrived. Values that are
-/// not ASCII (an `EventSource` sends the last event id of a non-ASCII stream as
-/// UTF-8) are kept; invalid UTF-8 is converted lossily.
+/// not ASCII are kept; invalid UTF-8 is converted lossily (the `Origin` the CORS
+/// headers compare; the `Last-Event-ID` is read as bytes).
 fn header<'a>(req: &'a Request, name: &str) -> std::borrow::Cow<'a, str> {
     req.headers().get(name).map_or(std::borrow::Cow::Borrowed(""), |v| String::from_utf8_lossy(v.as_bytes()))
 }
@@ -661,18 +661,27 @@ fn subscribe_command_from_get_request(req: &Request) -> Result<Option<Message>, 
 
     let mut msg = Message { command: "subscribe".to_owned(), identifier, ..Default::default() };
 
-    let last_id = header(req, "last-event-id");
+    // Go splits the header's bytes. An offset or epoch that is not UTF-8,
+    // decoded with U+FFFD, reaches Go's outcome (no number, no such epoch); a
+    // stream name that is not UTF-8 names no stream Cabby has (D-149).
+    let last_id = req.headers().get("last-event-id").map_or(&[][..], |v| v.as_bytes());
     if !last_id.is_empty() {
-        let parts: Vec<&str> = last_id.splitn(3, LAST_ID_DELIMITER).collect();
+        let delimiter = LAST_ID_DELIMITER.as_bytes()[0];
+        let parts: Vec<&[u8]> = last_id.splitn(3, |b| *b == delimiter).collect();
         if let [offset, epoch, stream] = parts[..] {
+            let offset = String::from_utf8_lossy(offset);
             let offset: u64 = offset.parse().map_err(|e: std::num::ParseIntError| {
                 Error(format!(
-                    "failed to parse last event id: {last_id}, cause: {}",
-                    go_parse_error("ParseUint", offset, &e)
+                    "failed to parse last event id: {}, cause: {}",
+                    String::from_utf8_lossy(last_id),
+                    go_parse_error("ParseUint", &offset, &e)
                 ))
             })?;
+            let stream = std::str::from_utf8(stream)
+                .map_err(|_| Error("header \"Last-Event-ID\" names a stream that is not valid UTF-8".to_owned()))?;
+            let epoch = String::from_utf8_lossy(epoch).into_owned();
             let mut streams = std::collections::HashMap::new();
-            streams.insert(stream.to_owned(), HistoryPosition { offset, epoch: epoch.to_owned() });
+            streams.insert(stream.to_owned(), HistoryPosition { offset, epoch });
             msg.history = HistoryRequest { streams, ..Default::default() };
         }
     }
@@ -1418,6 +1427,32 @@ mod tests {
         let cmd = subscribe_command_from_get_request(&req).unwrap().unwrap();
         let pos = &cmd.history.streams["café"];
         assert_eq!((1, "EPOCH"), (pos.offset, pos.epoch.as_str()));
+    }
+
+    /// Pins D-149: a `Last-Event-ID` whose stream part is not valid UTF-8
+    /// fails the request (Go keeps the bytes, a position for no stream of the
+    /// subscription); the other parts reach Go's outcome: an offset that is
+    /// not UTF-8 doesn't parse, an epoch that is not UTF-8 matches no epoch
+    /// (here U+FFFD).
+    #[test]
+    fn deviation_d149_a_last_event_id_stream_must_be_valid_utf8() {
+        let with_last_id = |id: &[u8]| {
+            let mut req = get("/?stream=s", &[]);
+            req.headers_mut().insert("last-event-id", http::HeaderValue::from_bytes(id).unwrap());
+            subscribe_command_from_get_request(&req)
+        };
+        assert_eq!(
+            "header \"Last-Event-ID\" names a stream that is not valid UTF-8",
+            with_last_id(b"1/EPOCH/s\xff").unwrap_err().0
+        );
+        let err = with_last_id(b"1\xff/EPOCH/s").unwrap_err();
+        assert!(
+            err.0.starts_with("failed to parse last event id: 1\u{FFFD}/EPOCH/s, cause: strconv.ParseUint"),
+            "{}",
+            err.0
+        );
+        let cmd = with_last_id(b"1/EP\xffOCH/s").unwrap().unwrap();
+        assert_eq!((1, "EP\u{FFFD}OCH"), (cmd.history.streams["s"].offset, cmd.history.streams["s"].epoch.as_str()));
     }
 
     /// Pins D-120: the parameter that names the subscription (identifier,

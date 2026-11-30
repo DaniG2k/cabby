@@ -204,18 +204,30 @@ impl Verifier {
 
     /// Whether `signature` is the hex HMAC of `input` (REST API requests).
     pub fn verify(&self, input: &str, signature: &str) -> bool {
+        self.verify_bytes(input.as_bytes(), signature.as_bytes())
+    }
+
+    /// [`Verifier::verify`] for a signed string of bytes that need not be
+    /// UTF-8 (the decoded path and query values of a REST request, as Go
+    /// reads them).
+    pub fn verify_bytes(&self, input: &[u8], signature: &[u8]) -> bool {
         if self.key.is_empty() {
             return false;
         }
-        cabby_core::utils::constant_time_eq(self.sign(input).as_bytes(), signature.as_bytes())
+        cabby_core::utils::constant_time_eq(self.sign_bytes(input).as_bytes(), signature)
     }
 
     /// The hex HMAC-SHA256 of `input`.
     pub fn sign(&self, input: &str) -> String {
+        self.sign_bytes(input.as_bytes())
+    }
+
+    /// [`Verifier::sign`] of bytes.
+    pub fn sign_bytes(&self, input: &[u8]) -> String {
         use hmac::{Hmac, KeyInit, Mac};
 
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(self.key.as_bytes()).expect("HMAC accepts any key length");
-        mac.update(input.as_bytes());
+        mac.update(input);
         hex(&mac.finalize().into_bytes())
     }
 }
@@ -1173,8 +1185,9 @@ fn unhex(c: u8) -> Option<u8> {
 }
 
 /// Percent-decoding (Go `url.QueryUnescape` with `plus`, `url.PathUnescape`-like
-/// otherwise). `None` for a malformed escape.
-fn unescape(s: &str, plus: bool) -> Option<String> {
+/// otherwise) to bytes, which need not be UTF-8, as Go's strings. `None` for a
+/// malformed escape.
+fn unescape(s: &str, plus: bool) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -1196,12 +1209,12 @@ fn unescape(s: &str, plus: bool) -> Option<String> {
             }
         }
     }
-    String::from_utf8(out).ok()
+    Some(out)
 }
 
-/// The first value of a query parameter (Go `r.URL.Query().Get(key)`): pairs with
-/// a `;` or a malformed escape are skipped, as Go's `ParseQuery` does.
-fn query_param(query: &str, key: &str) -> String {
+/// The first value of a query parameter (Go `r.URL.Query().Get(key)`), as bytes:
+/// pairs with a `;` or a malformed escape are skipped, as Go's `ParseQuery` does.
+fn query_param(query: &str, key: &str) -> Vec<u8> {
     for pair in query.split('&') {
         if pair.is_empty() || pair.contains(';') {
             continue;
@@ -1210,30 +1223,36 @@ fn query_param(query: &str, key: &str) -> String {
         let (Some(k), Some(v)) = (unescape(k, true), unescape(v, true)) else {
             continue;
         };
-        if k == key {
+        if k == key.as_bytes() {
             return v;
         }
     }
-    String::new()
+    Vec::new()
 }
 
-/// Go's `r.URL.Path` (percent-decoded).
-fn request_path(uri: &http::Uri) -> String {
+/// Go's `r.URL.Path` (percent-decoded), as bytes.
+fn request_path(uri: &http::Uri) -> Vec<u8> {
     let raw = uri.path();
-    unescape(raw, false).unwrap_or_else(|| raw.to_owned())
+    unescape(raw, false).unwrap_or_else(|| raw.as_bytes().to_vec())
+}
+
+/// Bytes in log attributes (invalid UTF-8 as U+FFFD).
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// The channel of `.../channels/<channel>/users` (upstream `channelUsersPathPattern`).
-fn channel_users_path(path: &str) -> Option<&str> {
-    let rest = path.strip_suffix("/users")?;
-    let (prefix, channel) = rest.rsplit_once('/')?;
-    (!channel.is_empty() && prefix.ends_with("/channels")).then_some(channel)
+fn channel_users_path(path: &[u8]) -> Option<&[u8]> {
+    let rest = path.strip_suffix(b"/users")?;
+    let at = rest.iter().rposition(|b| *b == b'/')?;
+    let (prefix, channel) = (&rest[..at], &rest[at + 1..]);
+    (!channel.is_empty() && prefix.ends_with(b"/channels")).then_some(channel)
 }
 
 /// An authorized request, before the body is read.
 enum Authorized {
     Get,
-    Post { body_md5: String },
+    Post { body_md5: Vec<u8> },
 }
 
 /// A request body as read: the bytes, or the status a failed read answers.
@@ -1317,8 +1336,12 @@ impl RestApi {
         let auth_version = query_param(query, "auth_version");
         let signature = query_param(query, "auth_signature");
 
-        let Ok(ts) = auth_timestamp.parse::<i64>() else {
-            log(Level::Debug, "invalid auth_timestamp", &[Attr::new("timestamp", LogValue::String(auth_timestamp))]);
+        let Some(ts) = std::str::from_utf8(&auth_timestamp).ok().and_then(|t| t.parse::<i64>().ok()) else {
+            log(
+                Level::Debug,
+                "invalid auth_timestamp",
+                &[Attr::new("timestamp", LogValue::String(text(&auth_timestamp)))],
+            );
             return Err(401);
         };
 
@@ -1331,24 +1354,28 @@ impl RestApi {
             log(
                 Level::Debug,
                 "auth_timestamp out of range",
-                &[Attr::new("timestamp", LogValue::String(auth_timestamp)), Attr::new("delta", LogValue::Int(delta))],
+                &[
+                    Attr::new("timestamp", LogValue::String(text(&auth_timestamp))),
+                    Attr::new("delta", LogValue::Int(delta)),
+                ],
             );
             return Err(401);
         }
 
         let body_md5 = query_param(query, "body_md5");
 
-        let string_to_sign = if method == http::Method::POST {
-            format!(
-                "POST\n{path}\nauth_key={key}&auth_timestamp={auth_timestamp}&auth_version={auth_version}&body_md5={body_md5}"
-            )
-        } else {
-            format!("GET\n{path}\nauth_key={key}&auth_timestamp={auth_timestamp}&auth_version={auth_version}")
-        };
+        // The decoded path and values, as bytes (Go's strings need not be UTF-8).
+        let mut string_to_sign = Vec::with_capacity(160);
+        let mut push = |parts: &[&[u8]]| parts.iter().for_each(|p| string_to_sign.extend_from_slice(p));
+        push(&[method.as_str().as_bytes(), b"\n", &path, b"\nauth_key=", &key, b"&auth_timestamp=", &auth_timestamp]);
+        push(&[b"&auth_version=", &auth_version]);
+        if method == http::Method::POST {
+            push(&[b"&body_md5=", &body_md5]);
+        }
 
         // Verify the signature before reading the body: body_md5 is a part of the signed
         // string, so the request is authenticated without materializing the body.
-        if !self.verifier.verify(&string_to_sign, &signature) {
+        if !self.verifier.verify_bytes(&string_to_sign, &signature) {
             return Err(401);
         }
 
@@ -1377,19 +1404,19 @@ impl RestApi {
 
                 use md5::Digest as _;
                 let actual_md5 = hex(&md5::Md5::digest(&body));
-                if actual_md5 != body_md5 {
+                if actual_md5.as_bytes() != body_md5 {
                     log(
                         Level::Debug,
                         "body_md5 mismatch",
                         &[
-                            Attr::new("expected", LogValue::String(body_md5)),
+                            Attr::new("expected", LogValue::String(text(&body_md5))),
                             Attr::new("actual", LogValue::String(actual_md5)),
                         ],
                     );
                     return ApiResponse::status(401);
                 }
 
-                if request_path(uri).ends_with("/batch_events") {
+                if request_path(uri).ends_with(b"/batch_events") {
                     return self.handle_batch_events(&body);
                 }
                 self.handle_events(&body)
@@ -1487,17 +1514,17 @@ impl RestApi {
         }
     }
 
-    fn handle_get_users(&self, path: &str) -> ApiResponse {
+    fn handle_get_users(&self, path: &[u8]) -> ApiResponse {
         let Some(channel) = channel_users_path(path) else {
-            log(Level::Debug, "invalid path for get users", &[Attr::new("path", LogValue::String(path.to_owned()))]);
+            log(Level::Debug, "invalid path for get users", &[Attr::new("path", LogValue::String(text(path)))]);
             return ApiResponse::status(404);
         };
 
-        if !channel.starts_with("presence-") {
+        if !channel.starts_with(b"presence-") {
             log(
                 Level::Debug,
                 "get users is only supported for presence channels",
-                &[Attr::new("channel", LogValue::String(channel.to_owned()))],
+                &[Attr::new("channel", LogValue::String(text(channel)))],
             );
             return ApiResponse::status(400);
         }
@@ -1505,6 +1532,20 @@ impl RestApi {
         if !self.broker.supports_presence() {
             return ApiResponse::status(501);
         }
+
+        // Channel names are UTF-8 strings: one that is not names no channel
+        // Cabby has (D-149; Go answers with no users).
+        let Ok(channel) = std::str::from_utf8(channel) else {
+            log(
+                Level::Debug,
+                "failed to get presence info",
+                &[
+                    Attr::new("channel", LogValue::String(text(channel))),
+                    Attr::new("error", LogValue::String("channel name is not valid UTF-8".to_owned())),
+                ],
+            );
+            return ApiResponse::status(400);
+        };
 
         let info = match self.broker.presence_info(channel, None) {
             Ok(info) => info,

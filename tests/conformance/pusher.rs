@@ -5,7 +5,9 @@
 
 use std::time::{Duration, Instant};
 
-use cabby_testkit::pusher_auth::{channel_auth, get_channel_users, md5_hex, now_timestamp, signed_target};
+use cabby_testkit::pusher_auth::{
+    channel_auth, get_channel_users, hmac_sha256_hex_bytes, md5_hex, now_timestamp, signed_target,
+};
 use cabby_testkit::raw_http;
 use cabby_testkit::sut::Sut;
 use cabby_testkit::text_ws::TextWs;
@@ -166,6 +168,67 @@ fn rest_api_rejections() {
     let target = signed_target("POST", &path, KEY, SECRET, &now_timestamp(), Some(&payload));
     let another = br#"{"name":"test-event","channel":"test-channel","data":"{\"message\":\"hola!\"}"}"#;
     assert_eq!(401, api(&sut, "POST", &target, another).status);
+}
+
+/// A REST target whose path and query values are sent percent-encoded (`%FF`) and
+/// signed over their decoded bytes, which need not be UTF-8: `path` and each
+/// `(key, encoded value, decoded value)` in the order signed.
+fn signed_bytes_target(method: &str, path: (&str, &[u8]), params: &[(&str, &str, &[u8])]) -> String {
+    let mut signed = format!("{method}\n").into_bytes();
+    signed.extend_from_slice(path.1);
+    signed.push(b'\n');
+    for (i, (key, _, value)) in params.iter().enumerate() {
+        if i > 0 {
+            signed.push(b'&');
+        }
+        signed.extend_from_slice(format!("{key}=").as_bytes());
+        signed.extend_from_slice(value);
+    }
+    let query: Vec<String> = params.iter().map(|(k, encoded, _)| format!("{k}={encoded}")).collect();
+    format!("{}?{}&auth_signature={}", path.0, query.join("&"), hmac_sha256_hex_bytes(SECRET, &signed))
+}
+
+/// regression-for: pusher/http_test.go#TestHttpHandler/Handles_broadcasts
+/// note: A REST request whose query values are not valid UTF-8 once decoded (`auth_version=%FF`) is signed over the decoded bytes, as Go reads them: the event is broadcast. Cabby 0.5.9 took such a value as missing, so the signature did not match (401).
+#[test]
+fn rest_api_query_values_that_are_not_utf8_are_signed_as_bytes() {
+    let sut = start(&[]);
+    let mut ws = connect(&sut, "1234.1234");
+    recv(&mut ws);
+    subscribe(&mut ws, json!({"channel": "test-channel", "auth": ""}));
+    recv(&mut ws);
+
+    let payload = events_payload();
+    let (ts, md5) = (now_timestamp(), md5_hex(&payload));
+    let path = events_path();
+    let params: [(&str, &str, &[u8]); 4] = [
+        ("auth_key", KEY, KEY.as_bytes()),
+        ("auth_timestamp", &ts, ts.as_bytes()),
+        ("auth_version", "%FF", b"\xff"),
+        ("body_md5", &md5, md5.as_bytes()),
+    ];
+    let target = signed_bytes_target("POST", (&path, path.as_bytes()), &params);
+    let res = api(&sut, "POST", &target, &payload);
+    assert_eq!(200, res.status, "{}", res.text());
+    assert!(recv(&mut ws).contains("hello world"));
+}
+
+/// regression-for: pusher/http_test.go#TestHttpHandler/Handles_broadcasts
+/// note: Deviation D-149: the users of a presence channel whose name is not valid UTF-8 once decoded (`presence-%FFroom`), on a request signed over the decoded path: both servers accept the signature; Go answers 200 with no users (no channel has that name), Cabby 400 (channel names are UTF-8). Cabby 0.5.9 signed such a path in its encoded form (401).
+#[test]
+fn deviation_d149_rest_api_paths_that_are_not_utf8_are_signed_as_bytes() {
+    let sut = start(&["--broker=memory"]);
+    let path = format!("/apps/{APP_ID}/channels/presence-%FFroom/users");
+    let decoded = [format!("/apps/{APP_ID}/channels/presence-").as_bytes(), b"\xffroom/users"].concat();
+    let ts = now_timestamp();
+    let params: [(&str, &str, &[u8]); 3] =
+        [("auth_key", KEY, KEY.as_bytes()), ("auth_timestamp", &ts, ts.as_bytes()), ("auth_version", "1.0", b"1.0")];
+    let res = api(&sut, "GET", &signed_bytes_target("GET", (&path, &decoded), &params), b"");
+    if cabby() {
+        assert_eq!(400, res.status, "{}", res.text());
+    } else {
+        assert_eq!((200, r#"{"users":[]}"#.to_owned()), (res.status, res.text()));
+    }
 }
 
 fn users(sut: &Sut, channel: &str) -> Result<Vec<String>, String> {
