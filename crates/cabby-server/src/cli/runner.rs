@@ -646,14 +646,17 @@ impl Runner {
             let _ = router.route(&c.streams.pubsub_channel, Arc::new(StreamsController::for_config(&c.streams)));
             routes.push(c.streams.pubsub_channel.clone());
         }
-        let turbo_secret = c.streams.turbo_secret();
-        if c.streams.turbo && !turbo_secret.is_empty() {
-            let _ = router.route("Turbo::StreamsChannel", Arc::new(StreamsController::turbo(&turbo_secret)));
+        // An empty key (`none`) rejects every name.
+        if c.streams.turbo
+            && let Some(key) = c.streams.turbo_key()
+        {
+            let _ = router.route("Turbo::StreamsChannel", Arc::new(StreamsController::turbo(key)));
             routes.push("Turbo::StreamsChannel".to_owned());
         }
-        let cr_secret = c.streams.cable_ready_secret();
-        if c.streams.cable_ready && !cr_secret.is_empty() {
-            let _ = router.route("CableReady::Stream", Arc::new(StreamsController::cable_ready(&cr_secret)));
+        if c.streams.cable_ready
+            && let Some(key) = c.streams.cable_ready_key()
+        {
+            let _ = router.route("CableReady::Stream", Arc::new(StreamsController::cable_ready(key)));
             routes.push("CableReady::Stream".to_owned());
         }
         // Upstream routes the Pusher channel after the node and broker exist; the

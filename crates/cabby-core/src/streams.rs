@@ -15,6 +15,10 @@ pub struct ConfigError {
     pub message: String,
 }
 
+/// The value of `turbo_secret` or `cable_ready_secret` that turns that key
+/// off (compared exactly): Cabby handles those names and rejects every one.
+pub const KEY_OFF: &str = "none";
+
 /// Streams settings (upstream `streams.Config`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Config {
@@ -50,12 +54,17 @@ impl Config {
         Self { pubsub_channel: "$pubsub".to_owned(), presence: true, ..Default::default() }
     }
 
-    pub fn turbo_secret(&self) -> String {
-        if self.turbo_secret.is_empty() { self.secret.clone() } else { self.turbo_secret.clone() }
+    /// The key Turbo Streams names are verified with, when Cabby handles
+    /// them: `turbo_secret`, else `secret`; `None` when neither is set. A
+    /// `turbo_secret` of [`KEY_OFF`] is an empty key, which rejects every name
+    /// (no fallback to `secret`).
+    pub fn turbo_key(&self) -> Option<&str> {
+        signed_key(&self.turbo_secret, &self.secret)
     }
 
-    pub fn cable_ready_secret(&self) -> String {
-        if self.cable_ready_secret.is_empty() { self.secret.clone() } else { self.cable_ready_secret.clone() }
+    /// [`Config::turbo_key`] for CableReady names (`cable_ready_secret`).
+    pub fn cable_ready_key(&self) -> Option<&str> {
+        signed_key(&self.cable_ready_secret, &self.secret)
     }
 
     pub fn to_toml(&self) -> String {
@@ -98,6 +107,15 @@ impl Config {
     pub fn merge_toml(&mut self, toml: &str) -> Result<(), ConfigError> {
         crate::toml_config::decode(self, toml).map_err(|e| ConfigError { message: e.0 })?;
         Ok(())
+    }
+}
+
+/// A channel's own key, else the fallback; [`KEY_OFF`] is an empty key.
+fn signed_key<'a>(own: &'a str, fallback: &'a str) -> Option<&'a str> {
+    match own {
+        KEY_OFF => Some(""),
+        "" => (!fallback.is_empty()).then_some(fallback),
+        key => Some(key),
     }
 }
 
@@ -315,5 +333,46 @@ impl Controller for StreamsController {
         _subscriptions: &[String],
     ) -> Result<(), ControllerError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A channel's own key wins, else the streams secret; `none` is an empty
+    /// key (every name rejected) whether or not a streams secret is set.
+    #[test]
+    fn turbo_and_cable_ready_keys_fall_back_unless_turned_off() {
+        let conf = |secret: &str, own: &str| Config {
+            secret: secret.to_owned(),
+            turbo_secret: own.to_owned(),
+            cable_ready_secret: own.to_owned(),
+            ..Config::new()
+        };
+        for (secret, own, want) in [
+            ("s", "", Some("s")),
+            ("s", "t", Some("t")),
+            ("", "t", Some("t")),
+            ("", "", None),
+            ("s", "none", Some("")),
+            ("", "none", Some("")),
+            ("s", "None", Some("None")),
+        ] {
+            let c = conf(secret, own);
+            assert_eq!((want, want), (c.turbo_key(), c.cable_ready_key()), "secret {secret:?}, own {own:?}");
+        }
+    }
+
+    /// An empty key rejects every signed name.
+    #[test]
+    fn an_empty_key_rejects_every_signed_name() {
+        let name = MessageVerifier::new("none").generate(&serde_json::json!("s")).unwrap();
+        let identifier =
+            serde_json::json!({"channel": "Turbo::StreamsChannel", "signed_stream_name": name}).to_string();
+        assert_eq!(
+            Err(ControllerError::new("verification failed: no secret configured")),
+            StreamsController::turbo("").verified_stream(&identifier)
+        );
     }
 }

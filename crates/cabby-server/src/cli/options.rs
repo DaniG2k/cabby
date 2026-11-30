@@ -294,6 +294,7 @@ pub fn new_config_from_cli_with(
 
     // TTLs beyond a year would overflow duration arithmetic (AnyCable 1.6.22).
     c.broker.validate().map_err(|e| CliError(e.message))?;
+    check_api_secret(&c)?;
 
     if print_config {
         emit(&c.to_toml());
@@ -304,8 +305,8 @@ pub fn new_config_from_cli_with(
 }
 
 /// The value that turns a secret off (`--http_rpc_secret=none`, ...), compared
-/// exactly.
-const NONE_SECRET: &str = "none";
+/// exactly; the same value turns the Turbo Streams and CableReady keys off.
+const NONE_SECRET: &str = cabby_core::streams::KEY_OFF;
 
 const DEPRECATED_METRICS_LOG_INTERVAL: &str = "DEPRECATION WARNING: metrics_log_interval option is deprecated
 and will be deleted in a future release of Cabby.
@@ -315,6 +316,17 @@ fn deprecated(option: &str, replacement: &str) -> String {
     format!(
         "DEPRECATION WARNING: {option} option is deprecated\nand will be removed in a future release of Cabby.\n{replacement}\n"
     )
+}
+
+/// `none` cannot turn the API key off: an API without a key takes every
+/// request, so the setting stops the server.
+fn check_api_secret(c: &Config) -> Result<(), CliError> {
+    if c.api.secret == NONE_SECRET {
+        return Err(CliError(
+            "--api_secret is \"none\": the API would take requests without authorization. Set a secret for it (or --secret), or remove the setting".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// D-086: clears [`NONE_SECRET`] from the application secret and from the
