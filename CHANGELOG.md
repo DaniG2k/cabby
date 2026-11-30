@@ -10,22 +10,6 @@ Differences from the AnyCable Go server are listed by ID in
 
 ## [Unreleased]
 
-### Added
-
-- `--redis_pubsub_channel_prefix` (`CABBY_REDIS_PUBSUB_CHANNEL_PREFIX`, `channel_prefix` under
-  `[redis_pubsub]`) puts every Redis pub/sub channel under a prefix: a stream's channel becomes
-  `<prefix>:<stream>` and remote commands travel on `<prefix>:__anycable_internal__`, in Redis
-  pub/sub and in the Redis broker's broadcast script. Redis pub/sub channels belong to the whole
-  Redis server, whatever database a client uses, and the Redis broker's key prefix covers keys
-  only, so two applications on one Redis received each other's broadcasts, presence events and
-  remote disconnect commands. With a channel prefix, a key prefix and a broadcast stream or
-  channel of its own, an application shares a Redis with others and stays apart from them. Every
-  server of one application sets the same prefix. Unset (the default), the channels are the stream
-  names and `__anycable_internal__` as before, so Cabby 0.5 and AnyCable servers share pub/sub
-  with it. With a prefix, a Redis ACL user needs the channels `&<prefix>:*` instead of `&*`. It
-  is a Cabby-only setting with no `ANYCABLE_*` name
-  ([`docs/redis-broker.md`](docs/redis-broker.md#two-applications-on-one-redis)).
-
 ### Changed (new defaults)
 
 - **Breaking:** the server generates every session id. A WebSocket, SSE or Durable Streams
@@ -116,6 +100,22 @@ Differences from the AnyCable Go server are listed by ID in
   for ever, remove the setting or set it to `-1`; to limit the attempts and let a supervisor
   restart the server, set a positive number ([`docs/nats.md`](docs/nats.md)).
 
+### Added
+
+- `--redis_pubsub_channel_prefix` (`CABBY_REDIS_PUBSUB_CHANNEL_PREFIX`, `channel_prefix` under
+  `[redis_pubsub]`) puts every Redis pub/sub channel under a prefix: a stream's channel becomes
+  `<prefix>:<stream>` and remote commands travel on `<prefix>:__anycable_internal__`, in Redis
+  pub/sub and in the Redis broker's broadcast script. Redis pub/sub channels belong to the whole
+  Redis server, whatever database a client uses, and the Redis broker's key prefix covers keys
+  only, so two applications on one Redis received each other's broadcasts, presence events and
+  remote disconnect commands. With a channel prefix, a key prefix and a broadcast stream or
+  channel of its own, an application shares a Redis with others and stays apart from them. Every
+  server of one application sets the same prefix. Unset (the default), the channels are the stream
+  names and `__anycable_internal__` as before, so Cabby 0.5 and AnyCable servers share pub/sub
+  with it. With a prefix, a Redis ACL user needs the channels `&<prefix>:*` instead of `&*`. It
+  is a Cabby-only setting with no `ANYCABLE_*` name
+  ([`docs/redis-broker.md`](docs/redis-broker.md#two-applications-on-one-redis)).
+
 ### Changed
 
 - With the Redis broker on a key prefix other than the default (`--redis_broker_key_prefix`),
@@ -162,6 +162,14 @@ Differences from the AnyCable Go server are listed by ID in
   servers get a new epoch and offsets start again at 1. A failed broadcast is logged
   (`failed to add message to JetStream stream`), and so are consumers and streams made again
   ([`docs/nats.md`](docs/nats.md#the-nats-brokers-copy-of-the-history)).
+- Broadcasts sent while a hub gate's queue is full no longer stop the server's other connections.
+  A broadcaster (an HTTP broadcast, an API or Pusher REST publish, a pub/sub subscriber) that waits
+  for room in the queue now hands its I/O thread's other work to another thread meanwhile; before,
+  as many concurrent broadcasts as the I/O runtime has threads stopped every connection's reads and
+  writes until the gate caught up, so pings stalled and clients that read normally were
+  disconnected as too slow. Broadcasters of the same stream waiting behind it, and remote
+  disconnects waiting for the remote-commands pool, do the same. A publisher faster than the hub
+  is still slowed down as before, and one publisher's messages to a stream keep their order.
 
 ### Fixed (new defaults)
 

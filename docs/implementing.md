@@ -38,7 +38,10 @@ and what needs a deviation first.
   with exact current versions, at least two weeks old. Note each one in the commit message.
 - **Concurrency.** Use Tokio for I/O. Never hold a lock across an `.await` or a network wait. Give
   each session a single owner of its state (an actor or one task) wherever upstream relies on
-  serialized transitions.
+  serialized transitions. A synchronous call that may wait (a full queue, a network reply, a lock
+  held across one) and can be reached from async code tries without waiting first and waits
+  through `cabby_core::utils::blocking::wait` (or `blocking::lock` for such a lock), which keeps a
+  multi-threaded runtime's other tasks running.
 - **Errors.** Use typed errors (`thiserror`) in libraries. Keep exact error texts where tests or
   clients observe them.
 
