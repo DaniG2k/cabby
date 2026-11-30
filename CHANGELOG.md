@@ -8,6 +8,19 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Fixed
+
+- Messages published while a server's pub/sub connection was down a second time are delivered
+  once it is back (D-146). When the connection broke again before the catch-up from the first
+  outage was done (a stream still being read, or, with NATS pub/sub, within the 5 seconds a
+  reconnected server waits for its subscriptions), the messages published during the second
+  outage never reached that server's clients, and nothing was logged for them. Now a stream that
+  has not been caught up when the connection breaks again keeps the live messages it holds and
+  is read again from its position once the connection is back, and a NATS reconnect that is lost
+  before its subscriptions are confirmed no longer counts as the connection coming back.
+
 ## [0.5.10] - 2026-11-30
 
 Cabby 0.5.10 is about running several servers: presence is shared across them with the Redis
