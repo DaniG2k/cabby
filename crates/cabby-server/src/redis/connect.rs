@@ -9,7 +9,7 @@ use std::time::Duration;
 use redis::aio::{ConnectionLike, MultiplexedConnection};
 use redis::cluster::ClusterClientBuilder;
 use redis::cluster_async::ClusterConnection;
-use redis::io::tcp::{TcpSettings, socket2};
+use redis::io::tcp::TcpSettings;
 use redis::sentinel::{SentinelClientBuilder, SentinelServerType};
 use redis::{
     AsyncConnectionConfig, Client, ClientTlsConfig, Cmd, ConnectionAddr, ConnectionInfo, IntoConnectionInfo, Pipeline,
@@ -293,10 +293,7 @@ impl ConnectSpec {
     fn tcp_settings(&self) -> TcpSettings {
         let settings = TcpSettings::default();
         let Some(period) = self.keepalive else { return settings };
-        let keepalive = socket2::TcpKeepalive::new().with_time(period);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let keepalive = keepalive.with_interval(period);
-        settings.set_keepalive(keepalive)
+        settings.set_keepalive(crate::tcp_keepalive::go_keepalive(period, period))
     }
 
     /// A client for one node.

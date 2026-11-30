@@ -69,6 +69,7 @@ use tokio_util::sync::CancellationToken;
 use cabby_core::logger::{Attr, Level, LogValue};
 
 use super::SslConfig;
+use crate::tcp_keepalive::{GO_KEEPALIVE, go_keepalive, socket2};
 
 /// Upstream `ReadHeaderTimeout`; also bounds TLS handshakes and, through
 /// [`BODY_READ_TIMEOUT`], reading a request body.
@@ -99,6 +100,12 @@ const MAX_HEADERS: usize = 1024;
 /// 32 KiB by default, AWS load balancers 64 KiB) and several times what
 /// browsers send, so clients rarely see the close.
 pub(crate) const LARGE_HEAD_BYTES: usize = 64 * 1024;
+
+/// TCP keep-alive on accepted sockets: Go's listener turns it on for every
+/// accepted connection, with its default timings, so a peer that vanishes
+/// without closing is noticed where the server writes nothing for a long
+/// time (an idle keep-alive connection, a Pusher session).
+const ACCEPTED_KEEPALIVE: socket2::TcpKeepalive = go_keepalive(GO_KEEPALIVE, GO_KEEPALIVE);
 
 /// A boxed error carried by response bodies.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -619,8 +626,10 @@ async fn accept_loop(
                 continue;
             }
         };
-        // Go enables TCP_NODELAY on accepted connections.
+        // Go enables TCP_NODELAY and TCP keep-alive on accepted connections;
+        // a socket that refuses either is served without it.
         let _ = stream.set_nodelay(true);
+        let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&ACCEPTED_KEEPALIVE);
         // Open from here, so a graceful shutdown waits for a TLS handshake in
         // progress (Go's `Shutdown` waits for connections in `StateNew`).
         let active = ActiveGuard::new(&inner.active);
@@ -1156,7 +1165,7 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Slotted<I> {
 /// `server::tests::support::assert_accepted_sockets_keep_alive`).
 #[cfg(test)]
 pub(crate) fn socket_options_handler() -> impl Handler {
-    use redis::io::tcp::socket2::SockRef;
+    use socket2::SockRef;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpStream;
 

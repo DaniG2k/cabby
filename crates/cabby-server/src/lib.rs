@@ -21,6 +21,7 @@ pub mod redis;
 pub mod rpc;
 pub mod server;
 pub mod sse;
+mod tcp_keepalive;
 pub mod version;
 pub mod ws;
 
