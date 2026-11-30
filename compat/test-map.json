@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 336
+      "cases": 337
     },
     "translation": {
       "reviewed": 919,
@@ -29043,6 +29043,15 @@
       "relation": "regression",
       "links": [
         "ef995afb:pubsub/redis_test.go#TestRedisCommon/Broadcast"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::postgres::deviation_d070_a_notification_that_is_not_utf8_ends_the_listen_connection_with_the_servers_message",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broadcast/legacy_redis_test.go#TestLegacyRedisBroadcaster/Handles_pubsub_broadcasts"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"

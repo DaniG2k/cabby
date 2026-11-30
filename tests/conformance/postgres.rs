@@ -7,7 +7,7 @@
 
 use cabby_core::protos;
 use cabby_testkit::fake_rpc::{FakeRpc, Method, Reply};
-use cabby_testkit::postgres::{PgScope, rust_only};
+use cabby_testkit::postgres::{PgScope, rust_only, without_tls};
 use cabby_testkit::sqlite_broker as sq;
 use cabby_testkit::sut::Sut;
 use serde_json::json;
@@ -188,4 +188,38 @@ fn deviation_d070_a_listen_connection_the_server_ends_logs_its_message() {
     let output = sq::stop_gracefully(&mut sut);
     let lost = output.lines().find(|l| l.contains("LISTEN connection lost")).unwrap_or_else(|| panic!("{output}"));
     assert!(lost.contains("terminating connection due to administrator command"), "{lost}");
+}
+
+/// regression-for: broadcast/legacy_redis_test.go#TestLegacyRedisBroadcaster/Handles_pubsub_broadcasts
+/// note: Deviation D-070: in a SQL_ASCII database a NOTIFY payload can hold bytes that are not UTF-8. PostgreSQL can't convert it to the LISTEN connection's client encoding (UTF8) and ends that connection with a FATAL; the LISTEN connection of --broadcast_adapter=postgres reconnects, and its record shows the server's message (`invalid byte sequence for encoding "UTF8": 0xff`), where Cabby 0.5.9 logged `error="connection closed"`.
+/// note: not_observable on Go: AnyCable rejects --broadcast_adapter=postgres.
+#[test]
+fn deviation_d070_a_notification_that_is_not_utf8_ends_the_listen_connection_with_the_servers_message() {
+    rust_only();
+    let scope = PgScope::new("notutf8");
+    let db = scope.database("SQL_ASCII");
+    let config = scope.config();
+    let args = [
+        "--public".to_owned(),
+        "--broadcast_adapter=postgres".to_owned(),
+        format!("--postgres_url={}", without_tls(db.url.clone())),
+        format!("--postgres_schema={}", config.schema),
+        format!("--postgres_channel={}", config.channel),
+    ];
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut sut = Sut::try_start(&args, &[]).unwrap_or_else(|e| panic!("{e:#}"));
+    let app = scope.broadcast_listener();
+    scope.wait_listening_again(&app, &[]);
+    let old = scope.pids(&app);
+
+    // {"data":"<0xff>"}: the 0xff byte is not UTF-8.
+    let channel = format!("{}_in", config.channel);
+    db.execute(&format!(
+        "SELECT pg_notify('{channel}', convert_from('\\x7b2264617461223a22ff227d'::bytea, 'SQL_ASCII'))"
+    ));
+    scope.wait_listening_again(&app, &old);
+
+    let output = sq::stop_gracefully(&mut sut);
+    let lost = output.lines().find(|l| l.contains("LISTEN connection lost")).unwrap_or_else(|| panic!("{output}"));
+    assert!(lost.contains(r#"FATAL: invalid byte sequence for encoding \"UTF8\": 0xff"#), "{lost}");
 }

@@ -288,6 +288,13 @@ it to its own clients: nothing is stored in history and there is no offset, like
 `redis` broadcaster. The payload must be under 8000 bytes. Use the table when the message should
 be in history or part of a transaction.
 
+In a `SQL_ASCII` database a payload can hold bytes that are not UTF-8 (`SQL_ASCII` checks
+nothing). PostgreSQL can't convert such a notification to the `LISTEN` connection's encoding
+(UTF-8) and ends that connection: the node logs `LISTEN connection lost, reconnecting
+error="FATAL: invalid byte sequence for encoding \"UTF8\": 0xff"`, listens again, and the
+notifications sent until it is back are lost (rows in the table are claimed when it is back).
+Send UTF-8 payloads, or use the table, which takes such rows (see above).
+
 ## Broker (`--broker=postgres`)
 
 The broker keeps stream history and sessions in Postgres, so a client that reconnects to any
