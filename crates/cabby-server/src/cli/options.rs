@@ -2407,6 +2407,34 @@ mod tests {
         );
     }
 
+    /// `--idle_timeout` is Cabby-only (`CABBY_IDLE_TIMEOUT`, no `ANYCABLE_*`
+    /// alias, `[server]` `idle_timeout` in a configuration file), 620 seconds
+    /// by default, and reaches the settings of every server made by the CLI.
+    #[test]
+    fn idle_timeout_flag_and_cabby_env() {
+        let idle = |res: Result<(Config, bool), CliError>| res.unwrap().0.server.idle_timeout;
+        assert_eq!(620, idle(run(&[], &[]).0));
+        assert_eq!(75, idle(run(&["--idle_timeout=75"], &[]).0));
+        assert_eq!(0, idle(run(&["--idle_timeout=0"], &[]).0));
+        assert_eq!(30, idle(run(&[], &[("CABBY_IDLE_TIMEOUT", "30")]).0));
+        assert_eq!(75, idle(run(&["--idle_timeout=75"], &[("CABBY_IDLE_TIMEOUT", "30")]).0), "the command line wins");
+        assert_eq!(620, idle(run(&[], &[("ANYCABLE_IDLE_TIMEOUT", "30")]).0), "no ANYCABLE_* alias");
+
+        let file = config_file("idle-timeout", "[server]\nidle_timeout = 0\n");
+        assert_eq!(0, idle(run_file(&file, &[], &[])));
+        assert_eq!(9, idle(run_file(&file, &["--idle_timeout=9"], &[])));
+        std::fs::remove_file(&file).unwrap();
+
+        let (_, out) = run(&["--help"], &[]);
+        assert!(
+            out.lines().any(|l| l.trim_start().starts_with("--idle_timeout value ")
+                && l.ends_with(
+                    "Close an HTTP keep-alive connection that waits longer than this for its next request, in seconds (0 – without limit) (Cabby only) (default: 620) [$CABBY_IDLE_TIMEOUT]"
+                )),
+            "{out}"
+        );
+    }
+
     #[test]
     fn redis_broker_flags_show_in_help() {
         let (_, out) = run(&["--help"], &[]);
@@ -2466,6 +2494,7 @@ mod tests {
         ];
         let expected: Vec<&str> = [
             "CABBY_REQUEST_ID_AS_SESSION_ID",
+            "CABBY_IDLE_TIMEOUT",
             "CABBY_SQLITE_PATH",
             "CABBY_REDIS_BROKER_KEY_PREFIX",
             "CABBY_REDIS_BROKER_TIMEOUT",

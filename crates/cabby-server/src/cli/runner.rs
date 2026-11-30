@@ -228,11 +228,7 @@ impl Runner {
         refresh_copy(&mut c.nats_broadcast.nats, &nats, &c.nats);
         refresh_copy(&mut c.nats_pubsub.nats, &nats, &c.nats);
 
-        server::set_defaults(ServerDefaults {
-            host: c.server.host.clone(),
-            ssl: c.server.ssl.available().then(|| c.server.ssl.clone()),
-            max_conn: usize::try_from(c.server.max_conn).unwrap_or(0),
-        });
+        server::set_defaults(ServerDefaults::from(&c.server));
 
         if self.name.is_empty() {
             return Err(assertion_failed("Name is blank, specify WithName()"));
@@ -913,8 +909,7 @@ impl Runner {
         );
         let port = c.api.port.to_string();
         let srv = if !c.api.host.is_empty() && c.api.host != c.server.host {
-            let ssl = c.server.ssl.available().then(|| c.server.ssl.clone());
-            HttpServer::new(&c.api.host, &port, ssl.as_ref(), usize::try_from(c.server.max_conn).unwrap_or(0))
+            ServerDefaults::from(&c.server).new_server(&c.api.host, &port)
         } else {
             server::for_port(&port)
         }

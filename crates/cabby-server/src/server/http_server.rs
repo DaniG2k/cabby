@@ -253,18 +253,40 @@ fn log(level: Level, msg: &str, attrs: &[Attr]) {
 // --- Registry ----------------------------------------------------------------
 
 /// Settings of servers created by [`for_port`] (upstream package variables
-/// `server.Host`, `server.SSL` and `server.MaxConn`, set by the CLI).
+/// `server.Host`, `server.SSL` and `server.MaxConn`, set by the CLI), plus
+/// the idle timeout of keep-alive connections.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerDefaults {
     pub host: String,
     pub ssl: Option<SslConfig>,
     /// 0: unlimited.
     pub max_conn: usize,
+    /// How long a keep-alive connection may wait for its next request;
+    /// `None`: no limit.
+    pub idle_timeout: Option<Duration>,
 }
 
 impl Default for ServerDefaults {
     fn default() -> Self {
-        Self { host: "localhost".to_owned(), ssl: None, max_conn: 0 }
+        Self::from(&super::Config::new())
+    }
+}
+
+impl From<&super::Config> for ServerDefaults {
+    fn from(c: &super::Config) -> Self {
+        Self {
+            host: c.host.clone(),
+            ssl: c.ssl.available().then(|| c.ssl.clone()),
+            max_conn: usize::try_from(c.max_conn).unwrap_or(0),
+            idle_timeout: None,
+        }
+    }
+}
+
+impl ServerDefaults {
+    /// A server for `host` and `port` with these settings (not started).
+    pub fn new_server(&self, host: &str, port: &str) -> Result<Arc<HttpServer>, ServerError> {
+        HttpServer::new(host, port, self.ssl.as_ref(), self.max_conn)
     }
 }
 
@@ -296,7 +318,7 @@ pub fn for_port(port: &str) -> Result<Arc<HttpServer>, ServerError> {
         return Ok(Arc::clone(server));
     }
     let d = current_defaults();
-    let server = HttpServer::new(&d.host, port, d.ssl.as_ref(), d.max_conn)?;
+    let server = d.new_server(&d.host, port)?;
     servers.insert(port.to_owned(), Arc::clone(&server));
     Ok(server)
 }

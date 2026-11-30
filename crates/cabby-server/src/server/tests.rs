@@ -508,6 +508,169 @@ fn an_idle_timeout_closes_idle_keep_alive_connections() {
     server.shutdown();
 }
 
+// --- The idle timeout setting (`idle_timeout`) ---------------------------------
+
+/// The idle timeout of the tests below.
+const SHORT_IDLE: Duration = Duration::from_millis(300);
+
+/// A server made from the [`for_port`] settings, with `idle_timeout`.
+fn server_with_idle_timeout(idle_timeout: Option<Duration>) -> Arc<HttpServer> {
+    let defaults = ServerDefaults { idle_timeout, ..ServerDefaults::default() };
+    let server = defaults.new_server("127.0.0.1", "0").unwrap();
+    server.setup_handler("/health", health_endpoint());
+    server
+}
+
+/// Sends `GET /health` on `stream` and checks the answer.
+fn health_check(stream: &mut TcpStream) {
+    write!(stream, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    assert_eq!(200, read_response(stream).status);
+}
+
+/// Servers made from the settings close a keep-alive connection after 620 s
+/// between requests by default; `idle_timeout` sets the time in seconds, and
+/// 0 (or less) keeps idle connections open.
+#[test]
+fn the_idle_timeout_is_620_seconds_by_default_and_0_turns_it_off() {
+    assert_eq!(Some(Duration::from_secs(620)), ServerDefaults::default().idle_timeout);
+    let mut c = super::Config::new();
+    assert_eq!(620, c.idle_timeout);
+    assert_eq!(Some(Duration::from_secs(620)), ServerDefaults::from(&c).idle_timeout);
+    c.idle_timeout = 75;
+    assert_eq!(Some(Duration::from_secs(75)), ServerDefaults::from(&c).idle_timeout);
+    for off in [0, -1] {
+        c.idle_timeout = off;
+        assert_eq!(None, ServerDefaults::from(&c).idle_timeout, "{off}");
+    }
+}
+
+/// A server made from the settings closes a keep-alive connection that waits
+/// longer than the idle timeout for its next request, without a response, and
+/// frees its `max_conn` slot for the next client.
+#[test]
+fn servers_from_the_settings_close_idle_keep_alive_connections() {
+    let defaults = ServerDefaults { idle_timeout: Some(SHORT_IDLE), max_conn: 1, ..ServerDefaults::default() };
+    let server = defaults.new_server("127.0.0.1", "0").unwrap();
+    server.setup_handler("/health", health_endpoint());
+    assert_eq!(Some(SHORT_IDLE), server.idle_timeout());
+    let addr = start(&server);
+
+    let mut idle = connect(addr);
+    health_check(&mut idle);
+    // The only slot is taken: the next client waits until the idle one is closed.
+    let mut next = connect(addr);
+    write!(next, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let (after, data) = closed_within(&mut idle, IO_DEADLINE).expect("the idle connection is closed");
+    assert!(after >= SHORT_IDLE - Duration::from_millis(50), "closed after {after:?}");
+    assert!(data.is_empty(), "nothing is sent: {data:?}");
+    assert_eq!(200, read_response(&mut next).status);
+    server.shutdown();
+}
+
+/// With the idle timeout off (`idle_timeout = 0`), an idle keep-alive
+/// connection stays open and serves its next request.
+#[test]
+fn without_an_idle_timeout_keep_alive_connections_stay_open() {
+    let mut c = super::Config::new();
+    c.idle_timeout = 0;
+    let server = ServerDefaults::from(&c).new_server("127.0.0.1", "0").unwrap();
+    server.setup_handler("/health", health_endpoint());
+    assert_eq!(None, server.idle_timeout());
+    let addr = start(&server);
+
+    let mut stream = connect(addr);
+    health_check(&mut stream);
+    assert_eq!(None, closed_within(&mut stream, 5 * SHORT_IDLE), "idle connection closed");
+    stream.set_read_timeout(Some(IO_DEADLINE)).unwrap();
+    health_check(&mut stream);
+    server.shutdown();
+}
+
+/// The idle timeout does not run while a request is served: a body that
+/// arrives in parts further apart than the timeout, and a response that comes
+/// later than the timeout (a long poll), are answered, and the connection
+/// serves another request.
+#[test]
+fn the_idle_timeout_does_not_close_a_connection_with_a_request_in_flight() {
+    let server = server_with_idle_timeout(Some(SHORT_IDLE));
+    server.setup_handler("/wait", |_req: Request| async {
+        tokio::time::sleep(3 * SHORT_IDLE).await;
+        status_response(200)
+    });
+    server.setup_handler("/body", |req: Request| async move {
+        match read_body(req.into_body(), None).await {
+            Ok(body) => {
+                let mut resp = status_response(200);
+                *resp.body_mut() = full(body);
+                resp
+            }
+            Err(_) => status_response(400),
+        }
+    });
+    let addr = start(&server);
+
+    let mut stream = connect(addr);
+    write!(stream, "GET /wait HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    assert_eq!(200, read_response(&mut stream).status);
+    write!(stream, "POST /body HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\n").unwrap();
+    for part in [&b"ab"[..], b"cd", b"ef"] {
+        std::thread::sleep(2 * SHORT_IDLE);
+        stream.write_all(part).unwrap();
+    }
+    let resp = read_response(&mut stream);
+    assert_eq!((200, &b"abcdef"[..]), (resp.status, &resp.body[..]));
+    health_check(&mut stream);
+    server.shutdown();
+}
+
+/// The idle timeout does not run while a response is streamed (SSE, Durable
+/// Streams): chunks further apart than the timeout all arrive. Once the
+/// stream ends, the connection is idle and the timeout closes it.
+#[test]
+fn the_idle_timeout_does_not_close_a_streaming_response() {
+    use futures_util::StreamExt as _;
+
+    let server = server_with_idle_timeout(Some(SHORT_IDLE));
+    server.setup_handler("/stream", |_req: Request| async {
+        let chunks = futures_util::stream::iter(["first", "second", "third"]).then(|chunk| async move {
+            tokio::time::sleep(2 * SHORT_IDLE).await;
+            Ok::<_, BoxError>(hyper::body::Frame::data(bytes::Bytes::from_static(chunk.as_bytes())))
+        });
+        let mut resp = ::http::Response::new(http_body_util::BodyExt::boxed(http_body_util::StreamBody::new(chunks)));
+        resp.headers_mut().insert("content-type", ::http::HeaderValue::from_static("text/event-stream"));
+        resp
+    });
+    let addr = start(&server);
+
+    let mut stream = connect(addr);
+    write!(stream, "GET /stream HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let (_, data) = closed_within(&mut stream, IO_DEADLINE).expect("closed once idle after the stream");
+    let text = String::from_utf8_lossy(&data);
+    assert!(text.ends_with("\r\n\r\n5\r\nfirst\r\n6\r\nsecond\r\n5\r\nthird\r\n0\r\n\r\n"), "{text}");
+    server.shutdown();
+}
+
+/// The idle timeout does not apply to an upgraded connection (WebSocket),
+/// however long it stays quiet.
+#[test]
+fn the_idle_timeout_does_not_close_an_upgraded_connection() {
+    let server = server_with_idle_timeout(Some(SHORT_IDLE));
+    server.setup_handler("/echo", echo_upgrade());
+    let addr = start(&server);
+
+    let mut stream = connect(addr);
+    write!(stream, "GET /echo HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n").unwrap();
+    assert_eq!(101, read_response(&mut stream).status);
+    let mut buf = [0u8; 4];
+    for word in [b"ping", b"pong"] {
+        std::thread::sleep(4 * SHORT_IDLE);
+        stream.write_all(word).unwrap();
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(word, &buf);
+    }
+    server.shutdown();
+}
+
 /// H5: the header timeout covers the first request's head from the accept,
 /// and a later request's head from its first bytes; it closes the connection
 /// without a response, as Go does.

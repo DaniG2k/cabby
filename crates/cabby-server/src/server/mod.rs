@@ -81,6 +81,10 @@ pub struct Config {
     pub port: i64,
     pub allowed_origins: String,
     pub max_conn: i64,
+    /// How long an HTTP keep-alive connection may wait for its next request,
+    /// in seconds, on every listener but the dedicated metrics server; 0: no
+    /// limit (Cabby only).
+    pub idle_timeout: i64,
     pub health_path: String,
     pub ssl: SslConfig,
     /// Use a valid `X-Request-ID` as the session id (Cabby only, D-137). Off

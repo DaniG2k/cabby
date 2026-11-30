@@ -906,6 +906,26 @@ mod tests {
             assert!(c.server.request_id_as_session_id);
         }
 
+        /// `[server]` `idle_timeout` prints commented out at its default (620)
+        /// and as set otherwise, 0 included, and loads back over a default
+        /// configuration.
+        #[test]
+        fn idle_timeout_loads_back() {
+            let comment = "\n# Close an HTTP keep-alive connection idle this long between requests, in seconds; 0: never (Cabby only)\n";
+            for (value, line) in
+                [(620, "# idle_timeout = 620\n"), (0, "idle_timeout = 0\n"), (75, "idle_timeout = 75\n")]
+            {
+                let mut c = Config::new();
+                c.server.idle_timeout = value;
+                let printed = c.to_toml();
+                assert!(printed.contains(&format!("{comment}{line}")), "{printed}");
+                let mut back = Config::new();
+                back.load_from_str(&printed).unwrap();
+                assert!(back.unknown_config_keys.is_empty(), "{:?}", back.unknown_config_keys);
+                assert_eq!(c.server, back.server);
+            }
+        }
+
         /// Pins D-138: `[redis]` `tls_verify` is on by default and prints as set
         /// (`tls_verify = true` or `tls_verify = false`), so that either value
         /// loads back over a default configuration. An adapter's own Redis

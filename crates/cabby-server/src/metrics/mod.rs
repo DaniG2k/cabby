@@ -260,6 +260,7 @@ impl Metrics {
         let max_conn = if defaults.max_conn == 0 { DEDICATED_MAX_CONN } else { defaults.max_conn };
         let server = crate::server::HttpServer::new(host, &port.to_string(), defaults.ssl.as_ref(), max_conn)
             .map_err(|e| MetricsError(format!("metrics HTTP server at {host}:{port} stopped: {e}")))?;
+        // Its own timeout, whatever the other listeners' setting.
         server.set_idle_timeout(DEDICATED_IDLE_TIMEOUT);
         let shared = Arc::clone(&self.shared);
         server.setup_handler(path, move |_req: crate::server::Request| {
@@ -613,6 +614,13 @@ mod dedicated_server_tests {
         let limited = ServerDefaults { max_conn: 7, ..ServerDefaults::default() };
         let server = metrics.dedicated_server("127.0.0.1", 0, "/metrics", &limited).unwrap();
         assert_eq!(7, server.max_conn());
+
+        // The other listeners' idle timeout does not apply.
+        for idle_timeout in [None, Some(Duration::from_secs(5))] {
+            let defaults = ServerDefaults { idle_timeout, ..ServerDefaults::default() };
+            let server = metrics.dedicated_server("127.0.0.1", 0, "/metrics", &defaults).unwrap();
+            assert_eq!(Some(DEDICATED_IDLE_TIMEOUT), server.idle_timeout());
+        }
     }
 
     /// D-150 on the dedicated metrics server.

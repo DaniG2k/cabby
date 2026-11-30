@@ -78,6 +78,8 @@ impl From<GoServerConfig> for Config {
             port: g.port,
             allowed_origins: g.allowed_origins,
             max_conn: g.max_conn,
+            // Cabby only: Go's config has no such field.
+            idle_timeout: 0,
             health_path: g.health_path,
             ssl: g.ssl.into(),
             // Cabby only (D-137): Go has no such setting.
