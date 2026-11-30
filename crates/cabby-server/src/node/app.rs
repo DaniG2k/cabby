@@ -1466,7 +1466,9 @@ impl Node {
     /// state), excluding the sender; ignored without a whisper stream (upstream
     /// `Whisper`). It is published as a [`WHISPER_COMMAND`], which every
     /// server delivers only to the subscriptions that take whispers on the
-    /// stream (see [`Node::execute_remote_command`]).
+    /// stream (see [`Node::execute_remote_command`]); with
+    /// `whisper_to_all_subscribers`, as a broadcast to the stream, which
+    /// reaches every subscriber.
     pub fn whisper(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
         let stream = s.channel_state_field(&msg.identifier, WHISPER_STREAM_STATE);
         if stream.is_empty() {
@@ -1482,7 +1484,12 @@ impl Node {
             ..Default::default()
         };
 
-        match self.broker().handle_command(&RemoteCommandMessage::whisper(&broadcast)) {
+        let published = if self.config.whisper_to_all_subscribers {
+            self.broker().handle_broadcast(&broadcast)
+        } else {
+            self.broker().handle_command(&RemoteCommandMessage::whisper(&broadcast))
+        };
+        match published {
             Err(e) => log_error!(s.logger(), "failed to whisper", "stream" => &broadcast.stream, "err" => e.message),
             Ok(()) => log_debug!(s.logger(), "whispered", "stream" => &broadcast.stream),
         }

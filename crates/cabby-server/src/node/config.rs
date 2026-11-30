@@ -37,6 +37,11 @@ pub struct Config {
     pub shutdown_timeout: i64,
     /// `shutdown_delay` (seconds).
     pub shutdown_delay: i64,
+    /// `whisper_to_all_subscribers` (Cabby only): this node publishes a
+    /// whisper as a broadcast to its stream, so it reaches every subscriber of
+    /// the stream (the excluded sender aside), as Cabby 0.5 did. Off: a whisper
+    /// reaches only the subscriptions that take whispers on the stream.
+    pub whisper_to_all_subscribers: bool,
 }
 
 cabby_core::toml_section!(Config, "node.Config" {
@@ -50,6 +55,7 @@ cabby_core::toml_section!(Config, "node.Config" {
     "enable_native_ping" => enable_native_ping,
     "shutdown_timeout" => shutdown_timeout,
     "shutdown_delay" => shutdown_delay,
+    "whisper_to_all_subscribers" => whisper_to_all_subscribers,
 });
 
 impl Config {
@@ -98,6 +104,12 @@ impl Config {
         out.push_str(&format!("broadcast_gopool_size = {}\n", self.hub_gopool_size));
         out.push_str("# The number of Go routines to use for Disconnect RPC calls on shutdown\n");
         out.push_str(&format!("shutdown_disconnect_gopool_size = {}\n", self.shutdown_disconnect_pool_size));
+        out.push_str("# Deliver whispers to every subscriber of the stream, not only to subscriptions that take whispers (Cabby only)\n");
+        out.push_str(if self.whisper_to_all_subscribers {
+            "whisper_to_all_subscribers = true\n"
+        } else {
+            "# whisper_to_all_subscribers = true\n"
+        });
         out.push('\n');
         out
     }

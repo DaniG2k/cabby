@@ -351,6 +351,8 @@ stats_refresh_interval = 5
 broadcast_gopool_size = 16
 # The number of Go routines to use for Disconnect RPC calls on shutdown
 shutdown_disconnect_gopool_size = 16
+# Deliver whispers to every subscriber of the stream, not only to subscriptions that take whispers (Cabby only)
+# whisper_to_all_subscribers = true
 
 # Disconnector configuration
 [disconnector]
