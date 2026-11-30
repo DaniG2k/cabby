@@ -151,6 +151,11 @@ Differences from the AnyCable Go server are listed by ID in
   naming it. Streams that exist at the upgrade keep their epoch. Restart every server within one
   upgrade: while both versions run, a stream first written by an upgraded server carries two
   epochs, and clients moving between them are told their position is unknown.
+- The debug line `no subprotocol negotiated` masks the token of a `cabby-token.<jwt>` or
+  `anycable-token.<jwt>` entry in the client's `Sec-WebSocket-Protocol` header, as the log filter
+  masks other secrets (`client="actioncable-v1-json, cabby-token.ey***Iz"`); before, the whole
+  header was written, token included. The protocol names and the other entries are logged as
+  sent. With `CABBY_FILTER_LOGS=false` the header is logged unmasked.
 
 ### Fixed
 

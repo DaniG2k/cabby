@@ -421,7 +421,7 @@ call sites are found by the message text (`grep -rn '"<message>"' crates`).
 | `telemetry/telemetry.go:175` | DBG | `telemetry authenticated failed` | — | n/a | removed with telemetry (D-058) |
 | `telemetry/telemetry.go:180` | DBG | `telemetry request failed` | — | n/a | removed with telemetry (D-058) |
 | `ws/handler.go:31` | DBG | `WebSocket connection upgrade failed` | `crates/cabby-server/src/ws/handler.rs:125`, `crates/cabby-server/src/ws/handler.rs:192` | matched |  |
-| `ws/handler.go:52` | DBG | `no subprotocol negotiated` | `crates/cabby-server/src/ws/handler.rs:208` | matched |  |
+| `ws/handler.go:52` | DBG | `no subprotocol negotiated` | `crates/cabby-server/src/ws/handler.rs:216` | matched (value differs) | `client=` masks the token of a `cabby-token.`/`anycable-token.` entry (`cabby-token.ey***Iz`) |
 | `ws/handler.go:57` | DBG | `WebSocket session established` | `crates/cabby-server/src/ws/handler.rs:214` | matched |  |
 | `ws/handler.go:59` | DBG | `WebSocket session completed` | `crates/cabby-server/src/ws/handler.rs:217` | matched |  |
 | `ws/handler.go:63` | ERR | `WebSocket session failed` | `crates/cabby-server/src/ws/handler.rs:220` | matched |  |

@@ -79,6 +79,10 @@ means `false`.
 Two settings aren't flags and follow the same order: `CABBY_FILTER_LOGS` / `ANYCABLE_FILTER_LOGS`
 (set to `false` to log sensitive values unmasked) and `CABBY_FLY_RPC_APP_NAME` /
 `ANYCABLE_FLY_RPC_APP_NAME` (the Fly.io preset's RPC application).
+With filtering on, the default, log lines mask sensitive values: the user info and query values of
+URLs, and the token of a `cabby-token.<jwt>` or `anycable-token.<jwt>` subprotocol in the debug
+line `no subprotocol negotiated`, which keeps the first and last two characters
+(`client="actioncable-v1-json, cabby-token.ey***Iz"`).
 
 ### Cabby-only settings
 
