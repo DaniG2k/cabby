@@ -1457,6 +1457,10 @@ impl Broker for RedisBroker {
         }
         Ok(Some(StreamMessage { offset: snapshot.latest, epoch: snapshot.epoch, ..Default::default() }))
     }
+
+    fn shares_history(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

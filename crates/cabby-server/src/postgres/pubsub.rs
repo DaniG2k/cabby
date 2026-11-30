@@ -25,6 +25,11 @@
 //! A stream subscribed while its shard is not listened to yet on the live
 //! connection is reported to the node's activations until the `LISTEN` is
 //! done, so the node waits for it before confirming a subscription (D-105).
+//!
+//! Messages reach the node through a [`CatchUp`]: once the `LISTEN`
+//! connection is back after a loss, the messages its streams missed
+//! meanwhile are read from a broker whose history all servers share and
+//! delivered (D-146).
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::mpsc::Sender;
@@ -33,7 +38,7 @@ use std::time::Duration;
 
 use cabby_core::common::{PubSubMessage, RemoteCommandMessage, StreamMessage, pub_sub_message_from_json};
 use cabby_core::logger::{LogValuer, Logger, compact_value_bytes};
-use cabby_core::pubsub::{Activations, Handler, PubSubError, Published, Subscriber};
+use cabby_core::pubsub::{Activations, CatchUp, Handler, PubSubError, Published, Subscriber};
 use cabby_core::utils::backpressure;
 use cabby_core::{log_debug, log_error, log_info, log_warn};
 use serde_json::value::RawValue;
@@ -140,7 +145,8 @@ struct Subscriptions {
 
 /// Cross-node pub/sub over PostgreSQL `LISTEN`/`NOTIFY`.
 pub struct PostgresSubscriber {
-    node: Arc<dyn Handler>,
+    /// The node, through the catch-up (D-146).
+    catch_up: Arc<CatchUp>,
     names: Names,
     spec: Arc<ConnectSpec>,
     auto_migrate: bool,
@@ -206,7 +212,7 @@ impl PostgresSubscriber {
             running: Arc::new(Mutex::new(None)),
             sweep_interval: SWEEP_INTERVAL,
             activations: node.activations(),
-            node,
+            catch_up: CatchUp::new(node, super::logger("pubsub")),
         })
     }
 
@@ -251,6 +257,7 @@ struct Forward {
     names: Names,
     subscriptions: Arc<Mutex<Subscriptions>>,
     activations: Option<Arc<Activations>>,
+    catch_up: Arc<CatchUp>,
 }
 
 impl ListenSink for Forward {
@@ -266,10 +273,15 @@ impl ListenSink for Forward {
         }
     }
 
+    fn connected(&self, _reconnected: bool) {
+        self.catch_up.restored();
+    }
+
     fn lost(&self) {
         if let Some(a) = &self.activations {
             a.settle_all();
         }
+        self.catch_up.lost();
     }
 }
 
@@ -580,8 +592,9 @@ impl Subscriber for PostgresSubscriber {
         ));
 
         let (ntx, nrx) = connect::Inbox::new(connect::INBOX_CAPACITY, self.metrics.clone(), self.log.clone());
+        self.catch_up.start();
         let dispatcher = Dispatcher {
-            node: self.node.clone(),
+            node: self.catch_up.clone(),
             pool,
             subscriptions: self.subscriptions.clone(),
             overflow_select: format!("SELECT payload FROM {overflow} WHERE id = $1"),
@@ -598,6 +611,7 @@ impl Subscriber for PostgresSubscriber {
                 names: self.names.clone(),
                 subscriptions: self.subscriptions.clone(),
                 activations: self.activations.clone(),
+                catch_up: self.catch_up.clone(),
             }),
             self.metrics.clone(),
             self.log.clone(),
@@ -626,6 +640,7 @@ impl Subscriber for PostgresSubscriber {
         log_debug!(self.log, "shutting down Postgres pub/sub");
         running.listener.shutdown();
         running.stop.cancel();
+        self.catch_up.shutdown();
         Ok(())
     }
 
@@ -649,6 +664,7 @@ impl Subscriber for PostgresSubscriber {
         if !subs.streams.insert(stream.to_owned()) {
             return;
         }
+        self.catch_up.subscribed(stream);
         log_debug!(self.log, "subscribing", "channel" => stream);
         let i = shard(stream);
         subs.shards[i] += 1;
@@ -666,6 +682,7 @@ impl Subscriber for PostgresSubscriber {
         if !subs.streams.remove(stream) {
             return;
         }
+        self.catch_up.unsubscribed(stream);
         if let Some(a) = &self.activations {
             a.settled(stream);
         }

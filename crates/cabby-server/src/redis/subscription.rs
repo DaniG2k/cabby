@@ -27,6 +27,11 @@
 //! owner's [`Activations`] until Redis confirms it (or the `SUBSCRIBE` fails,
 //! the channel is no longer desired, or the connection is lost), so the node
 //! can wait for it before confirming a subscription (D-105).
+//!
+//! An owner with a [`CatchUp`] hears when a connection is lost, and when a
+//! new one has every desired channel subscribed (a `PING` answered after the
+//! `SUBSCRIBE`s: Redis runs a connection's commands in order), so the
+//! messages missed in between can be delivered (D-146).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +40,7 @@ use std::time::Duration;
 
 use cabby_core::log_at;
 use cabby_core::logger::{Attr, Level, Logger};
-use cabby_core::pubsub::Activations;
+use cabby_core::pubsub::{Activations, CatchUp};
 use redis::aio::MultiplexedConnection;
 use redis::{PushInfo, PushKind, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -80,6 +85,9 @@ pub(crate) struct Settings {
     pub log: Logger,
     /// Where channels not confirmed yet are reported (D-105); `None`: not tracked.
     pub activations: Option<Arc<Activations>>,
+    /// Told when the connection is lost and when a new one has every
+    /// desired channel subscribed (D-146); `None`: nobody is told.
+    pub catch_up: Option<Arc<CatchUp>>,
 }
 
 /// A handle to a subscription engine.
@@ -257,6 +265,9 @@ impl Engine {
                             for (level, msg) in self.shared.settings.lost {
                                 self.shared.log_error(*level, msg, &reason);
                             }
+                            if let Some(c) = &self.shared.settings.catch_up {
+                                c.lost();
+                            }
                         }
                     }
                 }
@@ -343,6 +354,16 @@ impl Session {
         let all = shared.go_live();
         if let Err(end) = self.subscribe(engine, all).await {
             return end;
+        }
+        if let Some(catch_up) = &shared.settings.catch_up {
+            // Answered once Redis has run the SUBSCRIBEs before it.
+            let reply: redis::RedisResult<Value> = redis::cmd("PING").query_async(&mut self.conn).await;
+            if let Err(e) = reply
+                && is_fatal(&e)
+            {
+                return End::Lost(format!("heartbeat failed: {e}"));
+            }
+            catch_up.restored();
         }
 
         let mut heartbeat = interval(HEARTBEAT_INTERVAL);

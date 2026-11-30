@@ -1133,6 +1133,10 @@ impl Broker for Nats {
     fn peak(&self, _stream: &str) -> Result<Option<StreamMessage>, BrokerError> {
         Ok(None)
     }
+
+    fn shares_history(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

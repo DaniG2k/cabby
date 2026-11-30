@@ -4,13 +4,15 @@
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use crate::broker::Broadcaster;
+use crate::broker::{Broadcaster, Broker};
 use crate::common::{RemoteCommandMessage, StreamMessage};
 use crate::logger::{LogValue, LogValuer};
 
 mod activations;
+mod catch_up;
 
 pub use activations::Activations;
+pub use catch_up::{CATCH_UP_DEADLINE, CatchUp, HOLD_LIMIT, READERS};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
@@ -47,6 +49,13 @@ pub trait Handler: Send + Sync {
     /// active yet, so the node waits for them before confirming a
     /// subscription (D-105). `None` (the default): nothing waits.
     fn activations(&self) -> Option<Arc<Activations>> {
+        None
+    }
+
+    /// The broker a subscriber reads the messages its clients missed from,
+    /// after its connection comes back ([`CatchUp`], D-146): one whose
+    /// history all servers share. `None` (the default): nothing is read.
+    fn shared_history(&self) -> Option<Arc<dyn Broker>> {
         None
     }
 }

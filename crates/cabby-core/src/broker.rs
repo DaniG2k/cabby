@@ -213,6 +213,13 @@ pub trait Broker: Send + Sync {
     }
     /// Current stream position, `None` when the stream is unknown or empty.
     fn peak(&self, stream: &str) -> Result<Option<StreamMessage>, BrokerError>;
+    /// Whether every server reads the same history from this broker (one
+    /// store over the network), so a server can read what its pub/sub
+    /// connection missed (D-146). The memory and SQLite brokers keep each
+    /// server's own history.
+    fn shares_history(&self) -> bool {
+        false
+    }
 }
 
 /// Reference-counted stream registrations (upstream `StreamsTracker`).

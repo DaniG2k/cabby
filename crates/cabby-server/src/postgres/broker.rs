@@ -815,6 +815,10 @@ impl Broker for PostgresBroker {
             _ => Ok(None),
         }
     }
+
+    fn shares_history(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

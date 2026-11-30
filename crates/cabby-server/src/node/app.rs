@@ -1812,6 +1812,12 @@ impl SubscriberHandler for Node {
     fn activations(&self) -> Option<Arc<Activations>> {
         Some(self.activations.clone())
     }
+
+    /// The node's broker, when every server reads the same history from it (D-146).
+    fn shared_history(&self) -> Option<Arc<dyn Broker>> {
+        let broker = self.broker();
+        broker.shares_history().then_some(broker)
+    }
 }
 
 /// Rejects every connection and subscription (upstream `NullController`, used

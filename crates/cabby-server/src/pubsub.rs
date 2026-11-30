@@ -11,7 +11,7 @@ use cabby_core::common::{PubSubMessage, RemoteCommandMessage, StreamMessage, pub
 use cabby_core::gojson;
 use cabby_core::logger::{LogValuer, Logger, compact_value_bytes};
 use cabby_core::nats::client::{Connection, Incoming};
-use cabby_core::pubsub::{Handler, PubSubError, Published, Subscriber};
+use cabby_core::pubsub::{CatchUp, Handler, PubSubError, Published, Subscriber};
 use cabby_core::toml_config::{self, TomlSection, toml_quote};
 use cabby_core::{log_debug, log_error, log_info, log_warn};
 
@@ -89,9 +89,10 @@ impl NatsConfig {
 /// carries remote commands. Subscriptions are kept alive by
 /// [`crate::redis::subscription`] (heartbeat, resubscription after unsolicited
 /// unsubscribes and reconnects: deviation D-003); publishing uses a separate
-/// connection.
+/// connection. Messages reach the node through a [`CatchUp`], which delivers
+/// what the streams missed while the connection was down (D-146).
 pub struct RedisSubscriber {
-    node: Arc<dyn Handler>,
+    catch_up: Arc<CatchUp>,
     channel: String,
     redis: RedisClientConfig,
     spec: crate::redis::connect::ConnectSpec,
@@ -104,7 +105,7 @@ use crate::redis::subscription as redis_sub;
 
 /// Delivers pub/sub messages to the node (upstream `OnMessage` hook).
 struct NodeSink {
-    node: Arc<dyn Handler>,
+    node: Arc<CatchUp>,
     log: Logger,
 }
 
@@ -149,6 +150,7 @@ impl RedisSubscriber {
         redis.to_client_options().map_err(|e| PubSubError(e.0))?;
         let spec = redis.connect_spec().map_err(|e| PubSubError(e.0))?;
         let log = Logger::default().with("context", "pubsub");
+        let catch_up = CatchUp::new(node.clone(), log.clone());
         let subscriptions = redis_sub::Subscriptions::new(redis_sub::Settings {
             log: log.clone(),
             primary: config.channel.clone(),
@@ -159,9 +161,10 @@ impl RedisSubscriber {
             subscribe_failed: "failed to resubscribe",
             lost: &[(cabby_core::logger::Level::Error, "Redis pub/sub disconnected")],
             activations: node.activations(),
+            catch_up: Some(catch_up.clone()),
         });
         Ok(Self {
-            node,
+            catch_up,
             channel: config.channel.clone(),
             redis,
             spec,
@@ -194,7 +197,8 @@ impl Subscriber for RedisSubscriber {
         }
         drop(publisher);
 
-        let sink = Arc::new(NodeSink { node: Arc::clone(&self.node), log: self.log.clone() });
+        self.catch_up.start();
+        let sink = Arc::new(NodeSink { node: Arc::clone(&self.catch_up), log: self.log.clone() });
         self.subscriptions.start(
             self.spec.clone(),
             sink,
@@ -212,6 +216,7 @@ impl Subscriber for RedisSubscriber {
         log_debug!(self.log, "shutting down Redis pub/sub");
         publisher.shutdown();
         self.subscriptions.shutdown(std::time::Duration::from_secs(2));
+        self.catch_up.shutdown();
         Ok(())
     }
 
@@ -225,12 +230,14 @@ impl Subscriber for RedisSubscriber {
 
     fn subscribe(&self, stream: &str) {
         log_debug!(self.log, "subscribing", "channel" => stream);
+        self.catch_up.subscribed(stream);
         self.subscriptions.subscribe(stream);
     }
 
     fn unsubscribe(&self, stream: &str) {
         if self.subscriptions.unsubscribe(stream) {
             log_debug!(self.log, "unsubscribing", "channel" => stream);
+            self.catch_up.unsubscribed(stream);
         }
     }
 
@@ -265,7 +272,8 @@ impl cabby_core::broker::Broadcaster for RedisSubscriber {
 /// Calls before `start` (and after `shutdown`) are ignored; upstream requires
 /// `Start` first.
 pub struct NatsSubscriber {
-    node: Arc<dyn Handler>,
+    /// The node, through the catch-up (D-146).
+    catch_up: Arc<CatchUp>,
     config: NatsConfig,
     conn: std::sync::Mutex<Option<Arc<Connection>>>,
     log: Logger,
@@ -274,11 +282,12 @@ pub struct NatsSubscriber {
 impl NatsSubscriber {
     /// Upstream `NewNATSSubscriber(node, config)`.
     pub fn new(node: Arc<dyn Handler>, config: &NatsConfig) -> Result<Self, PubSubError> {
+        let log = Logger::default().with("context", "pubsub");
         Ok(Self {
-            node,
+            catch_up: CatchUp::new(node, log.clone()),
             config: config.clone(),
             conn: std::sync::Mutex::new(None),
-            log: Logger::default().with("context", "pubsub"),
+            log,
         })
     }
 
@@ -299,12 +308,12 @@ impl NatsSubscriber {
 impl Subscriber for NatsSubscriber {
     fn start(&self, _done: Sender<PubSubError>) -> Result<(), PubSubError> {
         let nats = self.config.nats.clone().ok_or_else(|| PubSubError("NATS configuration is missing".into()))?;
-        let node = self.node.clone();
+        self.catch_up.start();
+        let node = self.catch_up.clone();
         let log = self.log.clone();
-        let conn = Connection::open(&nats, "cabby-nats-pubsub", self.log.clone(), move |msg: Incoming| {
-            handle_message(node.as_ref(), &log, &msg.subject, &msg.payload, true)
-        })
-        .map_err(|e| PubSubError(e.0))?;
+        let on_message = move |msg: Incoming| handle_message(node.as_ref(), &log, &msg.subject, &msg.payload, true);
+        let conn = Connection::open_watched(&nats, "cabby-nats-pubsub", self.log.clone(), on_message, &self.catch_up)
+            .map_err(|e| PubSubError(e.0))?;
         log_info!(self.log, &format!("Starting NATS pub/sub: {}", nats.filtered_servers()));
         conn.subscribe(&self.config.channel);
         *self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(conn));
@@ -316,6 +325,7 @@ impl Subscriber for NatsSubscriber {
         if let Some(c) = conn {
             c.close();
         }
+        self.catch_up.shutdown();
         Ok(())
     }
 
@@ -329,6 +339,7 @@ impl Subscriber for NatsSubscriber {
 
     fn subscribe(&self, stream: &str) {
         if let Some(c) = self.conn() {
+            self.catch_up.subscribed(stream);
             c.subscribe(stream);
         }
     }
@@ -336,6 +347,7 @@ impl Subscriber for NatsSubscriber {
     fn unsubscribe(&self, stream: &str) {
         if let Some(c) = self.conn() {
             c.unsubscribe(stream);
+            self.catch_up.unsubscribed(stream);
         }
     }
 

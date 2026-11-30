@@ -41,6 +41,7 @@ use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 
 use super::{NatsConfig, NatsError};
 use crate::logger::Logger;
+use crate::pubsub::CatchUp;
 use crate::utils::{backpressure, redact_refused_url, url_list};
 use crate::{log_error, log_info, log_warn};
 
@@ -127,9 +128,19 @@ fn with_local_host(url: &str) -> Cow<'_, str> {
 /// (`DisconnectErrHandler`: `connection failed`, `ReconnectHandler`:
 /// `connection restored`).
 pub async fn connect(config: &NatsConfig, log: Logger) -> Result<Client, NatsError> {
+    connect_watched(config, log, None).await
+}
+
+/// [`connect`], telling `catch_up` when the connection is lost and when a
+/// new one has its subscriptions back (D-146).
+async fn connect_watched(
+    config: &NatsConfig,
+    log: Logger,
+    catch_up: Option<Arc<CatchUp>>,
+) -> Result<Client, NatsError> {
     let addrs = server_addrs(&config.servers)?;
     let client_slot: Arc<OnceLock<Client>> = Arc::new(OnceLock::new());
-    let events = ConnectionEvents { log, servers: config.servers.clone(), client: Arc::clone(&client_slot) };
+    let events = ConnectionEvents { log, servers: config.servers.clone(), client: Arc::clone(&client_slot), catch_up };
     let disconnected = Arc::new(AtomicBool::new(false));
     let mut options = ConnectOptions::new()
         .retry_on_initial_connect()
@@ -147,11 +158,17 @@ pub async fn connect(config: &NatsConfig, log: Logger) -> Result<Client, NatsErr
     Ok(client)
 }
 
-/// Logs connection changes (upstream's nats.go handlers).
+/// How long a reconnected client waits for the server to confirm that its
+/// subscriptions are back ([`resubscribed`]).
+const RESUBSCRIBED_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Logs connection changes (upstream's nats.go handlers) and tells the
+/// catch-up about them.
 struct ConnectionEvents {
     log: Logger,
     servers: String,
     client: Arc<OnceLock<Client>>,
+    catch_up: Option<Arc<CatchUp>>,
 }
 
 impl ConnectionEvents {
@@ -162,10 +179,20 @@ impl ConnectionEvents {
                 // async-nats does not say why the connection was lost (Go logs
                 // the read error, e.g. `EOF`).
                 log_warn!(self.log, "connection failed", "error" => "disconnected");
+                if let Some(c) = &self.catch_up {
+                    c.lost();
+                }
             }
             // The first connection is not a reconnect (Go calls `ConnectedCB` then).
             async_nats::Event::Connected if disconnected.swap(false, Ordering::SeqCst) => {
                 log_info!(self.log, "connection restored", "url" => self.connected_url());
+                if let (Some(catch_up), Some(client)) = (&self.catch_up, self.client.get()) {
+                    let (catch_up, client) = (Arc::clone(catch_up), client.clone());
+                    runtime().spawn(async move {
+                        resubscribed(&client).await;
+                        catch_up.restored();
+                    });
+                }
             }
             _ => {}
         }
@@ -196,6 +223,24 @@ impl ConnectionEvents {
             None => configured.first().map(normalize).unwrap_or_default(),
         }
     }
+}
+
+/// Waits (up to [`RESUBSCRIBED_TIMEOUT`]) until the server has applied the
+/// subscriptions a reconnected client sent again: async-nats sends them
+/// before any later command, and the server applies a connection's commands
+/// in order, so a message on a subscription made now comes back after them.
+/// The connection event comes before the subscriptions are sent, and this
+/// subscription is made after they are. If no answer comes (the connection
+/// broke again), the catch-up reads anyway: what the history holds then.
+async fn resubscribed(client: &Client) {
+    use tokio_stream::StreamExt;
+
+    let inbox = client.new_inbox();
+    let Ok(mut probe) = client.subscribe(inbox.clone()).await else { return };
+    if client.publish(inbox, Vec::new().into()).await.is_ok() {
+        let _ = tokio::time::timeout(RESUBSCRIBED_TIMEOUT, probe.next()).await;
+    }
+    let _ = probe.unsubscribe().await;
 }
 
 /// The async-nats reconnect limit for Go's `MaxReconnects(n)`: negative is
@@ -307,9 +352,31 @@ impl Connection {
         log: Logger,
         on_message: impl FnMut(Incoming) + Send + 'static,
     ) -> Result<Self, NatsError> {
+        Self::open_with(config, name, log, on_message, None)
+    }
+
+    /// [`Connection::open`], telling `catch_up` when the connection is lost
+    /// and when a new one has its subscriptions back (D-146).
+    pub fn open_watched(
+        config: &NatsConfig,
+        name: &str,
+        log: Logger,
+        on_message: impl FnMut(Incoming) + Send + 'static,
+        catch_up: &Arc<CatchUp>,
+    ) -> Result<Self, NatsError> {
+        Self::open_with(config, name, log, on_message, Some(Arc::clone(catch_up)))
+    }
+
+    fn open_with(
+        config: &NatsConfig,
+        name: &str,
+        log: Logger,
+        on_message: impl FnMut(Incoming) + Send + 'static,
+        catch_up: Option<Arc<CatchUp>>,
+    ) -> Result<Self, NatsError> {
         let config = config.clone();
         let conn_log = log.clone();
-        let client = block_on(async move { connect(&config, conn_log).await })?;
+        let client = block_on(async move { connect_watched(&config, conn_log, catch_up).await })?;
         let dispatcher = Dispatcher::spawn(name, on_message);
         let (publications, publications_rx) = tokio::sync::mpsc::channel(PUBLISH_QUEUE_CAPACITY);
         let (control, control_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -529,6 +596,7 @@ mod tests {
             log: Logger::root(),
             servers: servers.to_owned(),
             client: Arc::default(),
+            catch_up: None,
         };
         assert_eq!("nats://other:4222", events("nats://u:4821#s3cret@other:4222").connected_url());
         assert_eq!("nats://", events("nats://u:4821,s3cret@host:4222").connected_url());

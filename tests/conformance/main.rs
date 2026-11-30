@@ -33,6 +33,7 @@ mod ping_intervals;
 mod postgres;
 mod presence_cluster;
 mod presets;
+mod pubsub_catch_up;
 mod pubsub_subscribe;
 mod pusher;
 mod recovery_metrics;

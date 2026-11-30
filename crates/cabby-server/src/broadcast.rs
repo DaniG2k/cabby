@@ -503,6 +503,8 @@ impl LegacyRedisBroadcaster {
             ],
             // Broadcasts arrive on one fixed channel: nobody waits for it.
             activations: None,
+            // Broadcasts are not stored: there is nothing to read back.
+            catch_up: None,
         });
         subscriptions.subscribe(&config.channel);
         Self { node, redis, subscriptions, started: std::sync::atomic::AtomicBool::new(false), log }
