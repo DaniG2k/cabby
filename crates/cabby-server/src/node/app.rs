@@ -9,10 +9,11 @@ use cabby_core::broker::{Broker, BrokerError, Cacheable, PresenceInfoOptions, Pr
 use cabby_core::common::{
     CommandResult, ConnectResult, ControllerError, DisconnectMessage, ERROR_TYPE, HISTORY_CONFIRMED_TYPE,
     HISTORY_REJECTED_TYPE, HistoryRequest, Message, MessageData, Outcome, PRESENCE_JOIN_TYPE, PRESENCE_LEAVE_TYPE,
-    PRESENCE_STREAM_STATE, PRESENCE_TYPE, PresenceEvent, PresenceInfo, PubSubMessage, RemoteCommandMessage,
-    RemoteDisconnectMessage, Reply, SERVER_RESTART_REASON, SessionEnv, Status, StreamMessage, StreamMessageMetadata,
-    StringMap, UNAUTHORIZED_REASON, WELCOME_TYPE, WHISPER_STREAM_STATE, disconnection_message, filtered_identifier,
-    pub_sub_message_from_json, rejection_message,
+    PRESENCE_SET_BY_APPLICATION, PRESENCE_SET_BY_APPLICATION_STATE, PRESENCE_STREAM_STATE, PRESENCE_TYPE,
+    PresenceEvent, PresenceInfo, PubSubMessage, RemoteCommandMessage, RemoteDisconnectMessage, Reply,
+    SERVER_RESTART_REASON, SessionEnv, Status, StreamMessage, StreamMessageMetadata, StringMap, UNAUTHORIZED_REASON,
+    WELCOME_TYPE, WHISPER_STREAM_STATE, disconnection_message, filtered_identifier, pub_sub_message_from_json,
+    rejection_message,
 };
 use cabby_core::encoders::{EncodedMessage, EncodedMessageJson};
 use cabby_core::logger::{LogValue, LogValuer, Logger, compact_value_bytes, error_value, filtered_map, filtered_url};
@@ -228,6 +229,32 @@ fn decorate(err: &ControllerError, msg: String) -> NodeError {
 
 fn filtered(identifier: &str) -> String {
     filtered_identifier(identifier).filtered()
+}
+
+/// Who asks for a presence change on a subscription.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PresenceBy {
+    /// A presence event in one of the application's answers.
+    Application,
+    /// The client: its `join` and `leave` commands, and the presence its `subscribe` carries.
+    Client,
+}
+
+/// Marks the subscription `id` of `s` as joined to presence by the
+/// application; whether its channel state changed.
+fn set_presence_by_application(s: &Session, id: &str) -> bool {
+    let mut changed = false;
+    s.update_env(&mut |env| {
+        if env.get_channel_state_field(id, PRESENCE_SET_BY_APPLICATION_STATE).is_empty() {
+            let mark = StringMap::from([(
+                PRESENCE_SET_BY_APPLICATION_STATE.to_owned(),
+                PRESENCE_SET_BY_APPLICATION.to_owned(),
+            )]);
+            env.merge_channel_state(id, &mark);
+            changed = true;
+        }
+    });
+    changed
 }
 
 /// `utils.ToJSON(msg.Data)`.
@@ -1002,7 +1029,8 @@ impl Node {
             }
 
             if let Some(presence) = &msg.presence
-                && let Err(e) = self.handle_presence_reply(s, id, PRESENCE_JOIN_TYPE, Some(presence))
+                && let Err(e) =
+                    self.handle_presence_reply(s, id, PRESENCE_JOIN_TYPE, Some(presence), PresenceBy::Client)
             {
                 log_warn!(s.logger(), "couldn't process presence join",
                     "identifier" => filtered_identifier(id).log_value(), "error" => e.0);
@@ -1267,14 +1295,14 @@ impl Node {
         if !s.subscriptions().has_channel(&msg.identifier) {
             return Err(NodeError(format!("unknown subscription {}", filtered(&msg.identifier))));
         }
-        self.handle_presence_reply(s, &msg.identifier, PRESENCE_JOIN_TYPE, msg.presence.as_ref())
+        self.handle_presence_reply(s, &msg.identifier, PRESENCE_JOIN_TYPE, msg.presence.as_ref(), PresenceBy::Client)
     }
 
     pub fn presence_leave(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
         if !s.subscriptions().has_channel(&msg.identifier) {
             return Err(NodeError(format!("unknown subscription {}", filtered(&msg.identifier))));
         }
-        self.handle_presence_reply(s, &msg.identifier, PRESENCE_LEAVE_TYPE, msg.presence.as_ref())
+        self.handle_presence_reply(s, &msg.identifier, PRESENCE_LEAVE_TYPE, msg.presence.as_ref(), PresenceBy::Client)
     }
 
     /// Delivers a stream message to local sessions (upstream `Broadcast`).
@@ -1479,10 +1507,17 @@ impl Node {
                 self.handle_call_reply(s, reply.cstate.as_ref(), &reply.broadcasts, &reply.transmissions);
             dirty = dirty || connection_dirty;
 
-            if let Some(presence) = &reply.presence
-                && let Err(e) = self.handle_presence_reply(s, id, &presence.kind, Some(presence))
-            {
-                log_warn!(s.logger(), "failed to process presence", "err" => e.0);
+            if let Some(presence) = &reply.presence {
+                // An answer's join, accepted by the broker or not, gives the
+                // subscription's presence to the application.
+                if presence.kind == PRESENCE_JOIN_TYPE {
+                    dirty |= set_presence_by_application(s, id);
+                }
+                if let Err(e) =
+                    self.handle_presence_reply(s, id, &presence.kind, Some(presence), PresenceBy::Application)
+                {
+                    log_warn!(s.logger(), "failed to process presence", "err" => e.0);
+                }
             }
         }
 
@@ -1561,11 +1596,21 @@ impl Node {
         identifier: &str,
         event: &str,
         presence: Option<&PresenceEvent>,
+        by: PresenceBy,
     ) -> Result<(), NodeError> {
         // Check that the presence stream is configured (thus, the feature is enabled)
         let stream = s.channel_state_field(identifier, PRESENCE_STREAM_STATE);
         if stream.is_empty() {
             return Err(NodeError(format!("presence stream not found for identifier: {identifier}")));
+        }
+
+        // Once an answer has joined the subscription, its presence is the application's.
+        if by == PresenceBy::Client && !s.channel_state_field(identifier, PRESENCE_SET_BY_APPLICATION_STATE).is_empty()
+        {
+            return Err(NodeError(format!(
+                "presence is set by the application for identifier: {}; join and leave from the channel's callbacks and actions instead",
+                filtered(identifier)
+            )));
         }
 
         let sid = s.get_id();

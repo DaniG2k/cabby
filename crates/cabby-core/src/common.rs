@@ -107,6 +107,13 @@ pub struct CommandResult {
 pub const WHISPER_STREAM_STATE: &str = "$w";
 /// Channel state key carrying the presence stream (upstream `PRESENCE_STREAM_STATE`).
 pub const PRESENCE_STREAM_STATE: &str = "$p";
+/// Channel state key set (to [`PRESENCE_SET_BY_APPLICATION`]) once one of the
+/// application's answers joins the subscription to presence: from then on the
+/// subscription's presence is set by the application's answers, and the
+/// client's own `join` and `leave` commands for it are refused.
+pub const PRESENCE_SET_BY_APPLICATION_STATE: &str = "$pa";
+/// The value of [`PRESENCE_SET_BY_APPLICATION_STATE`].
+pub const PRESENCE_SET_BY_APPLICATION: &str = "1";
 
 /// Presence event types (upstream `PresenceJoinType` etc.).
 pub const PRESENCE_JOIN_TYPE: &str = "join";
