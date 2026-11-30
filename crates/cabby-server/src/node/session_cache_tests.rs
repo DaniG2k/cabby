@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use cabby_core::broker::{
@@ -95,12 +95,17 @@ impl Clock for ManualClock {
 const UNIX_START_MICROS: i64 = 1_800_000_000_000_000;
 
 /// The memory broker, recording every session cache write (`commit <sid>`,
-/// `touch <sid>`).
+/// `touch <sid>`). Stalled, its session cache calls wait as a broker that
+/// does not answer does (through `blocking::wait`, as the network brokers
+/// wait for a reply).
 struct RecordingBroker {
     memory: Memory,
     writes: Mutex<Vec<String>>,
     /// Runs once when the next entry is fetched, before it is returned.
     on_restore: Mutex<Option<Callback>>,
+    /// Whether calls wait, and how many are waiting.
+    stall: Mutex<(bool, usize)>,
+    stall_changed: Condvar,
 }
 
 impl RecordingBroker {
@@ -109,7 +114,39 @@ impl RecordingBroker {
             memory: Memory::new(None, None, &BrokerConfig::new(), Arc::new(BrokerClock)),
             writes: Mutex::new(Vec::new()),
             on_restore: Mutex::new(None),
+            stall: Mutex::new((false, 0)),
+            stall_changed: Condvar::new(),
         })
+    }
+
+    /// Session cache calls wait until [`RecordingBroker::resume`].
+    fn stall(&self) {
+        lock(&self.stall).0 = true;
+    }
+
+    fn resume(&self) {
+        lock(&self.stall).0 = false;
+        self.stall_changed.notify_all();
+    }
+
+    /// Waits until `n` calls are waiting.
+    fn wait_stalled(&self, n: usize) {
+        let st = lock(&self.stall);
+        let (st, _) = self.stall_changed.wait_timeout_while(st, WAIT, |(_, waiting)| *waiting < n).unwrap();
+        assert!(st.1 >= n, "{} calls wait for the broker, expected {n}", st.1);
+    }
+
+    /// A session cache call: waits while stalled.
+    fn call(&self) {
+        cabby_core::utils::blocking::wait(|| {
+            let mut st = lock(&self.stall);
+            st.1 += 1;
+            self.stall_changed.notify_all();
+            while st.0 {
+                st = self.stall_changed.wait(st).unwrap_or_else(PoisonError::into_inner);
+            }
+            st.1 -= 1;
+        });
     }
 
     fn writes_for(&self, sid: &str) -> Vec<String> {
@@ -150,10 +187,12 @@ impl Broker for RecordingBroker {
         self.memory.history_since(stream, ts)
     }
     fn commit_session(&self, sid: &str, session: &dyn Cacheable) -> Result<(), BrokerError> {
+        self.call();
         lock(&self.writes).push(format!("commit {sid}"));
         self.memory.commit_session(sid, session)
     }
     fn restore_session(&self, sid: &str) -> Result<Option<Vec<u8>>, BrokerError> {
+        self.call();
         let entry = self.memory.restore_session(sid);
         if let Some(f) = lock(&self.on_restore).take() {
             f();
@@ -161,6 +200,7 @@ impl Broker for RecordingBroker {
         entry
     }
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
+        self.call();
         lock(&self.writes).push(format!("touch {sid}"));
         self.memory.touch_session(sid)
     }
@@ -372,15 +412,24 @@ impl Rig {
     /// A session of the extended protocol (it uses the cache); `user` sends
     /// credentials, `prev_sid` asks to restore that session.
     fn client(&self, sid: &str, user: Option<&str>, prev_sid: Option<&str>) -> Client {
-        let (tx, frames) = channel();
-        let mut headers = HashMap::new();
-        if let Some(user) = user {
-            headers.insert("x-user".to_owned(), user.to_owned());
-        }
         let mut opts =
             vec![SessionOption::KeepaliveIntervals { sessions_ttl: SESSIONS_TTL / 2, presence_ttl: Duration::ZERO }];
         if let Some(prev) = prev_sid {
             opts.push(SessionOption::PrevSid(prev.to_owned()));
+        }
+        self.client_with(sid, user, opts)
+    }
+
+    /// A session of the plain protocol (it does not use the cache).
+    fn plain_client(&self, sid: &str, user: &str) -> Client {
+        self.client_with(sid, Some(user), Vec::new())
+    }
+
+    fn client_with(&self, sid: &str, user: Option<&str>, opts: Vec<SessionOption>) -> Client {
+        let (tx, frames) = channel();
+        let mut headers = HashMap::new();
+        if let Some(user) = user {
+            headers.insert("x-user".to_owned(), user.to_owned());
         }
         let session =
             Session::new(&self.node, Arc::new(Wire { frames: Mutex::new(tx) }), "/cable", Some(headers), sid, opts);
@@ -710,4 +759,107 @@ fn deviation_d084_earlier_sessions_leave_their_entries_as_they_are() {
     let written = AtomicBool::new(false);
     rig.node.write_session_cache(&later.session, || written.store(true, Ordering::SeqCst));
     assert!(written.load(Ordering::SeqCst));
+}
+
+/// Authenticates `client` on `pool`.
+fn authenticate_on(pool: &super::tasks::TestPool, rig: &Rig, client: &Client) {
+    let (node, session) = (rig.node.clone(), client.session.clone());
+    pool.execute(Box::new(move || {
+        node.authenticate(&session, &[]).expect("authenticate");
+    }));
+}
+
+/// D-036: commands waiting for the broker give their command pool seat up,
+/// as commands waiting for an RPC call do. With more sessions committing to
+/// a broker that does not answer than there are seats, a session that needs
+/// no broker is welcomed at once; the others finish once the broker answers.
+#[test]
+fn deviation_d036_commits_waiting_for_the_broker_leave_their_seats_to_other_sessions() {
+    let rig = rig();
+    let pool = super::tasks::TestPool::new("test-broker-seats", 2);
+    rig.broker.stall();
+    let cached: Vec<Client> = (0..3).map(|i| rig.client(&format!("cached-{i}"), Some("alice"), None)).collect();
+    for client in &cached {
+        authenticate_on(&pool, &rig, client);
+    }
+    rig.broker.wait_stalled(2);
+
+    let plain = rig.plain_client("plain", "bob");
+    authenticate_on(&pool, &rig, &plain);
+    let welcome = plain.frames.recv_timeout(Duration::from_secs(2));
+    rig.broker.resume();
+
+    assert_eq!(
+        Ok(r#"{"type":"welcome","sid":"plain"}"#.to_owned()),
+        welcome,
+        "the plain session waited for the broker"
+    );
+    for (i, client) in cached.iter().enumerate() {
+        assert_eq!(format!(r#"{{"type":"welcome","sid":"cached-{i}"}}"#), client.next());
+    }
+    let deadline = Instant::now() + WAIT;
+    while (0..3).any(|i| rig.broker.commits_for(&format!("cached-{i}")) == 0) {
+        assert!(Instant::now() < deadline, "every session is committed once the broker answers");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(0, rig.broker.commits_for("plain"));
+}
+
+/// A session's commands still run one at a time and in order while one of
+/// them waits for the broker (its commit): the next one starts once the
+/// commit is written.
+#[test]
+fn a_sessions_next_command_waits_for_its_commit() {
+    let rig = rig();
+    let (alice, _) = rig.connect("alice-1", Some("alice"), None);
+    rig.broker.stall();
+    let reader = alice.session.reader(Box::new(|| {}));
+    for channel in ["a", "b"] {
+        let msg = format!(r#"{{"command":"subscribe","identifier":"{channel}"}}"#);
+        reader.message(bytes::Bytes::from(msg), Box::new(()));
+    }
+    rig.broker.wait_stalled(1);
+    assert_eq!(r#"{"identifier":"a","type":"confirm_subscription"}"#, alice.next());
+    assert!(alice.frames.recv_timeout(Duration::from_millis(200)).is_err(), "b ran while a's commit waited");
+
+    rig.broker.resume();
+    assert_eq!(r#"{"identifier":"b","type":"confirm_subscription"}"#, alice.next());
+    let deadline = Instant::now() + WAIT;
+    while rig.broker.commits_for("alice-1") < 3 {
+        assert!(Instant::now() < deadline, "committed after authentication and after each subscription");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A session cache touch that waits for the broker delays no other timer: the
+/// other sessions' pings due at the same time are sent, and the touch is
+/// written once the broker answers.
+#[test]
+fn a_touch_waiting_for_the_broker_delays_no_ping() {
+    let rig = rig();
+    let _alice = rig.connect("alice-1", Some("alice"), None);
+    // Bob's first ping comes within [50 s, 150 s), with alice's touch.
+    let bob = rig.client_with("bob-1", Some("bob"), vec![SessionOption::PingInterval(Duration::from_secs(100))]);
+    rig.node.authenticate(&bob.session, &[]).expect("authenticate");
+    assert_eq!(r#"{"type":"welcome","sid":"bob-1"}"#, bob.next());
+    rig.broker.stall();
+
+    let clock = rig.clock.clone();
+    let advancing = std::thread::spawn(move || clock.advance(SESSIONS_TTL / 2));
+    let ping = bob.frames.recv_timeout(Duration::from_secs(2));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !advancing.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let timers_ran = advancing.is_finished();
+    rig.broker.resume();
+    advancing.join().expect("the timers ran");
+
+    assert!(ping.as_deref().is_ok_and(|p| p.contains(r#""type":"ping""#)), "bob's ping: {ping:?}");
+    assert!(timers_ran, "the timers waited for the touch");
+    let deadline = Instant::now() + WAIT;
+    while !rig.broker.writes_for("alice-1").contains(&"touch alice-1".to_owned()) {
+        assert!(Instant::now() < deadline, "the touch is written once the broker answers");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

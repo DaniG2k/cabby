@@ -276,19 +276,34 @@ fn worker(pool: &'static Pool) {
     }
 }
 
+/// A command pool of its own for a test, with `seats` seats.
+#[cfg(test)]
+pub(super) struct TestPool(&'static Pool);
+
+#[cfg(test)]
+impl TestPool {
+    pub(super) fn new(name: &'static str, seats: usize) -> Self {
+        Self(Box::leak(Box::new(Pool {
+            name,
+            max: AtomicUsize::new(seats),
+            max_blocked: MAX_BLOCKED,
+            state: Mutex::default(),
+            work: Condvar::new(),
+        })))
+    }
+
+    pub(super) fn execute(&self, task: Task) {
+        submit(self.0, task);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
 
     fn bounded_pool(name: &'static str, max: usize) -> &'static Pool {
-        Box::leak(Box::new(Pool {
-            name,
-            max: AtomicUsize::new(max),
-            max_blocked: MAX_BLOCKED,
-            state: Mutex::default(),
-            work: Condvar::new(),
-        }))
+        TestPool::new(name, max).0
     }
 
     #[test]
@@ -527,5 +542,28 @@ mod tests {
     fn blocking_outside_a_command_worker_just_runs_the_call() {
         assert_eq!(7, blocking(|| 7));
         assert!(!should_yield());
+    }
+
+    /// D-036: a command waiting for a broker over the network (the Redis
+    /// broker's wait for an operation, the NATS client's wait for a request)
+    /// gives its seat up as an RPC call does.
+    #[test]
+    fn deviation_d036_a_command_waiting_for_a_broker_gives_its_seat_up() {
+        let waits: [(&str, Task); 2] = [
+            (
+                "Redis",
+                Box::new(|| {
+                    let _ = crate::redis::connect::wait_on(Duration::from_secs(3), std::future::pending::<()>());
+                }),
+            ),
+            ("NATS", Box::new(|| cabby_core::nats::client::block_on(tokio::time::sleep(Duration::from_secs(3))))),
+        ];
+        for (broker, wait) in waits {
+            let pool = TestPool::new("test-broker-wait", 1);
+            pool.execute(wait);
+            let (tx, rx) = mpsc::channel();
+            pool.execute(Box::new(move || tx.send(()).unwrap()));
+            assert_eq!(Ok(()), rx.recv_timeout(Duration::from_secs(1)), "a command waited for {broker}");
+        }
     }
 }
