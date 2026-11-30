@@ -37,16 +37,22 @@ pub use response_writer::{
 
 /// The startup record of an HTTP endpoint that may require authorization:
 /// `<announce> (authorization required|no authorization[, CORS enabled])`,
-/// as upstream writes it, at info level.
+/// as upstream writes it. With authorization it is logged at info level, as
+/// upstream logs it; without, at warn level, followed by `open`: what anyone
+/// who can reach the endpoint can do, and how to require authorization.
 pub(crate) fn endpoint_record(
     announce: &str,
     authorized: bool,
     cors: bool,
-    _open: &str,
+    open: &str,
 ) -> (cabby_core::logger::Level, String) {
-    let verified_via = if authorized { "authorization required" } else { "no authorization" };
+    use cabby_core::logger::Level;
     let cors = if cors { ", CORS enabled" } else { "" };
-    (cabby_core::logger::Level::Info, format!("{announce} ({verified_via}{cors})"))
+    if authorized {
+        (Level::Info, format!("{announce} (authorization required{cors})"))
+    } else {
+        (Level::Warn, format!("{announce} (no authorization{cors}): {open}"))
+    }
 }
 
 /// The health endpoint as a server handler (upstream `http.HandlerFunc(HealthHandler)`).
