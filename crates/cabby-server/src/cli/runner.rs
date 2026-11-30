@@ -1399,6 +1399,44 @@ mod tests {
         assert_eq!(Status::Failure, subscription_status(c, &cable_ready("s3cr3t")));
     }
 
+    /// With the Pusher endpoint configured, the public path refuses the names
+    /// Pusher authorizes (`private-`, which covers `private-encrypted-`, and
+    /// `presence-`), through `$pubsub` (WebSocket and SSE) and the Durable
+    /// Streams check alike; a signed name of that form, and other public
+    /// names, are accepted. Without Pusher, those names are public streams
+    /// like any other.
+    #[test]
+    fn public_streams_refuse_pusher_private_and_presence_channels() {
+        let pusher = ["--pusher_app_id=app", "--pusher_app_key=key", "--pusher_secret=psecret"];
+        let with_pusher: Vec<&str> =
+            ["cabby", "--public_streams", "--streams_secret=s3cr3t"].into_iter().chain(pusher).collect();
+        let without_pusher = ["cabby", "--public_streams", "--streams_secret=s3cr3t"];
+        let public = |name: &str| serde_json::json!({"channel": "$pubsub", "stream_name": name});
+        let signed = |name: &str| {
+            let signed = cabby_core::utils::MessageVerifier::new("s3cr3t").generate(&serde_json::json!(name)).unwrap();
+            serde_json::json!({"channel": "$pubsub", "signed_stream_name": signed})
+        };
+        let refused = ["private-orders", "private-encrypted-orders", "presence-room"];
+        for name in refused {
+            assert_eq!(Status::Failure, subscription_status(cli_config(&with_pusher), &public(name)), "{name}");
+            assert_eq!(Status::Success, subscription_status(cli_config(&with_pusher), &signed(name)), "{name}");
+            assert_eq!(Status::Success, subscription_status(cli_config(&without_pusher), &public(name)), "{name}");
+        }
+        for name in ["orders", "privateorders", "presence"] {
+            assert_eq!(Status::Success, subscription_status(cli_config(&with_pusher), &public(name)), "{name}");
+        }
+
+        // The Durable Streams check (the runner's streams settings).
+        let ds = |args: &[&str], name: &str| {
+            let identifier = serde_json::json!({"channel": "$pubsub", "stream_name": name}).to_string();
+            StreamsController::for_config(&cli_config(args).streams).verified_stream(&identifier).is_ok()
+        };
+        assert!(!ds(&with_pusher, "private-orders"));
+        assert!(!ds(&with_pusher, "presence-room"));
+        assert!(ds(&with_pusher, "orders"));
+        assert!(ds(&without_pusher, "private-orders"));
+    }
+
     /// A disconnect rate outside 1 to 1000000000 stops the server at startup, as
     /// in AnyCable 1.6.22.
     #[test]

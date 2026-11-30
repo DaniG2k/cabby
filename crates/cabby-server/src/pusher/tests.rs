@@ -253,6 +253,15 @@ fn app() -> App {
 
 /// [`app`] with the given WebSocket settings.
 fn app_with(ws_config: &ws::Config) -> App {
+    build_app(ws_config, None)
+}
+
+/// [`app`] with `$pubsub` routed for the node's other sessions, as configured.
+fn app_with_pubsub(streams: &cabby_core::streams::Config) -> App {
+    build_app(&ws::Config { request_id_as_session_id: true, ..ws::Config::new() }, Some(streams))
+}
+
+fn build_app(ws_config: &ws::Config, pubsub: Option<&cabby_core::streams::Config>) -> App {
     let mut conf = Config::new();
     conf.app_id = "my-test-id".into();
     conf.app_key = "278d425bdf160c739803".into();
@@ -272,6 +281,10 @@ fn app_with(ws_config: &ws::Config) -> App {
 
     let mut router = RouterController::new(Arc::new(NullController));
     router.route(CHANNEL_NAME, Arc::new(Controller::new(Some(broker.clone()), conf.clone()))).unwrap();
+    if let Some(streams) = pubsub {
+        let streams_controller = Arc::new(cabby_core::streams::StreamsController::for_config(streams));
+        router.route(&streams.pubsub_channel, streams_controller).unwrap();
+    }
     node.set_controller(Arc::new(router));
     node.start().unwrap();
 
@@ -282,6 +295,25 @@ fn app_with(ws_config: &ws::Config) -> App {
     let addr = start(&server);
 
     App { conf, addr, _server: server, _node: node }
+}
+
+/// A node session (not a Pusher one) that drops what it is sent.
+struct Discard;
+
+impl crate::node::Connection for Discard {
+    fn write(&self, _msg: &[u8], _deadline: std::time::Instant) -> Result<(), crate::node::ConnectionError> {
+        Ok(())
+    }
+    fn write_binary(&self, _msg: &[u8], _deadline: std::time::Instant) -> Result<(), crate::node::ConnectionError> {
+        Ok(())
+    }
+    fn write_ping(&self, _deadline: std::time::Instant) -> Result<(), crate::node::ConnectionError> {
+        Ok(())
+    }
+    fn read(&self) -> Result<Vec<u8>, crate::node::ConnectionError> {
+        Err(crate::node::ConnectionError("websocket: close 1000 (normal)".into()))
+    }
+    fn close(&self, _code: i32, _reason: &str) {}
 }
 
 type Client = WebSocket<TcpStream>;
@@ -690,4 +722,37 @@ fn deviation_d137_request_id_as_session_id_keeps_a_valid_socket_id() {
     assert_eq!("1234.5678", app.connect_with_request_id("1234.5678").1);
     let (_, socket_id) = app.connect_with_request_id("not-a-socket-id");
     assert!(valid_socket_id(&socket_id), "{socket_id}");
+}
+
+/// A client that subscribes to a public stream through `$pubsub`
+/// (`--public_streams`) whispers to it: the Pusher subscriber of the public
+/// channel of that name does not receive it (only private and presence
+/// channels take client events); an event posted afterwards arrives first.
+#[test]
+fn a_public_stream_whisper_does_not_reach_pusher_subscribers() {
+    let mut streams = cabby_core::streams::Config::new();
+    streams.public = true;
+    let app = app_with_pubsub(&streams);
+    let mut pusher = app.connect("1234.1234");
+    assert_eq!(
+        r#"{"event":"pusher_internal:subscription_succeeded","data":"{}","channel":"orders"}"#,
+        app.subscribe(&mut pusher, "1234.1234", "orders", None)
+    );
+
+    let node = &app._node;
+    let session = crate::node::Session::new(node, Arc::new(Discard), "/cable", None, "cable-1", Vec::new());
+    node.authenticated(&session, "cable-1");
+    let identifier = json!({"channel": "$pubsub", "stream_name": "orders"}).to_string();
+    let subscribe = Message { command: "subscribe".into(), identifier: identifier.clone(), ..Default::default() };
+    node.subscribe(&session, &subscribe).expect("subscribe");
+    let whisper = Message {
+        command: "whisper".into(),
+        identifier,
+        data: Some(MessageData::Json(json!({"event": "order-created", "data": "{\"forged\":true}"}))),
+        ..Default::default()
+    };
+    node.whisper(&session, &whisper).expect("whisper");
+
+    app.trigger("orders", "marker");
+    assert_eq!(r#"{"event":"marker","data":"{}","channel":"orders"}"#, recv(&mut pusher));
 }
