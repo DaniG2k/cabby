@@ -170,6 +170,18 @@ Differences from the AnyCable Go server are listed by ID in
   disconnected as too slow. Broadcasters of the same stream waiting behind it, and remote
   disconnects waiting for the remote-commands pool, do the same. A publisher faster than the hub
   is still slowed down as before, and one publisher's messages to a stream keep their order.
+- A broker that stops answering (`--broker=redis`, `nats` or `postgres`) no longer delays clients
+  that do not need it (D-036). A command waiting for the broker (the session commit after
+  authentication, subscribe, unsubscribe or perform, a restore, the touch on disconnect, a history
+  read, a presence call) now gives its command pool seat up, as commands waiting for an RPC call
+  already did; before, enough sessions committing to a paused Redis held every seat, and a client
+  of the plain protocol waited up to the broker timeout (5 s) for its welcome. A session's own
+  commands still run one at a time and in order: its next command waits for its commit.
+- Session cache touches no longer run on the threads that send every session's pings (D-153). A
+  connected session's keepalive touch is queued and sent with others in one request by a
+  background thread (one pipelined operation with the Redis broker), so a broker that does not
+  answer cannot delay pings. While the broker does not keep up, at most 8,192 touches wait;
+  further ones are dropped and logged at most once every 10 seconds.
 
 ### Fixed (new defaults)
 

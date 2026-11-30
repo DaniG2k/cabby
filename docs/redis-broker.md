@@ -366,7 +366,12 @@ answer in time:
   broadcast by the Redis Cluster client (after a dropped connection) is stored once;
 - history reads fail, so a reconnecting client resyncs;
 - session commits, restores and touches fail; a client whose session can't be restored is
-  authenticated again, as a new session;
+  authenticated again, as a new session. Only the sessions that use Redis wait for it: a command
+  waiting for Redis gives its command pool seat up (D-036), so clients of the plain protocol and
+  commands that need no broker go on at once. The touches that keep connected sessions' entries
+  alive are sent in batches by a background thread; while Redis does not answer they queue up to
+  8192, and further ones are dropped and logged at most once every 10 s (`session cache touches
+  dropped`, D-153): a touch only extends an entry's TTL;
 - after a connection error, reads and session calls are tried once more on a new connection;
   broadcasts are not, since their offset may already have been assigned. A node that can't
   take writes (`READONLY`, `LOADING`, `MASTERDOWN`, also in Redis 6.2's `ERR Error running
