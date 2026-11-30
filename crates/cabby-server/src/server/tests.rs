@@ -674,6 +674,24 @@ fn deviation_dtbd_a_large_head_closes_the_connection_after_its_response() {
     server.shutdown();
 }
 
+/// The size is each request's own: many requests whose heads add up to far
+/// more than the limit, none of them large, keep their connection.
+#[test]
+fn deviation_dtbd_small_heads_that_add_up_past_the_limit_keep_the_connection() {
+    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+    server.setup_handler("/health", health_endpoint());
+    let addr = start(&server);
+
+    let mut stream = connect(addr);
+    let head = head_of_len("GET /health HTTP/1.1\r\nHost: x", LARGE_HEAD_BYTES / 4);
+    for request in 1..=12 {
+        stream.write_all(head.as_bytes()).unwrap();
+        let resp = read_response(&mut stream);
+        assert_eq!((200, None), (resp.status, resp.header("connection")), "request {request}");
+    }
+    server.shutdown();
+}
+
 /// D-TBD-large-head on the API server, as the CLI mounts it.
 #[test]
 fn deviation_dtbd_a_large_head_closes_the_connection_on_the_api_server() {
