@@ -103,6 +103,8 @@ struct RecordingBroker {
     writes: Mutex<Vec<String>>,
     /// Runs once when the next entry is fetched, before it is returned.
     on_restore: Mutex<Option<Callback>>,
+    /// The sessions of each batch of touches (the node's sender thread).
+    batches: Mutex<Vec<Vec<String>>>,
     /// Whether calls wait, and how many are waiting.
     stall: Mutex<(bool, usize)>,
     stall_changed: Condvar,
@@ -114,6 +116,7 @@ impl RecordingBroker {
             memory: Memory::new(None, None, &BrokerConfig::new(), Arc::new(BrokerClock)),
             writes: Mutex::new(Vec::new()),
             on_restore: Mutex::new(None),
+            batches: Mutex::new(Vec::new()),
             stall: Mutex::new((false, 0)),
             stall_changed: Condvar::new(),
         })
@@ -127,6 +130,11 @@ impl RecordingBroker {
     fn resume(&self) {
         lock(&self.stall).0 = false;
         self.stall_changed.notify_all();
+    }
+
+    /// Whether a batch of touches (the sender thread's) included `sid`.
+    fn batch_touched(&self, sid: &str) -> bool {
+        lock(&self.batches).iter().flatten().any(|s| s == sid)
     }
 
     /// Waits until `n` calls are waiting.
@@ -213,6 +221,12 @@ impl Broker for RecordingBroker {
         self.call();
         lock(&self.writes).push(format!("touch {sid}"));
         self.memory.touch_session(sid)
+    }
+    fn touch_sessions(&self, sids: &[String]) -> Result<(), BrokerError> {
+        self.call();
+        lock(&self.batches).push(sids.to_vec());
+        lock(&self.writes).extend(sids.iter().map(|sid| format!("touch {sid}")));
+        sids.iter().try_for_each(|sid| self.memory.touch_session(sid))
     }
     fn delete_session(&self, sid: &str) -> Result<(), BrokerError> {
         lock(&self.writes).push(format!("delete {sid}"));
@@ -868,4 +882,66 @@ fn a_touch_waiting_for_the_broker_delays_no_ping() {
     assert!(ping.as_deref().is_ok_and(|p| p.contains(r#""type":"ping""#)), "bob's ping: {ping:?}");
     assert!(timers_ran, "the timers waited for the touch");
     rig.broker.wait_for_write("touch alice-1");
+}
+
+/// Two cached sessions: alice, whose keepalive touch comes first, and bob,
+/// whose touch comes 10 s later.
+fn alice_then_bob(rig: &Rig) -> (Client, Client) {
+    let (alice, _) = rig.connect("alice-1", Some("alice"), None);
+    rig.clock.advance(Duration::from_secs(10));
+    let (bob, _) = rig.connect("bob-1", Some("bob"), None);
+    (alice, bob)
+}
+
+/// A keepalive touch queued for a session that disconnects before the
+/// sender thread takes it is not sent: the sender is busy with an earlier
+/// batch (the broker does not answer) while bob's touch waits behind it and
+/// bob disconnects.
+#[test]
+fn a_queued_touch_of_a_session_that_disconnected_is_not_sent() {
+    let rig = rig();
+    let (_alice, bob) = alice_then_bob(&rig);
+    rig.broker.stall();
+    rig.clock.advance(SESSIONS_TTL / 2 - Duration::from_secs(10));
+    rig.broker.wait_stalled(1);
+    rig.clock.advance(Duration::from_secs(10));
+
+    // Bob's disconnect touches his entry itself, which waits for the broker.
+    let session = bob.session.clone();
+    let leaving = std::thread::spawn(move || session.disconnect("", CLOSE_ABNORMAL_CLOSURE));
+    let deadline = Instant::now() + WAIT;
+    while !bob.session.is_closed() {
+        assert!(Instant::now() < deadline, "bob closes");
+        std::thread::yield_now();
+    }
+    rig.broker.resume();
+    leaving.join().expect("bob disconnects");
+    rig.await_teardown(&bob);
+
+    rig.broker.wait_for_write("touch alice-1");
+    assert!(rig.broker.batch_touched("alice-1"));
+    assert!(!rig.broker.batch_touched("bob-1"), "bob's queued touch was sent: {:?}", lock(&rig.broker.batches));
+    assert!(rig.broker.writes_for("bob-1").contains(&"touch bob-1".to_owned()), "the disconnect's own touch");
+}
+
+/// Deviation D-084: a keepalive touch queued before a remote disconnect of
+/// the session's identifiers is not sent: the check runs when the batch is
+/// sent.
+#[test]
+fn deviation_d084_a_touch_queued_before_a_remote_disconnect_is_not_sent() {
+    let rig = rig();
+    let (_alice, bob) = alice_then_bob(&rig);
+    rig.broker.stall();
+    rig.clock.advance(SESSIONS_TTL / 2 - Duration::from_secs(10));
+    rig.broker.wait_stalled(1);
+    rig.clock.advance(Duration::from_secs(10));
+
+    remote_disconnect(&rig, r#"{"user":"bob"}"#);
+    rig.broker.resume();
+    bob.until_close();
+    rig.await_teardown(&bob);
+
+    rig.broker.wait_for_write("touch alice-1");
+    assert!(!rig.broker.batch_touched("bob-1"), "{:?}", lock(&rig.broker.batches));
+    assert!(!rig.broker.writes_for("bob-1").iter().any(|w| w.starts_with("touch ")), "no touch of bob's entry at all");
 }
