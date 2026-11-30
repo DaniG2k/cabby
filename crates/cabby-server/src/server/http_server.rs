@@ -14,7 +14,10 @@
 //!   sets them (`ReadHeaderTimeout: 5s`, no idle, read or write timeout): the
 //!   header timeout covers the first request's head from the accept, and each
 //!   later request's head from its first bytes ([`HeaderTimeout`]), so an idle
-//!   keep-alive connection stays open.
+//!   keep-alive connection stays open. Accepted sockets get `TCP_NODELAY` and
+//!   TCP keep-alive (a probe after 15 s idle, then every 15 s, 9 in all), as
+//!   Go's listener sets them, so a peer that vanishes without closing is
+//!   noticed on a connection the server writes nothing to.
 //! * **Header limits.** net/http's: the request line and headers may take up to
 //!   1 MiB + 4 KiB (`DefaultMaxHeaderBytes` plus its slack); hyper also needs a
 //!   header count limit (see `MAX_HEADERS`). A connection whose request head

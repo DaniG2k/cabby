@@ -52,6 +52,12 @@ Differences from the AnyCable Go server are listed by ID in
   presence events and remote disconnect commands travel over Redis pub/sub, which every Cabby
   server on the same Redis shares whatever its prefix or database number. Each application, and
   each environment, needs its own Redis.
+- Accepted connections on every listener have TCP keep-alive: the first probe after 15 s without
+  traffic, then one every 15 s, and the connection is dropped after 9 unanswered probes (Linux and
+  macOS). Before, a client that vanished without closing its connection (a device switched off, a
+  dropped NAT entry) was never noticed where the server sends nothing for long periods: an idle
+  HTTP keep-alive connection kept its socket, and a Pusher session, which gets no server ping, kept
+  its socket and its presence-channel membership.
 
 ## [0.5.10] - 2026-11-30
 
