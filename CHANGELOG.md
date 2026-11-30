@@ -8,6 +8,24 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Changed
+
+- Presence on a channel the application runs: once one of the application's answers joins a
+  subscription to presence (`join_presence` in a Rails channel's `subscribed` callback or in an
+  action), that subscription's presence is set by the application's answers until the client
+  unsubscribes. The client's own `join` and `leave` commands for it, and the presence a
+  `subscribe` command carries, change nothing and announce nothing: the client gets no reply,
+  and the session logs `failed to handle incoming message` with `error="presence is set by the
+  application for identifier: ...; join and leave from the channel's callbacks and actions
+  instead"`. The application's later answers still join and leave, and the `presence` command
+  still lists the set. The client's `join` and `leave` work as before on `$pubsub` streams and on
+  channels that only enable presence (the presence stream in the channel state, with no join in
+  an answer). The node keeps this in the subscription's channel state under `$pa`, which the
+  application receives with later commands as it receives `$p`; a restored session keeps it, and
+  an unsubscribe drops it.
+
 ## [0.5.8] - 2026-11-29
 
 Cabby 0.5.8 is a performance release: with many streams of history in the memory broker, the
