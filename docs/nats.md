@@ -50,6 +50,26 @@ attempts: a supervisor (systemd, Docker, Kubernetes) then starts it again. `0` a
 or earlier holds `max_reconnect_attempts = 5`: with it, a server that loses NATS for 15 to 30
 seconds exits. Remove the line, or set it to `-1`, to keep trying.
 
+## The NATS broker's copy of the history
+
+The NATS broker keeps the history of each stream in a JetStream stream. Every server copies the
+streams its clients subscribe to into memory through a JetStream consumer, and answers history
+requests, and the catch-up after a pub/sub outage, from that copy. When NATS no longer has what
+the copy relies on, the server finds out and repairs it:
+
+| What happened | What the server does |
+|---|---|
+| NATS deleted the consumer: it does so after a few seconds without a pending pull, as after a link that stalls for about 35 s without breaking, or a connection that stays lost | Logs `WRN JetStream consumer failed, creating it again` and makes the consumer again once the connection is up, from the message after the last one it copied: the copy has no gap. Until then, history requests for the stream are rejected (`reject_history`) rather than answered without the latest messages. Attempts back off up to 5 s apart; the first failure is logged at error level |
+| NATS no longer has messages the copy lacks (`--history_limit`, `--history_ttl` passed meanwhile) | Logs a warning naming the missing offsets; the copy starts again at the next message, and history requests from an older position are rejected, as on a server that never had them |
+| NATS lost its JetStream data (restarted without its store) | The next broadcast to a stream finds no stream: the server logs `WRN JetStream stream is gone, creating it again`, makes the stream again and sends the broadcast once more. It makes the session bucket again and reads the epoch from the epoch bucket, which the lost store took with it: the servers get a new epoch (`WRN epoch updated`), offsets start again at 1, and history requests from an old position are rejected. The copies start again from the new streams. Sessions cached before the loss are gone |
+| A broadcast cannot be stored | Answers `501` and logs `ERR failed to add message to JetStream stream` |
+
+A stream deleted by hand while servers use it is made again the same way, but the epoch stays, so
+its offsets start again at 1 in the same epoch. A server keeps the consumer of every stream its
+clients are subscribed to; others go after `--history_ttl` without a new subscriber.
+
+None of this costs a healthy broadcast a request: the checks follow a failure.
+
 ## Embedded NATS
 
 With `--embed_nats`, the connections go to the `nats-server` that Cabby runs as a child process,

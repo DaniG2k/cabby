@@ -76,7 +76,10 @@ D-044's `embedded NATS server exited unexpectedly`, D-052's publishing failures 
 D-056's dropped deep messages, D-140's `no presence to remove` (debug, in place of an error line), D-117's `shutdown step panicked` (error, with `error=` the
 panic message; a Go process ends at the panic), and D-151's
 `next NATS reconnect attempt in …` (debug) and `connection failed` for a first NATS connection
-that fails.
+that fails, and D-152's
+`JetStream consumer failed, creating it again`, `JetStream stream is gone, creating it again`,
+`JetStream stream was made again, copying it from its start`, the warning about messages NATS
+no longer has, and `failed to add message to JetStream stream` (error).
 
 ## Coverage
 

@@ -117,6 +117,22 @@ Differences from the AnyCable Go server are listed by ID in
   a server catching up after a pub/sub outage could miss the stream's messages or drop live ones.
   Such a stream now starts again at offset 1 in a new epoch, and earlier positions are reported
   as unknown. History rows left from an earlier run of a stream are never served.
+- The NATS broker kept using JetStream consumers that NATS had deleted. After a server's link to
+  NATS stalled for about 35 seconds without breaking, or its connection stayed down that long, the
+  server's copy of a stream stopped without a word: history requests were confirmed without the
+  later messages, and the catch-up after a pub/sub outage (D-146) delivered none of them. The
+  consumer is now made again from the message after the last one copied, and meanwhile history
+  requests for the stream are rejected rather than confirmed with messages missing. Messages NATS
+  no longer has (history limit or TTL) make the copy start again after them, so older history is
+  rejected. The consumer of a stream that clients on the server are still subscribed to is no
+  longer dropped after `--history_ttl`, and a later subscriber makes a consumer that a failed
+  first attempt left missing (D-152).
+- After NATS lost its JetStream data (restarted without its store), every broadcast to a stream
+  in use failed with `501`, logged at no level, for as long as the stream stayed in use. The
+  stream is now made again and the broadcast sent once more; the session bucket is made again, the
+  servers get a new epoch and offsets start again at 1. A failed broadcast is logged
+  (`failed to add message to JetStream stream`), and so are consumers and streams made again
+  ([`docs/nats.md`](docs/nats.md#the-nats-brokers-copy-of-the-history)).
 
 ### Fixed (new defaults)
 

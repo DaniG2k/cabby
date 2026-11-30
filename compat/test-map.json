@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 378
+      "cases": 379
     },
     "translation": {
       "reviewed": 919,
@@ -29447,6 +29447,15 @@
         "ef995afb:pubsub/redis_test.go#TestRedisReconnect"
       ],
       "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pubsub_catch_up::nats_broker_history_is_complete_after_its_link_stalls",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationHistory_NATS/Subscribe_+_History"
+      ],
+      "reference_status": "not_observable",
       "rust_status": "pass"
     },
     {
