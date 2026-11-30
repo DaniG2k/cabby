@@ -52,7 +52,9 @@ Differences from the AnyCable Go server are listed by ID in
   Redis, NATS or Postgres broker, the server remembers the position of every stream it has
   subscribers on, holds the live messages from the loss of the connection, and once every stream
   is subscribed again reads what each stream missed from the broker and delivers it, then the
-  held messages: once, in offset order, as ordinary messages (clients need no change). Reads are
+  held messages: once, in offset order, as ordinary messages (clients need no change). A stream
+  that keeps a subscriber for a second without a message asks the broker for its position with
+  one small request (batched, at most once a minute per stream; no message is read). Reads are
   four at a time and retried for up to 10 seconds when the broker can't be reached; a history
   that no longer holds every missed message, or a new epoch, is logged once per outage. With the
   memory and SQLite brokers each server keeps only its own history, so nothing can be read back.

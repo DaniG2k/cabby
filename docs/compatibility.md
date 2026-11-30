@@ -134,8 +134,10 @@ server stay connected without being told. What happens next depends on the broke
 How, with a broker whose history all servers share:
 
 - The server remembers, for each stream with subscribers on it, the epoch and the highest offset
-  it handed to its clients. A stream that gets its first subscriber on the server takes its
-  position from the broker, so a stream that has had no message yet is covered too.
+  it handed to its clients. Every message a server's clients get comes through its pub/sub
+  connection, its own broadcasts included (they loop back), so a message sets the position for
+  free. A stream that has kept a subscriber for a second without a message asks the broker where
+  it is, so a quiet stream is covered too.
 - When the connection breaks, those streams hold the messages that arrive live. Once the
   connection is back and every stream is subscribed again, each stream is read from the broker
   from its position, and what was read is delivered, followed by the held messages it did not
@@ -144,6 +146,8 @@ How, with a broker whose history all servers share:
   can't be read (with both on one Redis, it often answers a moment after pub/sub is back), the
   read is tried again for up to 10 seconds; after that the held messages are delivered without
   the missed ones, and the server logs an error.
+- A live copy of a message the catch-up already delivered (a publication that waited in the
+  server's queue while the connection was down) is dropped.
 - If the history no longer holds every missed message (`--history_limit`, `--history_ttl`), the
   rest is delivered and the server logs one warning. If the stream got a new epoch meanwhile,
   what the history keeps of it is delivered after what is left of the old one, and the server
@@ -155,8 +159,25 @@ broadcasts (presence join and leave events among them: the member list stays rig
 events published meanwhile don't reach that server's clients), and the legacy `redis` and `nats`
 broadcast adapters, which deliver without the broker. With the pairs that order messages per
 server only (the NATS and Postgres brokers, or Redis with another pub/sub), a message with a
-lower offset that had not arrived when the connection broke is not read back. A client that
-subscribes to a stream while the server is catching it up gets the missed messages too.
+lower offset that had not arrived when the connection broke is not read back. With the memory
+and SQLite brokers, a server's own broadcasts made while its pub/sub connection is down don't
+reach its clients either, since they come back through pub/sub.
+
+**What it costs.** Delivery does one lookup and one uncontended lock per message. Learning a
+quiet stream's position is one small request per stream that keeps a subscriber for a second
+without a message (Redis: one `HMGET` of the stream's state, pipelined; Postgres: one query by
+primary key for up to 100 streams; NATS: one `STREAM.INFO` per stream), sent by one thread, one
+request at a time, at most once a minute per stream: a page that subscribes and leaves within the
+second costs nothing. At most 10,000 streams wait for theirs; the rest are counted in a warning
+and are caught up only once they get a message. Reads of missed messages happen only after an
+outage.
+
+**A client that returns during a catch-up.** A client that reconnects to the server while it is
+catching a stream up, and asks for the history itself, gets the missed messages twice: in its
+history, then as live messages when the catch-up delivers them, with the same offsets. An
+extended-protocol client that drops a message whose offset is not above the highest it has seen
+(as `@cabby/web` does) keeps each once. A base-protocol client asks for no history; it gets the
+missed messages once, as live messages, including ones published shortly before it subscribed.
 
 A pub/sub connection that stalls without breaking delays messages instead of losing them: they
 arrive when it moves again. Redis pub/sub sends `PING` every 5 seconds and treats a connection

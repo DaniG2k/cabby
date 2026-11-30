@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 322
+      "cases": 329
     },
     "translation": {
       "reviewed": 919,
@@ -28482,6 +28482,33 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::stream_positions_test::deviation_d146_nats_broker_positions_cost_one_small_request",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::stream_positions_test::deviation_d146_postgres_broker_positions_cost_one_small_request",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_FromOffset/With_current_epoch"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::stream_positions_test::deviation_d146_redis_broker_positions_cost_one_small_request",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_FromOffset/With_current_epoch"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "cli::cli_test::test_cli_config_help_flag_interrupts",
       "relation": "regression",
       "links": [
@@ -29127,6 +29154,16 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "conformance::pubsub_catch_up::deviation_d146_a_client_back_during_a_catch_up_gets_repeats_it_can_drop_by_offset",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationHistory_Memory/Subscribe_+_History",
+        "ef995afb:pubsub/redis_test.go#TestRedisReconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "conformance::pubsub_catch_up::deviation_d146_a_server_stops_during_a_catch_up",
       "relation": "regression",
       "links": [
@@ -29176,6 +29213,15 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "conformance::pubsub_catch_up::deviation_d146_nats_server_delivers_its_own_broadcasts_once",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/nats_test.go#TestNATSReconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "conformance::pubsub_catch_up::deviation_d146_nats_server_delivers_what_its_clients_missed_while_pubsub_was_down",
       "relation": "regression",
       "links": [
@@ -29186,10 +29232,28 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "conformance::pubsub_catch_up::deviation_d146_postgres_server_delivers_its_own_broadcasts_once",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisReconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "conformance::pubsub_catch_up::deviation_d146_postgres_server_delivers_what_its_clients_missed_while_pubsub_was_down",
       "relation": "regression",
       "links": [
         "ef995afb:node/broker_integration_test.go#TestIntegrationHistory_Memory/Subscribe_+_History",
+        "ef995afb:pubsub/redis_test.go#TestRedisReconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pubsub_catch_up::deviation_d146_redis_server_delivers_its_own_broadcasts_once",
+      "relation": "regression",
+      "links": [
         "ef995afb:pubsub/redis_test.go#TestRedisReconnect"
       ],
       "reference_status": "not_observable",
