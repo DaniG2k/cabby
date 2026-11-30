@@ -236,7 +236,8 @@ fn redis_image() -> String {
 
 /// A container of the pinned Redis image that runs `start.sh` from a
 /// certificate directory (copied to `/t`), with each port published on the
-/// same port of the host. It is removed when the value is dropped.
+/// same port of the host. It is removed with its volumes when the value is
+/// dropped.
 struct Container {
     name: String,
 }
@@ -276,7 +277,7 @@ impl Container {
 
 impl Drop for Container {
     fn drop(&mut self) {
-        let _ = Command::new("docker").args(["rm", "-f", &self.name]).output();
+        let _ = Command::new("docker").args(["rm", "-f", "-v", &self.name]).output();
     }
 }
 
