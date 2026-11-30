@@ -286,7 +286,9 @@ fn gauges(sut: &Sut) -> std::collections::HashMap<String, u64> {
 /// `websocket-bench broadcast --concurrent 10 --sample-size 100 --step-size 200
 /// --payload-padding 200 --total-steps 3`, run twice, each followed by a
 /// cool-down (upstream: `sleep 5`; here bounded at 5 s and ended as soon as
-/// the server reports no clients and no streams).
+/// the server reports no clients and no streams). On the Go backend the
+/// goroutines are read at the end of the full 5 s, as upstream counts them:
+/// connection goroutines still wind down after the gauges report no clients.
 #[test]
 fn goroutines() {
     const IDLE_ROUTINES_MAX: u64 = 200;
@@ -317,6 +319,10 @@ fn goroutines() {
                 g = gauges(&sut);
             }
             assert!(idle(&g), "not idle {COOL_DOWN:?} after the benchmark: {g:?}");
+            if backend() == Backend::Go {
+                std::thread::sleep(until.saturating_duration_since(Instant::now()));
+                g = gauges(&sut);
+            }
             (open_fds(pid), g.get("goroutines_num").copied())
         })
         .collect();
