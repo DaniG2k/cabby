@@ -117,6 +117,11 @@ Differences from the AnyCable Go server are listed by ID in
   Cabby is connected to; `INFO` went to every master and came back as a map. The start waits for
   the connection up to the operation timeout plus the connect timeout, since opening a cluster
   connection waits that long for a node that doesn't answer.
+- Redis Streams broadcasting: an entry whose handling fails every time it is claimed (no `payload`
+  field, a broadcast the node refuses) logs `ERR Redis stream handler failed` once, then
+  `DBG Redis stream handler failed again` with its `id` at each later pass, instead of an error
+  record at every pass (14 in 3 s with a 200 ms block time). The entry is still retried and stays
+  pending, so nothing is dropped (D-148).
 
 ### Changed
 

@@ -82,6 +82,8 @@ struct Inner {
     handler: StreamHandler,
     config: RedisConfig,
     spec: Mutex<Option<ConnectSpec>>,
+    /// Entries whose failed handling was logged (D-148).
+    failing: Mutex<FailedEntries>,
     client: Mutex<Option<Arc<Client>>>,
     ready: Signal,
     finished: Signal,
@@ -123,6 +125,7 @@ impl Streamer {
                 handler,
                 config: config.clone(),
                 spec: Mutex::new(None),
+                failing: Mutex::default(),
                 client: Mutex::new(None),
                 ready: Signal::default(),
                 finished: Signal::default(),
@@ -385,6 +388,7 @@ impl Inner {
                     let mut pipe = redis::pipe();
                     pipe.cmd("XACK").arg(&self.stream).arg(&self.group).arg(&id);
                     pipe.cmd("XDEL").arg(&self.stream).arg(&id);
+                    self.failing.lock().unwrap_or_else(|e| e.into_inner()).handled(&id);
                     match client.query_pipeline(&pipe).await {
                         Ok(replies) => {
                             if let Some(Value::ServerError(e)) = replies.first() {
@@ -394,7 +398,13 @@ impl Inner {
                         Err(e) => log_error!(self.log, "failed to ack message", "error" => e.to_string()),
                     }
                 }
-                Err(e) => log_error!(self.log, "Redis stream handler failed", "error" => e.0),
+                Err(e) => {
+                    if self.failing.lock().unwrap_or_else(|e| e.into_inner()).failed(&id) {
+                        log_error!(self.log, "Redis stream handler failed", "error" => e.0);
+                    } else {
+                        log_debug!(self.log, "Redis stream handler failed again", "id" => id, "error" => e.0);
+                    }
+                }
             }
         }
     }
@@ -428,6 +438,36 @@ impl Inner {
             old.closed.store(true, Ordering::SeqCst);
         }
         true
+    }
+}
+
+/// The most entries [`FailedEntries`] remembers.
+const MAX_FAILED_ENTRIES: usize = 10_000;
+
+/// The entries whose failed handling was logged. An entry that isn't
+/// acknowledged stays pending and is claimed again at every pass; its
+/// failure is logged at error level once, and at debug level after that, so
+/// an entry that fails every time (no `payload` field) gives one error
+/// record instead of one per pass. An entry handled at last is forgotten.
+/// Past [`MAX_FAILED_ENTRIES`], the set starts over.
+#[derive(Debug, Default)]
+struct FailedEntries(std::collections::HashSet<String>);
+
+impl FailedEntries {
+    /// Records a failure of entry `id`; true when it is its first.
+    fn failed(&mut self, id: &str) -> bool {
+        if self.0.contains(id) {
+            return false;
+        }
+        if self.0.len() >= MAX_FAILED_ENTRIES {
+            self.0.clear();
+        }
+        self.0.insert(id.to_owned())
+    }
+
+    /// Entry `id` was handled.
+    fn handled(&mut self, id: &str) {
+        self.0.remove(id);
     }
 }
 
@@ -654,6 +694,21 @@ mod tests {
         assert_eq!("0-0", next);
         assert_eq!(vec!["2-0"], got.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>());
         assert_eq!(Some("b"), got[0].1.get("payload").map(String::as_str));
+    }
+
+    /// Pins D-148: a failure is logged once per entry until it is handled.
+    #[test]
+    fn deviation_d148_failures_are_logged_once_per_entry() {
+        let mut failing = FailedEntries::default();
+        assert!(failing.failed("1-0"));
+        assert!(!failing.failed("1-0"));
+        assert!(failing.failed("2-0"));
+        failing.handled("1-0");
+        assert!(failing.failed("1-0"), "an entry handled and failing again is logged again");
+        for i in 0..MAX_FAILED_ENTRIES {
+            failing.failed(&format!("{i}-1"));
+        }
+        assert!(failing.0.len() <= MAX_FAILED_ENTRIES);
     }
 
     /// Pins D-111: the retry step after `failures` in a row, when each

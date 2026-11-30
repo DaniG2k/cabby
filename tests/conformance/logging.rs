@@ -584,6 +584,31 @@ fn deviation_d052_an_unreachable_redis_is_logged_once_until_publishing_is_restor
     }
 }
 
+/// regression-for: redis/streamer_test.go#TestStreamerAcksClaims
+/// note: Deviation D-148: a Redis Streams entry whose handling fails every time (no `payload` field) stays pending and is claimed again at every pass (here every 200 ms, for 3 s, an inherent window: the passes are what is counted). Cabby logs `ERR Redis stream handler failed` once for it; Go logs it at every pass.
+#[test]
+fn deviation_d148_a_failing_stream_entry_is_logged_once() {
+    let scope = cabby_testkit::services::redis().scope("tbd6");
+    let stream = scope.name("broadcasts");
+    let args = [
+        "--broadcast_adapter=redisx".to_owned(),
+        format!("--redis_url={}", scope.url()),
+        format!("--redisx_stream={stream}"),
+        "--redisx_read_block_milliseconds=200".to_owned(),
+    ];
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let sut = Sut::start(&args);
+    scope.wait_clients_with_cmd(scope.user(), "xreadgroup", 1, DEADLINE).expect("the streamer reads");
+    scope.command(&["XADD", &stream, "*", "nope", "x"]).expect("XADD");
+    std::thread::sleep(Duration::from_secs(3));
+    let output = stop(sut);
+    let failures = output.lines().filter(|l| l.contains("ERR Redis stream handler failed ")).count();
+    match cabby_testkit::backend() {
+        cabby_testkit::Backend::Rust => assert_eq!(1, failures, "SUT output:\n{output}"),
+        cabby_testkit::Backend::Go => assert!(failures > 1, "SUT output:\n{output}"),
+    }
+}
+
 const LOGPROBE_DEFAULT: &[&str] = &[
     "ERR failed to remove presence context=node sid=SID1 error=\"presence not supported\"",
     "INF API server is running without authentication",

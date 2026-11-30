@@ -65,6 +65,7 @@ client path adds one.
 | D-051 | `handle batch-broadcast message` lists the messages, not element addresses |
 | D-052 | Redis publishing failures are logged, once per outage while Redis can't be reached (Go ignores them) |
 | D-053 | embedded NATS server records come from the child process |
+| D-148 | `Redis stream handler failed` once per pending entry, then at debug level as `Redis stream handler failed again` |
 | D-056 | `failed to handle incoming message` with `error="too many deeply nested messages in progress"` for a deep message dropped at the cap |
 | D-140 | an unsubscribe with no presence to remove logs `DBG no presence to remove`, not `ERR failed to remove presence` |
 
@@ -130,7 +131,7 @@ call sites are found by the message text (`grep -rn '"<message>"' crates`).
 | `broadcast/legacy_redis.go:79` | INF | `Starting Redis pub/sub (cluster): %v` | `cabby-server/src/broadcast.rs` via `redis/mod.rs` | matched |  |
 | `broadcast/legacy_redis.go:81` | DBG | `Starting Redis pub/sub: %s` | `cabby-server/src/broadcast.rs` via `redis/mod.rs` | matched | debug for a single instance, as Go |
 | `broadcast/legacy_redis.go:98` | DBG | `shutting down Redis pub/sub` | `crates/cabby-server/src/pubsub.rs:212`, `crates/cabby-server/src/broadcast.rs:548` | matched |  |
-| `broadcast/legacy_redis.go:129` | ERR | `failed to connect to Redis` | `crates/cabby-server/src/redis/subscription.rs:244`, `crates/cabby-server/src/redis/streamer.rs:250`, `crates/cabby-server/src/redis/publisher.rs:194` | matched |  |
+| `broadcast/legacy_redis.go:129` | ERR | `failed to connect to Redis` | `crates/cabby-server/src/redis/subscription.rs:244`, `crates/cabby-server/src/redis/streamer.rs:253`, `crates/cabby-server/src/redis/publisher.rs:194` | matched |  |
 | `broadcast/legacy_redis.go:137` | DBG | `initialized pub/sub client` | `crates/cabby-server/src/redis/subscription.rs:247` | matched |  |
 | `broadcast/legacy_redis.go:143` | INF | `reconnected to Redis channel` | `crates/cabby-server/src/broadcast.rs:503` | matched |  |
 | `broadcast/legacy_redis.go:145` | INF | `subscribed to Redis channel` | `crates/cabby-server/src/broadcast.rs:502` | matched |  |
@@ -140,8 +141,8 @@ call sites are found by the message text (`grep -rn '"<message>"' crates`).
 | `broadcast/legacy_redis.go:170` | ERR | `Redis subscription error` | `crates/cabby-server/src/broadcast.rs:507` | matched |  |
 | `broadcast/legacy_redis.go:173` | WRN | `Redis connection failed` | `crates/cabby-server/src/broadcast.rs:508` | matched |  |
 | `broadcast/legacy_redis.go:178` | DBG | `close pub/sub channel` | `crates/cabby-server/src/redis/subscription.rs:253` | matched |  |
-| `broadcast/legacy_redis.go:201` | INF | `next Redis reconnect attempt in %s` | `crates/cabby-server/src/redis/subscription.rs:279`, `crates/cabby-server/src/redis/streamer.rs:416` | matched |  |
-| `broadcast/legacy_redis.go:204` | INF | `reconnecting to Redis...` | `crates/cabby-server/src/redis/subscription.rs:284`, `crates/cabby-server/src/redis/streamer.rs:425` | matched |  |
+| `broadcast/legacy_redis.go:201` | INF | `next Redis reconnect attempt in %s` | `crates/cabby-server/src/redis/subscription.rs:279`, `crates/cabby-server/src/redis/streamer.rs:426` | matched |  |
+| `broadcast/legacy_redis.go:204` | INF | `reconnecting to Redis...` | `crates/cabby-server/src/redis/subscription.rs:284`, `crates/cabby-server/src/redis/streamer.rs:435` | matched |  |
 | `broadcast/redis.go:95` | INF | `Starting Redis broadcaster at %v (sentinels)` | `crates/cabby-server/src/broadcast.rs:424`, `crates/cabby-server/src/broadcast.rs:426`, `crates/cabby-server/src/broadcast.rs:428` | matched |  |
 | `broadcast/redis.go:97` | INF | `Starting Redis broadcaster at %v (cluster)` | `crates/cabby-server/src/broadcast.rs:424`, `crates/cabby-server/src/broadcast.rs:426`, `crates/cabby-server/src/broadcast.rs:428` | matched |  |
 | `broadcast/redis.go:99` | INF | `Starting Redis broadcaster at %s` | `crates/cabby-server/src/broadcast.rs:424`, `crates/cabby-server/src/broadcast.rs:426`, `crates/cabby-server/src/broadcast.rs:428` | matched |  |
@@ -337,7 +338,7 @@ call sites are found by the message text (`grep -rn '"<message>"' crates`).
 | `pubsub/redis.go:151` | DBG | `subscribing` | `crates/cabby-server/src/pubsub.rs:227` | matched |  |
 | `pubsub/redis.go:171` | DBG | `unsubscribing` | `crates/cabby-server/src/pubsub.rs:233` | matched |  |
 | `pubsub/redis.go:196` | DBG | `publish message` | `crates/cabby-server/src/pubsub.rs:143` | matched |  |
-| `pubsub/redis.go:231` | ERR | `failed to connect to Redis` | `crates/cabby-server/src/redis/subscription.rs:244`, `crates/cabby-server/src/redis/streamer.rs:250`, `crates/cabby-server/src/redis/publisher.rs:194` | matched |  |
+| `pubsub/redis.go:231` | ERR | `failed to connect to Redis` | `crates/cabby-server/src/redis/subscription.rs:244`, `crates/cabby-server/src/redis/streamer.rs:253`, `crates/cabby-server/src/redis/publisher.rs:194` | matched |  |
 | `pubsub/redis.go:239` | DBG | `initialized pub/sub client` | `crates/cabby-server/src/redis/subscription.rs:247` | matched |  |
 | `pubsub/redis.go:245` | INF | `reconnected` | `crates/cabby-server/src/pubsub.rs:157` | matched |  |
 | `pubsub/redis.go:247` | INF | `connected` | `crates/cabby-server/src/redis/subscription.rs:415`, `crates/cabby-server/src/rpc/grpc.rs:583`, `crates/cabby-server/src/pubsub.rs:156` | matched |  |
@@ -347,8 +348,8 @@ call sites are found by the message text (`grep -rn '"<message>"' crates`).
 | `pubsub/redis.go:268` | DBG | `received remote command` | `crates/cabby-server/src/pubsub.rs:127` | matched |  |
 | `pubsub/redis.go:284` | ERR | `Redis pub/sub disconnected` | `crates/cabby-server/src/pubsub.rs:160` | matched |  |
 | `pubsub/redis.go:291` | DBG | `close pub/sub channel` | `crates/cabby-server/src/redis/subscription.rs:253` | matched |  |
-| `pubsub/redis.go:319` | INF | `next Redis reconnect attempt in %s` | `crates/cabby-server/src/redis/subscription.rs:279`, `crates/cabby-server/src/redis/streamer.rs:416` | matched |  |
-| `pubsub/redis.go:322` | INF | `reconnecting to Redis...` | `crates/cabby-server/src/redis/subscription.rs:284`, `crates/cabby-server/src/redis/streamer.rs:425` | matched |  |
+| `pubsub/redis.go:319` | INF | `next Redis reconnect attempt in %s` | `crates/cabby-server/src/redis/subscription.rs:279`, `crates/cabby-server/src/redis/streamer.rs:426` | matched |  |
+| `pubsub/redis.go:322` | INF | `reconnecting to Redis...` | `crates/cabby-server/src/redis/subscription.rs:284`, `crates/cabby-server/src/redis/streamer.rs:435` | matched |  |
 | `pubsub/redis.go:341` | ERR | `failed to resubscribe` | `crates/cabby-server/src/pubsub.rs:159` | matched |  |
 | `pubsub/redis.go:353` | ERR | `failed to resubscribe` | `crates/cabby-server/src/pubsub.rs:159` | matched |  |
 | `pusher/executor.go:33` | DBG | `pusher authorization failed` | `crates/cabby-server/src/pusher.rs:913` | matched |  |
@@ -364,22 +365,22 @@ call sites are found by the message text (`grep -rn '"<message>"' crates`).
 | `pusher/http.go:299` | DBG | `invalid path for get users` | `crates/cabby-server/src/api.rs:361`, `crates/cabby-server/src/pusher.rs:1395` | matched |  |
 | `pusher/http.go:307` | DBG | `get users is only supported for presence channels` | `crates/cabby-server/src/pusher.rs:1402` | matched |  |
 | `pusher/http.go:320` | DBG | `failed to get presence info` | `crates/cabby-server/src/api.rs:369`, `crates/cabby-server/src/api.rs:375`, `crates/cabby-server/src/pusher.rs:1417` | matched |  |
-| `redis/streamer.go:112` | DBG | `shutting down Redis streamer` | `crates/cabby-server/src/redis/streamer.rs:147` | matched |  |
-| `redis/streamer.go:126` | ERR | `failed to remove Redis stream consumer` | `crates/cabby-server/src/redis/streamer.rs:174`, `crates/cabby-server/src/redis/streamer.rs:175` | matched |  |
-| `redis/streamer.go:172` | ERR | `failed to connect to Redis` | `crates/cabby-server/src/redis/subscription.rs:244`, `crates/cabby-server/src/redis/streamer.rs:250`, `crates/cabby-server/src/redis/publisher.rs:194` | matched |  |
-| `redis/streamer.go:178` | INF | `reconnected to Redis` | `crates/cabby-server/src/redis/streamer.rs:259` | matched |  |
-| `redis/streamer.go:191` | DBG | `Redis consumer group already exists` | `crates/cabby-server/src/redis/streamer.rs:275` | matched |  |
-| `redis/streamer.go:193` | ERR | `failed to create consumer group` | `crates/cabby-server/src/redis/streamer.rs:277` | matched |  |
-| `redis/streamer.go:208` | DBG | `stop consuming stream` | `crates/cabby-server/src/redis/streamer.rs:295` | matched |  |
-| `redis/streamer.go:216` | ERR | `failed to claim from Redis stream` | `crates/cabby-server/src/redis/streamer.rs:303` | matched |  |
-| `redis/streamer.go:224` | DBG | `reclaimed messages` | `crates/cabby-server/src/redis/streamer.rs:313` | matched |  |
-| `redis/streamer.go:233` | ERR | `failed to read from Redis stream` | `crates/cabby-server/src/redis/streamer.rs:332` | matched |  |
-| `redis/streamer.go:298` | DBG | `received message` | `crates/cabby-server/src/redis/streamer.rs:382` | matched |  |
-| `redis/streamer.go:309` | ERR | `failed to ack message` | `crates/cabby-server/src/redis/streamer.rs:391`, `crates/cabby-server/src/redis/streamer.rs:394` | matched |  |
-| `redis/streamer.go:312` | ERR | `Redis stream handler failed` | `crates/cabby-server/src/redis/streamer.rs:397` | matched |  |
-| `redis/streamer.go:320` | ERR | `failed to reconnect to Redis: attempts exceeded` | `crates/cabby-server/src/redis/streamer.rs:407`, `crates/cabby-server/src/pubsub.rs:158` | matched |  |
-| `redis/streamer.go:328` | INF | `next Redis reconnect attempt in %s` | `crates/cabby-server/src/redis/subscription.rs:279`, `crates/cabby-server/src/redis/streamer.rs:416` | matched |  |
-| `redis/streamer.go:331` | INF | `reconnecting to Redis...` | `crates/cabby-server/src/redis/subscription.rs:284`, `crates/cabby-server/src/redis/streamer.rs:425` | matched |  |
+| `redis/streamer.go:112` | DBG | `shutting down Redis streamer` | `crates/cabby-server/src/redis/streamer.rs:150` | matched |  |
+| `redis/streamer.go:126` | ERR | `failed to remove Redis stream consumer` | `crates/cabby-server/src/redis/streamer.rs:177`, `crates/cabby-server/src/redis/streamer.rs:178` | matched |  |
+| `redis/streamer.go:172` | ERR | `failed to connect to Redis` | `crates/cabby-server/src/redis/subscription.rs:244`, `crates/cabby-server/src/redis/streamer.rs:253`, `crates/cabby-server/src/redis/publisher.rs:194` | matched |  |
+| `redis/streamer.go:178` | INF | `reconnected to Redis` | `crates/cabby-server/src/redis/streamer.rs:262` | matched |  |
+| `redis/streamer.go:191` | DBG | `Redis consumer group already exists` | `crates/cabby-server/src/redis/streamer.rs:278` | matched |  |
+| `redis/streamer.go:193` | ERR | `failed to create consumer group` | `crates/cabby-server/src/redis/streamer.rs:280` | matched |  |
+| `redis/streamer.go:208` | DBG | `stop consuming stream` | `crates/cabby-server/src/redis/streamer.rs:298` | matched |  |
+| `redis/streamer.go:216` | ERR | `failed to claim from Redis stream` | `crates/cabby-server/src/redis/streamer.rs:306` | matched |  |
+| `redis/streamer.go:224` | DBG | `reclaimed messages` | `crates/cabby-server/src/redis/streamer.rs:316` | matched |  |
+| `redis/streamer.go:233` | ERR | `failed to read from Redis stream` | `crates/cabby-server/src/redis/streamer.rs:335` | matched |  |
+| `redis/streamer.go:298` | DBG | `received message` | `crates/cabby-server/src/redis/streamer.rs:385` | matched |  |
+| `redis/streamer.go:309` | ERR | `failed to ack message` | `crates/cabby-server/src/redis/streamer.rs:395`, `crates/cabby-server/src/redis/streamer.rs:398` | matched |  |
+| `redis/streamer.go:312` | ERR | `Redis stream handler failed` | `crates/cabby-server/src/redis/streamer.rs:403` | matched | D-148: once per entry; a pending entry that fails again logs `DBG Redis stream handler failed again` with `id` |
+| `redis/streamer.go:320` | ERR | `failed to reconnect to Redis: attempts exceeded` | `crates/cabby-server/src/redis/streamer.rs:417`, `crates/cabby-server/src/pubsub.rs:158` | matched |  |
+| `redis/streamer.go:328` | INF | `next Redis reconnect attempt in %s` | `crates/cabby-server/src/redis/subscription.rs:279`, `crates/cabby-server/src/redis/streamer.rs:426` | matched |  |
+| `redis/streamer.go:331` | INF | `reconnecting to Redis...` | `crates/cabby-server/src/redis/subscription.rs:284`, `crates/cabby-server/src/redis/streamer.rs:435` | matched |  |
 | `rpc/http.go:118` | WRN | `circuit breaker is open` | `crates/cabby-server/src/rpc/http.rs:94`, `crates/cabby-server/src/rpc/http.rs:113` | matched |  |
 | `rpc/http.go:120` | INF | `circuit breaker is closed` | `crates/cabby-server/src/rpc/http.rs:95` | matched |  |
 | `rpc/rpc.go:113` | DBG | `connected` | `crates/cabby-server/src/redis/subscription.rs:415`, `crates/cabby-server/src/rpc/grpc.rs:583`, `crates/cabby-server/src/pubsub.rs:156` | matched |  |
