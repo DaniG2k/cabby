@@ -30,7 +30,8 @@
 //!   `tls.Config{MinVersion: tls.VersionTLS12}`), handshakes bounded by 5s.
 //! * **Shutdown.** [`HttpServer::shutdown`] stops accepting and asks idle and
 //!   in-flight HTTP connections to close gracefully; [`HttpServer::shutdown_graceful`]
-//!   also waits for them, with a deadline. Upgraded connections are not tracked
+//!   also waits for them, with a deadline, counting a connection from its accept
+//!   (so a TLS handshake in progress is waited for). Upgraded connections are not tracked
 //!   (as Go's hijacked connections are not): the node closes its sessions.
 //!   [`HttpServer::shutdown_token`] is upstream `ShutdownCtx`, for long-running
 //!   responses (SSE, long polling).
@@ -295,7 +296,8 @@ struct State {
     idle_timeout: Option<Duration>,
 }
 
-/// Open HTTP connections (not upgraded ones), for graceful shutdown.
+/// Open HTTP connections (not upgraded ones), counted from their accept, for
+/// graceful shutdown.
 #[derive(Default)]
 struct Active {
     count: AtomicUsize,
@@ -605,15 +607,18 @@ async fn accept_loop(
         };
         // Go enables TCP_NODELAY on accepted connections.
         let _ = stream.set_nodelay(true);
+        // Open from here, so a graceful shutdown waits for a TLS handshake in
+        // progress (Go's `Shutdown` waits for connections in `StateNew`).
+        let active = ActiveGuard::new(&inner.active);
         let inner = Arc::clone(&inner);
         let tls = tls.clone();
         tokio::spawn(async move {
             let info = ConnInfo { remote_addr: Some(peer), tls: tls.is_some() };
             match tls {
-                None => serve_conn(Slotted { io: stream, _permit: permit }, info, inner, idle_timeout).await,
+                None => serve_conn(Slotted { io: stream, _permit: permit }, info, inner, active, idle_timeout).await,
                 Some(acceptor) => match tokio::time::timeout(READ_HEADER_TIMEOUT, acceptor.accept(stream)).await {
                     Ok(Ok(stream)) => {
-                        serve_conn(Slotted { io: stream, _permit: permit }, info, inner, idle_timeout).await;
+                        serve_conn(Slotted { io: stream, _permit: permit }, info, inner, active, idle_timeout).await;
                     }
                     Ok(Err(e)) => {
                         log(
@@ -629,11 +634,10 @@ async fn accept_loop(
     }
 }
 
-async fn serve_conn<I>(io: I, info: ConnInfo, inner: Arc<Inner>, idle_timeout: Option<Duration>)
+async fn serve_conn<I>(io: I, info: ConnInfo, inner: Arc<Inner>, _active: ActiveGuard, idle_timeout: Option<Duration>)
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let _active = ActiveGuard::new(&inner.active);
     let shutdown = inner.shutdown.clone();
     let state = Arc::new(ConnState::default());
     let abort = state.abort.clone();

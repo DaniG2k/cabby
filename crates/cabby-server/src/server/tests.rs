@@ -232,17 +232,14 @@ fn reports_ssl_errors() {
     assert!(err.0.starts_with("failed to load SSL certificate: "), "{err}");
 }
 
-/// Also pins proposed deviation D-022: ALPN selects HTTP/1.1 even when the client
-/// offers `h2` (Go's TLS server offers HTTP/2 for plain HTTP endpoints).
-#[test]
-fn serves_over_tls() {
+/// The certificate and key in the crate's test fixtures.
+fn fixture_ssl() -> SslConfig {
     let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-    let ssl = SslConfig { cert_path: format!("{fixtures}/server.crt"), key_path: format!("{fixtures}/server.key") };
-    let server = HttpServer::new("127.0.0.1", "0", Some(&ssl), 0).unwrap();
-    server.setup_handler("/health", health_endpoint());
-    assert_eq!("https://127.0.0.1:0", server.address());
-    let addr = start(&server);
+    SslConfig { cert_path: format!("{fixtures}/server.crt"), key_path: format!("{fixtures}/server.key") }
+}
 
+/// A TLS client for `localhost` that trusts the fixture certificate.
+fn tls_client(ssl: &SslConfig, alpn: &[&[u8]]) -> rustls::ClientConnection {
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls::pki_types::CertificateDer::pem_file_iter(&ssl.cert_path).unwrap() {
         roots.add(cert.unwrap()).unwrap();
@@ -252,9 +249,22 @@ fn serves_over_tls() {
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-    let client = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+    rustls::ClientConnection::new(Arc::new(config), name).unwrap()
+}
+
+/// Also pins proposed deviation D-022: ALPN selects HTTP/1.1 even when the client
+/// offers `h2` (Go's TLS server offers HTTP/2 for plain HTTP endpoints).
+#[test]
+fn serves_over_tls() {
+    let ssl = fixture_ssl();
+    let server = HttpServer::new("127.0.0.1", "0", Some(&ssl), 0).unwrap();
+    server.setup_handler("/health", health_endpoint());
+    assert_eq!("https://127.0.0.1:0", server.address());
+    let addr = start(&server);
+
+    let client = tls_client(&ssl, &[b"h2", b"http/1.1"]);
     let mut tls = rustls::StreamOwned::new(client, connect(addr));
     write!(tls, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
     let resp = read_response(&mut tls);
@@ -262,6 +272,40 @@ fn serves_over_tls() {
     assert_eq!(HEALTH_MESSAGE, &resp.body[..]);
     assert_eq!(Some(&b"http/1.1"[..]), tls.conn.alpn_protocol());
     server.shutdown();
+}
+
+/// A connection counts as open from the moment it is accepted, so a graceful
+/// shutdown waits for a TLS handshake in progress (bounded by the 5s handshake
+/// timeout), as Go's `Shutdown` waits for connections in `StateNew`.
+#[test]
+fn graceful_shutdown_waits_for_a_tls_handshake_in_progress() {
+    let ssl = fixture_ssl();
+    let server = HttpServer::new("127.0.0.1", "0", Some(&ssl), 0).unwrap();
+    server.setup_handler("/health", health_endpoint());
+    let addr = start(&server);
+
+    // Send the ClientHello and read the server's first flight: the server has
+    // accepted the connection and waits for the client's Finished message.
+    let mut client = tls_client(&ssl, &[b"http/1.1"]);
+    let mut tcp = connect(addr);
+    while client.wants_write() {
+        client.write_tls(&mut tcp).expect("ClientHello sent");
+    }
+    // Read until the client has its Finished message to send, and keep it.
+    while !client.wants_write() {
+        client.read_tls(&mut tcp).expect("server's first flight");
+        client.process_new_packets().expect("valid server flight");
+    }
+
+    // Not done while the handshake is in progress. The window is a fixed wait
+    // for something that must not happen.
+    let early = runtime_handle().block_on(server.shutdown_graceful(Duration::from_millis(300)));
+    assert!(early.is_err(), "shutdown returned during a TLS handshake");
+
+    // The handshake completes; the idle connection closes and the shutdown ends.
+    let mut tls = rustls::StreamOwned::new(client, tcp);
+    tls.conn.complete_io(&mut tls.sock).expect("handshake completes");
+    runtime_handle().block_on(server.shutdown_graceful(IO_DEADLINE)).expect("connections drained");
 }
 
 use rustls::pki_types::pem::PemObject as _;

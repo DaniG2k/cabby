@@ -28,6 +28,9 @@ Differences from the AnyCable Go server are listed by ID in
     through different servers are not ordered with each other.
 
   See [Delivery order](docs/compatibility.md#delivery-order).
+- Graceful shutdown waits for TLS handshakes in progress: an HTTP connection counts as open from
+  the moment it is accepted, no longer only once its TLS handshake is done, so a shutdown no
+  longer finishes while a client is still completing one (handshakes stay bounded by 5 seconds).
 
 ### Changed
 
