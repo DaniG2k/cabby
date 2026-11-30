@@ -80,6 +80,9 @@ pub const SEED_COOLDOWN: Duration = Duration::from_secs(60);
 pub const SEED_BATCH: usize = 100;
 /// The most streams waiting for their position.
 pub const SEED_QUEUE_LIMIT: usize = 10_000;
+/// Streams due within this time of the first one go out in the same request,
+/// so a burst of subscriptions (a page with many streams) is one request.
+const SEED_SLACK: Duration = Duration::from_millis(50);
 /// The first and the longest wait before a failed read is tried again.
 const RETRY_FIRST: Duration = Duration::from_millis(100);
 const RETRY_MAX: Duration = Duration::from_secs(2);
@@ -687,7 +690,7 @@ impl Shared {
         }
         self.log_dropped(&mut seeds);
         let now = Instant::now();
-        let due = seeds.waiting.iter().take(SEED_BATCH).take_while(|s| s.due <= now).count();
+        let due = seeds.waiting.iter().take(SEED_BATCH).take_while(|s| s.due <= now + SEED_SLACK).count();
         Some(seeds.waiting.drain(..due).collect())
     }
 
