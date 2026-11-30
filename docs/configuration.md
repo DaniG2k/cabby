@@ -126,10 +126,21 @@ every `CABBY_*` variable can also be set as `ANYCABLE_*`, except the Cabby-only 
 
 ## Secrets and `none`
 
-`none` turns off a single secret, even when `--secret` is set: `--http_rpc_secret=none`,
-`--jwt_secret=none`, `--streams_secret=none`, `--broadcast_key=none` and `--pusher_secret=none`
-(or their variables and configuration keys), as in AnyCable. The value is compared exactly:
-`None` or `NONE` is a secret like any other.
+`none` turns off a single secret, even when `--secret` is set. It applies to exactly these
+settings (and to their variables and configuration keys); for any other setting `none` is an
+ordinary value. The value is compared exactly: `None` or `NONE` is a secret like any other.
+
+| Setting | With `none` |
+|---|---|
+| `--http_rpc_secret` | RPC calls carry no secret (and none is derived from `--secret`) |
+| `--jwt_secret` | No JWT key: tokens are not verified, connections go to the application |
+| `--streams_secret` | No key for `$pubsub` signed streams: signed names are rejected |
+| `--broadcast_key` | The HTTP broadcast endpoint takes broadcasts without authorization |
+| `--pusher_secret` | No Pusher secret: mounting Pusher stops the server at startup (D-066) |
+| `--turbo_streams_secret` | Turbo Streams names are rejected: Cabby still handles `Turbo::StreamsChannel` (with `--turbo_streams`), with no fallback to `--streams_secret` or `--secret` |
+| `--cable_ready_secret` | CableReady names are rejected in the same way (with `--cable_ready`) |
+| `--api_secret` | Refused: the server stops at startup with `--api_secret is "none": the API would take requests without authorization. Set a secret for it (or --secret), or remove the setting`, since an API without a key takes every request |
+| `--secret` | Treated as not set, with a warning (below) |
 
 The application secret itself (`--secret`, `CABBY_SECRET`, `ANYCABLE_SECRET`, `secret` in the
 configuration file) set to `none` is treated as not set: Cabby runs as without an application

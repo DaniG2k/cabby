@@ -166,6 +166,15 @@ Differences from the AnyCable Go server are listed by ID in
   Redis broker's key prefix separates this application's keys, not its Redis pub/sub channels; to
   share one Redis with another application, set --redis_pubsub_channel_prefix on every server of
   this application`.
+- **Breaking:** `none` turns the Turbo Streams and CableReady keys off and is refused for the API
+  key. With `--turbo_streams_secret=none` (or `--cable_ready_secret=none`, their variables and
+  configuration keys), every Turbo Streams (or CableReady) name is rejected, with no fallback to
+  the streams secret or `--secret`; before, `none` was the key itself, so names signed with the
+  string `none` were accepted. `--api_secret=none` (`CABBY_API_SECRET`, `secret` under `[api]`)
+  stops the server at startup naming the flag; before, `POST /api/publish` took
+  `Authorization: Bearer none`. Who is affected: setups that signed names or API requests with
+  the literal key `none`; give those a real key. `docs/configuration.md` lists every setting
+  `none` applies to ([Secrets and `none`](docs/configuration.md#secrets-and-none)).
 - The Postgres broker (`--broker=postgres`) gives each stream an epoch of its own, stored in a new
   `epoch` column of `cabby_streams`. The first upgraded server to start adds the column; with
   `--postgres_auto_migrate=false`, run the statement in
