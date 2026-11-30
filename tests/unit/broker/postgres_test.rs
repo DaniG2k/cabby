@@ -1147,3 +1147,190 @@ fn deviation_d146_postgres_live_messages_after_a_prune_are_delivered() {
     }
     f.assert_handed(&["a1", "a2", "a3", "b1", "b2", "b3", "b4"]);
 }
+
+/// A broadcast stored as a 0.5 server stores it: the stream's next offset
+/// (the `epoch` column of `<prefix>streams` left alone) and the shared epoch.
+fn old_server_broadcast(scope: &PgScope, stream: &str, data: &str) -> StreamMessage {
+    let (streams, history, meta) = (scope.table("streams"), scope.table("history"), scope.table("meta"));
+    let now = "EXTRACT(EPOCH FROM clock_timestamp())::bigint";
+    let row = scope.rows(&format!(
+        "WITH clock AS (SELECT {now} AS now), \
+         next_seq AS ( \
+           INSERT INTO {streams} AS s (stream, max_seq, deadline_sec, last_ts_sec) \
+           SELECT '{stream}', 1, clock.now + 3000, clock.now FROM clock \
+           ON CONFLICT (stream) DO UPDATE SET max_seq = s.max_seq + 1, \
+             deadline_sec = GREATEST(s.deadline_sec, EXCLUDED.deadline_sec), \
+             last_ts_sec = GREATEST(s.last_ts_sec, EXCLUDED.last_ts_sec) \
+           RETURNING max_seq, last_ts_sec), \
+         ins AS ( \
+           INSERT INTO {history} (stream, seq, ts_sec, data) \
+           SELECT '{stream}', max_seq, last_ts_sec, '{data}' FROM next_seq \
+           ON CONFLICT (stream, seq) DO UPDATE SET ts_sec = EXCLUDED.ts_sec, data = EXCLUDED.data \
+           RETURNING seq) \
+         SELECT ins.seq, (SELECT value FROM {meta} WHERE key = 'epoch') FROM ins"
+    ));
+    let [offset, epoch] = &row[0][..] else { panic!("{row:?}") };
+    StreamMessage {
+        stream: stream.into(),
+        data: data.into(),
+        offset: offset.as_deref().unwrap().parse().unwrap(),
+        epoch: epoch.clone().unwrap(),
+        meta: None,
+    }
+}
+
+fn datas(messages: &[StreamMessage]) -> Vec<&str> {
+    messages.iter().map(|m| m.data.as_str()).collect()
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_FromOffset/With_unknown_epoch
+/// note: Deviation D-071: while servers of 0.5 and of this version share the tables (a rolling upgrade), a stream first written by an upgraded server has an epoch of its own on upgraded servers, and old servers stamp its messages with the shared epoch: a position in the shared epoch is unknown to an upgraded server (the client's history request is rejected), a position in the stream's epoch is served with every message, whichever server stored it. A stream first written by an old server keeps the shared epoch everywhere.
+#[test]
+fn deviation_d071_postgres_old_and_upgraded_servers_writing_one_stream() {
+    let scope = scope();
+    let rec = Arc::new(Recorder::default());
+    let broker = broker(&scope, &new_config(), Some(rec.clone()));
+    let shared = broker.epoch();
+
+    let first = stored(&broker, &rec, "new", "n1");
+    assert_eq!(1, first.offset);
+    assert_eq!(6, first.epoch.len(), "a stream first written by an upgraded server: {}", first.epoch);
+    assert_ne!(shared, first.epoch);
+    let by_old = old_server_broadcast(&scope, "new", "n2");
+    assert_eq!((2, shared.as_str()), (by_old.offset, by_old.epoch.as_str()), "an old server: the shared epoch");
+    let history = broker.history_from("new", &first.epoch, 1).expect("the stream's epoch");
+    assert_eq!(
+        vec![("n2", 2, first.epoch.as_str())],
+        history.iter().map(|m| (m.data.as_str(), m.offset, m.epoch.as_str())).collect::<Vec<_>>()
+    );
+    let err = broker.history_from("new", &shared, 2).unwrap_err();
+    assert_eq!(format!("unknown epoch: {shared}, current: {}", first.epoch), err.message);
+
+    let legacy = old_server_broadcast(&scope, "old", "o1");
+    assert_eq!((1, shared.as_str()), (legacy.offset, legacy.epoch.as_str()));
+    let next = stored(&broker, &rec, "old", "o2");
+    assert_eq!((2, shared.as_str()), (next.offset, next.epoch.as_str()), "a stream first written by an old server");
+    assert_eq!(vec!["o2"], datas(&broker.history_from("old", &shared, 1).expect("history")));
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_FromOffset/With_current_epoch
+/// note: Deviation D-146: during a rolling upgrade, a stream first written by an upgraded server gets messages stamped with two epochs (its own through upgraded servers, the shared one through 0.5 servers). A catch-up from a position in the shared epoch is read as a new epoch: nothing is lost, and the messages still kept are delivered again. not_observable on Go: AnyCable has no Postgres broker (D-071).
+#[test]
+fn deviation_d146_postgres_a_catch_up_while_old_servers_write_loses_nothing() {
+    let f = CatchUpFixture::new();
+    f.catch_up.subscribed("s");
+    f.live("m1");
+    f.catch_up.broadcast(&old_server_broadcast(&f.scope, "s", "m2"));
+    f.catch_up.lost();
+    f.store("m3");
+    f.catch_up.restored();
+    f.assert_handed(&["m1", "m2", "m1", "m2", "m3"]);
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_Expire
+/// note: Deviation D-071: history rows left over from an earlier run of a stream (its row deleted without them) are never served as messages of a new run, before or after the new run reaches their offsets.
+#[test]
+fn deviation_d071_postgres_history_rows_of_an_earlier_run_are_never_served() {
+    let scope = scope();
+    let rec = Arc::new(Recorder::default());
+    let broker = broker(&scope, &new_config(), Some(rec.clone()));
+    for data in ["old1", "old2", "old3"] {
+        stored(&broker, &rec, "s", data);
+    }
+    scope.execute(&format!("DELETE FROM {} WHERE stream = 's'", scope.table("streams")));
+
+    let b1 = stored(&broker, &rec, "s", "b1");
+    assert_eq!(vec!["b1"], datas(&broker.history_since("s", 0).expect("history").unwrap_or_default()));
+    assert_eq!(Some(1), broker.peak("s").expect("peak").map(|m| m.offset));
+    assert!(broker.history_from("s", &b1.epoch, 1).expect("after b1").is_empty());
+    let b2 = stored(&broker, &rec, "s", "b2");
+    assert_eq!(vec!["b2"], datas(&broker.history_from("s", &b2.epoch, 1).expect("after b1")));
+    for data in ["b3", "b4"] {
+        stored(&broker, &rec, "s", data);
+    }
+    assert_eq!(
+        vec!["b1", "b2", "b3", "b4"],
+        datas(&broker.history_since("s", 0).expect("history").unwrap_or_default())
+    );
+}
+
+/// The `epoch` column of `<prefix>streams`, if it exists.
+fn epoch_column(scope: &PgScope) -> Option<String> {
+    scope.scalar(&format!(
+        "SELECT format_type(atttypid, atttypmod) FROM pg_attribute \
+         WHERE attrelid = to_regclass('{}') AND attname = 'epoch' AND NOT attisdropped",
+        scope.table("streams")
+    ))
+}
+
+/// Tables as 0.5 created them: `<prefix>streams` without its `epoch` column,
+/// and a shared epoch.
+fn tables_of_0_5(scope: &PgScope) {
+    scope.migrate();
+    scope.execute(&format!(
+        "ALTER TABLE {} DROP COLUMN IF EXISTS epoch; INSERT INTO {} (key, value) VALUES ('epoch', 'sh_E')",
+        scope.table("streams"),
+        scope.table("meta")
+    ));
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_Epoch
+/// note: Deviation D-071: the first start on tables created by 0.5 adds the epoch column to <prefix>streams; a stream written before keeps the shared epoch and its offsets, a new stream gets an epoch of its own.
+#[test]
+fn deviation_d071_postgres_tables_of_0_5_get_the_epoch_column_at_start() {
+    let scope = scope();
+    tables_of_0_5(&scope);
+    old_server_broadcast(&scope, "before", "a1");
+    assert_eq!(None, epoch_column(&scope));
+
+    let rec = Arc::new(Recorder::default());
+    let broker = broker(&scope, &new_config(), Some(rec.clone()));
+    assert_eq!(Some("text".to_owned()), epoch_column(&scope));
+    assert_eq!("sh_E", broker.epoch());
+    let next = stored(&broker, &rec, "before", "a2");
+    assert_eq!((2, "sh_E"), (next.offset, next.epoch.as_str()));
+    assert_eq!(vec!["a2"], datas(&broker.history_from("before", "sh_E", 1).expect("history")));
+    let new = stored(&broker, &rec, "after", "b1");
+    assert_eq!((1, 6), (new.offset, new.epoch.len()));
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_Sessions
+/// note: Deviation D-071: without auto_migrate, a start on tables created by 0.5 fails with an error naming the statement that adds the epoch column; once it has run, the start succeeds.
+#[test]
+fn deviation_d071_postgres_a_missing_epoch_column_fails_the_start_without_auto_migrate() {
+    let scope = scope();
+    tables_of_0_5(&scope);
+    let mut pg = scope.config();
+    pg.auto_migrate = false;
+    let broker = PostgresBroker::new(None, &new_config(), &pg, Metrics::none()).expect("new");
+    let err = broker.start().unwrap_err();
+    let statement = format!("ALTER TABLE \"{}\".\"cabby_streams\" ADD COLUMN epoch TEXT", scope.schema);
+    let expected = format!(
+        "column epoch of table {}.cabby_streams is missing: run {statement} or set --postgres_auto_migrate=true",
+        scope.schema
+    );
+    assert!(err.message.ends_with(&expected), "{}", err.message);
+
+    scope.execute(&statement);
+    broker.start().expect("start once the column exists");
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_Epoch
+/// note: Deviation D-071: with logged tables, a restore that brings a stream's offsets back (a point-in-time restore, a failover to a replica that missed the newest writes) keeps the stream's epoch, so offsets repeat in it; emptying <prefix>streams and <prefix>history and deleting the shared epoch from <prefix>meta while the servers run gives every stream a new epoch: old positions are unknown and no position repeats.
+#[test]
+fn deviation_d071_postgres_emptying_the_stream_tables_after_a_restore_repeats_no_position() {
+    let scope = scope();
+    let rec = Arc::new(Recorder::default());
+    let broker = broker(&scope, &new_config(), Some(rec.clone()));
+    let (streams, history, meta) = (scope.table("streams"), scope.table("history"), scope.table("meta"));
+    let before: Vec<StreamMessage> = ["a1", "a2", "a3"].iter().map(|d| stored(&broker, &rec, "s", d)).collect();
+    // A restore from before a2: the epoch stays, the offset goes back.
+    scope.execute(&format!("UPDATE {streams} SET max_seq = 1; DELETE FROM {history} WHERE seq > 1;"));
+    let repeated = stored(&broker, &rec, "s", "r2");
+    assert_eq!((before[1].epoch.as_str(), 2), (repeated.epoch.as_str(), repeated.offset), "offset 2 repeats");
+
+    scope.execute(&format!("TRUNCATE {streams}, {history}; DELETE FROM {meta} WHERE key = 'epoch';"));
+    let after = stored(&broker, &rec, "s", "b1");
+    assert!(before.iter().chain([&repeated]).all(|m| m.epoch != after.epoch), "{after:?}");
+    assert!(broker.history_from("s", &repeated.epoch, 1).is_err());
+}

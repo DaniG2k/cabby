@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 369
+      "cases": 375
     },
     "translation": {
       "reviewed": 919,
@@ -27788,6 +27788,15 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::postgres_test::deviation_d071_postgres_a_missing_epoch_column_fails_the_start_without_auto_migrate",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/nats_test.go#TestNATSBroker_Sessions"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::postgres_test::deviation_d071_postgres_a_position_from_before_a_prune_is_not_found",
       "relation": "regression",
       "links": [
@@ -27842,6 +27851,15 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::postgres_test::deviation_d071_postgres_emptying_the_stream_tables_after_a_restore_repeats_no_position",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/nats_test.go#TestNATSBroker_Epoch"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::postgres_test::deviation_d071_postgres_epoch_is_checked_while_a_prune_waits",
       "relation": "regression",
       "links": [
@@ -27882,6 +27900,15 @@
       "relation": "regression",
       "links": [
         "ef995afb:broker/memory_test.go#TestMemstream_filterByOffset"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::postgres_test::deviation_d071_postgres_history_rows_of_an_earlier_run_are_never_served",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Expire"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
@@ -27929,6 +27956,15 @@
       "relation": "regression",
       "links": [
         "ef995afb:broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::postgres_test::deviation_d071_postgres_old_and_upgraded_servers_writing_one_stream",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_FromOffset/With_unknown_epoch"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
@@ -28007,10 +28043,28 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::postgres_test::deviation_d071_postgres_tables_of_0_5_get_the_epoch_column_at_start",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/nats_test.go#TestNATSBroker_Epoch"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::postgres_test::deviation_d071_postgres_transient_messages_and_presence",
       "relation": "regression",
       "links": [
         "ef995afb:broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::postgres_test::deviation_d146_postgres_a_catch_up_while_old_servers_write_loses_nothing",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_FromOffset/With_current_epoch"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
