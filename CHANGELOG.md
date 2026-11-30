@@ -8,7 +8,13 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [0.5.10] - 2026-11-30
+
+Cabby 0.5.10 is about running several servers: presence is shared across them with the Redis
+broker, each server delivers a stream's messages in the order of their offsets, and a server that
+lost its pub/sub connection delivers what its clients missed once it is back. It also adds
+counters for history requests and session restores, and fixes a batch of Redis, PostgreSQL, NATS
+and shutdown issues.
 
 ### Added
 
@@ -45,6 +51,15 @@ Differences from the AnyCable Go server are listed by ID in
   failed and were dropped (no connection, a timeout, a server error). A failed batch was counted
   as one error in `postgres_errors_total`, whatever its size; it still is, and it is still not
   sent again, since a retry could publish some of its messages twice.
+
+### Changed
+
+- Redis broker with Redis pub/sub on the same Redis settings (the default for `--broker=redis`):
+  the broker's user needs `PUBLISH` on the streams' channels (`+publish` and `&*`, or patterns
+  that match the stream names); Redis pub/sub on the same user needed them already. Without them,
+  a broadcast fails with `NOPERM` and is not stored (Redis 7 and later). The startup line reads
+  `Redis broker is ready (Redis 7.4.12, epochs per stream, publishing to Redis pub/sub)`. See
+  [Redis ACL](docs/redis-broker.md#redis-acl).
 
 ### Fixed
 
@@ -139,15 +154,6 @@ Differences from the AnyCable Go server are listed by ID in
   is not UTF-8 are answered `400` (D-149).
 - SSE: a `Last-Event-ID` whose stream name is not valid UTF-8 fails the request with `400`; it
   was read with U+FFFD for the invalid bytes, which could name another stream (D-149).
-
-### Changed
-
-- Redis broker with Redis pub/sub on the same Redis settings (the default for `--broker=redis`):
-  the broker's user needs `PUBLISH` on the streams' channels (`+publish` and `&*`, or patterns
-  that match the stream names); Redis pub/sub on the same user needed them already. Without them,
-  a broadcast fails with `NOPERM` and is not stored (Redis 7 and later). The startup line reads
-  `Redis broker is ready (Redis 7.4.12, epochs per stream, publishing to Redis pub/sub)`. See
-  [Redis ACL](docs/redis-broker.md#redis-acl).
 
 ## [0.5.9] - 2026-11-30
 
