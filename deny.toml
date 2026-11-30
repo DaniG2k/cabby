@@ -1,6 +1,7 @@
-# cargo-deny (https://embarkstudios.github.io/cargo-deny/): licenses and bans
-# for every dependency Cabby can ship. Run `compat/scripts/check-deps.sh`
-# (`cargo deny check licenses bans` with the pinned cargo-deny) before a release.
+# cargo-deny (https://embarkstudios.github.io/cargo-deny/): licenses, bans and
+# security advisories for every dependency Cabby can ship. Run
+# `compat/scripts/check-deps.sh` (`cargo deny check licenses bans advisories`
+# with the pinned cargo-deny) before a release.
 
 [graph]
 targets = [
@@ -28,6 +29,12 @@ confidence-threshold = 0.93
 [licenses.private]
 # The workspace crates are MIT (Cargo.toml) and never published.
 ignore = true
+
+[advisories]
+# Every advisory of the RustSec database for a locked version fails the check.
+# An entry here needs a comment saying why the advisory cannot be reached and
+# which upgrade removes it.
+ignore = []
 
 [bans]
 multiple-versions = "warn"

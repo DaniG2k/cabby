@@ -105,7 +105,8 @@ marked as a pre-release, and `--promote` leaves `latest` where it is.
 
 ## What the script checks
 
-- `compat/scripts/check-deps.sh`: every dependency has an allowed license (`deny.toml`).
+- `compat/scripts/check-deps.sh`: every dependency has an allowed license, and no locked version
+  has a security advisory (`deny.toml`).
 - `compat/scripts/release-meta.sh`: `CHANGELOG.md` has a section for the version (and, for
   `--publish`, a dated one).
 - No binary contains a local path. Builds remap the home directory, the cargo registry and the

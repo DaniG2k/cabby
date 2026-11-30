@@ -10,6 +10,13 @@ Differences from the AnyCable Go server are listed by ID in
 
 ## [Unreleased]
 
+### Changed
+
+- `url` is upgraded from 2.5.8 to 2.5.9 (RUSTSEC-2026-0592, in `Url::origin()`). `url` comes in
+  through the NATS and Redis clients, which parse the URLs of the configuration, and Cabby's own
+  code does not call that function. `compat/scripts/check-deps.sh` now also fails on a RustSec
+  advisory for any locked dependency.
+
 ### Fixed
 
 - Messages published while a server's pub/sub connection was down a second time are delivered
