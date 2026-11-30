@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 307
+      "cases": 312
     },
     "translation": {
       "reviewed": 919,
@@ -28417,6 +28417,42 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::redis_test::presence_followups::a_leave_after_a_failed_restore_removes_the_member",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/node_test.go#TestPresence/leave_on_unsubscribe"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::presence_followups::a_restore_that_fails_is_done_at_the_next_touch",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::presence_followups::deviation_d143_announcements_are_numbered_and_a_copy_keeps_its_number",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Presence"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::presence_followups::queued_acknowledgements_are_sent_at_shutdown",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Presence"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::redis_test::sessions",
       "relation": "regression",
       "links": [
@@ -29003,6 +29039,15 @@
       "links": [
         "ef995afb:broker/memory_test.go#TestMemory_Presence",
         "ef995afb:etc/anyt/presence_tests/subscribe_test.rb#Presence/Join channel with explicit presence data and track duplicate sessions"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::presence_cluster::deviation_d143_each_server_delivers_an_announcement_once_and_in_order",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Presence"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
