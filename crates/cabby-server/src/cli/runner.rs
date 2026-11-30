@@ -1294,6 +1294,8 @@ fn check_pusher_secret(c: &Config) -> Result<(), CliError> {
 mod tests {
     use std::io::{Read as _, Write as _};
 
+    use cabby_core::common::{CommandResult, ConnectResult, ControllerError, Outcome, SessionEnv, Status};
+
     use super::*;
     use crate::server::tests::support;
 
@@ -1321,6 +1323,77 @@ mod tests {
         ] {
             assert!(check_pusher_secret(&cli_config(args)).is_ok(), "{args:?}");
         }
+    }
+
+    /// Accepts every subscription: what reaches it was not routed to a
+    /// channel controller.
+    struct AcceptAll;
+
+    impl Controller for AcceptAll {
+        fn start(&self) -> Result<(), ControllerError> {
+            Ok(())
+        }
+        fn shutdown(&self) -> Result<(), ControllerError> {
+            Ok(())
+        }
+        fn authenticate(&self, _: &str, _: Option<&SessionEnv>) -> Outcome<ConnectResult> {
+            Outcome { result: None, error: None }
+        }
+        fn subscribe(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str) -> Outcome<CommandResult> {
+            Outcome { result: Some(CommandResult { status: Status::Success, ..Default::default() }), error: None }
+        }
+        fn unsubscribe(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str) -> Outcome<CommandResult> {
+            Outcome { result: None, error: None }
+        }
+        fn perform(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str, _: &str) -> Outcome<CommandResult> {
+            Outcome { result: None, error: None }
+        }
+        fn disconnect(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &[String]) -> Result<(), ControllerError> {
+            Ok(())
+        }
+    }
+
+    /// The status of subscribing with `identifier` through the controller
+    /// the runner builds from `c` in front of [`AcceptAll`].
+    fn subscription_status(c: Config, identifier: &serde_json::Value) -> Status {
+        let mut options = super::super::default_runner_options();
+        options.retain(|o| !matches!(o, RunnerOption::DefaultRpcController));
+        options.push(RunnerOption::Controller(Box::new(|_, _| Ok(Arc::new(AcceptAll) as Arc<dyn Controller>))));
+        let mut runner = Runner::new(c, options).expect("a runner");
+        let controller = runner.new_controller(Arc::new(Metrics::new(Vec::new(), 0))).expect("a controller");
+        controller.subscribe("sid", None, "{}", &identifier.to_string()).result.expect("an answer").status
+    }
+
+    /// `none` turns the Turbo Streams and CableReady keys off: Cabby still
+    /// handles those channels and rejects every name, those signed with
+    /// `none` and those signed with `--secret` alike (no fallback to it),
+    /// whether the flag, its variable or its configuration key says `none`.
+    #[test]
+    fn none_turns_the_turbo_streams_and_cable_ready_keys_off() {
+        let sign = |key: &str| cabby_core::utils::MessageVerifier::new(key).generate(&serde_json::json!("s")).unwrap();
+        let turbo =
+            |key: &str| serde_json::json!({"channel": "Turbo::StreamsChannel", "signed_stream_name": sign(key)});
+        let cable_ready = |key: &str| serde_json::json!({"channel": "CableReady::Stream", "identifier": sign(key)});
+
+        let turbo_on = ["cabby", "--secret=s3cr3t", "--turbo_streams"];
+        assert_eq!(Status::Success, subscription_status(cli_config(&turbo_on), &turbo("s3cr3t")));
+        let turbo_off = ["cabby", "--secret=s3cr3t", "--turbo_streams", "--turbo_streams_secret=none"];
+        assert_eq!(Status::Failure, subscription_status(cli_config(&turbo_off), &turbo("none")));
+        assert_eq!(Status::Failure, subscription_status(cli_config(&turbo_off), &turbo("s3cr3t")));
+        let env: EnvMap = [("CABBY_TURBO_STREAMS_SECRET".to_owned(), "none".to_owned())].into();
+        let (c, _) = super::super::options::new_config_from_cli(&turbo_on, &env, Vec::new()).expect("valid flags");
+        assert_eq!(Status::Failure, subscription_status(c, &turbo("s3cr3t")));
+
+        let cr_on = ["cabby", "--secret=s3cr3t", "--cable_ready"];
+        assert_eq!(Status::Success, subscription_status(cli_config(&cr_on), &cable_ready("s3cr3t")));
+        let cr_off = ["cabby", "--secret=s3cr3t", "--cable_ready", "--cable_ready_secret=none"];
+        assert_eq!(Status::Failure, subscription_status(cli_config(&cr_off), &cable_ready("none")));
+        assert_eq!(Status::Failure, subscription_status(cli_config(&cr_off), &cable_ready("s3cr3t")));
+        let file = std::env::temp_dir().join(format!("cabby-runner-cable-ready-none-{}.toml", std::process::id()));
+        std::fs::write(&file, "[streams]\ncable_ready_secret = \"none\"\n").unwrap();
+        let c = cli_config(&["cabby", "--config-path", file.to_str().unwrap(), "--secret=s3cr3t", "--cable_ready"]);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(Status::Failure, subscription_status(c, &cable_ready("s3cr3t")));
     }
 
     /// A disconnect rate outside 1 to 1000000000 stops the server at startup, as

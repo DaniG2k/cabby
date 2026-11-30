@@ -1899,6 +1899,31 @@ mod tests {
         assert_eq!((c.rpc.secret.as_str(), c.jwt.secret.as_str(), c.streams.secret.as_str()), ("", "", "s"));
     }
 
+    /// `none` cannot turn the API key off: without a key `/api` takes every
+    /// request, so `--api_secret=none` (its variable, or `secret = "none"`
+    /// under `[api]`) stops the server at startup with an error naming the
+    /// flag, also next to `--secret`.
+    #[test]
+    fn none_as_the_api_secret_stops_the_server() {
+        let file = config_file("api-none", "[api]\nsecret = \"none\"\n");
+        let results = [
+            run(&["--api_secret=none"], &[]).0,
+            run(&["--secret=s", "--api_secret=none"], &[]).0,
+            run(&[], &[("CABBY_API_SECRET", "none")]).0,
+            run(&[], &[("ANYCABLE_API_SECRET", "none")]).0,
+            run_file(&file, &[], &[]),
+        ];
+        std::fs::remove_file(&file).unwrap();
+        for res in results {
+            let err = res.expect_err("the server must not start");
+            assert_eq!(
+                "--api_secret is \"none\": the API would take requests without authorization. Set a secret for it (or --secret), or remove the setting",
+                err.0
+            );
+        }
+        assert!(run(&["--api_secret=None"], &[]).0.is_ok(), "the comparison is exact");
+    }
+
     /// D-086: `--print-config` prints `secret = "none"` without an application
     /// secret, as upstream, and only the configuration; the printed file loads
     /// and gives the same settings, with the note.
