@@ -30,6 +30,8 @@ mod clock;
 mod config;
 mod deps;
 mod disconnect_queue;
+#[cfg(test)]
+mod history_metrics_tests;
 mod live_hold;
 #[cfg(test)]
 mod presence_tests;
@@ -94,6 +96,21 @@ pub const METRICS_FAILED_SENT: &str = "failed_server_msg_total";
 pub const METRICS_WRITE_TIMEOUT: &str = "timeout_server_msg_total";
 pub const METRICS_DATA_SENT: &str = "data_sent_total";
 pub const METRICS_DATA_RECEIVED: &str = "data_rcvd_total";
+
+// Recovery counters, a Cabby addition (D-145).
+
+/// Client requests for stream history: a WebSocket or SSE subscription with a
+/// history request, the `history` command, a Durable Streams read from an
+/// offset other than `now`.
+pub const METRICS_HISTORY_REQUESTS: &str = "history_requests_total";
+/// History requests answered with `reject_history` (or `410 Gone`).
+pub const METRICS_HISTORY_REJECTED: &str = "rejected_history_requests_total";
+/// Messages sent to clients from history in answer to their requests.
+pub const METRICS_HISTORY_MSG: &str = "history_msg_total";
+/// Sessions restored from the session cache.
+pub const METRICS_RESTORED_SESSIONS: &str = "restored_sessions_total";
+/// Restores asked for (a previous session ID) that did not happen.
+pub const METRICS_FAILED_RESTORES: &str = "failed_session_restores_total";
 
 // WebSocket close codes the node uses (upstream `ws.Close*`).
 pub const CLOSE_NORMAL_CLOSURE: i32 = 1000;

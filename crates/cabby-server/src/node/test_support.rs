@@ -15,6 +15,7 @@ use cabby_core::common::{
 use cabby_core::pubsub::{Activations, Handler};
 
 use super::{Config, Connection, ConnectionError, Node, NodeOption, Session, SessionOption};
+use crate::metrics::Metrics;
 
 /// How long a test waits for something it requires.
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -227,6 +228,8 @@ impl Broadcaster for PubSub {
 pub(super) struct Fixture {
     pub node: Arc<Node>,
     pub pubsub: Arc<PubSub>,
+    /// The node's metrics.
+    pub metrics: Arc<Metrics>,
     conns: Mutex<HashMap<String, Arc<Rec>>>,
 }
 
@@ -247,7 +250,11 @@ impl Fixture {
     }
 
     fn build(config: Config, history: bool) -> Self {
-        let node = Node::new(config, vec![NodeOption::Controller(Arc::new(StreamController))]);
+        let metrics = Arc::new(Metrics::new(Vec::new(), 0));
+        let node = Node::new(
+            config,
+            vec![NodeOption::Controller(Arc::new(StreamController)), NodeOption::Instrumenter(metrics.clone())],
+        );
         let pubsub = Arc::new(PubSub {
             node: Arc::downgrade(&node),
             activations: Handler::activations(node.as_ref()),
@@ -260,7 +267,12 @@ impl Fixture {
             Arc::new(Legacy::new(pubsub.clone()))
         };
         node.set_broker(broker);
-        Self { node, pubsub, conns: Mutex::default() }
+        Self { node, pubsub, metrics, conns: Mutex::default() }
+    }
+
+    /// The value of the node's counter `name`.
+    pub fn counter(&self, name: &str) -> u64 {
+        self.metrics.counter(name).map_or_else(|| panic!("no counter {name}"), |c| c.value())
     }
 
     pub fn activations(&self) -> Arc<Activations> {

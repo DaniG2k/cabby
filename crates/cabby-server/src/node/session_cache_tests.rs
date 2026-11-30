@@ -319,6 +319,7 @@ struct Rig {
     app: Arc<App>,
     clock: Arc<ManualClock>,
     teardowns: Receiver<String>,
+    metrics: Arc<crate::metrics::Metrics>,
 }
 
 struct Client {
@@ -350,16 +351,21 @@ fn rig() -> Rig {
     let app = Arc::new(App::default());
     // No pings: the clients' frames are the node's replies only.
     let config = Config { ping_interval: 0, ..Config::new() };
+    let metrics = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
     let node = Node::new(
         config,
-        vec![NodeOption::Controller(app.clone()), NodeOption::Clock(clock.clone() as Arc<dyn Clock>)],
+        vec![
+            NodeOption::Controller(app.clone()),
+            NodeOption::Clock(clock.clone() as Arc<dyn Clock>),
+            NodeOption::Instrumenter(metrics.clone()),
+        ],
     );
     let broker = RecordingBroker::new();
     node.set_broker(broker.clone());
     node.set_sessions_ttl(SESSIONS_TTL);
     let (tx, teardowns) = channel();
     node.set_disconnector(Arc::new(Teardowns(Mutex::new(tx))));
-    Rig { node, broker, app, clock, teardowns }
+    Rig { node, broker, app, clock, teardowns, metrics }
 }
 
 impl Rig {
@@ -402,6 +408,12 @@ impl Rig {
 
     fn await_teardown(&self, client: &Client) {
         assert_eq!(client.session.get_id(), self.teardowns.recv_timeout(WAIT).expect("a teardown"));
+    }
+
+    /// `[restored, failed]` restores (D-145).
+    fn restore_counters(&self) -> [u64; 2] {
+        [METRICS_RESTORED_SESSIONS, METRICS_FAILED_RESTORES]
+            .map(|name| self.metrics.counter(name).map_or_else(|| panic!("no counter {name}"), |c| c.value()))
     }
 }
 
@@ -484,6 +496,33 @@ fn alice_subscribed(rig: &Rig, sid: &str) -> Client {
     let (alice, _) = rig.connect(sid, Some("alice"), None);
     rig.subscribe(&alice, "chat");
     alice
+}
+
+/// Pins D-145: a restored session counts as restored; a restore asked for
+/// that does not happen (a session not in the cache, one disconnected
+/// remotely) counts as failed, the client being authenticated instead; a
+/// connection that asks for no restore counts nothing.
+#[test]
+fn deviation_d145_restores_are_counted() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+    assert_eq!([0, 0], rig.restore_counters(), "no restore asked for");
+    rig.drop_connection(&alice);
+
+    let (restored, first) = rig.connect("alice-2", None, Some("alice-1"));
+    assert!(is_restored(&first), "{first}");
+    assert_eq!([1, 0], rig.restore_counters());
+
+    let (_, first) = rig.connect("bob-1", Some("bob"), Some("expired"));
+    assert_eq!(r#"{"type":"welcome","sid":"bob-1"}"#, first);
+    assert_eq!([1, 1], rig.restore_counters(), "not in the cache");
+
+    remote_disconnect(&rig, ALICE);
+    restored.until_close();
+    rig.await_teardown(&restored);
+    let (_, first) = rig.connect("alice-3", Some("alice"), Some("alice-2"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-3"}"#, first);
+    assert_eq!([1, 2], rig.restore_counters(), "disconnected remotely");
 }
 
 /// Deviation D-084: after a remote disconnect, the disconnected session is

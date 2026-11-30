@@ -34,6 +34,7 @@ mod postgres;
 mod presets;
 mod pubsub_subscribe;
 mod pusher;
+mod recovery_metrics;
 mod redis_broker;
 mod rpc_sessions;
 mod sqlite;

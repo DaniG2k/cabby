@@ -1948,11 +1948,16 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
     }
 
     fn request(addr: std::net::SocketAddr, method: &str, target: &str) -> String {
+        request_with(addr, method, target, "")
+    }
+
+    /// [`request`] with more header lines (each ending in `\r\n`).
+    fn request_with(addr: std::net::SocketAddr, method: &str, target: &str, headers: &str) -> String {
         use std::io::{Read, Write};
 
         let mut s = std::net::TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        write!(s, "{method} {target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        write!(s, "{method} {target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{headers}\r\n").unwrap();
         let mut out = String::new();
         let _ = s.read_to_string(&mut out);
         out.to_lowercase()
@@ -1962,6 +1967,8 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
     struct Served {
         node: Arc<Node>,
         memory: Arc<cabby_core::broker::Memory>,
+        /// The node's metrics.
+        metrics: Arc<crate::metrics::Metrics>,
         addr: std::net::SocketAddr,
         _server: Arc<server::HttpServer>,
     }
@@ -1978,7 +1985,11 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             conf.skip_auth = controller.is_none();
             conf.poll_interval = 5;
             let controller = controller.unwrap_or_else(|| streams.clone());
-            let node = Node::new(nconf, vec![node::NodeOption::Controller(controller)]);
+            let metrics = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
+            let node = Node::new(
+                nconf,
+                vec![node::NodeOption::Controller(controller), node::NodeOption::Instrumenter(metrics.clone())],
+            );
             let subscriber = Arc::new(node::LegacySubscriber::new(node.clone()));
             let memory = Arc::new(cabby_core::broker::Memory::new(
                 Some(subscriber as Arc<dyn cabby_core::broker::Broadcaster>),
@@ -1997,8 +2008,54 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             srv.setup_handler("/ds/*", ep.unwrap());
             srv.start().unwrap();
             let addr = srv.local_addr().unwrap();
-            Self { node, memory, addr, _server: srv }
+            Self { node, memory, metrics, addr, _server: srv }
         }
+
+        /// `[requests, rejected, messages]` of history (D-145).
+        fn history_counters(&self) -> [u64; 3] {
+            [node::METRICS_HISTORY_REQUESTS, node::METRICS_HISTORY_REJECTED, node::METRICS_HISTORY_MSG]
+                .map(|name| self.metrics.counter(name).map_or_else(|| panic!("no counter {name}"), |c| c.value()))
+        }
+    }
+
+    /// Pins D-145: a read from an offset is a history request, counted with
+    /// the messages it returns (none for a `304`); one the broker cannot serve
+    /// (an unknown epoch, answered `410`) is rejected. A `now` read and a
+    /// `HEAD` request ask for no history; a long-poll that finds none counts
+    /// one request without messages, and the live message it then gets is not
+    /// from history.
+    #[test]
+    fn deviation_d145_reads_from_an_offset_count_as_history_requests() {
+        let endpoint = Served::new(None);
+        let (node, memory, addr) = (&endpoint.node, &endpoint.memory, endpoint.addr);
+        let request = move |method: &str, target: &str| request(addr, method, target);
+
+        assert!(request("HEAD", "/ds/s").starts_with("http/1.1 200"));
+        assert!(request("GET", "/ds/s?offset=now").starts_with("http/1.1 200"));
+        assert_eq!([0, 0, 0], endpoint.history_counters(), "no history asked for");
+
+        let get = request("GET", "/ds/s?offset=-1");
+        assert!(get.contains(r#"[{"n":1}]"#), "{get}");
+        assert_eq!([1, 0, 1], endpoint.history_counters());
+
+        let etag = get.lines().find_map(|l| l.strip_prefix("etag: ")).expect("an etag").trim().to_owned();
+        let cached = request_with(addr, "GET", "/ds/s?offset=-1", &format!("If-None-Match: {etag}\r\n"));
+        assert!(cached.starts_with("http/1.1 304"), "{cached}");
+        assert_eq!([2, 0, 1], endpoint.history_counters(), "the client has the messages");
+
+        let gone = request("GET", "/ds/s?offset=1::other");
+        assert!(gone.starts_with("http/1.1 410"), "{gone}");
+        assert_eq!([3, 1, 1], endpoint.history_counters());
+
+        let pending = std::thread::spawn(move || request("GET", "/ds/s?offset=1::ep&live=long-poll"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while node.hub().streams_size() != 1 {
+            assert!(Instant::now() < deadline, "long-poll session not subscribed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        memory.handle_broadcast(&message(r#"{"n":2}"#)).unwrap();
+        assert!(pending.join().unwrap().contains(r#"[{"n":2}]"#));
+        assert_eq!([4, 1, 1], endpoint.history_counters(), "the long-poll found no history");
     }
 
     /// Answers every connection with a status, and no error.
