@@ -496,6 +496,8 @@ struct Queue {
     queued: HashSet<String>,
     acks: Acks,
     stopped: bool,
+    /// The touch thread has ended (after its last acknowledgements).
+    finished: bool,
 }
 
 /// An announcement recorded in Redis: `<id>\n<join|leave>\n<socket>\n<info>`.
@@ -528,6 +530,8 @@ pub(crate) struct Presence {
     queued: Condvar,
     /// Signals the stop (to the expiry thread).
     stopping: Condvar,
+    /// Signals the end of the touch thread (to a shutdown).
+    finished: Condvar,
     /// When this node last recorded each stream in the index.
     indexed: Mutex<HashMap<String, Instant>>,
     /// A presence call failed: touch every session before the next pass.
@@ -592,6 +596,7 @@ impl Presence {
             queue: Mutex::new(Queue::default()),
             queued: Condvar::new(),
             stopping: Condvar::new(),
+            finished: Condvar::new(),
             indexed: Mutex::new(HashMap::new()),
             troubled: AtomicBool::new(false),
             started: AtomicBool::new(false),
@@ -984,13 +989,13 @@ impl Presence {
         queue.stopped
     }
 
-    /// The next sessions to touch and announcements to acknowledge; `None`
-    /// when stopped.
+    /// The next sessions to touch and announcements to acknowledge; once
+    /// stopped, the acknowledgements still queued, then `None`.
     fn next_work(&self) -> Option<(Vec<String>, Acks)> {
         let mut queue = lock(&self.queue);
         loop {
             if queue.stopped {
-                return None;
+                return (!queue.acks.is_empty()).then(|| (Vec::new(), std::mem::take(&mut queue.acks)));
             }
             if !queue.sids.is_empty() || !queue.acks.is_empty() {
                 let n = queue.sids.len().min(TOUCH_SESSIONS);
@@ -1009,6 +1014,19 @@ impl Presence {
             self.acknowledge(inner, acks);
             self.touch_batch(inner, &sids);
         }
+        lock(&self.queue).finished = true;
+        self.finished.notify_all();
+    }
+
+    /// Stops the threads and waits, at most `within`, until the touch thread
+    /// has sent the acknowledgements still queued (a shutdown).
+    pub(crate) fn finish(&self, within: Duration) {
+        self.stop();
+        if !self.started.load(Ordering::SeqCst) {
+            return;
+        }
+        let queue = lock(&self.queue);
+        let _ = self.finished.wait_timeout_while(queue, within, |q| !q.finished);
     }
 
     /// Acknowledges delivered announcements, one call per stream. One that

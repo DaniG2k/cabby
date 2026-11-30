@@ -1293,7 +1293,8 @@ impl Broker for RedisBroker {
     }
 
     fn shutdown(&self) -> Result<(), BrokerError> {
-        self.presence.stop();
+        // The acknowledgements still queued go first (within one operation).
+        self.presence.finish(self.inner.timeout + REPORT_GRACE);
         self.inner.closed.store(true, Ordering::SeqCst);
         self.inner.close();
         log_debug!(log(), "Redis broker is shut down");

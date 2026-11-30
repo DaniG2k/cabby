@@ -1718,7 +1718,7 @@ mod presence_edges {
 }
 
 /// Deviation D-143, the third round: a session restore that hits a Redis
-/// error.
+/// error, and the acknowledgements a broker holds when it shuts down.
 mod presence_followups {
     use cabby_core::common::PRESENCE_LEAVE_TYPE;
     use cabby_testkit::fault_proxy::FaultProxy;
@@ -1785,5 +1785,25 @@ mod presence_followups {
         assert!(ids(&b, "room").is_empty());
         assert!(!holds(&scope, "room", "old") && !holds(&scope, "room", "new"));
         assert_eq!(1, events.leaves(), "{:?}", events.all());
+    }
+
+    /// regression-for: broker/memory_test.go#TestMemory_Presence
+    /// note: Deviation D-143: a broker that shuts down right after its joins acknowledges their announcements first: none is left in Redis for another broker's expiry pass to deliver again after the lease. Without it the acknowledgements still queued were dropped. not_observable on Go: AnyCable rejects --broker=redis.
+    #[test]
+    fn queued_acknowledgements_are_sent_at_shutdown() {
+        rb::rust_only();
+        let scope = scope();
+        let proxy = FaultProxy::start(services::redis().addr());
+        let b = through(&scope, &proxy, 3, Arc::new(Events::default()));
+        let streams: Vec<String> = (0..20).map(|i| format!("room{i}")).collect();
+        for (i, stream) in streams.iter().enumerate() {
+            b.presence_add(stream, &format!("s{i}"), "u", json!(i)).expect("add");
+        }
+        b.shutdown().expect("shutdown");
+        let pending: Vec<&String> = streams
+            .iter()
+            .filter(|s| scope.command(&["EXISTS", &key(&scope, s, "pout")]).ok().and_then(|r| r.as_int()) == Some(1))
+            .collect();
+        assert!(pending.is_empty(), "announcements left to deliver again: {pending:?}");
     }
 }
