@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 330
+      "cases": 331
     },
     "translation": {
       "reviewed": 919,
@@ -30470,6 +30470,15 @@
     },
     {
       "rust_case": "redis::streamer_test::deviation_d111_failing_commands_are_retried_less_and_less_often",
+      "relation": "regression",
+      "links": [
+        "ef995afb:redis/streamer_test.go#TestStreamer/Handles_incoming_messages"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "redis::streamer_test::deviation_d147_a_read_without_a_time_limit_keeps_its_connection",
       "relation": "regression",
       "links": [
         "ef995afb:redis/streamer_test.go#TestStreamer/Handles_incoming_messages"

@@ -102,6 +102,11 @@ Differences from the AnyCable Go server are listed by ID in
   once, not once per dropped batch (200 broadcasts gave 200 records), and the first batch Redis
   takes again logs `INF Redis publishing restored` with `dropped=<n>`, the number of messages
   dropped meanwhile (D-052).
+- Redis Streams broadcasting with `--redisx_read_block_milliseconds=0` (each read waits until an
+  entry arrives): reads now wait without a time limit; Cabby gave a read the block time plus 10 s,
+  so it reconnected every 10 s. Connections to Redis send TCP keepalive probes every
+  `--redis_keepalive_interval`, so a dead connection is still noticed. Shutdown no longer waits
+  for such a read: it removes the consumer on a new connection (D-147).
 
 ### Changed
 

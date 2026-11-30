@@ -251,6 +251,38 @@ fn deviation_d111_failing_commands_are_retried_less_and_less_often() {
 }
 
 /// regression-for: redis/streamer_test.go#TestStreamer/Handles_incoming_messages
+/// note: Deviation D-147: a block time of 0 (`--redisx_read_block_milliseconds=0`) makes each read wait until an entry arrives: the streamer keeps the connection it reads on for 12 s and handles an entry added then (Cabby 0.5.9 gave a read at most the block time plus 10 s and reconnected every 10 s); shutdown ends the read and removes the consumer within 2 s. The 12 s are an inherent window: nothing is expected to happen in it.
+/// note: not_observable on Go: its Shutdown waits for the reader, which waits in a read without a limit until an entry arrives.
+#[test]
+fn deviation_d147_a_read_without_a_time_limit_keeps_its_connection() {
+    if backend() == Backend::Go {
+        unimplemented!("not_observable: Go's Shutdown waits for a read that blocks without a limit");
+    }
+    let (scope, stream, rconfig) = setup();
+    let received = StreamCollector::new();
+    let streamer = Streamer::new(&stream, GROUP, &rconfig, &received, 0);
+    streamer.start().expect("Start");
+    let guard = ShutdownGuard(&streamer);
+    assert!(streamer.wait_ready(READY), "streamer not ready within {READY:?}");
+    scope.wait_clients_with_cmd(scope.user(), "xreadgroup", 1, CONSUMERS).expect("no stream consumer");
+
+    let before = client_ids(&scope, scope.user());
+    std::thread::sleep(Duration::from_secs(12));
+    let after = client_ids(&scope, scope.user());
+    assert_eq!(before, after, "the streamer's connections");
+
+    scope.xadd(&stream, "payload", "late").expect("XADD");
+    let messages = received.drain(1, DRAIN);
+    assert_eq!(Some("late"), messages.first().and_then(|m| m.get("payload")).map(String::as_str));
+
+    let started = Instant::now();
+    drop(guard);
+    assert!(started.elapsed() < Duration::from_secs(2), "shutdown took {:?}", started.elapsed());
+    let consumers = scope.command(&["XINFO", "CONSUMERS", &stream, GROUP]).expect("XINFO CONSUMERS");
+    assert!(consumers.items().is_empty(), "consumers left: {consumers:?}");
+}
+
+/// regression-for: redis/streamer_test.go#TestStreamer/Handles_incoming_messages
 /// note: D-111 keeps upstream's first retry: a read that fails after reads worked is retried after 250 ms. The group is deleted twice (as by a flush); each time the streamer creates it again within 1.5 s and reads what is added next.
 #[test]
 fn a_deleted_group_is_created_again_at_the_first_retry() {

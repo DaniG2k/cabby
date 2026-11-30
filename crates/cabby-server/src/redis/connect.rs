@@ -9,6 +9,7 @@ use std::time::Duration;
 use redis::aio::{ConnectionLike, MultiplexedConnection};
 use redis::cluster::ClusterClientBuilder;
 use redis::cluster_async::ClusterConnection;
+use redis::io::tcp::{TcpSettings, socket2};
 use redis::sentinel::{SentinelClientBuilder, SentinelServerType};
 use redis::{
     AsyncConnectionConfig, Client, ClientTlsConfig, Cmd, ConnectionAddr, ConnectionInfo, IntoConnectionInfo, Pipeline,
@@ -165,8 +166,9 @@ pub(crate) enum Topology {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConnectSpec {
     pub topology: Topology,
-    /// How often an idle commands connection is checked with `PING` (rueidis
-    /// `Dialer.KeepAlive`); `None` disables the check.
+    /// How often an idle commands connection is checked with `PING`, and the
+    /// TCP keepalive period of connections to Redis (rueidis
+    /// `Dialer.KeepAlive`); `None` disables both.
     pub keepalive: Option<Duration>,
     /// How long replies on a commands connection may take (rueidis
     /// `ConnWriteTimeout`).
@@ -278,10 +280,27 @@ impl ConnectSpec {
         connection_addr(addr, self.tls.as_ref())
     }
 
+    /// TCP keepalive probes every keep-alive period, as Go's `net.Dialer`
+    /// sends them with rueidis' `Dialer.KeepAlive`: a connection waiting for
+    /// a reply without a time limit (a blocking read) learns that Redis is
+    /// gone.
+    fn tcp_settings(&self) -> TcpSettings {
+        let settings = TcpSettings::default();
+        let Some(period) = self.keepalive else { return settings };
+        let keepalive = socket2::TcpKeepalive::new().with_time(period);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let keepalive = keepalive.with_interval(period);
+        settings.set_keepalive(keepalive)
+    }
+
     /// A client for one node.
     fn client_for(&self, addr: &Addr, protocol: ProtocolVersion) -> RedisResult<Client> {
         install_crypto_provider();
-        let info = self.connection_addr(addr).into_connection_info()?.set_redis_settings(self.redis_info(protocol));
+        let info = self
+            .connection_addr(addr)
+            .into_connection_info()?
+            .set_redis_settings(self.redis_info(protocol))
+            .set_tcp_settings(self.tcp_settings());
         self.client_from_info(info)
     }
 
@@ -412,7 +431,8 @@ impl ConnectSpec {
             addrs.iter().map(|a| self.connection_addr(a).into_connection_info()).collect::<RedisResult<_>>()?;
         let mut builder = ClusterClientBuilder::new(nodes)
             .connection_timeout(self.dial_timeout.unwrap_or(Duration::from_secs(5)))
-            .response_timeout(response_timeout.unwrap_or(Duration::from_secs(365 * 24 * 3600)));
+            .response_timeout(response_timeout.unwrap_or(Duration::from_secs(365 * 24 * 3600)))
+            .tcp_settings(self.tcp_settings());
         if !self.username.is_empty() {
             builder = builder.username(&self.username);
         }
@@ -463,6 +483,16 @@ mod tests {
             let d = next_retry(2);
             assert!(d >= Duration::from_secs(4) && d < Duration::from_secs(8), "{d:?}");
         }
+    }
+
+    #[test]
+    fn connections_send_tcp_keepalive_probes_unless_keepalive_is_off() {
+        let mut config = super::super::RedisConfig::new();
+        assert!(config.connect_spec().unwrap().tcp_settings().keepalive().is_some());
+        config.keepalive_ping_interval = 0;
+        assert!(config.connect_spec().unwrap().tcp_settings().keepalive().is_some());
+        config.keepalive_ping_interval = -1;
+        assert!(config.connect_spec().unwrap().tcp_settings().keepalive().is_none());
     }
 
     #[test]

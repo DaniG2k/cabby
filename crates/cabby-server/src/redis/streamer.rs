@@ -156,13 +156,30 @@ impl Streamer {
             .arg(&inner.consumer)
             .to_owned();
         let c = Arc::clone(&client);
-        match connect::wait_on(SHUTDOWN_GRACE, async move { c.query(&cmd).await }) {
+        let spec = inner.blocks_without_limit().then(|| inner.spec.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let remove = async move {
+            match spec.flatten() {
+                // Redis runs the connection's commands in order, and the read
+                // it was given waits until an entry arrives: another
+                // connection removes the consumer.
+                Some(spec) => {
+                    let mut conn = spec.commands(Some(SHUTDOWN_GRACE)).await?;
+                    cmd.query_async::<Value>(&mut conn).await
+                }
+                None => c.query(&cmd).await,
+            }
+        };
+        match connect::wait_on(SHUTDOWN_GRACE, remove) {
             Some(Ok(_)) => {}
             Some(Err(e)) => log_error!(inner.log, "failed to remove Redis stream consumer", "error" => e.to_string()),
             None => log_error!(inner.log, "failed to remove Redis stream consumer", "error" => "timeout"),
         }
 
         client.closed.store(true, Ordering::SeqCst);
+        if inner.blocks_without_limit() {
+            // Closes the connection, which ends the read on Redis' side.
+            inner.client.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
         Ok(())
     }
 
@@ -193,6 +210,20 @@ impl Inner {
         self.client.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// A block time of 0: each read waits until an entry arrives.
+    fn blocks_without_limit(&self) -> bool {
+        self.block_ms == 0
+    }
+
+    /// How long a reply on the streamer's connection may take: a blocking
+    /// read takes up to `block_ms`, so a reply that takes much longer means
+    /// the connection is dead. A read without a time limit has none (TCP
+    /// keepalive notices a dead connection).
+    fn response_timeout(&self) -> Option<Duration> {
+        (!self.blocks_without_limit())
+            .then(|| Duration::from_millis(self.block_ms.max(0) as u64) + Duration::from_secs(10))
+    }
+
     /// Upstream `initClient`: the current client, connecting if there is none.
     async fn init_client(&self) -> Result<Arc<Client>, redis::RedisError> {
         if let Some(c) = self.current_client() {
@@ -200,10 +231,7 @@ impl Inner {
         }
         let spec = self.spec.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(spec) = spec else { return Err(closed_error()) };
-        // A blocking read takes up to `block_ms`; a reply that takes much
-        // longer means the connection is dead.
-        let timeout = Duration::from_millis(self.block_ms.max(0) as u64) + Duration::from_secs(10);
-        let conn = spec.commands(Some(timeout)).await?;
+        let conn = spec.commands(self.response_timeout()).await?;
         let client = Arc::new(Client { conn, closed: AtomicBool::new(false) });
         *self.client.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&client));
         Ok(client)
@@ -289,7 +317,17 @@ impl Inner {
                     }
                 }
 
-                match self.read(&client).await {
+                let read = if self.blocks_without_limit() {
+                    // Only an entry ends such a read: shutdown doesn't wait for it.
+                    tokio::select! {
+                        biased;
+                        () = self.shutdown.cancelled() => continue,
+                        r = self.read(&client) => r,
+                    }
+                } else {
+                    self.read(&client).await
+                };
+                match read {
                     Err(e) => {
                         log_error!(self.log, "failed to read from Redis stream", "error" => e.to_string());
                         if self.maybe_reconnect(&mut retries).await {
