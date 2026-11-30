@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 279
+      "cases": 281
     },
     "translation": {
       "reviewed": 919,
@@ -29005,6 +29005,16 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "conformance::recovery_metrics::deviation_d145_recovery_counters_over_every_transport",
+      "relation": "external",
+      "links": [
+        "ef995afb:node/node_test.go#TestHistory",
+        "ef995afb:node/node_test.go#TestRestoreSession"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "conformance::redis_broker::deviation_d069_two_nodes_share_history_and_sessions_through_redis",
       "relation": "regression",
       "links": [
@@ -29251,6 +29261,15 @@
       "relation": "regression",
       "links": [
         "ef995afb:ds/integration_test.go#TestDSIntegration_StreamAuthorization"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "features::enats::an_embedded_server_without_a_host_serves_pubsub_and_broadcasts",
+      "relation": "regression",
+      "links": [
+        "ef995afb:features/enats_broker.testfile#scenario"
       ],
       "reference_status": "pass",
       "rust_status": "pass"
