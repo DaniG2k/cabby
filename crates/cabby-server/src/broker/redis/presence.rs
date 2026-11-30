@@ -52,7 +52,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use cabby_core::broker::{BrokerError, PresenceInfoOptions, Presenter};
@@ -195,21 +195,25 @@ return 1
 
 /// A restored session takes over the presence of the session it restores.
 /// KEYS: as [`JOIN_LUA`]. ARGV: previous session, session, TTL (ms), key
-/// lifetime (ms), announcement ID, lease (ms). Returns `{1, id, info}`, or
-/// `{0, '', ''}` when the previous session is not in the stream.
+/// lifetime (ms), announcement ID, lease (ms). Returns `{1, id, info}` for
+/// the presence the session now holds in the stream (a call run again finds
+/// it moved already), or `{0, '', ''}` when neither session is in the stream.
 pub(crate) const MOVE_LUA: &str = concat!(
     stream_lua!(),
     r#"
 repair(tonumber(ARGV[3]), ARGV[5], tonumber(ARGV[6]))
-local pid = redis.call('HGET', KEYS[3], ARGV[1])
+local prev = redis.call('HGET', KEYS[3], ARGV[1])
+if prev then
+  redis.call('HDEL', KEYS[3], ARGV[1])
+  redis.call('ZREM', KEYS[4], ARGV[1])
+  if redis.call('HSETNX', KEYS[3], ARGV[2], prev) == 0 then
+    -- The new session joined already: the previous one's share goes.
+    redis.call('HINCRBY', KEYS[2], prev, -1)
+  end
+end
+local pid = redis.call('HGET', KEYS[3], ARGV[2])
 if not pid then
   return {0, '', ''}
-end
-redis.call('HDEL', KEYS[3], ARGV[1])
-redis.call('ZREM', KEYS[4], ARGV[1])
-if redis.call('HSETNX', KEYS[3], ARGV[2], pid) == 0 then
-  -- The new session joined already: the previous one's share goes.
-  redis.call('HINCRBY', KEYS[2], pid, -1)
 end
 redis.call('ZADD', KEYS[4], string.format('%d', now + tonumber(ARGV[3])), ARGV[2])
 keep(ARGV[4])
@@ -441,11 +445,40 @@ struct Joined {
     exclude: Option<String>,
 }
 
+/// A restore of a session not done in Redis yet (its call failed), done
+/// before the session's next touch, join or leave.
+#[derive(Debug, Clone)]
+struct Restore {
+    /// The session it restores.
+    prev: String,
+    /// The streams in which that session held presence.
+    streams: Vec<String>,
+    /// The socket a join of it is reported without (D-136).
+    exclude: Option<String>,
+}
+
 #[derive(Default)]
 struct LocalState {
     /// stream -> presence
     streams: HashMap<String, Joined>,
+    restore: Option<Restore>,
     touched: Option<Instant>,
+}
+
+impl LocalState {
+    fn restores(&self, stream: &str) -> bool {
+        self.restore.as_ref().is_some_and(|r| r.streams.iter().any(|s| s == stream))
+    }
+
+    /// Gives up the pending restore of `stream`.
+    fn abandon(&mut self, stream: &str) {
+        if let Some(r) = &mut self.restore {
+            r.streams.retain(|s| s != stream);
+            if r.streams.is_empty() {
+                self.restore = None;
+            }
+        }
+    }
 }
 
 /// A session of this node with presence.
@@ -527,6 +560,16 @@ fn arg(n: i64) -> Vec<u8> {
 
 fn args(values: &[&str]) -> Vec<Vec<u8>> {
     values.iter().map(|v| v.as_bytes().to_vec()).collect()
+}
+
+/// The session's op lock (see [`Local::op`]), unless it is busy with its own
+/// presence call: a background thread leaves such a session to its next touch.
+fn try_op(local: &Local) -> Option<MutexGuard<'_, ()>> {
+    match local.op.try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 /// `{a, b}` text pairs.
@@ -649,6 +692,11 @@ impl Presence {
         let local = self.local(sid);
         let announcement = {
             let _op = lock(&local.op);
+            // The restore first: the session may hold presence there already.
+            // A join that fails with it is not kept (its ID may not match).
+            if lock(&local.state).restores(stream) {
+                self.settle(inner, &[(sid, &local)])?;
+            }
             let fresh = {
                 let mut state = lock(&local.state);
                 match state.streams.get(stream) {
@@ -705,6 +753,14 @@ impl Presence {
         let Some(local) = local else { return Err(err("presence record not found")) };
         let reply = {
             let _op = lock(&local.op);
+            // The restore first, then its presence leaves. When the restore
+            // fails, the presence is left to expire, as after a failed leave.
+            if lock(&local.state).restores(stream)
+                && let Err(e) = self.settle(inner, &[(sid, &local)])
+            {
+                lock(&local.state).abandon(stream);
+                return Err(e);
+            }
             let elsewhere = {
                 let mut state = lock(&local.state);
                 if state.streams.remove(stream).is_none() {
@@ -786,7 +842,9 @@ impl Presence {
 
     /// [`cabby_core::broker::Broker::restore_presence`]: the session `sid`
     /// takes over the presence `prev_sid` held in `streams`, without an
-    /// announcement, and this node touches it from now on.
+    /// announcement, and this node touches it from now on. What a failed call
+    /// leaves undone is kept and done before the session's next touch, join
+    /// or leave.
     pub(crate) fn restore(
         &self,
         inner: &Arc<Inner>,
@@ -803,11 +861,25 @@ impl Presence {
         }
         let local = self.local(sid);
         let _op = lock(&local.op);
+        lock(&local.state).restore = Some(Restore { prev: prev_sid.to_owned(), streams: streams.to_vec(), exclude });
+        self.settle(inner, &[(sid, &local)])
+    }
+
+    /// Does the pending restores of `locals`, whose op locks the caller
+    /// holds, in one batch: each stream whose call succeeds is taken over
+    /// (or given up when neither session holds presence there any more); the
+    /// others stay pending, and the first failure is returned.
+    fn settle(&self, inner: &Arc<Inner>, locals: &[(&str, &Local)]) -> Result<(), BrokerError> {
+        let pending: Vec<(&str, &Local, Restore)> =
+            locals.iter().filter_map(|&(sid, l)| Some((sid, l, lock(&l.state).restore.clone()?))).collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
         let keys = &inner.keys;
-        let calls = streams
-            .iter()
-            .map(|stream| {
-                let mut a = args(&[prev_sid, sid]);
+        let mut calls = Vec::new();
+        for (sid, _, restore) in &pending {
+            calls.extend(restore.streams.iter().map(|stream| {
+                let mut a = args(&[&restore.prev, sid]);
                 a.extend([
                     arg(self.timing.ttl_ms),
                     arg(self.timing.lifetime_ms),
@@ -815,31 +887,52 @@ impl Presence {
                     arg(self.timing.lease_ms),
                 ]);
                 Self::script(Lua::Move, keys.presence(stream), a)
-            })
-            .collect();
-        let what = || "failed to restore presence in Redis".to_owned();
-        let replies = self.batch(inner, what, calls, Mode { idempotent: true, parallel: true })?;
-        let mut state = lock(&local.state);
-        for (stream, reply) in streams.iter().zip(replies) {
-            let parsed = reply.ok().and_then(|r| match items(&r)? {
-                [moved, pid, info] => Some((int(moved)?, text(pid)?, text(info)?)),
-                _ => None,
-            });
-            if let Some((1, pid, info)) = parsed {
-                state.streams.insert(stream.clone(), Joined { pid, info, exclude: exclude.clone() });
-            }
+            }));
         }
-        Ok(())
+        let what = || "failed to restore presence in Redis".to_owned();
+        let mut replies = self.batch(inner, what, calls, Mode { idempotent: true, parallel: true })?.into_iter();
+        let mut failure = None;
+        for (_, local, restore) in pending {
+            let mut state = lock(&local.state);
+            let mut undone = Vec::new();
+            for stream in restore.streams {
+                let reply = replies.next().unwrap_or_else(|| Err(err("no reply")));
+                let parsed = reply.and_then(|r| {
+                    items(&r)
+                        .and_then(|i| match i {
+                            [moved, pid, info] => Some((int(moved)?, text(pid)?, text(info)?)),
+                            _ => None,
+                        })
+                        .ok_or_else(|| unexpected("presence restore", &r))
+                });
+                match parsed {
+                    Ok((1, pid, info)) => {
+                        // A join the session made since is kept.
+                        state.streams.entry(stream).or_insert(Joined { pid, info, exclude: restore.exclude.clone() });
+                    }
+                    Ok(_) => {
+                        log_debug!(log(), "no presence to restore", "old_sid" => &restore.prev, "stream" => &stream)
+                    }
+                    Err(e) => {
+                        failure.get_or_insert(e);
+                        undone.push(stream);
+                    }
+                }
+            }
+            state.restore = (!undone.is_empty()).then_some(Restore { streams: undone, ..restore });
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     /// [`cabby_core::broker::Broker::touch_presence`]: queues the session's
-    /// touch (sent by the touch thread); nothing for a session without presence.
+    /// touch (sent by the touch thread); nothing for a session without
+    /// presence or a restore to do.
     pub(crate) fn touch(&self, sid: &str) {
         {
             let sessions = lock(&self.sessions);
             let Some(local) = sessions.get(sid) else { return };
             let mut state = lock(&local.state);
-            if state.streams.is_empty() {
+            if state.streams.is_empty() && state.restore.is_none() {
                 return;
             }
             state.touched = Some(Instant::now());
@@ -943,6 +1036,7 @@ impl Presence {
     /// again the streams this node has not recorded for a while, and adds
     /// back what Redis no longer has. False when an operation failed.
     fn touch_batch(&self, inner: &Arc<Inner>, sids: &[String]) -> bool {
+        self.settle_idle(inner, sids);
         let mut touches: Vec<(String, String)> = Vec::new();
         {
             let sessions = lock(&self.sessions);
@@ -1008,6 +1102,21 @@ impl Presence {
         ok
     }
 
+    /// Does the pending restores of `sids` (see [`Presence::settle`]); a
+    /// session busy with its own presence call is left to its next touch.
+    fn settle_idle(&self, inner: &Arc<Inner>, sids: &[String]) {
+        let locals: Vec<(&str, Arc<Local>)> = {
+            let sessions = lock(&self.sessions);
+            sids.iter()
+                .filter_map(|sid| Some((sid.as_str(), sessions.get(sid)?.clone())))
+                .filter(|(_, l)| lock(&l.state).restore.is_some())
+                .collect()
+        };
+        let guards: Vec<_> = locals.iter().filter_map(|(sid, l)| Some((try_op(l)?, (*sid, l.as_ref())))).collect();
+        let ready: Vec<(&str, &Local)> = guards.iter().map(|(_, pair)| *pair).collect();
+        let _ = self.settle(inner, &ready);
+    }
+
     /// Adds back the sessions' presence Redis does not have, as joins (each
     /// new member announced, without the joining Pusher socket). A session
     /// busy with its own presence call is left to its next touch.
@@ -1026,11 +1135,7 @@ impl Presence {
         let mut guards = Vec::new();
         let mut joins: Vec<(String, String, Joined)> = Vec::new();
         for (sid, streams, local) in &locals {
-            let guard = match local.op.try_lock() {
-                Ok(g) => g,
-                Err(TryLockError::Poisoned(p)) => p.into_inner(),
-                Err(TryLockError::WouldBlock) => continue,
-            };
+            let Some(guard) = try_op(local) else { continue };
             let state = lock(&local.state);
             joins.extend(streams.iter().filter_map(|s| Some((sid.clone(), s.clone(), state.streams.get(s)?.clone()))));
             guards.push(guard);

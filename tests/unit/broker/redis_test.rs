@@ -1557,14 +1557,14 @@ mod presence_edges {
     use super::*;
 
     #[derive(Default)]
-    struct Events(Mutex<Vec<(String, PresenceEvent)>>);
+    pub(super) struct Events(Mutex<Vec<(String, PresenceEvent)>>);
 
     impl Events {
-        fn all(&self) -> Vec<(String, String, String)> {
+        pub(super) fn all(&self) -> Vec<(String, String, String)> {
             let calls = self.0.lock().unwrap_or_else(|e| e.into_inner());
             calls.iter().map(|(s, e)| (e.kind.clone(), s.clone(), e.id.clone())).collect()
         }
-        fn leaves(&self) -> usize {
+        pub(super) fn leaves(&self) -> usize {
             self.all().iter().filter(|(k, ..)| k == PRESENCE_LEAVE_TYPE).count()
         }
     }
@@ -1584,7 +1584,7 @@ mod presence_edges {
         c
     }
 
-    fn through(scope: &RedisScope, proxy: &FaultProxy, ttl: i64, events: Arc<Events>) -> RedisBroker {
+    pub(super) fn through(scope: &RedisScope, proxy: &FaultProxy, ttl: i64, events: Arc<Events>) -> RedisBroker {
         let options = rb::RedisBrokerConfig { timeout: 1, ..rb::options(scope) };
         let url = scope.url_via(proxy.addr());
         let b =
@@ -1593,14 +1593,14 @@ mod presence_edges {
         b
     }
 
-    fn ids(b: &RedisBroker, stream: &str) -> Vec<String> {
+    pub(super) fn ids(b: &RedisBroker, stream: &str) -> Vec<String> {
         let mut ids: Vec<String> =
             b.presence_info(stream, None).expect("info").records.into_iter().map(|r| r.id).collect();
         ids.sort();
         ids
     }
 
-    fn touching(b: &RedisBroker, sids: &[&str], d: Duration) {
+    pub(super) fn touching(b: &RedisBroker, sids: &[&str], d: Duration) {
         let until = Instant::now() + d;
         while Instant::now() < until {
             for s in sids {
@@ -1610,7 +1610,7 @@ mod presence_edges {
         }
     }
 
-    fn key(scope: &RedisScope, stream: &str, k: &str) -> String {
+    pub(super) fn key(scope: &RedisScope, stream: &str, k: &str) -> String {
         format!("{}:{{s:{stream}}}:{k}", scope.prefix)
     }
 
@@ -1714,5 +1714,76 @@ mod presence_edges {
         assert_eq!("presence record not found", b.presence_remove("room", "s9").unwrap_err().message);
         assert!(started.elapsed() < Duration::from_millis(200), "{:?}", started.elapsed());
         proxy.thaw();
+    }
+}
+
+/// Deviation D-143, the third round: a session restore that hits a Redis
+/// error.
+mod presence_followups {
+    use cabby_core::common::PRESENCE_LEAVE_TYPE;
+    use cabby_testkit::fault_proxy::FaultProxy;
+    use serde_json::json;
+
+    use super::presence_edges::{Events, ids, key, through, touching};
+    use super::*;
+
+    fn holds(scope: &RedisScope, stream: &str, sid: &str) -> bool {
+        scope.command(&["HEXISTS", &key(scope, stream, "psids"), sid]).ok().and_then(|r| r.as_int()) == Some(1)
+    }
+
+    /// `old` joins as alice on one broker; a second broker, cut off from
+    /// Redis, fails to restore it as `new` (Redis may run the call once the
+    /// broker has given up), and reaches Redis again.
+    fn failed_restore(scope: &RedisScope, events: &Arc<Events>) -> (RedisBroker, RedisBroker, FaultProxy) {
+        let (pa, pb) = (FaultProxy::start(services::redis().addr()), FaultProxy::start(services::redis().addr()));
+        let a = through(scope, &pa, 3, events.clone());
+        let b = through(scope, &pb, 3, events.clone());
+        a.presence_add("room", "old", "alice", json!("a")).expect("add");
+        pb.freeze();
+        let restored = b.restore_presence("old", "new", &["room".to_owned()]);
+        pb.thaw();
+        assert!(restored.is_err(), "the restore fails while its broker is cut off");
+        eventually("the broker reaches Redis again", || b.presence_info("other", None).is_ok());
+        (a, b, pa)
+    }
+
+    /// regression-for: node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state
+    /// note: Deviation D-143: a session restore whose Redis call fails (its broker cut off from Redis) is kept by that broker and done at the session's next touch: the presence moves to the restored session and the previous session's entry goes, and the member stays listed past the TTL (3 s) without a leave. Without the retry the restored session held nothing, the previous one expired, and its leave was announced. not_observable on Go: AnyCable rejects --broker=redis.
+    #[test]
+    fn a_restore_that_fails_is_done_at_the_next_touch() {
+        rb::rust_only();
+        let scope = scope();
+        let events = Arc::new(Events::default());
+        let (_a, b, _proxy) = failed_restore(&scope, &events);
+
+        let deadline = Instant::now() + EXPIRY_DEADLINE;
+        while holds(&scope, "room", "old") || !holds(&scope, "room", "new") {
+            assert!(Instant::now() < deadline, "the restore is done at a touch: {:?}", events.all());
+            touching(&b, &["new"], Duration::from_millis(100));
+        }
+        touching(&b, &["new"], Duration::from_secs(5));
+        assert_eq!(vec!["alice"], ids(&b, "room"));
+        assert!(holds(&scope, "room", "new"), "still held after the TTL");
+        assert_eq!(0, events.leaves(), "{:?}", events.all());
+        assert_eq!(
+            Ok(Some(PRESENCE_LEAVE_TYPE.to_owned())),
+            b.presence_remove("room", "new").map(|e| e.map(|e| e.kind))
+        );
+    }
+
+    /// regression-for: node/node_test.go#TestPresence/leave_on_unsubscribe
+    /// note: Deviation D-143: a session whose restore failed leaves before its next touch: its broker does the restore first, then the leave, so the leave is announced once and nobody is listed. Without it the leave answered `presence record not found` and the member stayed until the previous session expired. not_observable on Go: AnyCable rejects --broker=redis.
+    #[test]
+    fn a_leave_after_a_failed_restore_removes_the_member() {
+        rb::rust_only();
+        let scope = scope();
+        let events = Arc::new(Events::default());
+        let (_a, b, _proxy) = failed_restore(&scope, &events);
+
+        let left = b.presence_remove("room", "new").expect("the leave");
+        assert_eq!(Some(("alice".to_owned(), PRESENCE_LEAVE_TYPE.to_owned())), left.map(|e| (e.id, e.kind)));
+        assert!(ids(&b, "room").is_empty());
+        assert!(!holds(&scope, "room", "old") && !holds(&scope, "room", "new"));
+        assert_eq!(1, events.leaves(), "{:?}", events.all());
     }
 }
