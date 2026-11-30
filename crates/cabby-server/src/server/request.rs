@@ -89,8 +89,23 @@ const CABBY_TOKEN_PROTOCOL: &str = "cabby-token.";
 /// protocol (`cabby-token.<token>`, `anycable-token.<token>`) keeps its name
 /// with its token masked as `filter` masks other secrets; the other protocols
 /// are logged as sent.
-pub(crate) fn logged_protocols(protocols: &str, _filter: LogFilter) -> String {
-    protocols.to_owned()
+pub(crate) fn logged_protocols(protocols: &str, filter: LogFilter) -> String {
+    protocols
+        .split(',')
+        .map(|entry| {
+            let protocol = entry.trim();
+            let token = [CABBY_TOKEN_PROTOCOL, ANYCABLE_TOKEN_PROTOCOL]
+                .into_iter()
+                .find_map(|prefix| protocol.strip_prefix(prefix).map(|token| (prefix, token)));
+            match token {
+                Some((prefix, token)) if !token.is_empty() => {
+                    entry.replacen(protocol, &format!("{prefix}{}", filter.mask_value(token)), 1)
+                }
+                _ => entry.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Upstream `remoteAddrHeader`.
