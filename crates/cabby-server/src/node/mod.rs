@@ -31,6 +31,8 @@ mod config;
 mod deps;
 mod disconnect_queue;
 mod live_hold;
+#[cfg(test)]
+mod presence_tests;
 mod revocations;
 mod session;
 #[cfg(test)]
