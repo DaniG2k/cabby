@@ -65,7 +65,7 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 
 /// The last line of `--help` (D-061). Cabby-only settings (D-065) have no
 /// `ANYCABLE_*` name; a test checks that each one is named here.
-const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE and CABBY_POSTGRES_*.";
+const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE and CABBY_POSTGRES_*.";
 
 const SERVER: &str = "SERVER:";
 const SSL: &str = "SSL:";
@@ -753,6 +753,16 @@ fn server_flags(c: &Config) -> Vec<Flag> {
             int_flag("max-conn", 0, "Limit simultaneous server connections (0 – without limit)", |s, v| {
                 s.c.server.max_conn = v
             }),
+            // Cabby only: no `ANYCABLE_*` alias.
+            with_env(
+                int_flag(
+                    "idle_timeout",
+                    c.server.idle_timeout,
+                    "Close an HTTP keep-alive connection that waits longer than this for its next request, in seconds (0 – without limit) (Cabby only)",
+                    |s, v| s.c.server.idle_timeout = v,
+                ),
+                &["CABBY_IDLE_TIMEOUT"],
+            ),
             str_flag(
                 "path",
                 &c.ws.paths.join(","),

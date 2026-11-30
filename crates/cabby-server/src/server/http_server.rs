@@ -10,11 +10,15 @@
 //!   hyper `http1` connection with upgrades enabled. Nothing else is allocated per
 //!   connection: no per-connection buffers outside hyper's own (released when a
 //!   WebSocket upgrade takes the socket over), no per-connection timers except the
-//!   5s header read timeout. The timeouts are Go's `http.Server` ones as upstream
-//!   sets them (`ReadHeaderTimeout: 5s`, no idle, read or write timeout): the
-//!   header timeout covers the first request's head from the accept, and each
-//!   later request's head from its first bytes ([`HeaderTimeout`]), so an idle
-//!   keep-alive connection stays open. Accepted sockets get `TCP_NODELAY` and
+//!   5s header read timeout and the idle timeout. The header timeout is Go's
+//!   `ReadHeaderTimeout: 5s` as upstream sets it: it covers the first request's
+//!   head from the accept, and each later request's head from its first bytes
+//!   ([`HeaderTimeout`]). Servers made from [`ServerDefaults`] close a
+//!   keep-alive connection that waits `idle_timeout` for its next request
+//!   (620 s by default); the idle timer never runs while a
+//!   request is read or answered (streamed responses and long polls included)
+//!   or on an upgraded connection. There is no read or write timeout.
+//!   Accepted sockets get `TCP_NODELAY` and
 //!   TCP keep-alive (a probe after 15 s idle, then every 15 s, 9 in all), as
 //!   Go's listener sets them, so a peer that vanishes without closing is
 //!   noticed on a connection the server writes nothing to.
@@ -278,7 +282,7 @@ impl From<&super::Config> for ServerDefaults {
             host: c.host.clone(),
             ssl: c.ssl.available().then(|| c.ssl.clone()),
             max_conn: usize::try_from(c.max_conn).unwrap_or(0),
-            idle_timeout: None,
+            idle_timeout: u64::try_from(c.idle_timeout).ok().filter(|&s| s > 0).map(Duration::from_secs),
         }
     }
 }
@@ -286,7 +290,11 @@ impl From<&super::Config> for ServerDefaults {
 impl ServerDefaults {
     /// A server for `host` and `port` with these settings (not started).
     pub fn new_server(&self, host: &str, port: &str) -> Result<Arc<HttpServer>, ServerError> {
-        HttpServer::new(host, port, self.ssl.as_ref(), self.max_conn)
+        let server = HttpServer::new(host, port, self.ssl.as_ref(), self.max_conn)?;
+        if let Some(timeout) = self.idle_timeout {
+            server.set_idle_timeout(timeout);
+        }
+        Ok(server)
     }
 }
 

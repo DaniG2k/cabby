@@ -74,6 +74,12 @@ impl SslConfig {
     }
 }
 
+/// The default idle timeout of keep-alive connections, in seconds: longer
+/// than load balancers keep idle connections to their backends (60 s for AWS
+/// ALB and nginx, 600 s for Google Cloud), so a connection is closed by the
+/// load balancer rather than while it sends a new request on it.
+pub const DEFAULT_IDLE_TIMEOUT_SECS: i64 = 620;
+
 /// HTTP server settings (upstream `server.Config`, TOML table `[server]`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Config {
@@ -97,6 +103,7 @@ cabby_core::toml_section!(Config, "server.Config" {
     "port" => port,
     "allowed_origins" => allowed_origins,
     "max_conn" => max_conn,
+    "idle_timeout" => idle_timeout,
     "health_path" => health_path,
     "ssl" => ssl,
     "request_id_as_session_id" => request_id_as_session_id,
@@ -108,6 +115,7 @@ impl Config {
         Self {
             host: "localhost".to_owned(),
             port: 8080,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT_SECS,
             health_path: "/health".to_owned(),
             ssl: SslConfig::new(),
             ..Default::default()
@@ -128,6 +136,15 @@ impl Config {
             out.push_str("# max_conn = 1000\n");
         } else {
             out.push_str(&format!("max_conn = {}\n", self.max_conn));
+        }
+        // Cabby only: commented out at its default.
+        out.push_str(
+            "# Close an HTTP keep-alive connection idle this long between requests, in seconds; 0: never (Cabby only)\n",
+        );
+        if self.idle_timeout == DEFAULT_IDLE_TIMEOUT_SECS {
+            out.push_str(&format!("# idle_timeout = {DEFAULT_IDLE_TIMEOUT_SECS}\n"));
+        } else {
+            out.push_str(&format!("idle_timeout = {}\n", self.idle_timeout));
         }
         out.push_str("# Health check endpoint path\n");
         out.push_str(&format!("health_path = {}\n", toml_quote(&self.health_path)));
