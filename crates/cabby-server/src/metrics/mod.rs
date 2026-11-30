@@ -625,6 +625,16 @@ mod dedicated_server_tests {
         server.shutdown();
     }
 
+    /// TCP keep-alive on the dedicated metrics server's accepted sockets.
+    #[test]
+    fn the_dedicated_metrics_server_sets_tcp_keep_alive() {
+        let metrics = Metrics::new(Vec::new(), 0);
+        let server = metrics.dedicated_server("127.0.0.1", 0, "/metrics", &ServerDefaults::default()).unwrap();
+        start(&server);
+        crate::server::tests::support::assert_accepted_sockets_keep_alive(&server);
+        server.shutdown();
+    }
+
     /// Pins D-133: with the `cabby` namespace, Prometheus names start with
     /// `cabby_`; the default namespace (also when empty, as in a
     /// `MetricsConfig::default()`) keeps `anycable_go_`. Another namespace is

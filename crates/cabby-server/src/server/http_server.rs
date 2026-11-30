@@ -1151,6 +1151,61 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Slotted<I> {
     }
 }
 
+/// A handler for tests: upgrades the connection, waits for a byte, then writes
+/// the TCP keep-alive settings of the accepted socket as one line (see
+/// `server::tests::support::assert_accepted_sockets_keep_alive`).
+#[cfg(test)]
+pub(crate) fn socket_options_handler() -> impl Handler {
+    use redis::io::tcp::socket2::SockRef;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpStream;
+
+    type Plain = TokioIo<HeaderTimeout<Slotted<TcpStream>>>;
+    type Tls = TokioIo<HeaderTimeout<Slotted<tokio_rustls::server::TlsStream<TcpStream>>>>;
+
+    fn describe(tcp: &TcpStream) -> String {
+        let sock = SockRef::from(tcp);
+        let mut line = format!("keepalive={}", sock.keepalive().unwrap());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        line.push_str(&format!(
+            " idle={:?} interval={:?} count={}",
+            sock.tcp_keepalive_time().unwrap(),
+            sock.tcp_keepalive_interval().unwrap(),
+            sock.tcp_keepalive_retries().unwrap()
+        ));
+        line + "\n"
+    }
+
+    async fn reply<I: AsyncRead + AsyncWrite + Unpin>(mut io: I, line: String) {
+        let mut byte = [0u8; 1];
+        if io.read_exact(&mut byte).await.is_ok() {
+            let _ = io.write_all(line.as_bytes()).await;
+        }
+    }
+
+    |mut req: Request| async move {
+        let on_upgrade = hyper::upgrade::on(&mut req);
+        tokio::spawn(async move {
+            match on_upgrade.await.expect("upgraded").downcast::<Plain>() {
+                Ok(parts) => {
+                    let io = parts.io.into_inner();
+                    let line = describe(&io.io.io);
+                    reply(io, line).await;
+                }
+                Err(upgraded) => {
+                    let io = upgraded.downcast::<Tls>().expect("a TCP or TLS connection").io.into_inner();
+                    let line = describe(io.io.io.get_ref().0);
+                    reply(io, line).await;
+                }
+            }
+        });
+        let mut resp = status_response(101);
+        resp.headers_mut().insert(http::header::UPGRADE, http::HeaderValue::from_static("socket-options"));
+        resp.headers_mut().insert(http::header::CONNECTION, http::HeaderValue::from_static("upgrade"));
+        resp
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -131,6 +131,14 @@ fn deviation_dtbd_a_large_head_closes_the_connection_on_the_api_server() {
     server.shutdown();
 }
 
+/// TCP keep-alive on the Pusher REST API's server's accepted sockets.
+#[test]
+fn the_pusher_api_server_sets_tcp_keep_alive() {
+    let (_, server, _, _) = served_api(crate::server::BODY_READ_TIMEOUT);
+    crate::server::tests::support::assert_accepted_sockets_keep_alive(&server);
+    server.shutdown();
+}
+
 #[derive(Default)]
 struct RecordedBroadcasts(std::sync::Mutex<Vec<Vec<u8>>>);
 

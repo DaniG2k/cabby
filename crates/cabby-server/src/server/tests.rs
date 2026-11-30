@@ -143,6 +143,40 @@ pub(crate) mod support {
         format!("{prefix}\r\nX-Pad: {}\r\n\r\n", "a".repeat(pad))
     }
 
+    /// The TCP keep-alive settings of the server's side of `stream` (a
+    /// connection to a server with `socket_options_handler` at
+    /// `/socket-options`), as one line.
+    pub(crate) fn server_socket_options(stream: &mut (impl Read + Write)) -> String {
+        write!(
+            stream,
+            "GET /socket-options HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: socket-options\r\n\r\n"
+        )
+        .unwrap();
+        assert_eq!(101, read_response(stream).status);
+        stream.write_all(b"?").unwrap();
+        stream.flush().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        line
+    }
+
+    /// What [`server_socket_options`] reads from an accepted socket: TCP
+    /// keep-alive on, with Go's timings (the first probe after 15 s idle, then
+    /// one every 15 s, 9 in all) where the platform lets them be read back.
+    pub(crate) const ACCEPTED_KEEP_ALIVE: &str = if cfg!(any(target_os = "linux", target_os = "macos")) {
+        "keepalive=true idle=15s interval=15s count=9\n"
+    } else {
+        "keepalive=true\n"
+    };
+
+    /// Checks the TCP keep-alive settings of a socket that the started
+    /// `server` accepts.
+    pub(crate) fn assert_accepted_sockets_keep_alive(server: &HttpServer) {
+        server.setup_handler("/socket-options", super::super::http_server::socket_options_handler());
+        let addr = server.local_addr().expect("a started server");
+        assert_eq!(ACCEPTED_KEEP_ALIVE, server_socket_options(&mut connect(addr)));
+    }
+
     /// Pins D-TBD-large-head on the server at `addr`, for the request `prefix`
     /// (answered `status`): after a head of [`LARGE_HEAD_BYTES`] bytes the connection
     /// serves another request; after a head one byte longer, the response says
@@ -561,6 +595,39 @@ fn upgraded_connections_have_no_header_timeout() {
     write!(stream, "pong").unwrap();
     stream.read_exact(&mut buf).unwrap();
     assert_eq!(b"pong", &buf);
+    server.shutdown();
+}
+
+// --- TCP keep-alive on accepted sockets -----------------------------------------
+
+/// Accepted sockets have TCP keep-alive with Go's listener timings, so a peer
+/// that vanishes without closing is noticed on a connection the server writes
+/// nothing to (an idle keep-alive connection, a Pusher session): plain, with
+/// a connection cap, and over TLS. The API server and the other listeners are
+/// checked in their modules.
+#[test]
+fn accepted_sockets_have_tcp_keep_alive() {
+    for max_conn in [0, 2] {
+        let server = HttpServer::new("127.0.0.1", "0", None, max_conn).unwrap();
+        start(&server);
+        assert_accepted_sockets_keep_alive(&server);
+        server.shutdown();
+    }
+
+    let ssl = fixture_ssl();
+    let server = HttpServer::new("127.0.0.1", "0", Some(&ssl), 0).unwrap();
+    server.setup_handler("/socket-options", super::http_server::socket_options_handler());
+    let addr = start(&server);
+    let mut tls = rustls::StreamOwned::new(tls_client(&ssl, &[b"http/1.1"]), connect(addr));
+    assert_eq!(ACCEPTED_KEEP_ALIVE, server_socket_options(&mut tls));
+    server.shutdown();
+}
+
+/// TCP keep-alive on the API server's accepted sockets.
+#[test]
+fn the_api_server_sets_tcp_keep_alive() {
+    let (server, _, _) = api_support::api_server("sekret", crate::api::DEFAULT_MAX_BODY_SIZE);
+    assert_accepted_sockets_keep_alive(&server);
     server.shutdown();
 }
 

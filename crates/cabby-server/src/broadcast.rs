@@ -714,6 +714,14 @@ mod tests {
         server.shutdown();
     }
 
+    /// TCP keep-alive on the broadcast endpoint's server's accepted sockets.
+    #[test]
+    fn the_broadcast_server_sets_tcp_keep_alive() {
+        let (server, _, _) = served(crate::server::BODY_READ_TIMEOUT);
+        crate::server::tests::support::assert_accepted_sockets_keep_alive(&server);
+        server.shutdown();
+    }
+
     /// A broadcaster on a server bound to port 0 whose body reads may take
     /// `body_timeout`.
     fn served(body_timeout: std::time::Duration) -> (Arc<HttpServer>, std::net::SocketAddr, Arc<Recorder>) {
