@@ -206,6 +206,6 @@ impl Topology {
 
 impl Drop for Topology {
     fn drop(&mut self) {
-        let _ = docker(&["rm", "-f", &self.name]);
+        let _ = docker(&["rm", "-fv", &self.name]);
     }
 }
