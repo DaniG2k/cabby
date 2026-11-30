@@ -47,6 +47,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
+use super::ChannelPrefix;
 use super::connect::{self, ConnectSpec, Signal};
 use super::streamer::go_duration;
 
@@ -83,8 +84,11 @@ pub(crate) struct Settings {
     pub lost: &'static [(Level, &'static str)],
     /// The owner's logger (upstream `l.With("context", ...)...`).
     pub log: Logger,
-    /// Where channels not confirmed yet are reported (D-105); `None`: not tracked.
+    /// Where channels not confirmed yet are reported (D-105), by the name
+    /// `prefix` gives them (a stream's name); `None`: not tracked.
     pub activations: Option<Arc<Activations>>,
+    /// The prefix of the channels (see [`ChannelPrefix`]).
+    pub prefix: ChannelPrefix,
     /// Told when the connection is lost and when a new one has every
     /// desired channel subscribed (D-146); `None`: nobody is told.
     pub catch_up: Option<Arc<CatchUp>>,
@@ -154,13 +158,13 @@ impl Subscriptions {
 
     fn requested(&self, channel: &str) {
         if let Some(a) = &self.settings.activations {
-            a.requested(channel);
+            a.requested(self.settings.prefix.name(channel));
         }
     }
 
     fn settled(&self, channel: &str) {
         if let Some(a) = &self.settings.activations {
-            a.settled(channel);
+            a.settled(self.settings.prefix.name(channel));
         }
     }
 
@@ -169,9 +173,7 @@ impl Subscriptions {
     fn go_live(&self) -> Vec<String> {
         let desired = self.desired();
         self.live.store(true, Ordering::Release);
-        if let Some(a) = &self.settings.activations {
-            desired.iter().for_each(|c| a.requested(c));
-        }
+        desired.iter().for_each(|c| self.requested(c));
         desired.iter().cloned().collect()
     }
 

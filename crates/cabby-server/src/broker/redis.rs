@@ -15,7 +15,8 @@
 //! script assigns the offset, appends and sets the expiries atomically.
 //!
 //! With Redis pub/sub on the same Redis ([`RedisBroker::publishing`]), the
-//! script also publishes the message it stored on the stream's channel:
+//! script also publishes the message it stored on the stream's channel (the
+//! stream's name, under pub/sub's channel prefix when one is set):
 //! Redis runs a stream's scripts one at a time, so every node's subscribers
 //! get the stream's messages in offset order, and a stored message is
 //! published (deviation D-144). Otherwise the broker hands stored messages
@@ -61,8 +62,8 @@ use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo};
 mod presence;
 
 use crate::metrics::Instrumenter;
-use crate::redis::RedisConfig;
 use crate::redis::connect::{self, Commands, ConnectSpec};
+use crate::redis::{ChannelPrefix, RedisConfig};
 
 /// The default key prefix (`[redis_broker] key_prefix`).
 pub const DEFAULT_KEY_PREFIX: &str = "__cabby__";
@@ -71,12 +72,19 @@ pub const DEFAULT_TIMEOUT: i64 = 5;
 
 /// The Redis commands the broker uses, as ACL rules (`ACL SETUSER <user>
 /// ... <rules>`); with `~<prefix>:*` they are all a broker's user needs,
-/// plus the streams' channels (`&*`) when the broker publishes
+/// plus the streams' channels ([`acl_channels`]) when the broker publishes
 /// ([`RedisBroker::publishing`]). `SELECT` is needed only for a database
 /// other than 0.
 pub const ACL_COMMANDS: &str = "+eval +evalsha +script|load +info +time +hmget +hset +exists +xinfo|stream +xadd \
      +xrevrange +expire +get +set +publish +hget +hdel +hincrby +hgetall +hlen +zadd +zscore +zrem +zrange \
      +zrangebyscore +pexpire +del +incr +hkeys +hexists +hsetnx";
+
+/// The ACL rule for the channels a publishing broker's user needs
+/// ([`RedisBroker::publishing`]): every channel (`&*`), or with pub/sub's
+/// channel prefix (`[redis_pubsub] channel_prefix`) the channels under it.
+pub fn acl_channels(channel_prefix: &str) -> String {
+    if channel_prefix.is_empty() { "&*".to_owned() } else { format!("&{channel_prefix}:*") }
+}
 
 fn err(message: impl Into<String>) -> BrokerError {
     BrokerError { message: message.into() }
@@ -1155,6 +1163,8 @@ pub struct RedisBroker {
     delivery: DeliveryOrder,
     /// The broadcast script publishes what it stores ([`RedisBroker::publishing`]).
     publishing: bool,
+    /// The prefix of the channels it publishes on ([`RedisBroker::channel_prefix`]).
+    channels: ChannelPrefix,
     conf: Config,
     tracker: StreamsTracker,
     /// When the last rotation warning was logged (unix seconds, 0: never).
@@ -1218,6 +1228,7 @@ impl RedisBroker {
             delivery: DeliveryOrder::new(broadcaster.clone()),
             broadcaster,
             publishing: false,
+            channels: ChannelPrefix::default(),
             conf: config.clone(),
             tracker: StreamsTracker::new(),
             rotation_warned: AtomicU64::new(0),
@@ -1227,12 +1238,21 @@ impl RedisBroker {
 
     /// Makes the broadcast script publish each message it stores on the
     /// stream's Redis pub/sub channel, for Redis pub/sub on the same Redis
-    /// (the subscriber's channels are the stream names): every node then
+    /// (the subscriber's channels are the stream names, under the prefix
+    /// [`RedisBroker::channel_prefix`] gives): every node then
     /// gets a stream's messages in offset order, and a stored message is
     /// published. The broadcaster still gets transient messages and remote
     /// commands. The broker's user needs `PUBLISH` on the streams' channels.
     pub fn publishing(mut self) -> Self {
         self.publishing = true;
+        self
+    }
+
+    /// Publishes on `<prefix>:<stream>` instead of the stream's name, as
+    /// Redis pub/sub does with that channel prefix (`[redis_pubsub]
+    /// channel_prefix`; empty: the stream's name).
+    pub fn channel_prefix(mut self, prefix: &str) -> Self {
+        self.channels = ChannelPrefix::new(prefix);
         self
     }
 
@@ -1375,8 +1395,11 @@ impl Broker for RedisBroker {
         }
         let keys = &self.inner.keys;
         let ttl = ttl_secs(self.conf.history_ttl);
-        let (channel, head) =
-            if self.publishing { (msg.stream.as_bytes().to_vec(), json_head(msg)) } else { (Vec::new(), Vec::new()) };
+        let (channel, head) = if self.publishing {
+            (self.channels.channel(&msg.stream).as_bytes().to_vec(), json_head(msg))
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let call = Call::Eval {
             lua: Lua::Add,
             keys: vec![keys.meta(&msg.stream), keys.hist(&msg.stream)],
@@ -1751,6 +1774,14 @@ mod tests {
         assert_eq!("__cabby__:sess:abc", keys.session("abc"));
         assert_eq!("__cabby__:{s:chat/1}:meta", keys.meta("chat/1"));
         assert_eq!("__cabby__:{s:chat/1}:hist", keys.hist("chat/1"));
+    }
+
+    /// A publishing broker's user needs every channel, or with a channel
+    /// prefix the channels under it.
+    #[test]
+    fn the_acl_channels_follow_the_channel_prefix() {
+        assert_eq!("&*", acl_channels(""));
+        assert_eq!("&staging:*", acl_channels("staging"));
     }
 
     /// A stream's keys land in one Redis Cluster slot whatever its name, so

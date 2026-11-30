@@ -17,6 +17,7 @@ use cabby_core::toml_config::{self, TomlSection, toml_quote};
 use cabby_core::{log_debug, log_error, log_info, log_warn};
 
 use crate::nats::NatsConfig as NatsClientConfig;
+use crate::redis::ChannelPrefix;
 use crate::redis::RedisConfig as RedisClientConfig;
 
 /// Upstream `pubsub.RedisConfig`. `Default` is Go's zero value.
@@ -24,6 +25,10 @@ use crate::redis::RedisConfig as RedisClientConfig;
 pub struct RedisConfig {
     /// Internal channel for remote commands.
     pub channel: String,
+    /// Prefix of every channel (`<prefix>:<name>`), so applications can share
+    /// one Redis; empty: the channels are the stream names and `channel`
+    /// (Cabby only).
+    pub channel_prefix: String,
     pub redis: Option<RedisClientConfig>,
 }
 
@@ -38,21 +43,41 @@ fn decode(target: &mut impl TomlSection, toml: &str) -> Result<(), PubSubError> 
 // Upstream's `Redis` pointer field is untagged (matched by its Go name).
 cabby_core::toml_section!(RedisConfig, "pubsub.RedisConfig" {
     "channel" => channel,
+    "channel_prefix" => channel_prefix,
     "Redis" => redis,
 });
 
 impl RedisConfig {
     /// Upstream `pubsub.NewRedisConfig()`.
     pub fn new() -> Self {
-        Self { channel: INTERNAL_CHANNEL.to_owned(), redis: None }
+        Self { channel: INTERNAL_CHANNEL.to_owned(), channel_prefix: String::new(), redis: None }
     }
 
+    /// Upstream's `channel` line, then the channel prefix (commented out
+    /// when unset).
     pub fn to_toml(&self) -> String {
-        format!("channel = {}\n\n", toml_quote(&self.channel))
+        let prefix = if self.channel_prefix.is_empty() {
+            "# channel_prefix = \"myapp\"\n".to_owned()
+        } else {
+            format!("channel_prefix = {}\n", toml_quote(&self.channel_prefix))
+        };
+        format!(
+            "channel = {}\n# Prefix of the Redis pub/sub channels, so applications can share one Redis (Cabby only)\n{prefix}\n",
+            toml_quote(&self.channel)
+        )
     }
 
     pub fn decode_toml(&mut self, toml: &str) -> Result<(), PubSubError> {
         decode(self, toml)
+    }
+
+    /// Checks the settings the subscriber can't work with.
+    pub fn validate(&self) -> Result<(), PubSubError> {
+        // A brace in the prefix would move the channels' Redis Cluster hash tag.
+        if self.channel_prefix.contains(['{', '}']) {
+            return Err(PubSubError("--redis_pubsub_channel_prefix must not contain '{' or '}'".into()));
+        }
+        Ok(())
     }
 }
 
@@ -86,15 +111,18 @@ impl NatsConfig {
 
 /// Redis pub/sub subscriber (upstream `pubsub.RedisSubscriber`).
 ///
-/// Streams map to Redis channels of the same name; the internal channel
-/// carries remote commands. Subscriptions are kept alive by
+/// Streams map to Redis channels of the same name, under the channel prefix
+/// when one is set; the internal channel (prefixed too) carries remote
+/// commands. Subscriptions are kept alive by
 /// [`crate::redis::subscription`] (heartbeat, resubscription after unsolicited
 /// unsubscribes and reconnects: deviation D-003); publishing uses a separate
 /// connection. Messages reach the node through a [`CatchUp`], which delivers
 /// what the streams missed while the connection was down (D-146).
 pub struct RedisSubscriber {
     catch_up: Arc<CatchUp>,
+    /// The internal channel, prefixed.
     channel: String,
+    prefix: ChannelPrefix,
     redis: RedisClientConfig,
     spec: crate::redis::connect::ConnectSpec,
     subscriptions: Arc<redis_sub::Subscriptions>,
@@ -147,6 +175,9 @@ fn log_publish(log: &Logger, channel: &str, msg: Published<'_>) {
 
 impl RedisSubscriber {
     pub fn new(node: Arc<dyn Handler>, config: &RedisConfig) -> Result<Self, PubSubError> {
+        config.validate()?;
+        let prefix = ChannelPrefix::new(&config.channel_prefix);
+        let channel = prefix.channel(&config.channel).into_owned();
         let mut redis = crate::redis::or_defaults(config.redis.as_ref());
         redis.to_client_options().map_err(|e| PubSubError(e.0))?;
         let spec = redis.connect_spec().map_err(|e| PubSubError(e.0))?;
@@ -154,7 +185,7 @@ impl RedisSubscriber {
         let catch_up = CatchUp::new(node.clone(), log.clone());
         let subscriptions = redis_sub::Subscriptions::new(redis_sub::Settings {
             log: log.clone(),
-            primary: config.channel.clone(),
+            primary: channel.clone(),
             max_reconnect_attempts: redis.max_reconnect_attempts,
             connected_msg: "connected",
             reconnected_msg: "reconnected",
@@ -162,17 +193,10 @@ impl RedisSubscriber {
             subscribe_failed: "failed to resubscribe",
             lost: &[(cabby_core::logger::Level::Error, "Redis pub/sub disconnected")],
             activations: node.activations(),
+            prefix: prefix.clone(),
             catch_up: Some(catch_up.clone()),
         });
-        Ok(Self {
-            catch_up,
-            channel: config.channel.clone(),
-            redis,
-            spec,
-            subscriptions,
-            publisher: std::sync::Mutex::new(None),
-            log,
-        })
+        Ok(Self { catch_up, channel, prefix, redis, spec, subscriptions, publisher: std::sync::Mutex::new(None), log })
     }
 
     fn publish(&self, channel: &str, msg: Published<'_>, payload: Vec<u8>) {
@@ -222,7 +246,7 @@ impl Subscriber for RedisSubscriber {
     }
 
     fn broadcast(&self, msg: &StreamMessage) {
-        self.publish(&msg.stream, Published::Stream(msg), cabby_core::gojson::to_vec(msg));
+        self.publish(&self.prefix.channel(&msg.stream), Published::Stream(msg), cabby_core::gojson::to_vec(msg));
     }
 
     fn broadcast_command(&self, cmd: &RemoteCommandMessage) {
@@ -230,14 +254,16 @@ impl Subscriber for RedisSubscriber {
     }
 
     fn subscribe(&self, stream: &str) {
-        log_debug!(self.log, "subscribing", "channel" => stream);
+        let channel = self.prefix.channel(stream);
+        log_debug!(self.log, "subscribing", "channel" => channel.as_ref());
         self.catch_up.subscribed(stream);
-        self.subscriptions.subscribe(stream);
+        self.subscriptions.subscribe(&channel);
     }
 
     fn unsubscribe(&self, stream: &str) {
-        if self.subscriptions.unsubscribe(stream) {
-            log_debug!(self.log, "unsubscribing", "channel" => stream);
+        let channel = self.prefix.channel(stream);
+        if self.subscriptions.unsubscribe(&channel) {
+            log_debug!(self.log, "unsubscribing", "channel" => channel.as_ref());
             self.catch_up.unsubscribed(stream);
         }
     }
@@ -379,5 +405,44 @@ impl cabby_core::broker::Broadcaster for NatsSubscriber {
 
     fn unsubscribe(&self, stream: &str) {
         Subscriber::unsubscribe(self, stream);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RedisConfig;
+
+    /// The channel prefix prints commented out when unset and as set
+    /// otherwise, and loads back.
+    #[test]
+    fn the_channel_prefix_prints_and_loads_back() {
+        let unset = RedisConfig::new();
+        let comment = "# Prefix of the Redis pub/sub channels, so applications can share one Redis (Cabby only)\n";
+        assert_eq!(
+            format!("channel = \"__anycable_internal__\"\n{comment}# channel_prefix = \"myapp\"\n\n"),
+            unset.to_toml()
+        );
+        let set = RedisConfig { channel_prefix: "staging".into(), ..RedisConfig::new() };
+        assert_eq!(
+            format!("channel = \"__anycable_internal__\"\n{comment}channel_prefix = \"staging\"\n\n"),
+            set.to_toml()
+        );
+        for c in [unset, set] {
+            let mut back = RedisConfig::new();
+            back.decode_toml(&c.to_toml()).unwrap();
+            assert_eq!(c, back);
+        }
+    }
+
+    /// A brace would move the channels' Redis Cluster hash tag.
+    #[test]
+    fn a_channel_prefix_has_no_braces() {
+        for bad in ["{app}", "app{", "}"] {
+            let c = RedisConfig { channel_prefix: bad.into(), ..RedisConfig::new() };
+            assert_eq!("--redis_pubsub_channel_prefix must not contain '{' or '}'", c.validate().unwrap_err().0);
+        }
+        for good in ["", "staging", "app:prod"] {
+            assert!(RedisConfig { channel_prefix: good.into(), ..RedisConfig::new() }.validate().is_ok());
+        }
     }
 }

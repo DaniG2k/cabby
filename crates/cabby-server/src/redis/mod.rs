@@ -527,6 +527,31 @@ pub(crate) fn or_defaults(config: Option<&RedisConfig>) -> RedisConfig {
     }
 }
 
+/// The Redis pub/sub channel of a stream or of the internal channel
+/// (`[redis_pubsub] channel_prefix`): `<prefix>:<name>`, or the bare name
+/// without a prefix, as upstream names them.
+///
+/// A prefix has no `{` or `}`, so a stream's own Redis Cluster hash tag
+/// still decides its channel's slot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ChannelPrefix(String);
+
+impl ChannelPrefix {
+    pub(crate) fn new(prefix: &str) -> Self {
+        if prefix.is_empty() { Self::default() } else { Self(format!("{prefix}:")) }
+    }
+
+    /// The channel of `name`.
+    pub(crate) fn channel<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.0.is_empty() { name.into() } else { format!("{}{name}", self.0).into() }
+    }
+
+    /// The name whose channel is `channel`.
+    pub(crate) fn name<'a>(&self, channel: &'a str) -> &'a str {
+        channel.strip_prefix(&self.0).unwrap_or(channel)
+    }
+}
+
 /// Writes a log record with `context` (and further attributes).
 pub(crate) fn log(level: cabby_core::logger::Level, context: &str, msg: &str, attrs: &[(&str, String)]) {
     use cabby_core::logger::{Attr, LogValue};
@@ -616,5 +641,44 @@ mod tls_warning_tests {
         let mut c = config("rediss://h", "");
         c.tls_ca_cert_path = "/nonexistent/ca.pem".to_owned();
         assert!(c.tls_verification_skipped() && !c.tls_request_unused());
+    }
+}
+
+#[cfg(test)]
+mod channel_prefix_tests {
+    use redis::cluster_routing::Slot;
+
+    use super::ChannelPrefix;
+
+    /// Without a prefix a channel is the name itself, as in 0.5 and upstream,
+    /// so servers of either version share pub/sub.
+    #[test]
+    fn without_a_prefix_the_channel_is_the_name() {
+        let none = ChannelPrefix::new("");
+        for name in ["chat_42", "__anycable_internal__", "", "a:b", "{tag}x"] {
+            assert_eq!(name, none.channel(name));
+            assert_eq!(name, none.name(name));
+        }
+        assert!(matches!(none.channel("chat_42"), std::borrow::Cow::Borrowed(_)), "no copy without a prefix");
+    }
+
+    #[test]
+    fn a_prefix_and_a_colon_come_before_the_name() {
+        let staging = ChannelPrefix::new("staging");
+        assert_eq!("staging:chat_42", staging.channel("chat_42"));
+        assert_eq!("staging:__anycable_internal__", staging.channel("__anycable_internal__"));
+        assert_eq!("chat_42", staging.name("staging:chat_42"));
+        assert_eq!("other:chat_42", staging.name("other:chat_42"), "not under the prefix: as it is");
+    }
+
+    /// Redis Cluster: a stream name with a hash tag keeps its channel's slot
+    /// under a prefix (a prefix has no braces); other channels hash as a whole.
+    #[test]
+    fn a_streams_hash_tag_keeps_its_channels_slot() {
+        let p = ChannelPrefix::new("app:prod");
+        let tagged = "room{42}";
+        assert_eq!(Slot::for_key(tagged.as_bytes()), Slot::for_key(p.channel(tagged).as_bytes()));
+        assert_eq!(Slot::for_key(b"{42}"), Slot::for_key(p.channel(tagged).as_bytes()));
+        assert_eq!(Slot::for_key(b"app:prod:chat_42"), Slot::for_key(p.channel("chat_42").as_bytes()));
     }
 }

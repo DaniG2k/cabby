@@ -299,6 +299,8 @@ channel = "__anycable__"
 # Pub/sub adapters configuration
 [redis_pubsub]
 channel = "__anycable_internal__"
+# Prefix of the Redis pub/sub channels, so applications can share one Redis (Cabby only)
+# channel_prefix = "myapp"
 
 [nats_pubsub]
 channel = "__anycable_internal__"

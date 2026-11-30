@@ -503,6 +503,7 @@ impl LegacyRedisBroadcaster {
             ],
             // Broadcasts arrive on one fixed channel: nobody waits for it.
             activations: None,
+            prefix: Default::default(),
             // Broadcasts are not stored: there is nothing to read back.
             catch_up: None,
         });

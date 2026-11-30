@@ -844,8 +844,9 @@ mod tests {
 
         /// The default configuration prints what Cabby 0.4.1 printed, plus the
         /// `[redis]` `sentinel_tls` setting (D-115), the `[metrics]`
-        /// `namespace` setting (D-133) and the `[server]`
-        /// `request_id_as_session_id` setting (D-137), under Cabby's header
+        /// `namespace` setting (D-133), the `[server]`
+        /// `request_id_as_session_id` setting (D-137) and the `[redis_pubsub]`
+        /// `channel_prefix` setting (commented out), under Cabby's header
         /// (D-135), with `[redis]` `tls_verify` on (D-138) and no limit on
         /// NATS reconnect attempts (`-1`, D-151).
         #[test]
@@ -855,10 +856,11 @@ mod tests {
 
         /// A configuration with plain values in every string setting prints what
         /// Cabby 0.4.1 printed, plus the `[redis]` `sentinel_tls` setting
-        /// (D-115), the `[metrics]` `namespace` setting (D-133) and the
-        /// `[server]` `request_id_as_session_id` setting (D-137), under Cabby's
-        /// header (D-135), with `[redis]` `tls_verify` on (D-138) and no limit
-        /// on NATS reconnect attempts (`-1`, D-151).
+        /// (D-115), the `[metrics]` `namespace` setting (D-133), the
+        /// `[server]` `request_id_as_session_id` setting (D-137) and the
+        /// `[redis_pubsub]` `channel_prefix` setting (commented out), under
+        /// Cabby's header (D-135), with `[redis]` `tls_verify` on (D-138) and
+        /// no limit on NATS reconnect attempts (`-1`, D-151).
         #[test]
         fn plain_values_print_as_before() {
             let mut c = Config::new();

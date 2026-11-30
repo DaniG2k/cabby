@@ -363,7 +363,8 @@ impl From<&RedisConfig> for GoPubSubRedisConfig {
 
 impl From<GoPubSubRedisConfig> for RedisConfig {
     fn from(g: GoPubSubRedisConfig) -> Self {
-        RedisConfig { channel: g.channel, redis: g.redis.map(Into::into) }
+        // Cabby only: Go's config has no such field.
+        RedisConfig { channel: g.channel, redis: g.redis.map(Into::into), ..RedisConfig::new() }
     }
 }
 

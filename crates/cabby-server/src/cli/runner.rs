@@ -357,6 +357,9 @@ impl Runner {
         if let Some(warning) = live_only_broadcast_warning(&self.config) {
             crate::metrics::log(live_only_level(self.broadcast_adapters_set), &warning, &context());
         }
+        if let Some(warning) = redis_channel_prefix_warning(&self.config) {
+            crate::metrics::log(Level::Warn, warning, &context());
+        }
 
         if self.config.public_mode {
             crate::metrics::log(Level::Warn, "Server is running in the public mode", &[]);
@@ -763,7 +766,11 @@ impl Runner {
                         .map_err(|e| CliError(e.message))?;
                         // Redis pub/sub on the same Redis: the broadcast script publishes (D-144).
                         let same_redis = subscriber.redis.as_ref() == Some(&c.redis);
-                        Arc::new(if same_redis { broker.publishing() } else { broker })
+                        Arc::new(if same_redis {
+                            broker.publishing().channel_prefix(&c.redis_pubsub.channel_prefix)
+                        } else {
+                            broker
+                        })
                     }
                     // Cabby only (D-071).
                     "postgres" => Arc::new(
@@ -1094,6 +1101,20 @@ fn live_only_broadcast_warning(c: &Config) -> Option<String> {
     Some(format!(
         "broadcasts through {adapters} are delivered live and not stored in history; use http or redisx to keep history"
     ))
+}
+
+/// A warning when the Redis broker has a key prefix of its own and Redis
+/// pub/sub no channel prefix: the key prefix separates the application's
+/// keys, while its pub/sub channels are the stream names and the internal
+/// channel, shared by every client of the Redis server.
+fn redis_channel_prefix_warning(c: &Config) -> Option<&'static str> {
+    let shared_channels = c.broker.adapter == "redis"
+        && c.pubsub_adapter == "redis"
+        && c.redis_broker.key_prefix != crate::broker::redis::DEFAULT_KEY_PREFIX
+        && c.redis_pubsub.channel_prefix.is_empty();
+    shared_channels.then_some(
+        "the Redis broker's key prefix separates this application's keys, not its Redis pub/sub channels; to share one Redis with another application, set --redis_pubsub_channel_prefix on every server of this application",
+    )
 }
 
 /// Whether the broadcast adapters differ from the default list (checked
@@ -1556,6 +1577,36 @@ Fix or remove the entry to silence this warning",
                 "Redis is configured but broadcasts are http,nats only; set CABBY_BROADCAST_ADAPTER to add redis or redisx"
             )
         );
+    }
+
+    /// With the Redis broker on a key prefix of its own and Redis pub/sub
+    /// without a channel prefix, the server says that the key prefix doesn't
+    /// separate pub/sub; not with the default key prefix, with a channel
+    /// prefix, or with another broker or pub/sub.
+    #[test]
+    fn a_key_prefix_without_a_channel_prefix_is_reported() {
+        let config = |broker: &str, pubsub: &str, key_prefix: &str, channel_prefix: &str| {
+            let mut c = Config::new();
+            c.broker.adapter = broker.to_owned();
+            c.pubsub_adapter = pubsub.to_owned();
+            c.redis_broker.key_prefix = key_prefix.to_owned();
+            c.redis_pubsub.channel_prefix = channel_prefix.to_owned();
+            c
+        };
+        assert_eq!(
+            redis_channel_prefix_warning(&config("redis", "redis", "staging", "")),
+            Some(
+                "the Redis broker's key prefix separates this application's keys, not its Redis pub/sub channels; to share one Redis with another application, set --redis_pubsub_channel_prefix on every server of this application"
+            )
+        );
+        assert_eq!(
+            redis_channel_prefix_warning(&config("redis", "redis", "__cabby__", "")),
+            None,
+            "default key prefix"
+        );
+        assert_eq!(redis_channel_prefix_warning(&config("redis", "redis", "staging", "staging")), None);
+        assert_eq!(redis_channel_prefix_warning(&config("redis", "nats", "staging", "")), None, "NATS pub/sub");
+        assert_eq!(redis_channel_prefix_warning(&config("memory", "redis", "staging", "")), None, "another broker");
     }
 
     /// Pins D-069: with a broker that keeps history, broadcasts through the

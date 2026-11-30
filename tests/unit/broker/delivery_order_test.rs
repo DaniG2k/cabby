@@ -272,6 +272,85 @@ fn deviation_d144_redis_broker_publishes_in_offset_order_on_a_redis_cluster() {
     cluster.delete_keys(&prefix);
 }
 
+/// regression-for: broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch
+/// regression-for: pubsub/redis_test.go#TestRedisCommon/Broadcast
+/// note: With a channel prefix (`[redis_pubsub] channel_prefix`), the publishing Redis broker's script publishes each message it stores on `<prefix>:<stream>`, the Go encoding with offset and epoch, and nothing on the stream's bare name (a marker published there afterwards is the first message there). not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn a_publishing_redis_broker_publishes_under_the_channel_prefix() {
+    rb::rust_only();
+    let scope = services::redis().scope("chanpfxpub");
+    let stream = scope.name("s");
+    let prefix = scope.name("app");
+    let mut prefixed = scope.subscriber(&format!("{prefix}:{stream}")).expect("subscriber");
+    let mut bare = scope.subscriber(&stream).expect("subscriber");
+    let broker = rb::new_broker(&scope, &Config::new(), None).publishing().channel_prefix(&prefix);
+    broker.start().expect("start");
+
+    broker.handle_broadcast(&msg(&stream, 0, 0)).expect("broadcast");
+    assert_eq!(vec![1], published_offsets(&published(&mut prefixed, 1), &stream));
+    scope.publish(&stream, "marker").expect("PUBLISH");
+    assert_eq!(vec![b"marker".to_vec()], published(&mut bare, 1), "nothing on the bare channel");
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch
+/// note: With a channel prefix, the documented ACL (`ACL_COMMANDS`, keys under the key prefix, `acl_channels(<channel prefix>)`: the channels under the prefix) lets a publishing broker store and publish; a user limited to the stream's bare channel can't, and the broadcast is not stored (Redis 7 and later check the permission before the script writes). not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn a_publishing_redis_broker_with_a_channel_prefix_needs_the_channels_under_it() {
+    rb::rust_only();
+    let scope = services::redis().scope("chanpfxacl");
+    let stream = scope.name("s");
+    let prefix = scope.name("app");
+    let attempt = |channels: &str| {
+        let user = format!("{}_{}", scope.prefix, channels.len());
+        let keys = format!("~{}:*", scope.prefix);
+        let mut acl = vec!["ACL", "SETUSER", &user, "reset", "on", ">pw", &keys, "resetchannels", channels];
+        acl.extend(rb::ACL_COMMANDS.split(' '));
+        scope.command(&acl).expect("ACL SETUSER");
+        let url = format!("redis://{user}:pw@{}/", services::redis().addr());
+        let result = rb::try_new_broker(&url, &Config::new(), &rb::options(&scope), None, None).and_then(|broker| {
+            let broker = broker.publishing().channel_prefix(&prefix);
+            broker.start()?;
+            broker.handle_broadcast(&msg(&stream, 0, 0))?;
+            Ok(broker.peak(&stream)?.map(|m| m.offset))
+        });
+        let _ = scope.command(&["CLIENT", "KILL", "USER", &user]);
+        let _ = scope.command(&["ACL", "DELUSER", &user]);
+        result
+    };
+    let mut subscriber = scope.subscriber(&format!("{prefix}:{stream}")).expect("subscriber");
+    assert_eq!(Ok(Some(1)), attempt(&rb::acl_channels(&prefix)), "with the channels under the prefix");
+    assert_eq!(1, published(&mut subscriber, 1).len());
+    let denied = attempt(&format!("&{stream}")).expect_err("with the bare channel only");
+    assert!(denied.message.contains("failed to add message to Redis stream"), "{denied}");
+    assert_eq!(Some(1), rb::new_broker(&scope, &Config::new(), None).peak(&stream).ok().flatten().map(|m| m.offset));
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch
+/// regression-for: redis/config_test.go#TestCluster
+/// note: With a channel prefix on a real three-node Redis Cluster, the publishing Redis broker's script publishes on `<prefix>:<stream>` from the stream's node, and a subscriber to that channel on every node gets the message (Redis Cluster forwards it). not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn a_publishing_redis_broker_with_a_channel_prefix_on_a_redis_cluster() {
+    rb::rust_only();
+    let cluster = services::redis_cluster();
+    let key_prefix = services::unique("chanpfxcluster");
+    let stream = format!("{key_prefix}:s");
+    let channel = format!("{key_prefix}:app:{stream}");
+    let mut subscribers: Vec<RespConn> =
+        cluster.nodes().iter().map(|n| cluster.subscriber(*n, &channel).expect("subscriber")).collect();
+    let options = rb::RedisBrokerConfig { key_prefix: key_prefix.clone(), ..rb::RedisBrokerConfig::new() };
+    let broker = rb::try_new_broker(&cluster.url, &Config::new(), &options, None, None)
+        .expect("broker")
+        .publishing()
+        .channel_prefix(&format!("{key_prefix}:app"));
+    broker.start().expect("start");
+
+    broker.handle_broadcast(&msg(&stream, 0, 0)).expect("broadcast");
+    for subscriber in &mut subscribers {
+        assert_eq!(vec![1], published_offsets(&published(subscriber, 1), &stream));
+    }
+    cluster.delete_keys(&key_prefix);
+}
+
 /// regression-for: node/broker_integration_test.go#TestIntegrationHistory_NATS/Subscribe_+_History
 /// regression-for: broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch
 /// note: Deviation D-144: 16 threads broadcast 1600 messages to one stream of the NATS broker (JetStream) with a recording broadcaster; it gets offsets 1 to 1600 in order. not_observable on Go: the live order of concurrent broadcasts varies from run to run.

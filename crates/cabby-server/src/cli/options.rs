@@ -65,7 +65,7 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 
 /// The last line of `--help` (D-061). Cabby-only settings (D-065) have no
 /// `ANYCABLE_*` name; a test checks that each one is named here.
-const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE and CABBY_POSTGRES_*.";
+const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE and CABBY_POSTGRES_*.";
 
 const SERVER: &str = "SERVER:";
 const SSL: &str = "SSL:";
@@ -1036,6 +1036,16 @@ fn redis_flags(c: &Config) -> Vec<Flag> {
                 "",
                 "Path to the client TLS private key file for mutual TLS with Redis",
                 |s, v| s.c.redis.tls_client_key_path = v,
+            ),
+            // Cabby only: no `ANYCABLE_*` alias.
+            with_env(
+                str_flag(
+                    "redis_pubsub_channel_prefix",
+                    &c.redis_pubsub.channel_prefix,
+                    "Prefix of the Redis pub/sub channels, so applications can share one Redis (Cabby only)",
+                    |s, v| s.c.redis_pubsub.channel_prefix = v,
+                ),
+                &["CABBY_REDIS_PUBSUB_CHANNEL_PREFIX"],
             ),
             // Cabby only (D-115): no `ANYCABLE_*` alias.
             with_env(
@@ -2185,6 +2195,36 @@ mod tests {
         assert_eq!("__cabby__", res.unwrap().0.redis_broker.key_prefix, "no ANYCABLE_* alias");
     }
 
+    /// `--redis_pubsub_channel_prefix` is Cabby-only
+    /// (`CABBY_REDIS_PUBSUB_CHANNEL_PREFIX`, no `ANYCABLE_*` alias, `[redis_pubsub]`
+    /// `channel_prefix` in a file) and unset by default.
+    #[test]
+    fn redis_pubsub_channel_prefix_flag_cabby_env_and_file_key() {
+        let prefix = |args: &[&str], env: &[(&str, &str)]| run(args, env).0.unwrap().0.redis_pubsub.channel_prefix;
+        assert_eq!("", prefix(&[], &[]));
+        assert_eq!("staging", prefix(&["--redis_pubsub_channel_prefix=staging"], &[]));
+        assert_eq!("staging", prefix(&[], &[("CABBY_REDIS_PUBSUB_CHANNEL_PREFIX", "staging")]));
+        assert_eq!(
+            "a",
+            prefix(&["--redis_pubsub_channel_prefix=a"], &[("CABBY_REDIS_PUBSUB_CHANNEL_PREFIX", "b")]),
+            "the command line wins"
+        );
+        assert_eq!("", prefix(&[], &[("ANYCABLE_REDIS_PUBSUB_CHANNEL_PREFIX", "x")]), "no ANYCABLE_* alias");
+
+        let file = std::env::temp_dir().join(format!("cabby-channel-prefix-{}.toml", std::process::id()));
+        std::fs::write(&file, "[redis_pubsub]\nchannel_prefix = \"from_file\"\n").unwrap();
+        let args = ["cabby", "--config-path", file.to_str().unwrap()];
+        let (c, _) = new_config_from_cli_to(&args, &EnvMap::new(), vec![], &mut Vec::new()).unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert_eq!("from_file", c.redis_pubsub.channel_prefix);
+
+        let (_, out) = run(&["--help"], &[]);
+        assert!(
+            out.contains("--redis_pubsub_channel_prefix value") && out.contains("[$CABBY_REDIS_PUBSUB_CHANNEL_PREFIX]"),
+            "{out}"
+        );
+    }
+
     /// Pins D-115: `--redis_sentinel_tls` is Cabby-only (`CABBY_REDIS_SENTINEL_TLS`,
     /// no `ANYCABLE_*` alias), off by default, and reaches every adapter's copy
     /// of the Redis settings.
@@ -2432,7 +2472,7 @@ mod tests {
         ]
         .into_iter()
         .chain(postgres)
-        .chain(["CABBY_REDIS_SENTINEL_TLS", "CABBY_METRICS_NAMESPACE"])
+        .chain(["CABBY_REDIS_PUBSUB_CHANNEL_PREFIX", "CABBY_REDIS_SENTINEL_TLS", "CABBY_METRICS_NAMESPACE"])
         .collect();
         assert_eq!(cabby_only, expected);
         for v in &cabby_only {
