@@ -357,8 +357,9 @@ impl Runner {
             crate::metrics::log(Level::Warn, warning, &context());
         }
 
-        if self.config.public_mode {
-            crate::metrics::log(Level::Warn, "Server is running in the public mode", &[]);
+        if let Some((warning, config_context)) = access_warning(&self.config) {
+            let attrs = if config_context { context().to_vec() } else { Vec::new() };
+            crate::metrics::log(Level::Warn, warning, &attrs);
         }
 
         for warning in redis_tls_warnings(&self.config) {
@@ -1145,6 +1146,12 @@ warning",
         .collect()
 }
 
+/// The startup warning about who may connect, with whether it carries
+/// `context=config`: upstream's public mode line.
+fn access_warning(c: &Config) -> Option<(&'static str, bool)> {
+    c.public_mode.then_some(("Server is running in the public mode", false))
+}
+
 /// The log record of a start-up note (D-060, D-061, D-086). An environment conflict
 /// names both variables and never their values, which may be secrets.
 fn note_record(note: &StartupNote) -> (Level, String, Vec<Attr>) {
@@ -1418,6 +1425,40 @@ Fix or remove the entry to silence this warning",
         c.server.allowed_origins = "*.example.com, http://localhost:3000,https://*.example.com".into();
         c.api.cors_hosts = String::new();
         assert_eq!(allowed_origins_warnings(&c), Vec::<String>::new());
+    }
+
+    /// When the WebSocket endpoint accepts every origin (`allowed_origins`
+    /// empty, the default, or with a `*` host), one warning at startup says
+    /// that pages on any site can open connections with the user's cookies and
+    /// names the setting; none when the setting names the allowed origins. In
+    /// the public mode, upstream's warning says it instead of a second line.
+    #[test]
+    fn a_startup_warning_says_when_every_origin_is_allowed() {
+        const EVERY_ORIGIN: &str = "allowed_origins allows every origin: pages on any site can open WebSocket \
+connections in a user's browser, with the user's cookies. Set allowed_origins (--allowed_origins, \
+CABBY_ALLOWED_ORIGINS) to your application's origins to silence this warning";
+        let with_origins = |origins: &str, public: bool| {
+            let mut c = Config::new();
+            c.server.allowed_origins = origins.to_owned();
+            c.public_mode = public;
+            access_warning(&c)
+        };
+        for every in ["", "*", "https://*"] {
+            assert_eq!(Some((EVERY_ORIGIN, true)), with_origins(every, false), "{every:?}");
+        }
+        for limited in ["app.example.com", "https://app.example.com,*.example.com"] {
+            assert_eq!(None, with_origins(limited, false), "{limited:?}");
+        }
+
+        assert_eq!(
+            Some((
+                "Server is running in the public mode; allowed_origins allows every origin, so pages on any site \
+can open WebSocket connections too (set allowed_origins to limit them)",
+                false
+            )),
+            with_origins("", true)
+        );
+        assert_eq!(Some(("Server is running in the public mode", false)), with_origins("app.example.com", true));
     }
 
     /// Pins D-081: TLS without verification (turned off, D-138), and TLS asked

@@ -184,8 +184,17 @@ fn logprobe(debug: bool) -> (String, Vec<String>, Vec<u16>) {
 /// presence to remove; Cabby does not (D-140).
 const NO_PRESENCE_TO_REMOVE: &str = "ERR failed to remove presence ";
 
+/// Go's lines that Cabby writes differently, each with Cabby's: in the public
+/// mode with every origin allowed, the public mode warning says so.
+const CABBY_LINES: &[(&str, &str)] = &[(
+    "WRN Server is running in the public mode",
+    "WRN Server is running in the public mode; allowed_origins allows every origin, so pages on any site can open \
+WebSocket connections too (set allowed_origins to limit them)",
+)];
+
 /// `expected` for the backend under test: on Cabby, without the line of
-/// D-140 and with `rust_only` (its debug line) instead.
+/// D-140 and with `rust_only` (its debug line) instead, and with the
+/// [`CABBY_LINES`] in place of Go's.
 fn for_backend<'a>(expected: &[&'a str], rust_only: &[&'a str]) -> Vec<&'a str> {
     match cabby_testkit::backend() {
         cabby_testkit::Backend::Go => expected.to_vec(),
@@ -193,6 +202,7 @@ fn for_backend<'a>(expected: &[&'a str], rust_only: &[&'a str]) -> Vec<&'a str> 
             .iter()
             .copied()
             .filter(|l| !l.starts_with(NO_PRESENCE_TO_REMOVE))
+            .map(|l| CABBY_LINES.iter().find(|(go, _)| *go == l).map_or(l, |(_, cabby)| *cabby))
             .chain(rust_only.iter().copied())
             .collect(),
     }
@@ -377,7 +387,7 @@ fn broadcast_and_presence_lines_match_go_at_debug_level() {
     // exits is a race in Go.
     let shutdown_race = ["DBG WebSocket close error ", "DBG WebSocket session completed "];
     lines.retain(|l| !(shutdown_race.iter().any(|p| l.starts_with(p)) && l.contains("sid=SID2")));
-    assert_lines(&lines, BROADCASTS_DEBUG, &output);
+    assert_lines(&lines, &for_backend(BROADCASTS_DEBUG, &[]), &output);
 }
 
 /// An HTTP RPC application that accepts connections and subscriptions but

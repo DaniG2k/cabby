@@ -85,6 +85,12 @@ impl AllowedOrigins {
         self.entries.is_none()
     }
 
+    /// Whether pages on every site are allowed: the setting is empty, or an
+    /// entry's host is `*` (`*`, `https://*`).
+    pub fn allows_every_site(&self) -> bool {
+        self.allows_any()
+    }
+
     /// Whether an `Origin` header value (empty when absent) is allowed.
     pub fn allows(&self, origin: &str) -> bool {
         let Some(entries) = &self.entries else {
@@ -314,6 +320,18 @@ mod tests {
 
     fn allows(setting: &str, origin: &str) -> bool {
         AllowedOrigins::new(setting).allows(origin)
+    }
+
+    /// Every site is allowed when the setting is empty or an entry's host is
+    /// `*`; not when every entry names hosts, or none can match.
+    #[test]
+    fn allows_every_site_when_empty_or_a_host_is_any() {
+        for every in ["", "*", "example.com, *", "https://*", "http://*:8080"] {
+            assert!(AllowedOrigins::new(every).allows_every_site(), "{every:?}");
+        }
+        for limited in ["example.com", "*.example.com", "*example.com", "https://app.example.com", "ftp://x", ","] {
+            assert!(!AllowedOrigins::new(limited).allows_every_site(), "{limited:?}");
+        }
     }
 
     fn invalid(setting: &str) -> Vec<(String, EntryProblem)> {
