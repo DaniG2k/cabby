@@ -274,7 +274,9 @@ impl ListenSink for Forward {
     }
 
     fn connected(&self, _reconnected: bool) {
-        self.catch_up.restored();
+        // On the task that reports this connection's loss, later: the current
+        // connection is this one.
+        self.catch_up.restored(self.catch_up.generation());
     }
 
     fn lost(&self) {

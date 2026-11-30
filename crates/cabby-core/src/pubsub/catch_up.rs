@@ -12,6 +12,12 @@
 //! stream's lock: every message once, in offset order. The missed messages
 //! reach clients as ordinary live messages.
 //!
+//! A loss before a stream is caught up sends it back to waiting: it keeps
+//! the messages it holds, what a read made before the loss returns is
+//! dropped, and the stream is read again from its position once the
+//! connection is back. A restore reported for a connection that was lost
+//! since ([`CatchUp::generation`]) is ignored.
+//!
 //! Holding the live messages is what makes this work: a message that arrives
 //! after the resubscription is also in a read made after it, and handing it
 //! over first would move the position past the messages the read still has to
@@ -312,8 +318,11 @@ struct Shared {
     work: Condvar,
     seeds: Mutex<Seeds>,
     seeding: Condvar,
+    /// Held by [`CatchUp::lost`] and [`CatchUp::restored`]: one change of
+    /// the connection at a time.
+    changes: Mutex<()>,
     /// Counts the losses of the connection: a position read before one is
-    /// not used after it.
+    /// not used after it, and a restore taken before one is ignored.
     generation: AtomicU64,
     /// Lost and not restored since.
     down: AtomicBool,
@@ -322,6 +331,12 @@ struct Shared {
     deadline: Duration,
     seed_delay: Duration,
 }
+
+/// A connection that came up, for [`CatchUp::restored`]: taken with
+/// [`CatchUp::generation`] when it comes up, it no longer counts once that
+/// connection is lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Generation(u64);
 
 /// Remembers what a subscriber handed over and delivers what was missed
 /// while its connection was down (see the module docs). Hands everything to
@@ -348,6 +363,7 @@ impl CatchUp {
                 work: Condvar::new(),
                 seeds: Mutex::default(),
                 seeding: Condvar::new(),
+                changes: Mutex::default(),
                 generation: AtomicU64::new(0),
                 down: AtomicBool::new(false),
                 rounds: AtomicU64::new(0),
@@ -405,28 +421,46 @@ impl CatchUp {
     }
 
     /// The connection is lost: the streams with a position hold their live
-    /// messages until they are caught up.
+    /// messages until they are caught up, those still being caught up
+    /// included.
     pub fn lost(&self) {
         let shared = &self.shared;
         if !self.is_enabled() {
             return;
         }
+        let _change = lock(&shared.changes);
         shared.generation.fetch_add(1, Ordering::AcqRel);
         shared.down.store(true, Ordering::Release);
         for (_, lane) in shared.lanes.all() {
             let mut st = lock(&lane.0);
-            if st.position != StreamPosition::Unknown && st.hold.is_none() {
+            if let Some(hold) = &mut st.hold {
+                // A read already made may lack what is published from now on:
+                // it no longer counts, and the stream is read once the
+                // connection is back.
+                hold.round = 0;
+            } else if st.position != StreamPosition::Unknown {
                 st.hold = Some(Hold { round: 0, held: Vec::new() });
             }
         }
     }
 
-    /// The connection is back and every stream is subscribed again: the
-    /// held streams are read from their positions (nothing happens unless
-    /// the connection was lost).
-    pub fn restored(&self) {
+    /// The current connection, for [`CatchUp::restored`]: taken when the
+    /// connection comes up.
+    pub fn generation(&self) -> Generation {
+        Generation(self.shared.generation.load(Ordering::Acquire))
+    }
+
+    /// The connection taken as `connection` is back and every stream is
+    /// subscribed again: the held streams are read from their positions
+    /// (nothing happens unless the connection was lost, or when it was lost
+    /// again since `connection` was taken).
+    pub fn restored(&self, connection: Generation) {
         let shared = &self.shared;
-        if !self.is_enabled() || !shared.down.swap(false, Ordering::AcqRel) {
+        if !self.is_enabled() {
+            return;
+        }
+        let _change = lock(&shared.changes);
+        if self.generation() != connection || !shared.down.swap(false, Ordering::AcqRel) {
             return;
         }
         let id = shared.rounds.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1250,6 +1284,11 @@ mod tests {
             wait_until("the position is known", || lock(&lane.0).position != StreamPosition::Unknown);
         }
 
+        /// The connection is back, with every stream subscribed.
+        fn restore(&self) {
+            self.catch_up.restored(self.catch_up.generation());
+        }
+
         /// A message stored and delivered live.
         fn live(&self, stream: &str, data: &str) -> StreamMessage {
             let m = self.broker.store(stream, data);
@@ -1280,7 +1319,7 @@ mod tests {
         f.catch_up.lost();
         f.broker.block("s");
         let missed: Vec<StreamMessage> = (2..=4).map(|n| f.broker.store("s", &n.to_string())).collect();
-        f.catch_up.restored();
+        f.restore();
         wait_until("the read starts", || f.broker.reads_of("s") > 0);
         // Live again: the last missed message arrives live too, then later ones.
         f.catch_up.broadcast(&missed[2]);
@@ -1305,7 +1344,7 @@ mod tests {
         f.catch_up.lost();
         f.broker.store("s", "missed");
         f.broker.store("empty", "missed");
-        f.catch_up.restored();
+        f.restore();
         f.wait_handed("s", &["missed"]);
         f.wait_handed("empty", &["missed"]);
     }
@@ -1317,7 +1356,7 @@ mod tests {
         f.live("s", "1");
         let reads = f.broker.reads_of("s");
         f.catch_up.lost();
-        f.catch_up.restored();
+        f.restore();
         wait_until("the hold ends", || f.held("s").is_none());
         f.live("s", "2");
         f.wait_handed("s", &["1", "2"]);
@@ -1334,7 +1373,7 @@ mod tests {
         f.catch_up.lost();
         f.broker.store("gone", "2");
         f.broker.store("never", "1");
-        f.catch_up.restored();
+        f.restore();
         let other = f.broker.store("never", "2");
         f.catch_up.broadcast(&other);
         f.wait_handed("never", &["2"]);
@@ -1352,7 +1391,7 @@ mod tests {
         for n in 2..=8 {
             f.broker.store("s", &n.to_string());
         }
-        f.catch_up.restored();
+        f.restore();
         f.wait_handed("s", &["1", "6", "7", "8"]);
     }
 
@@ -1364,7 +1403,7 @@ mod tests {
         f.catch_up.lost();
         f.broker.memory.set_epoch("new");
         f.broker.store("s", "2");
-        f.catch_up.restored();
+        f.restore();
         // The memory broker reports every kept message in its current epoch.
         f.wait_handed("s", &["1", "1", "2"]);
         f.live("s", "3");
@@ -1378,7 +1417,7 @@ mod tests {
         f.live("s", "1");
         f.catch_up.lost();
         f.broker.block("s");
-        f.catch_up.restored();
+        f.restore();
         wait_until("the read starts", || f.broker.reads_of("s") > 0);
         f.subscribe("new");
         f.live("new", "1");
@@ -1399,7 +1438,7 @@ mod tests {
         f.catch_up.lost();
         f.broker.block("s");
         f.broker.store("s", "2");
-        f.catch_up.restored();
+        f.restore();
         wait_until("the read starts", || f.broker.reads_of("s") > 0);
         f.live("s", "3");
         f.catch_up.shutdown();
@@ -1426,7 +1465,7 @@ mod tests {
         for s in &streams {
             f.broker.store(s, "2");
         }
-        f.catch_up.restored();
+        f.restore();
         for s in &streams[1..] {
             f.wait_handed(s, &["1", "2"]);
             f.live(s, "3");
@@ -1448,7 +1487,7 @@ mod tests {
         f.catch_up.lost();
         f.broker.store("s", "2");
         f.broker.failures.store(5, Ordering::SeqCst);
-        f.catch_up.restored();
+        f.restore();
         f.live("s", "3");
         f.wait_handed("s", &["1", "2", "3"]);
     }
@@ -1461,7 +1500,7 @@ mod tests {
         f.catch_up.lost();
         f.broker.store("s", "2");
         f.broker.failures.store(usize::MAX, Ordering::SeqCst);
-        f.catch_up.restored();
+        f.restore();
         f.live("s", "3");
         f.wait_handed("s", &["1", "3"]);
         f.live("s", "4");
@@ -1475,7 +1514,7 @@ mod tests {
         f.live("s", "0");
         f.catch_up.lost();
         f.broker.block("s");
-        f.catch_up.restored();
+        f.restore();
         wait_until("the read starts", || f.broker.reads_of("s") > 0);
         for n in 1..=HOLD_LIMIT {
             f.live("s", &n.to_string());
@@ -1500,7 +1539,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         let lane = f.catch_up.shared.lane("s").expect("a lane");
         assert_eq!(StreamPosition::Unknown, lock(&lane.0).position);
-        f.catch_up.restored();
+        f.restore();
         wait_until("the position is read again", || lock(&lane.0).position != StreamPosition::Unknown);
         f.live("s", "later");
         f.wait_handed("s", &["later"]);
@@ -1514,7 +1553,7 @@ mod tests {
         assert!(!catch_up.is_enabled());
         catch_up.subscribed("s");
         catch_up.lost();
-        catch_up.restored();
+        catch_up.restored(catch_up.generation());
         catch_up.broadcast(&msg("e", 1));
         assert_eq!(0, catch_up.streams());
         assert_eq!(1, lock(&node.handed).len());
@@ -1549,7 +1588,7 @@ mod tests {
         assert_eq!(Vec::<usize>::new(), f.broker.position_requests());
         f.catch_up.lost();
         f.broker.store("s", "missed");
-        f.catch_up.restored();
+        f.restore();
         f.wait_handed("s", &["1", "missed"]);
     }
 
@@ -1599,7 +1638,7 @@ mod tests {
         f.catch_up.subscribed("s");
         std::thread::sleep(SEED_DELAY_IN_TESTS * 5);
         assert_eq!(vec![1], f.broker.position_requests(), "nothing asked while down");
-        f.catch_up.restored();
+        f.restore();
         wait_until("the new stream is asked for", || f.broker.position_requests().len() == 2);
     }
 
@@ -1610,7 +1649,7 @@ mod tests {
         f.live("s", "1");
         f.catch_up.lost();
         let late = f.broker.store("s", "2");
-        f.catch_up.restored();
+        f.restore();
         f.wait_handed("s", &["1", "2"]);
         wait_until("the hold ends", || f.held("s").is_none());
         // A publication queued while the connection was down arrives now.
@@ -1628,14 +1667,14 @@ mod tests {
         f.live("s", "1");
         f.catch_up.lost();
         f.broker.store("s", "2");
-        f.catch_up.restored();
+        f.restore();
         let mut reader = f.start_read().expect("the stream is read");
         reader.read_history();
         f.catch_up.lost();
         f.broker.store("s", "3");
         assert!(f.finish_read(reader, true).is_none());
         assert_eq!(vec!["1"], f.handed("s"), "a read made before the loss delivers nothing after it");
-        f.catch_up.restored();
+        f.restore();
         f.read_all();
         f.live("s", "4");
         assert_eq!(vec!["1", "2", "3", "4"], f.handed("s"));
@@ -1650,11 +1689,12 @@ mod tests {
         f.broker.store("s", "2");
         // The connection comes back, and is lost again before its restore is
         // reported.
+        let back = f.catch_up.generation();
         f.catch_up.lost();
-        f.catch_up.restored();
-        f.read_all();
+        f.catch_up.restored(back);
+        assert_eq!(0, f.queued_reads(), "nothing is read while the connection is down");
         f.broker.store("s", "3");
-        f.catch_up.restored();
+        f.restore();
         f.read_all();
         f.live("s", "4");
         assert_eq!(vec!["1", "2", "3", "4"], f.handed("s"));

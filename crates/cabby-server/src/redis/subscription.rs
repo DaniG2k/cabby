@@ -363,7 +363,9 @@ impl Session {
             {
                 return End::Lost(format!("heartbeat failed: {e}"));
             }
-            catch_up.restored();
+            // On the task that reports this connection's loss, later: the current
+            // connection is this one.
+            catch_up.restored(catch_up.generation());
         }
 
         let mut heartbeat = interval(HEARTBEAT_INTERVAL);

@@ -188,9 +188,11 @@ impl ConnectionEvents {
                 log_info!(self.log, "connection restored", "url" => self.connected_url());
                 if let (Some(catch_up), Some(client)) = (&self.catch_up, self.client.get()) {
                     let (catch_up, client) = (Arc::clone(catch_up), client.clone());
+                    // Reported late: ignored if this connection is lost first.
+                    let connection = catch_up.generation();
                     runtime().spawn(async move {
                         resubscribed(&client).await;
-                        catch_up.restored();
+                        catch_up.restored(connection);
                     });
                 }
             }
@@ -230,8 +232,9 @@ impl ConnectionEvents {
 /// before any later command, and the server applies a connection's commands
 /// in order, so a message on a subscription made now comes back after them.
 /// The connection event comes before the subscriptions are sent, and this
-/// subscription is made after they are. If no answer comes (the connection
-/// broke again), the catch-up reads anyway: what the history holds then.
+/// subscription is made after they are. If no answer comes, the catch-up
+/// reads anyway (what the history holds then), unless the connection broke
+/// again meanwhile: then the next connection's catch-up reads.
 async fn resubscribed(client: &Client) {
     use tokio_stream::StreamExt;
 
