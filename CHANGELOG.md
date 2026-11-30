@@ -14,21 +14,22 @@ Differences from the AnyCable Go server are listed by ID in
 
 - Presence across servers with the Redis broker (`--broker=redis`, D-143): every server on the
   same Redis and key prefix lists the same members of a stream or presence channel (the Action
-  Cable `presence` command, the Pusher member list and users endpoints), each user once. A join
-  is announced once in the cluster, when a user's first session anywhere joins, and a leave once,
+  Cable `presence` command, the Pusher member list and users endpoints), each user once. A join is
+  announced once in the cluster, when a user's first session anywhere joins, and a leave once,
   when the user's last session anywhere leaves or expires: a user with sockets on two servers is
-  no longer announced twice, and closing one of them no longer announces a leave. The members
-  of a server that stops without a shutdown leave `presence_ttl` after their last touch,
-  announced once by a surviving server. Touches are sent in batches by a background thread and
-  never make a session wait for Redis; presence that Redis lost comes back with the sessions'
-  next touches. Every join and leave is recorded in Redis with the change and delivered at least
-  once: a lost reply or a server that dies at a bad moment no longer loses it. When every server
-  lost Redis for a while, touches come before expiry, so connected members are not announced as
-  leaving. A restored session (`X-ANYCABLE-RESTORE-SID`) keeps its presence on the server that
-  restores it, and an unsubscribe from a stream without presence costs no round trip. Needs
-  Redis 6 or later; the ACL in [`docs/redis-broker.md`](docs/redis-broker.md#redis-acl) lists
-  the extra commands. The memory and SQLite brokers keep presence per server, and the NATS and
-  Postgres brokers keep none.
+  no longer announced twice, and closing one of them no longer announces a leave. The members of a
+  server that stops without a shutdown leave `presence_ttl` after their last touch, announced once
+  by a surviving server. Touches are sent in batches by a background thread and never make a
+  session wait for Redis; presence that Redis lost comes back with the sessions' next touches.
+  Every join and leave is recorded in Redis with the change and delivered at least once: a lost
+  reply or a server that dies at a bad moment no longer loses it. When every server lost Redis for
+  a while, touches come before expiry, so connected members are not announced as leaving. A
+  restored session (`X-ANYCABLE-RESTORE-SID`) keeps its presence on the server that restores it,
+  presence set by the application (0.5.9) holds on every server, also after a restore on another
+  one, and an unsubscribe from a stream without presence costs no round trip. Needs Redis 6 or
+  later; the ACL in [`docs/redis-broker.md`](docs/redis-broker.md#redis-acl) lists the extra
+  commands. The memory and SQLite brokers keep presence per server, and the NATS and Postgres
+  brokers keep none.
 - Recovery metrics (D-145): `history_requests_total` (client requests for stream history over
   WebSocket, SSE and Durable Streams), `rejected_history_requests_total` (those answered with
   `reject_history` or `410 Gone`), `history_msg_total` (messages sent from history),

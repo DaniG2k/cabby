@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 305
+      "cases": 307
     },
     "translation": {
       "reviewed": 919,
@@ -28978,6 +28978,16 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "conformance::presence_cluster::deviation_d143_a_restored_session_keeps_presence_set_by_the_application",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state",
+        "ef995afb:node/node_test.go#TestPresence/leave_on_unsubscribe"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "conformance::presence_cluster::deviation_d143_action_cable_members_of_a_killed_server_leave_once",
       "relation": "regression",
       "links": [
@@ -29002,6 +29012,16 @@
       "relation": "regression",
       "links": [
         "ef995afb:broker/memory_test.go#TestMemory_Presence"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::presence_cluster::deviation_d143_presence_set_by_the_application_holds_across_servers",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/node_test.go#TestPresence/join_on_perform",
+        "ef995afb:node/node_test.go#TestPresence/join_on_subscribe"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"

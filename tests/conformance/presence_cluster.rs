@@ -15,7 +15,9 @@
 
 use std::time::{Duration, Instant};
 
+use cabby_core::protos;
 use cabby_testkit::cable_client::{CableClient, Options};
+use cabby_testkit::fake_rpc::{FakeRpc, Method, Reply};
 use cabby_testkit::redis_broker as rb;
 use cabby_testkit::services::{self, RedisScope};
 use cabby_testkit::sqlite_broker::{self as ext, DEADLINE, EXT_PROTOCOL};
@@ -585,4 +587,198 @@ fn model_run(seed: u64, steps: u64) {
             }
         }
     }
+}
+
+/// The application of the tests of presence set by the application: it
+/// welcomes every connection with its session ID (session recovery), streams
+/// every subscription from `stream` with presence enabled on it, and its
+/// answer to a subscription to the channel `Joined` also joins it to presence
+/// as `1` (`join_presence` in `subscribed`). A perform answers with the
+/// presence event its data names: `{"join": {"id": ..., "name": ...}}` or
+/// `{"leave": "<id>"}`.
+fn presence_app(stream: &str) -> FakeRpc {
+    let fake = ext::session_app();
+    let stream = stream.to_owned();
+    fake.on(Method::Command).reply(Reply::with(move |call| {
+        let cmd = call.request.command();
+        let channel: Value = serde_json::from_str(&cmd.identifier).unwrap_or(Value::Null);
+        let success = protos::Status::Success as i32;
+        let response = match cmd.command.as_str() {
+            "subscribe" => protos::CommandResponse {
+                status: success,
+                streams: vec![stream.clone()],
+                transmissions: vec![json!({"identifier": cmd.identifier, "type": "confirm_subscription"}).to_string()],
+                env: Some(protos::EnvResponse {
+                    istate: [("$p".to_owned(), stream.clone())].into_iter().collect(),
+                    ..Default::default()
+                }),
+                presence: (channel["channel"] == "Joined")
+                    .then(|| app_presence(&json!({"join": {"id": "1", "name": "one"}}))),
+                ..Default::default()
+            },
+            "message" => protos::CommandResponse {
+                status: success,
+                presence: Some(app_presence(&serde_json::from_str(&cmd.data).expect("a perform's data"))),
+                ..Default::default()
+            },
+            _ => protos::CommandResponse { status: success, stop_streams: true, ..Default::default() },
+        };
+        response.into()
+    }));
+    fake
+}
+
+/// The presence event of an application's answer, as `script` names it.
+fn app_presence(script: &Value) -> protos::PresenceResponse {
+    match script.get("join") {
+        Some(join) => protos::PresenceResponse {
+            r#type: "join".into(),
+            id: join["id"].as_str().expect("an id").into(),
+            info: json!({"name": join["name"]}).to_string(),
+            ttl: 0,
+        },
+        None => protos::PresenceResponse {
+            r#type: "leave".into(),
+            id: script["leave"].as_str().expect("a leave").into(),
+            ..Default::default()
+        },
+    }
+}
+
+/// Two servers on the scope's Redis with [`presence_app`].
+fn app_servers(scope: &RedisScope, fake: &FakeRpc) -> (Sut, Sut) {
+    let rpc = format!("--rpc_host={}", fake.http_url());
+    let extra = [rpc.as_str(), "--disconnect_mode=never", "--presence_ttl=3", "--redis_broker_timeout=1"];
+    (rb::start(scope, &extra), rb::start(scope, &extra))
+}
+
+/// Subscribes to the application's `channel` and returns its identifier.
+fn subscribe_to(client: &mut CableClient, channel: &str) -> String {
+    let id = json!({"channel": channel}).to_string();
+    client.send(&json!({"command": "subscribe", "identifier": id}));
+    let ack = client.receive_within(DEADLINE).expect("subscription reply");
+    assert_eq!(Some("confirm_subscription"), ack["type"].as_str(), "{ack}");
+    id
+}
+
+/// A perform whose answer carries the presence event `script` names.
+fn perform(client: &mut CableClient, id: &str, script: Value) {
+    client.send(&json!({"command": "message", "identifier": id, "data": script.to_string()}));
+}
+
+/// The client's own `join` (as `999`) and `leave`, which the node refuses:
+/// the `presence` reply that follows still lists `expected`, and no presence
+/// event came before it.
+fn refused_join_and_leave(client: &mut CableClient, id: &str, expected: &[(String, String)]) {
+    join(client, id, "999", "other");
+    client.send(&json!({"command": "leave", "identifier": id}));
+    assert_eq!((expected.to_vec(), vec![]), members(client, id), "the client's join and leave change nothing");
+}
+
+/// The presence events each client receives before the broadcast `marker`.
+fn events_before_all(sut: &Sut, stream: &str, clients: &mut [&mut CableClient], marker: &str) -> Vec<Vec<Value>> {
+    ext::broadcast(sut, stream, marker);
+    clients.iter_mut().map(|c| events_before(c, marker)).collect()
+}
+
+/// regression-for: node/node_test.go#TestPresence/join_on_subscribe
+/// regression-for: node/node_test.go#TestPresence/join_on_perform
+/// note: Deviation D-143 with the rule of Cabby 0.5.9 (presence set by the application): two cabby processes with --broker=redis on one Redis and an application whose answer to a subscription to `Joined` joins it to presence as `1`. A client subscribes on server one: an observer on each server gets one join. The client's own `join` (as `999`) and `leave` are refused: both servers still list `1`, and no event reaches anyone. The application's leave (a perform on server one) reaches both observers once and empties the list on both servers; the client's own commands stay refused; the application's join as `2` reaches both observers and both servers list it.
+/// note: ordering: a `presence` reply marks the client's earlier commands as handled; a broadcast after it is a marker every subscriber receives after the presence events published before. not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d143_presence_set_by_the_application_holds_across_servers() {
+    rb::rust_only();
+    let scope = services::redis().scope("d143pa");
+    let stream = scope.name("room");
+    let fake = presence_app(&stream);
+    let (one, two) = app_servers(&scope, &fake);
+
+    let (mut obs1, _) = ext::connect(&one, None);
+    let id1 = subscribe_to(&mut obs1, "Enabled");
+    let (mut obs2, _) = ext::connect(&two, None);
+    let id2 = subscribe_to(&mut obs2, "Enabled");
+    scope.wait_numsub(&stream, 2, DEADLINE).unwrap_or_else(|e| panic!("{e:#}"));
+
+    let (mut client, _) = ext::connect(&one, None);
+    let id = subscribe_to(&mut client, "Joined");
+    assert_eq!(joined(&id1, "1", "one"), next_event(&mut obs1, DEADLINE));
+    assert_eq!(joined(&id2, "1", "one"), next_event(&mut obs2, DEADLINE));
+    assert_eq!(joined(&id, "1", "one"), next_event(&mut client, DEADLINE));
+
+    let one_listed = vec![member("1", "one")];
+    refused_join_and_leave(&mut client, &id, &one_listed);
+    assert_eq!((one_listed.clone(), vec![]), members(&mut obs2, &id2), "server two lists the application's member");
+    let none = vec![Vec::<Value>::new(); 3];
+    assert_eq!(none, events_before_all(&two, &stream, &mut [&mut obs1, &mut obs2, &mut client], "refused"));
+
+    perform(&mut client, &id, json!({"leave": "1"}));
+    assert_eq!(left(&id1, "1"), next_event(&mut obs1, DEADLINE));
+    assert_eq!(left(&id2, "1"), next_event(&mut obs2, DEADLINE));
+    assert_eq!(left(&id, "1"), next_event(&mut client, DEADLINE));
+    refused_join_and_leave(&mut client, &id, &[]);
+    assert_eq!((vec![], vec![]), members(&mut obs2, &id2));
+
+    perform(&mut client, &id, json!({"join": {"id": "2", "name": "two"}}));
+    assert_eq!(joined(&id1, "2", "two"), next_event(&mut obs1, DEADLINE));
+    assert_eq!(joined(&id2, "2", "two"), next_event(&mut obs2, DEADLINE));
+    assert_eq!(joined(&id, "2", "two"), next_event(&mut client, DEADLINE));
+    let two_listed = vec![member("2", "two")];
+    refused_join_and_leave(&mut client, &id, &two_listed);
+    assert_eq!((two_listed, vec![]), members(&mut obs2, &id2));
+    assert_eq!(none, events_before_all(&one, &stream, &mut [&mut obs1, &mut obs2, &mut client], "after"));
+}
+
+/// regression-for: node/node_test.go#TestPresence/leave_on_unsubscribe
+/// regression-for: node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state
+/// note: Deviation D-143 with the rule of Cabby 0.5.9: the application joins a client's subscription to presence as `1` on server one; the client reconnects to server two and restores its session (X-ANYCABLE-RESTORE-SID). The restored session keeps both its presence (moved, no leave and no join for the observers on either server) and the application's hold on it: its own `join` and `leave` are refused on server two. The application's leave (a perform on server two) reaches both observers once. Unsubscribing ends the application's hold: subscribed again to a channel that only enables presence, the client's own join as `42` reaches both observers and both servers list it.
+/// note: ordering: as `deviation_d143_presence_set_by_the_application_holds_across_servers`. not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d143_a_restored_session_keeps_presence_set_by_the_application() {
+    rb::rust_only();
+    let scope = services::redis().scope("d143par");
+    let stream = scope.name("room");
+    let fake = presence_app(&stream);
+    let (one, two) = app_servers(&scope, &fake);
+
+    let (mut obs1, _) = ext::connect(&one, None);
+    let id1 = subscribe_to(&mut obs1, "Enabled");
+    let (mut obs2, _) = ext::connect(&two, None);
+    let id2 = subscribe_to(&mut obs2, "Enabled");
+    scope.wait_numsub(&stream, 2, DEADLINE).unwrap_or_else(|e| panic!("{e:#}"));
+    let (mut client, welcome) = ext::connect(&one, None);
+    let old_sid = welcome["sid"].as_str().expect("sid").to_owned();
+    let id = subscribe_to(&mut client, "Joined");
+    assert_eq!(joined(&id2, "1", "one"), next_event(&mut obs2, DEADLINE));
+    assert_eq!(joined(&id1, "1", "one"), next_event(&mut obs1, DEADLINE));
+    let session_key = format!("{}:sess:{old_sid}", scope.prefix);
+    services::wait_until("the session is cached", DEADLINE, || {
+        (scope.command(&["EXISTS", &session_key]).ok()?.as_int() == Some(1)).then_some(())
+    })
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    client.close(true);
+
+    let (mut restored, welcome) = ext::connect(&two, Some(&old_sid));
+    assert_eq!(Some(true), welcome["restored"].as_bool(), "{welcome}");
+    let new_sid = welcome["sid"].as_str().expect("sid").to_owned();
+    assert!(holds_session(&scope, &stream, &new_sid), "the presence moved to the restored session");
+    let listed = vec![member("1", "one")];
+    refused_join_and_leave(&mut restored, &id, &listed);
+    assert_eq!((listed, vec![]), members(&mut obs1, &id1), "server one lists the restored member");
+    let none = vec![Vec::<Value>::new(); 3];
+    assert_eq!(none, events_before_all(&one, &stream, &mut [&mut obs1, &mut obs2, &mut restored], "restored"));
+
+    perform(&mut restored, &id, json!({"leave": "1"}));
+    assert_eq!(left(&id1, "1"), next_event(&mut obs1, DEADLINE));
+    assert_eq!(left(&id2, "1"), next_event(&mut obs2, DEADLINE));
+    assert_eq!(left(&id, "1"), next_event(&mut restored, DEADLINE));
+    assert_eq!(none, events_before_all(&two, &stream, &mut [&mut obs1, &mut obs2, &mut restored], "left"));
+
+    restored.send(&json!({"command": "unsubscribe", "identifier": id}));
+    let id3 = subscribe_to(&mut restored, "Enabled");
+    join(&mut restored, &id3, "42", "Sasha");
+    assert_eq!(joined(&id1, "42", "Sasha"), next_event(&mut obs1, DEADLINE));
+    assert_eq!(joined(&id2, "42", "Sasha"), next_event(&mut obs2, DEADLINE));
+    let sasha = vec![member("42", "Sasha")];
+    assert_eq!(sasha, members(&mut obs1, &id1).0);
+    assert_eq!(sasha, members(&mut restored, &id3).0);
 }

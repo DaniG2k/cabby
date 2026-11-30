@@ -258,7 +258,10 @@ socket, as the first delivery does (D-136).
 
 Presence follows a restored session (`X-ANYCABLE-RESTORE-SID`) to the node that restores it: the
 session's presence moves to the restored session, without an announcement, and that node touches
-it from then on. A client that reconnects without restoring (a Pusher socket, `@cabby/web`'s
+it from then on. A subscription whose presence the application set (one of its answers joined it)
+keeps that rule on every node: the client's own `join` and `leave` change nothing on any node, also
+after its session is restored on another one, and the application's later joins and leaves reach
+every node once. A client that reconnects without restoring (a Pusher socket, `@cabby/web`'s
 rejoin) joins again as another session of its user, so its user stays present while the old
 session expires. Removing presence a session never joined on that stream needs no round trip:
 its node answers with the memory broker's `presence info not found` or `presence record not
