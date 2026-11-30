@@ -38,6 +38,7 @@ mod pubsub_subscribe;
 mod pusher;
 mod recovery_metrics;
 mod redis_broker;
+mod redis_channel_prefix;
 mod redis_tls;
 mod rpc_sessions;
 mod session_ids;

@@ -20,7 +20,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -248,6 +248,7 @@ impl RedisService {
             admin: Mutex::new(Some(admin)),
             svc: self,
             await_delivery: None,
+            next_db_used: AtomicBool::new(false),
         };
         let user = scope.create_user("main");
         scope.users.push(user);
@@ -265,6 +266,8 @@ pub struct RedisScope {
     svc: &'static RedisService,
     /// See [`RedisScope::await_stream_delivery`].
     await_delivery: Option<Duration>,
+    /// [`RedisScope::url_on_next_db`] was called: keys may be there too.
+    next_db_used: AtomicBool,
 }
 
 impl RedisScope {
@@ -307,6 +310,14 @@ impl RedisScope {
         let user = &self.users[0];
         let db = if self.svc.db == 0 { String::new() } else { self.svc.db.to_string() };
         format!("redis://{user}:pw_{user}@{via}/{db}")
+    }
+
+    /// Like [`RedisScope::url`], on the database after the service's; the
+    /// scope deletes its keys there too.
+    pub fn url_on_next_db(&self) -> String {
+        self.next_db_used.store(true, Ordering::SeqCst);
+        let user = &self.users[0];
+        format!("redis://{user}:pw_{user}@{}/{}", self.svc.host_port, self.svc.db + 1)
     }
 
     fn url_for(&self, user: &str) -> String {
@@ -423,10 +434,19 @@ impl RedisScope {
     /// to this test's data, without touching other tests' keys).
     pub fn delete_keys(&self) {
         let pattern = format!("{}:*", self.prefix);
-        if let Ok(r) = self.command(&["KEYS", &pattern]) {
-            for k in r.items().iter().filter_map(Resp::as_text) {
-                let _ = self.command(&["DEL", &k]);
+        let delete = || {
+            if let Ok(r) = self.command(&["KEYS", &pattern]) {
+                for k in r.items().iter().filter_map(Resp::as_text) {
+                    let _ = self.command(&["DEL", &k]);
+                }
             }
+        };
+        delete();
+        if self.next_db_used.load(Ordering::SeqCst) {
+            if self.command(&["SELECT", &(self.svc.db + 1).to_string()]).is_ok() {
+                delete();
+            }
+            let _ = self.command(&["SELECT", &self.svc.db.to_string()]);
         }
     }
 }

@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 379
+      "cases": 382
     },
     "translation": {
       "reviewed": 919,
@@ -29701,6 +29701,36 @@
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::redis_channel_prefix::applications_with_their_own_channel_prefix_on_one_redis_stay_apart",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Broadcast",
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Broadcast_commands"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::redis_channel_prefix::servers_with_the_same_channel_prefix_share_broadcasts_presence_and_commands",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Broadcast",
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Broadcast_commands"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::redis_channel_prefix::without_a_channel_prefix_the_channels_are_the_stream_names",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Broadcast",
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Broadcast_commands"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pending"
     },
     {
       "rust_case": "conformance::redis_tls::deviation_d138_a_name_mismatch_is_refused_by_default",
