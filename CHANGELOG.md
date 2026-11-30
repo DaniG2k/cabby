@@ -8,7 +8,13 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [0.5.11] - 2026-11-30
+
+Cabby 0.5.11 fixes the catch-up after a pub/sub outage that 0.5.10 added: messages are no longer
+lost when the connection drops again before the catch-up is done, or when two servers' messages
+arrive out of order during it. It also closes a connection after a very large request head
+instead of keeping its memory, turns on TCP keep-alive for accepted connections, and corrects the
+advice on sharing one Redis between applications.
 
 ### Changed
 

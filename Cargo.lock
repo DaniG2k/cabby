@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "cabby-bench"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "bytes",
  "futures-util",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "cabby-compat"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "base64",
  "cabby-bench",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "cabby-core"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-nats",
  "base64",
@@ -301,14 +301,14 @@ dependencies = [
 
 [[package]]
 name = "cabby-mruby-sys"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "cabby-server"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "arc-swap",
  "async-nats",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "cabby-testkit"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -2755,7 +2755,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "anyhow",
  "cabby-core",
