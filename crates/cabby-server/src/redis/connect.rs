@@ -70,7 +70,7 @@ where
     runtime().spawn(async move {
         let _ = tx.send(fut.await);
     });
-    cabby_core::nats::client::blocking(move || rx.recv_timeout(timeout).ok())
+    cabby_core::utils::blocking::wait(move || rx.recv_timeout(timeout).ok())
 }
 
 /// A one-shot flag that threads can wait for.

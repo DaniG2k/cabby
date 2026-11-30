@@ -8,7 +8,10 @@
 //! * **Sharding.** Streams are assigned to gates (shards) by FNV-1a 64 of the stream
 //!   name, as upstream. Each gate owns one OS thread that performs its broadcasts,
 //!   fed by a bounded FIFO queue of [`BROADCAST_QUEUE_SIZE`] messages; a full queue
-//!   blocks the broadcaster (upstream's buffered channel back-pressure).
+//!   blocks the broadcaster (upstream's buffered channel back-pressure). A
+//!   broadcaster on an async runtime's worker waits through
+//!   [`blocking::wait`], so the runtime's other tasks (every connection's I/O)
+//!   move to another thread meanwhile.
 //! * **No central dispatcher.** Upstream funnels every broadcast through the hub's
 //!   `Run` goroutine, which only forwards it to the stream's gate. Here
 //!   [`Hub::broadcast_message`] routes to the gate queue directly from the caller's
@@ -41,7 +44,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
@@ -53,7 +56,7 @@ use crate::common::{self, DisconnectMessage, RemoteDisconnectMessage, Reply, Str
 pub use crate::encoders::CachedEncodedMessage as EncodedMessage;
 pub use crate::encoders::{CachedEncodedMessage, SharedFrame};
 use crate::logger::{LogValuer, Logger};
-use crate::utils::GoPool;
+use crate::utils::{GoPool, blocking};
 use crate::{log_debug, log_error, log_warn};
 
 /// Capacity of each gate's broadcast queue (upstream `make(chan ..., 256)`).
@@ -354,15 +357,25 @@ impl<S: ?Sized + HubSession + 'static> Gate<S> {
 
 impl<S: ?Sized + HubSession> Gate<S> {
     /// Queues `msg` for the stream's subscribers; a stream without subscribers is
-    /// skipped. Blocks while the queue is full.
+    /// skipped. Blocks while the queue is full, without holding a thread an
+    /// async runtime needs for its other tasks ([`blocking::wait`]); `msg` is
+    /// queued before this returns, so one caller's messages enter the queue in
+    /// the order it sent them.
     pub fn broadcast(&self, msg: StreamMessage) {
         log_debug!(self.log, "schedule broadcast", "stream" => &msg.stream, "message" => msg.log_value());
         if !read(&self.shared.streams).contains_key(&msg.stream) {
             log_debug!(self.log, "no sessions", "stream" => &msg.stream);
             return;
         }
-        // Fails only when the loop has ended (context cancelled): drop the message.
-        let _ = self.queue.send(GateCommand::Broadcast(msg));
+        match self.queue.try_send(GateCommand::Broadcast(msg)) {
+            // Disconnected only when the loop has ended (context cancelled): the
+            // message is dropped.
+            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Full(cmd)) => blocking::wait(|| {
+                // Disconnected meanwhile: dropped as above.
+                let _ = self.queue.send(cmd);
+            }),
+        }
     }
 
     pub fn subscribe(&self, session: &Arc<S>, stream: &str, identifier: &str) {

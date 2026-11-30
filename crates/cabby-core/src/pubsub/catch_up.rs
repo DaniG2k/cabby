@@ -78,6 +78,7 @@ use super::{Activations, Handler};
 use crate::broker::{Broker, BrokerError, StreamPosition};
 use crate::common::{RemoteCommandMessage, StreamMessage};
 use crate::logger::Logger;
+use crate::utils::blocking;
 use crate::{log_debug, log_error, log_info, log_warn};
 
 /// Streams read at the same time after the connection comes back.
@@ -188,6 +189,16 @@ impl Lanes {
 /// One stream with subscribers on this server.
 #[derive(Default)]
 struct Lane(Mutex<LaneState>);
+
+impl Lane {
+    /// The lane's state. Its lock is held while messages are handed over
+    /// (live ones, and those a read recovered), which may wait for a full hub
+    /// gate, so a caller waits for it without holding a thread an async
+    /// runtime needs ([`blocking::lock`]).
+    fn state(&self) -> MutexGuard<'_, LaneState> {
+        blocking::lock(&self.0)
+    }
+}
 
 #[derive(Default)]
 struct LaneState {
@@ -392,7 +403,9 @@ struct Shared {
     seeds: Mutex<Seeds>,
     seeding: Condvar,
     /// Held by [`CatchUp::lost`] and [`CatchUp::restored`]: one change of
-    /// the connection at a time.
+    /// the connection at a time. They take lane locks under it, which a
+    /// hand-off may hold while it waits for a full hub gate, so it is taken
+    /// with [`blocking::lock`] too.
     changes: Mutex<()>,
     /// Counts the losses of the connection: a position read before one is
     /// not used after it, and a restore taken before one is ignored.
@@ -487,7 +500,7 @@ impl CatchUp {
     /// `stream` has no subscribers on this server any more.
     pub fn unsubscribed(&self, stream: &str) {
         if let Some(lane) = self.shared.lanes.remove(stream) {
-            let mut st = lock(&lane.0);
+            let mut st = lane.state();
             st.removed = true;
             st.hold = None;
         }
@@ -501,11 +514,11 @@ impl CatchUp {
         if !self.is_enabled() {
             return;
         }
-        let _change = lock(&shared.changes);
+        let _change = blocking::lock(&shared.changes);
         shared.generation.fetch_add(1, Ordering::AcqRel);
         shared.down.store(true, Ordering::Release);
         for (_, lane) in shared.lanes.all() {
-            let mut st = lock(&lane.0);
+            let mut st = lane.state();
             if let Some(hold) = &mut st.hold {
                 // A read already made may lack what is published from now on:
                 // it no longer counts, and the stream is read once the
@@ -532,7 +545,7 @@ impl CatchUp {
         if !self.is_enabled() {
             return;
         }
-        let _change = lock(&shared.changes);
+        let _change = blocking::lock(&shared.changes);
         if self.generation() != connection || !shared.down.swap(false, Ordering::AcqRel) {
             return;
         }
@@ -599,7 +612,7 @@ impl Handler for CatchUp {
             shared.node.broadcast(msg);
             return;
         };
-        let mut st = lock(&lane.0);
+        let mut st = lane.state();
         if let Some(hold) = &mut st.hold {
             if hold.held.len() < HOLD_LIMIT {
                 hold.held.push(msg.clone());
@@ -636,7 +649,7 @@ impl Shared {
     fn scan(&self, id: u64) -> Scan {
         let mut scan = Scan::default();
         for (stream, lane) in self.lanes.all() {
-            let mut st = lock(&lane.0);
+            let mut st = lane.state();
             let unknown_position = st.position == StreamPosition::Unknown;
             let ask = unknown_position && !st.seed_queued;
             match &mut st.hold {
@@ -679,7 +692,7 @@ impl Shared {
             seeds.turned_away.count += 1;
             return false;
         }
-        lock(&seed.lane.0).seed_queued = true;
+        seed.lane.state().seed_queued = true;
         let at = seeds.waiting.partition_point(|s| s.due <= seed.due);
         seeds.waiting.insert(at, seed);
         at == 0
@@ -705,7 +718,7 @@ impl Shared {
     /// held ones the read did not contain; how many missed ones it handed
     /// over.
     fn finish(&self, lane: &Lane, round: u64, missed: Vec<StreamMessage>) -> Result<usize, Unread> {
-        let mut st = lock(&lane.0);
+        let mut st = lane.state();
         st.waits_for(round)?;
         let held = st.hold.take().map(|h| h.held).unwrap_or_default();
         let this_read = st.recovered.len();
@@ -763,7 +776,7 @@ impl Shared {
             let batch: Vec<Seed> = batch
                 .into_iter()
                 .filter(|seed| {
-                    let mut st = lock(&seed.lane.0);
+                    let mut st = seed.lane.state();
                     st.seed_queued = false;
                     // A stream that got a message has a position for free.
                     !st.removed && st.position == StreamPosition::Unknown
@@ -787,7 +800,7 @@ impl Shared {
                     unanswered.push(seed);
                     continue;
                 };
-                let mut st = lock(&seed.lane.0);
+                let mut st = seed.lane.state();
                 // A position read across a loss of the connection may be past messages
                 // missed since: it is read again once the connection is back.
                 if !st.removed && st.position == StreamPosition::Unknown && self.generation_is(generation) {
@@ -814,7 +827,7 @@ impl Shared {
         let mut given_up = 0;
         for mut seed in unanswered {
             {
-                let st = lock(&seed.lane.0);
+                let st = seed.lane.state();
                 if st.removed || st.position != StreamPosition::Unknown {
                     continue;
                 }
@@ -868,7 +881,7 @@ impl Shared {
         let mut delay = RETRY_FIRST;
         let outcome = loop {
             let from = {
-                let st = lock(&lane.0);
+                let st = lane.state();
                 if st.waits_for(round.id).is_err() {
                     break None;
                 }
@@ -964,7 +977,7 @@ impl Shared {
         }
         self.seeding.notify_all();
         for (_, lane) in self.lanes.all() {
-            let mut st = lock(&lane.0);
+            let mut st = lane.state();
             if let Some(hold) = st.hold.take() {
                 self.hand_over(&mut st, hold.held);
             }

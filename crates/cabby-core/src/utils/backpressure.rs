@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
+use tokio::runtime::Runtime;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
 
@@ -25,7 +25,7 @@ pub enum SendError {
 ///
 /// The wait runs on `runtime` and the calling thread blocks for it, so this
 /// works from plain threads and from any Tokio runtime (a multi-threaded
-/// runtime's worker is told first, with `block_in_place`). Callers waiting
+/// runtime's worker is told first, see [`super::blocking`]). Callers waiting
 /// for room are served in order.
 pub fn send_blocking<T: Send + 'static>(
     tx: &Sender<T>,
@@ -50,11 +50,7 @@ pub fn send_blocking<T: Send + 'static>(
         };
         let _ = done_tx.send(sent);
     });
-    let wait = move || done_rx.recv().unwrap_or(Err(SendError::Closed));
-    match Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => tokio::task::block_in_place(wait),
-        _ => wait(),
-    }
+    super::blocking::wait(move || done_rx.recv().unwrap_or(Err(SendError::Closed)))
 }
 
 #[cfg(test)]

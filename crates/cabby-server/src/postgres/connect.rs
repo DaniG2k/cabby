@@ -17,13 +17,14 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use cabby_core::logger::Logger;
+use cabby_core::utils::blocking;
 use cabby_core::{log_error, log_info, log_warn};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
-use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
+use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc};
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{AsyncMessage, Client, Row, Statement};
@@ -89,15 +90,6 @@ pub(crate) fn runtime() -> &'static Runtime {
     })
 }
 
-/// Runs a blocking closure, telling a multi-threaded Tokio runtime first when
-/// the caller is one of its workers.
-pub(crate) fn blocking<R>(f: impl FnOnce() -> R) -> R {
-    match Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
-        _ => f(),
-    }
-}
-
 /// Runs `fut` on the Postgres runtime and waits for it.
 pub(crate) fn block_on<F>(fut: F) -> F::Output
 where
@@ -108,7 +100,7 @@ where
     runtime().spawn(async move {
         let _ = tx.send(fut.await);
     });
-    blocking(move || rx.recv()).expect("Postgres runtime task panicked")
+    blocking::wait(move || rx.recv()).expect("Postgres runtime task panicked")
 }
 
 /// The delay before reconnect attempt `attempt` (0-based): 250 ms, then
@@ -1090,7 +1082,7 @@ impl ListenWaiter {
     /// reconnects); false at once when it is not wanted.
     pub fn wait_listening(&self, channel: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        blocking(|| {
+        blocking::wait(|| {
             let mut st = self.0.lock();
             loop {
                 if st.confirmed.contains(channel) {
@@ -1111,7 +1103,7 @@ impl ListenWaiter {
     /// Waits up to `timeout` until connected with every channel listened to.
     pub fn wait_ready(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        blocking(|| {
+        blocking::wait(|| {
             let mut st = self.0.lock();
             loop {
                 if st.connected && st.confirmed == st.desired {

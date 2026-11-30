@@ -37,13 +37,13 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use async_nats::{Client, ConnectOptions, ServerAddr};
-use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
+use tokio::runtime::Runtime;
 
 use super::{NatsConfig, NatsError};
 use crate::broker::go_duration;
 use crate::logger::Logger;
 use crate::pubsub::CatchUp;
-use crate::utils::{backpressure, redact_refused_url, url_list};
+use crate::utils::{backpressure, blocking, redact_refused_url, url_list};
 use crate::{log_debug, log_error, log_info, log_warn};
 
 /// The process-wide runtime that runs NATS I/O.
@@ -70,16 +70,7 @@ where
     runtime().spawn(async move {
         let _ = tx.send(fut.await);
     });
-    blocking(move || rx.recv()).expect("NATS runtime task panicked")
-}
-
-/// Runs a blocking closure, telling a multi-threaded Tokio runtime first when
-/// the caller is one of its workers.
-pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
-    match Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
-        _ => f(),
-    }
+    blocking::wait(move || rx.recv()).expect("NATS runtime task panicked")
 }
 
 /// The longest wait between two connection attempts (as the Postgres
@@ -490,7 +481,7 @@ impl Connection {
         self.control
             .send(Control::Subscribe(subject.to_owned(), Some(tx)))
             .map_err(|_| NatsError("nats: connection closed".into()))?;
-        blocking(move || rx.recv()).unwrap_or_else(|_| Err(NatsError("nats: connection closed".into())))
+        blocking::wait(move || rx.recv()).unwrap_or_else(|_| Err(NatsError("nats: connection closed".into())))
     }
 
     pub fn unsubscribe(&self, subject: &str) {
@@ -502,7 +493,7 @@ impl Connection {
     pub fn close(&self) {
         let (tx, rx) = mpsc::sync_channel(1);
         if self.control.send(Control::Close(tx)).is_ok() {
-            let _ = blocking(move || rx.recv_timeout(DRAIN_TIMEOUT * 2 + Duration::from_secs(1)));
+            let _ = blocking::wait(move || rx.recv_timeout(DRAIN_TIMEOUT * 2 + Duration::from_secs(1)));
         }
     }
 }

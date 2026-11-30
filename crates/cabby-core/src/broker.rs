@@ -464,7 +464,8 @@ impl Memstream {
     /// `hand_off` gets them before the next append to the stream (under the
     /// stream's order lock, not its lock).
     fn add_recorded(&self, data: &str, wakes: &Wakes, hand_off: &mut impl FnMut(Recorded)) -> Option<Recorded> {
-        let _order = lock(&self.order);
+        // Held across the hand-off, which may wait for a full hub gate.
+        let _order = crate::utils::blocking::lock(&self.order);
         let now = self.clock.now();
         let recorded = {
             let mut st = write(&self.state);

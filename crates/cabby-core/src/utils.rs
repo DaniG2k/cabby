@@ -2,6 +2,7 @@
 //! priority queue and the session send queue.
 
 pub mod backpressure;
+pub mod blocking;
 mod gopool;
 pub mod localtime;
 mod message_verifier;

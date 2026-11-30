@@ -16,8 +16,11 @@
 //! sent after the reply is stored after this message. The waiting messages
 //! are then handed over in offset order, by whichever broadcast finished
 //! last, under the stream's lane lock (so a fan-out that blocks holds back
-//! that stream only). A failed broadcast finishes its ticket without a
-//! message ([`Ticket`]'s drop).
+//! that stream only). The order relies on the fan-out queueing a message
+//! before it returns (a full hub gate makes it wait for room), so a later
+//! hand-off cannot overtake it; broadcasts waiting for the lane lock meanwhile
+//! hold no thread an async runtime needs ([`blocking::lock`]). A failed
+//! broadcast finishes its ticket without a message ([`Ticket`]'s drop).
 //!
 //! A message waits at most for the slowest broadcast that overlapped it, and
 //! nothing waits when a stream has one broadcast at a time. Offsets are
@@ -31,6 +34,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 
 use super::{Broadcaster, lock};
 use crate::common::StreamMessage;
+use crate::utils::blocking;
 
 /// Hands stored broadcasts to `to` in offset order per stream; the streams
 /// with broadcasts in flight each have a lane.
@@ -108,7 +112,8 @@ impl DeliveryOrder {
     /// over what no longer waits.
     fn finish(&self, stream: &str, lane: &Arc<Lane>, number: u64, stored: Option<StreamMessage>) {
         let idle = {
-            let mut st = lock(&lane.state);
+            // Held across the hand-off, which may wait for a full hub gate.
+            let mut st = blocking::lock(&lane.state);
             st.finish(number);
             if let Some(msg) = stored {
                 let taken = lane.taken.load(Ordering::SeqCst);

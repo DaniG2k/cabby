@@ -38,7 +38,8 @@ use super::{
 };
 use crate::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use crate::logger::{Level, Logger};
-use crate::nats::client::{self, block_on, blocking, runtime};
+use crate::nats::client::{self, block_on, runtime};
+use crate::utils::blocking;
 use crate::{log_at, log_debug, log_error, log_info, log_warn};
 
 const KV_BUCKET: &str = "_anycable_";
@@ -190,7 +191,7 @@ impl Ready {
     }
 
     fn wait(&self, timeout: Duration) -> Result<(), BrokerError> {
-        let state = blocking(|| {
+        let state = blocking::wait(|| {
             let guard = lock(&self.state);
             let (guard, _) = self
                 .cv
@@ -362,7 +363,7 @@ impl StreamSync {
 
     /// Waits until the stream is idle (blocking).
     fn sync(&self) {
-        blocking(|| {
+        blocking::wait(|| {
             let mut st = lock(&self.state);
             loop {
                 if !st.active {

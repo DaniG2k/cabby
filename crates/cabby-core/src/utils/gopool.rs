@@ -30,9 +30,10 @@
 //! * After [`WORKER_RESPAWN_THRESHOLD`] tasks a worker hands over to a fresh thread
 //!   (new [`WorkerId`]) and exits, like upstream's goroutine restart; this releases
 //!   whatever per-thread state the tasks accumulated.
-//! * From async code, use [`GoPool::try_schedule`] (never blocks) or call
-//!   [`GoPool::schedule`] from `spawn_blocking`: `schedule` blocks the calling thread
-//!   while the pool is saturated, which is the upstream back-pressure contract.
+//! * [`GoPool::schedule`] blocks the calling thread while the pool is saturated, which
+//!   is the upstream back-pressure contract. On an async runtime's worker it waits
+//!   through [`blocking::wait`], so the runtime's other tasks move to another thread
+//!   meanwhile; [`GoPool::try_schedule`] never blocks.
 //! * A panicking task is caught and its worker keeps going (a Go panic would end the
 //!   process). Dropping the pool lets workers finish the buffered tasks, then exit.
 
@@ -42,6 +43,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
+
+use super::blocking;
 
 /// Tasks a worker runs before it is replaced by a fresh one (upstream
 /// `workerRespawnThreshold`).
@@ -174,25 +177,12 @@ impl GoPool {
         self.shared.size
     }
 
-    /// Schedules a task on the pool's workers, blocking while the pool is saturated.
+    /// Schedules a task on the pool's workers, blocking while the pool is
+    /// saturated, without holding a thread an async runtime needs for its
+    /// other tasks ([`blocking::wait`]).
     pub fn schedule(&self, task: Task) {
-        let mut st = lock(&self.shared.state);
-        let mut task = task;
-        loop {
-            match self.place(&mut st, task) {
-                Placement::Done => return,
-                Placement::Spawn(first) => {
-                    drop(st);
-                    spawn_worker(&self.shared, first, 0);
-                    return;
-                }
-                Placement::Full(t) => {
-                    task = t;
-                    st.blocked += 1;
-                    st = self.shared.space.wait(st).unwrap_or_else(|e| e.into_inner());
-                    st.blocked -= 1;
-                }
-            }
+        if let Err(task) = self.try_schedule(task) {
+            let _ = blocking::wait(|| self.schedule_until(None, task));
         }
     }
 
@@ -200,8 +190,15 @@ impl GoPool {
     /// `ScheduleTimeout`). The task is dropped on timeout.
     pub fn schedule_timeout(&self, timeout: Duration, task: Task) -> Result<(), ScheduleTimeoutError> {
         let deadline = Instant::now() + timeout;
+        match self.try_schedule(task) {
+            Ok(()) => Ok(()),
+            Err(task) => blocking::wait(|| self.schedule_until(Some(deadline), task)),
+        }
+    }
+
+    /// Schedules `task`, waiting while the pool is saturated (until `deadline`, if any).
+    fn schedule_until(&self, deadline: Option<Instant>, mut task: Task) -> Result<(), ScheduleTimeoutError> {
         let mut st = lock(&self.shared.state);
-        let mut task = task;
         loop {
             match self.place(&mut st, task) {
                 Placement::Done => return Ok(()),
@@ -211,13 +208,19 @@ impl GoPool {
                     return Ok(());
                 }
                 Placement::Full(t) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(ScheduleTimeoutError);
-                    }
                     task = t;
                     st.blocked += 1;
-                    st = self.shared.space.wait_timeout(st, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+                    st = match deadline {
+                        None => self.shared.space.wait(st).unwrap_or_else(|e| e.into_inner()),
+                        Some(deadline) => {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                st.blocked -= 1;
+                                return Err(ScheduleTimeoutError);
+                            }
+                            self.shared.space.wait_timeout(st, deadline - now).unwrap_or_else(|e| e.into_inner()).0
+                        }
+                    };
                     st.blocked -= 1;
                 }
             }
@@ -225,7 +228,6 @@ impl GoPool {
     }
 
     /// Schedules a task without blocking; gives the task back if the pool is saturated.
-    /// This is the variant to call from async code.
     pub fn try_schedule(&self, task: Task) -> Result<(), Task> {
         let mut st = lock(&self.shared.state);
         match self.place(&mut st, task) {
