@@ -837,13 +837,18 @@ impl Node {
         self.touches.push(self, Arc::clone(s));
     }
 
-    /// Touches the cache entries of those of `sessions` that may write theirs
-    /// ([`Node::write_session_cache`]), in one broker call (the sender
-    /// thread's batch). A failure is the broker's to report; a touch is not
-    /// tried again.
+    /// Touches the cache entries of those of `sessions` that are still open
+    /// and may write theirs ([`Node::write_session_cache`]), in one broker
+    /// call (the sender thread's batch). A session that closed since its
+    /// touch was queued is skipped: its disconnect touches the entry itself,
+    /// as a keepalive timer does nothing for a closed session. A failure is
+    /// the broker's to report; a touch is not tried again.
     pub(super) fn touch_sessions(&self, sessions: &[Arc<Session>]) {
-        let (sids, caches): (Vec<String>, Vec<CacheWrite>) =
-            sessions.iter().filter_map(|s| self.cache_write(s).map(|cache| (s.get_id(), cache))).unzip();
+        let (sids, caches): (Vec<String>, Vec<CacheWrite>) = sessions
+            .iter()
+            .filter(|s| !s.is_closed())
+            .filter_map(|s| self.cache_write(s).map(|cache| (s.get_id(), cache)))
+            .unzip();
         if sids.is_empty() {
             return;
         }

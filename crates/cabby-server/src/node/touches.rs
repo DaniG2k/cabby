@@ -12,9 +12,10 @@
 //! A touch only extends an entry's TTL, so one may be lost: the queue holds
 //! at most [`QUEUE_SIZE`] touches, and a touch that finds it full (the broker
 //! is not keeping up) is dropped and counted; the count is logged at most
-//! once per [`DROP_LOG_INTERVAL`]. A commit, which writes the entry, is never
-//! queued: it runs in the session's command and the next command waits for
-//! it.
+//! once per [`DROP_LOG_INTERVAL`]. A queued touch whose session closed
+//! meanwhile is not sent (its disconnect touches the entry itself). A commit,
+//! which writes the entry, is never queued: it runs in the session's command
+//! and the next command waits for it.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
