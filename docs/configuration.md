@@ -232,6 +232,13 @@ verification is on or off.
 Turn on `--redis_sentinel_tls` as well when the Sentinel nodes support TLS: the master's address
 then comes over a verified connection too.
 
+With a Redis Cluster, the certificate of every node is checked, also of the nodes the cluster
+names in its slot map or in a `MOVED` redirect, and the client certificate goes to every node. A
+node whose certificate is refused fails the commands sent to it: at startup with the error above;
+for a command redirected to it, the Redis client retries until the caller's timeout, so the Redis
+broker logs `failed to add message to Redis stream: stream=..., cause: operation timed out after 5s`
+and answers the broadcast with 501.
+
 AnyCable does not verify Redis certificates unless `--redis_tls_verify` is set; Cabby verifies
 them unless it is set to `false` (deviation D-138). `cabby --print-config` writes
 `tls_verify = true` or `tls_verify = false`.
