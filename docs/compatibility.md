@@ -48,6 +48,10 @@ Cabby verifies the certificate of a Redis server reached over TLS (`rediss://`) 
 AnyCable checks it only with `--redis_tls_verify`; with a self-signed certificate, a private CA or
 a certificate for other names, give the CA with `--redis_tls_ca_cert_path` or set
 `--redis_tls_verify=false` (D-138, [`docs/configuration.md`](configuration.md#redis-tls)).
+Cabby closes an HTTP keep-alive connection that waits more than 620 s for its next request;
+WebSocket connections and streamed responses are not affected. Set
+`--idle_timeout=0` to keep idle connections open, or a value above your load balancer's idle
+timeout if it is longer ([`docs/configuration.md`](configuration.md#idle-keep-alive-connections)).
 
 ## Supported for compatibility
 

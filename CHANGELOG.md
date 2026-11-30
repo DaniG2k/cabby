@@ -99,6 +99,27 @@ Differences from the AnyCable Go server are listed by ID in
   anyone who relied on a server running on without NATS once its attempts ran out. To keep trying
   for ever, remove the setting or set it to `-1`; to limit the attempts and let a supervisor
   restart the server, set a positive number ([`docs/nats.md`](docs/nats.md)).
+- HTTP keep-alive connections that wait more than 620 s for their next request are closed, on
+  every listener (the main port, the HTTP broadcast, API and Pusher REST API ports); before, they
+  stayed open until the client closed them. The new `--idle_timeout` setting
+  (`CABBY_IDLE_TIMEOUT`, `idle_timeout` under `[server]`, in seconds) sets the time. Only a
+  connection waiting between requests is affected: WebSocket connections, SSE and Durable Streams
+  responses, long polls and requests being read or answered are not. With `--max-conn`, idle
+  connections no longer hold every slot until their clients go away. 620 s is above the idle
+  timeout load balancers use for backend connections (60 s for AWS ALB and nginx, 600 s for Google
+  Cloud), so they close an idle connection first. The dedicated metrics server keeps its 60 s.
+
+  Who is affected: clients or load balancers that keep a connection to Cabby idle for more than
+  620 s and then send another request on it without handling a closed connection, and load
+  balancers whose idle timeout for backend connections is above 620 s (raise `--idle_timeout`
+  above it, see [`docs/configuration.md`](docs/configuration.md#idle-keep-alive-connections)). To
+  keep the old behavior, set `--idle_timeout=0` (`CABBY_IDLE_TIMEOUT=0`, or `idle_timeout = 0`
+  under `[server]`); it is a Cabby-only setting with no `ANYCABLE_*` name. `--print-config` writes
+  it commented out at its default.
+- **Breaking (Rust embedding API):** `cabby_server::server::Config` has an `idle_timeout` field
+  (seconds, 620 by default) and `server::ServerDefaults` an `idle_timeout` field (`None`: no
+  limit), with `ServerDefaults::from(&server::Config)` and `ServerDefaults::new_server`, which
+  apply it; `HttpServer::new` still makes a server without an idle timeout.
 
 ### Added
 

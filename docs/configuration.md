@@ -73,6 +73,7 @@ means `false`.
 | `--redis_sentinel_tls` | `CABBY_REDIS_SENTINEL_TLS` only |
 | `--metrics_namespace` | `CABBY_METRICS_NAMESPACE` only |
 | `--request_id_as_session_id` | `CABBY_REQUEST_ID_AS_SESSION_ID` only |
+| `--idle_timeout` | `CABBY_IDLE_TIMEOUT` only |
 | `--postgres_url`, `--postgres_*` | `CABBY_POSTGRES_URL`, `CABBY_POSTGRES_*` only |
 
 Two settings aren't flags and follow the same order: `CABBY_FILTER_LOGS` / `ANYCABLE_FILTER_LOGS`
@@ -94,7 +95,8 @@ see [Sentinel and TLS](redis-broker.md#sentinel-and-tls)), and for `--metrics_na
 (`CABBY_METRICS_NAMESPACE`, `namespace` in `[metrics]`, deviation D-133; see
 [Metrics names](#metrics-names)), and for `--request_id_as_session_id`
 (`CABBY_REQUEST_ID_AS_SESSION_ID`, `request_id_as_session_id` in `[server]`, deviation D-137; see
-[Session ids](#session-ids)).
+[Session ids](#session-ids)), and for `--idle_timeout` (`CABBY_IDLE_TIMEOUT`, `idle_timeout` in
+`[server]`; see [Idle keep-alive connections](#idle-keep-alive-connections)).
 So do the `--postgres_*` settings of the PostgreSQL adapters (`CABBY_POSTGRES_URL` and
 the others, the `[postgres]` section, deviations D-070 and D-071; see
 [`postgres.md`](postgres.md)). In a configuration file, their keys work under any of the four file names.
@@ -279,6 +281,26 @@ whose head is over 64 KiB, the response says `Connection: close` and the server 
 connection; WebSocket upgrades are not affected (D-150).
 Accepted connections have TCP keep-alive: the first probe after 15 s without traffic, then one
 every 15 s, and the connection is closed after 9 unanswered probes.
+
+### Idle keep-alive connections
+
+An HTTP keep-alive connection that waits longer than `--idle_timeout` seconds for its next request
+is closed (`CABBY_IDLE_TIMEOUT`, `idle_timeout` under `[server]`). The default is `620`; `0` keeps
+idle connections open until the client closes them. The setting applies to every
+listener: the main port and the HTTP broadcast, API and Pusher REST API ports. The dedicated
+metrics server (`--metrics_host`) closes idle connections after 60 s whatever the setting. The
+time runs only while a connection waits between requests: a request being read or answered, a
+streamed response (SSE, Durable Streams), a long poll and a WebSocket connection are never closed
+by it. It is a Cabby-only setting, with no `ANYCABLE_*` name.
+
+- **Behind a load balancer**, keep the value above the load balancer's idle timeout for backend
+  connections, so the load balancer closes an idle connection before Cabby does. Otherwise a
+  request can arrive just as Cabby closes the connection, and the client gets a `502`. AWS ALB and
+  nginx `upstream` keep-alive use 60 s by default, Google Cloud load balancers 600 s; the default
+  620 is above all three. If yours keeps connections longer, raise the setting above that.
+- **With `--max-conn`**, an idle connection holds its slot until it is closed. A lower value frees
+  slots sooner when clients make a request and then go quiet, for example `--idle_timeout=30`
+  when Cabby faces clients directly.
 
 ## Cabby's names for request and response headers
 
