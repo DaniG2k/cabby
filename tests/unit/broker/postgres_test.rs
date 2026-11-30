@@ -1134,7 +1134,7 @@ fn deviation_d146_postgres_messages_missed_after_a_prune_are_caught_up() {
     f.catch_up.lost();
     f.store("b3");
     f.store("b4");
-    f.catch_up.restored();
+    f.catch_up.restored(f.catch_up.generation());
     f.assert_handed(&["a1", "a2", "a3", "a4", "a5", "b1", "b2", "b3", "b4"]);
 }
 
@@ -1148,7 +1148,7 @@ fn deviation_d146_postgres_live_messages_after_a_prune_are_delivered() {
     f.catch_up.lost();
     f.store("a2");
     f.store("a3");
-    f.catch_up.restored();
+    f.catch_up.restored(f.catch_up.generation());
     f.assert_handed(&["a1", "a2", "a3"]);
 
     prune_quiet_stream(&f.scope, &f.broker, "s");
@@ -1233,7 +1233,7 @@ fn deviation_d146_postgres_a_catch_up_while_old_servers_write_loses_nothing() {
     f.catch_up.broadcast(&old_server_broadcast(&f.scope, "s", "m2"));
     f.catch_up.lost();
     f.store("m3");
-    f.catch_up.restored();
+    f.catch_up.restored(f.catch_up.generation());
     f.assert_handed(&["m1", "m2", "m1", "m2", "m3"]);
 }
 
