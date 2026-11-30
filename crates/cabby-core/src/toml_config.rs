@@ -180,7 +180,7 @@ fn go_type(value: &DeValue<'_>) -> &'static str {
 }
 
 /// A dotted key with parts quoted where they are not bare keys (BurntSushi/toml
-/// `Key.String`).
+/// `Key.String`, with its `dblQuotedReplacer`: see [`Escapes::Key`]).
 fn key_string(parts: &[&str]) -> String {
     parts
         .iter()
@@ -188,21 +188,7 @@ fn key_string(parts: &[&str]) -> String {
             if !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
                 (*p).to_owned()
             } else {
-                let mut s = String::with_capacity(p.len() + 2);
-                s.push('"');
-                for c in p.chars() {
-                    match c {
-                        '"' => s.push_str("\\\""),
-                        '\\' => s.push_str("\\\\"),
-                        '\n' => s.push_str("\\n"),
-                        '\t' => s.push_str("\\t"),
-                        '\r' => s.push_str("\\r"),
-                        c if c.is_control() => s.push_str(&format!("\\u{:04X}", c as u32)),
-                        c => s.push(c),
-                    }
-                }
-                s.push('"');
-                s
+                quote(p, Escapes::Key)
             }
         })
         .collect::<Vec<_>>()
@@ -375,6 +361,10 @@ pub fn toml_quote(s: &str) -> String {
 enum Escapes {
     Go,
     Toml,
+    /// [`Escapes::Toml`] for the characters below U+0020 and U+007F, and
+    /// every other character as it is (BurntSushi/toml's `dblQuotedReplacer`,
+    /// which writes keys in errors and in the list of unknown keys).
+    Key,
 }
 
 fn quote(s: &str, escapes: Escapes) -> String {
@@ -395,9 +385,9 @@ fn quote(s: &str, escapes: Escapes) -> String {
             '\u{0b}' if escapes == Escapes::Go => out.push_str("\\v"),
             c if (c as u32) < 0x20 || c == '\u{7f}' => match escapes {
                 Escapes::Go => write!(out, "\\x{:02x}", c as u32).expect("writing to a String"),
-                Escapes::Toml => write!(out, "\\u{:04x}", c as u32).expect("writing to a String"),
+                Escapes::Toml | Escapes::Key => write!(out, "\\u{:04x}", c as u32).expect("writing to a String"),
             },
-            c if is_go_printable(c) => out.push(c),
+            c if escapes == Escapes::Key || is_go_printable(c) => out.push(c),
             c if (c as u32) <= 0xffff => write!(out, "\\u{:04x}", c as u32).expect("writing to a String"),
             c => write!(out, "\\U{:08x}", c as u32).expect("writing to a String"),
         }

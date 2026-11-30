@@ -130,3 +130,27 @@ mod test_to_toml_round_trip {
         assert!(config.unknown_config_keys.is_empty(), "{:?}", config.unknown_config_keys);
     }
 }
+
+/// Loads `contents` as `anycable.toml` over the defaults; returns the error text.
+fn load_error(contents: &str) -> String {
+    let dir = TempDir::new();
+    let mut config = new_config();
+    config.config_file_path = Some(dir.write("anycable.toml", contents));
+    load_from_file(&mut config).expect_err("an invalid file").0
+}
+
+/// regression-for: config/config_test.go#TestLoadFromFileUnknownKeys/unknown_top-level_key
+/// note: Unknown keys are listed as BurntSushi/toml's `Key.String` writes them: a key that is not bare is quoted, with `\b`, `\t`, `\n`, `\f`, `\r` and lowercase `\u00XX` for the other characters below U+0020 and U+007F; everything else, U+0080 to U+009F included, as it is. Cabby wrote `\u0008`, `\u000C` and escaped U+0080 to U+009F.
+#[test]
+fn unknown_keys_that_are_not_bare_are_quoted_as_upstream() {
+    let config = load_config_from_string("\"a\\bb\\fc\\u001fd\\u007fe\\u0085f é\" = 1\n");
+    assert_eq!(vec!["\"a\\bb\\fc\\u001fd\\u007fe\u{85}f é\""], config.unknown_config_keys);
+}
+
+/// regression-for: config/config_test.go#TestLoadFromFileUnknownKeys/unknown_nested_key
+/// note: The last key of a decoding error is written the same way (`%q` of `Key.String`).
+#[test]
+fn the_last_key_of_an_error_is_quoted_as_upstream() {
+    let error = load_error("[metrics.tags]\n\"a\\bb\\u001fc\\u0085\" = 1\n");
+    assert!(error.contains(r#"(last key "metrics.tags.\"a\\bb\\u001fc\u0085\"")"#), "{error}");
+}

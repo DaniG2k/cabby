@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 337
+      "cases": 339
     },
     "translation": {
       "reviewed": 919,
@@ -28522,6 +28522,24 @@
       "relation": "regression",
       "links": [
         "ef995afb:cli/options_test.go#TestBrokerTTLValidation"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "config::config_test::the_last_key_of_an_error_is_quoted_as_upstream",
+      "relation": "regression",
+      "links": [
+        "ef995afb:config/config_test.go#TestLoadFromFileUnknownKeys/unknown_nested_key"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "config::config_test::unknown_keys_that_are_not_bare_are_quoted_as_upstream",
+      "relation": "regression",
+      "links": [
+        "ef995afb:config/config_test.go#TestLoadFromFileUnknownKeys/unknown_top-level_key"
       ],
       "reference_status": "pass",
       "rust_status": "pass"

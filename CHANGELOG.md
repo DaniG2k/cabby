@@ -130,6 +130,9 @@ Differences from the AnyCable Go server are listed by ID in
   or idle-in-transaction timeout, `pg_terminate_backend`, a shutdown), `LISTEN connection lost,
   reconnecting` shows the server's message (`error="FATAL: terminating connection due to
   administrator command"`) instead of `error="connection closed"`.
+- Configuration files: in the list of unknown keys and in the "last key" of a decoding error, a
+  key that is not a bare key is quoted with `\b` and `\f` instead of `\u0008` and `\u000C`, with
+  lowercase hexadecimal (`\u001f`), and with U+0080 to U+009F as they are.
 
 ### Changed
 
