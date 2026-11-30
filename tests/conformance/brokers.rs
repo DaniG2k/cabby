@@ -16,7 +16,8 @@ use cabby_testkit::fake_redis_cluster::FakeRedisCluster;
 use cabby_testkit::fault_proxy::FaultProxy;
 use cabby_testkit::raw_http;
 use cabby_testkit::services::{self, NatsServer};
-use cabby_testkit::sut::Sut;
+use cabby_testkit::sut::{ConfigFile, Sut};
+use cabby_testkit::{Backend, backend};
 use serde_json::json;
 
 /// How long the broadcasters flood a stalled server.
@@ -224,6 +225,96 @@ fn nats_broker_without_jetstream_exits_with_the_error() {
         ),
         "SUT output:\n{output}"
     );
+}
+
+/// How long NATS stays unreachable in the outage scenarios: longer than the 5
+/// attempts, 0 to 2 s apart, that NATS clients made by default.
+const NATS_OUTAGE: Duration = Duration::from_secs(15);
+
+/// A public server with the NATS broker and NATS pub/sub, reaching the
+/// shared NATS through `proxy`, plus `extra`; and a client subscribed to a
+/// new stream that has had a broadcast delivered.
+fn nats_server_behind(proxy: &FaultProxy, extra: &[&str]) -> (Sut, CableClient, String) {
+    let url = format!("--nats_servers=nats://{}", proxy.addr());
+    let mut args = vec!["--broker=nats", "--pubsub=nats", url.as_str()];
+    args.extend_from_slice(extra);
+    let sut = public_server(&args);
+    let stream = services::unique("natsback");
+    let mut c = connect(&sut);
+    subscribe(&mut c, &stream);
+    assert!(delivered_within(&sut, &mut c, &stream, "warm", Duration::from_secs(15)), "no delivery before the outage");
+    (sut, c, stream)
+}
+
+/// Closes every connection of the server behind `proxy` (each begins with
+/// `CONNECT`) and refuses new ones.
+fn cut_nats(proxy: &FaultProxy) {
+    proxy.refuse_new(true);
+    assert!(proxy.close_where(b"CONNECT") >= 2, "the broker's and pub/sub's NATS connections are open");
+}
+
+fn health_status(sut: &Sut) -> u16 {
+    raw_http::request(sut.addr(), "GET", "/health", &[], None).map(|r| r.status).unwrap_or_else(|e| {
+        panic!("GET /health failed: {e}\nSUT output:\n{}", sut.process.output());
+    })
+}
+
+/// How many lines of `output` hold `message` and `context=<context>`.
+fn logged(output: &str, message: &str, context: &str) -> usize {
+    let context = format!("context={context}");
+    output.lines().filter(|l| l.contains(message) && l.contains(&context)).count()
+}
+
+/// regression-for: pubsub/nats_test.go#TestNATSReconnect
+/// note: Deviation D-151: a server with the NATS broker and NATS pub/sub loses NATS for 15 s (its connections closed, new ones refused); `/health` answers 200 meanwhile, as it does when Redis is gone. Once NATS is reachable, both connections come back (the default `max_reconnect_attempts` is -1, no limit; the attempts back off from 250 ms to at most 30 s) and a broadcast reaches the server's subscriber; each connection logs the loss once (`connection failed`) and the recovery once (`connection restored`).
+/// note: On Go, `max_reconnect_attempts` defaults to 5.
+#[test]
+fn nats_server_reconnects_after_a_long_outage() {
+    let proxy = FaultProxy::start(services::nats().addr);
+    let (sut, mut c, stream) = nats_server_behind(&proxy, &[]);
+
+    cut_nats(&proxy);
+    let end = Instant::now() + NATS_OUTAGE;
+    while Instant::now() < end {
+        assert_eq!(200, health_status(&sut), "/health while NATS is unreachable");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    proxy.refuse_new(false);
+
+    let back = delivered_within(&sut, &mut c, &stream, "back", Duration::from_secs(45));
+    let output = sut.process.output();
+    match backend() {
+        Backend::Rust => {
+            assert!(back, "no delivery after NATS came back\nSUT output:\n{output}");
+            for context in ["broker", "pubsub"] {
+                let changes =
+                    (logged(&output, "connection failed", context), logged(&output, "connection restored", context));
+                assert_eq!((1, 1), changes, "{context}: SUT output:\n{output}");
+            }
+        }
+        Backend::Go => assert!(!back, "SUT output:\n{output}"),
+    }
+}
+
+/// regression-for: pubsub/nats_test.go#TestNATSReconnect
+/// note: Deviation D-151: with `max_reconnect_attempts = 2` in `[nats]`, a server that loses NATS makes 2 attempts, then exits 1 with `failed to reconnect to NATS: attempts exceeded`, as Redis pub/sub exits when its attempts run out, so that a supervisor restarts it.
+#[test]
+fn nats_server_exits_once_its_reconnect_attempts_run_out() {
+    let proxy = FaultProxy::start(services::nats().addr);
+    let file = ConfigFile::new("natslimit", "[nats]\nmax_reconnect_attempts = 2\n");
+    let (mut sut, _c, _stream) = nats_server_behind(&proxy, &[&file.flag()]);
+
+    cut_nats(&proxy);
+    let exited = sut.process.wait_exit(Duration::from_secs(30));
+    let output = sut.process.output();
+    match backend() {
+        Backend::Rust => {
+            let status = exited.unwrap_or_else(|e| panic!("the server did not exit: {e:#}\nSUT output:\n{output}"));
+            assert_eq!(Some(1), status.code(), "SUT output:\n{output}");
+            assert!(output.contains("failed to reconnect to NATS: attempts exceeded"), "SUT output:\n{output}");
+        }
+        Backend::Go => assert!(exited.is_err(), "SUT output:\n{output}"),
+    }
 }
 
 /// Subscribes to `n` streams, broadcasts to each concurrently and returns the

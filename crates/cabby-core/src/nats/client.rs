@@ -614,6 +614,14 @@ mod tests {
         assert_eq!(Some(5), max_reconnects(5));
     }
 
+    /// Pins D-151: a client that loses NATS keeps trying to
+    /// reconnect unless `max_reconnect_attempts` sets a limit (it gave up after
+    /// 5 attempts, about 10 s, and stayed closed).
+    #[test]
+    fn by_default_a_lost_connection_is_retried_without_limit() {
+        assert_eq!(None, max_reconnects(NatsConfig::new().max_reconnect_attempts));
+    }
+
     #[test]
     fn next_retry_ranges() {
         assert_eq!(Duration::from_millis(250), next_retry(0));

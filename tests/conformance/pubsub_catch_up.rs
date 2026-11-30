@@ -110,6 +110,17 @@ fn receive_through(subscriber: &mut CableClient, last: u64) -> Vec<Received> {
 /// B's pub/sub connection was down and right after it came back, and the
 /// last one, plus anything that arrived after them within [`QUIET`].
 fn missed_while_down(a: &Sut, b: &Sut, stream: &str, link: &PubSubLink<'_>) -> Vec<Received> {
+    missed_while_down_for(a, b, stream, link, REFUSED_FOR)
+}
+
+/// [`missed_while_down`], with B's reconnection attempts refused for `refused_for`.
+fn missed_while_down_for(
+    a: &Sut,
+    b: &Sut,
+    stream: &str,
+    link: &PubSubLink<'_>,
+    refused_for: Duration,
+) -> Vec<Received> {
     let mut subscriber = order::cable_subscriber(b, &order::pubsub_identifier(stream));
     let mut broadcasts = Broadcasts { a, stream: stream.to_owned(), n: 0 };
     broadcasts.send(1);
@@ -117,7 +128,7 @@ fn missed_while_down(a: &Sut, b: &Sut, stream: &str, link: &PubSubLink<'_>) -> V
 
     link.cut();
     broadcasts.send(WHILE_DOWN);
-    std::thread::sleep(REFUSED_FOR);
+    std::thread::sleep(refused_for);
     link.mend();
     broadcasts.send(AFTER_RETURN);
     (link.resubscribed)();
@@ -165,6 +176,36 @@ fn deviation_d146_nats_server_delivers_what_its_clients_missed_while_pubsub_was_
     match backend() {
         Backend::Rust => assert_caught_up(&received),
         Backend::Go => assert_missed(&received),
+    }
+}
+
+/// How long B's NATS pub/sub reconnection attempts are refused in the long
+/// outage: longer than the 5 attempts, 0 to 2 s apart, that NATS clients
+/// made by default.
+const LONG_OUTAGE: Duration = Duration::from_secs(15);
+
+/// regression-for: pubsub/nats_test.go#TestNATSReconnect
+/// note: Deviation D-151: as `deviation_d146_nats_server_delivers_what_its_clients_missed_while_pubsub_was_down`, with B's reconnection attempts refused for 15 s instead of 1 s: B's pub/sub keeps trying (the default `max_reconnect_attempts` is -1, no limit), and once it is back its subscriber gets all 22 once, in offset order; B logs the loss once and the recovery once.
+#[test]
+fn nats_pubsub_reconnects_after_a_long_outage_and_catches_up() {
+    let t = NatsPair::start();
+    match backend() {
+        Backend::Rust => {
+            assert_caught_up(&missed_while_down_for(&t.a, &t.b, &t.stream, &t.link(), LONG_OUTAGE));
+            let output = t.b.process.output();
+            let logged =
+                |what: &str| output.lines().filter(|l| l.contains(what) && l.contains("context=pubsub")).count();
+            assert_eq!((1, 1), (logged("connection failed"), logged("connection restored")), "B's output:\n{output}");
+        }
+        Backend::Go => {
+            let _subscriber = order::cable_subscriber(&t.b, &order::pubsub_identifier(&t.stream));
+            let link = t.link();
+            link.cut();
+            std::thread::sleep(LONG_OUTAGE);
+            link.mend();
+            let monitor = &services::nats().monitor;
+            assert!(monitor.wait_subscriptions(&t.stream, 1, Duration::from_secs(20)).is_err(), "B's subscription");
+        }
     }
 }
 
