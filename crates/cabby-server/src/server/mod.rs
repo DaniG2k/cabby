@@ -35,6 +35,20 @@ pub use response_writer::{
     WritableHandler, channel_response, channel_response_for, lock_writer, shared_writer,
 };
 
+/// The startup record of an HTTP endpoint that may require authorization:
+/// `<announce> (authorization required|no authorization[, CORS enabled])`,
+/// as upstream writes it, at info level.
+pub(crate) fn endpoint_record(
+    announce: &str,
+    authorized: bool,
+    cors: bool,
+    _open: &str,
+) -> (cabby_core::logger::Level, String) {
+    let verified_via = if authorized { "authorization required" } else { "no authorization" };
+    let cors = if cors { ", CORS enabled" } else { "" };
+    (cabby_core::logger::Level::Info, format!("{announce} ({verified_via}{cors})"))
+}
+
 /// The health endpoint as a server handler (upstream `http.HandlerFunc(HealthHandler)`).
 /// The handler sets no content type; Go's server sniffs the body, which gives
 /// `text/plain; charset=utf-8`.

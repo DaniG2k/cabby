@@ -185,12 +185,29 @@ fn logprobe(debug: bool) -> (String, Vec<String>, Vec<u16>) {
 const NO_PRESENCE_TO_REMOVE: &str = "ERR failed to remove presence ";
 
 /// Go's lines that Cabby writes differently, each with Cabby's: in the public
-/// mode with every origin allowed, the public mode warning says so.
-const CABBY_LINES: &[(&str, &str)] = &[(
-    "WRN Server is running in the public mode",
-    "WRN Server is running in the public mode; allowed_origins allows every origin, so pages on any site can open \
-WebSocket connections too (set allowed_origins to limit them)",
-)];
+/// mode with every origin allowed, the public mode warning says so; the
+/// broadcast endpoint and the API without authorization are announced at
+/// warn level, with what they accept.
+const CABBY_LINES: &[(&str, &str)] = &[
+    (
+        "WRN Server is running in the public mode",
+        "WRN Server is running in the public mode; allowed_origins allows every origin, so pages on any site can \
+open WebSocket connections too (set allowed_origins to limit them)",
+    ),
+    (
+        "INF Accept broadcast requests at http://127.0.0.1:PORT2/_broadcast (no authorization) context=broadcast \
+provider=http",
+        "WRN Accept broadcast requests at http://127.0.0.1:PORT2/_broadcast (no authorization): anyone who can reach \
+it can broadcast to any stream and disconnect clients; set --broadcast_key or --secret to require authorization \
+context=broadcast provider=http",
+    ),
+    (
+        "INF Handle API requests at http://127.0.0.1:PORT1/api (no authorization) context=api",
+        "WRN Handle API requests at http://127.0.0.1:PORT1/api (no authorization): anyone who can reach it can \
+broadcast to any stream, disconnect clients and read presence; set --api_secret or --secret to require authorization \
+context=api",
+    ),
+];
 
 /// `expected` for the backend under test: on Cabby, without the line of
 /// D-140 and with `rust_only` (its debug line) instead, and with the

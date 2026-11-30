@@ -129,6 +129,11 @@ struct Prepared {
     cors_hosts: Option<http_server::AllowedOrigins>,
 }
 
+/// What the startup record of the endpoint says when it requires no
+/// authorization.
+const OPEN_BROADCAST_ENDPOINT: &str = "anyone who can reach it can broadcast to any stream and disconnect \
+clients; set --broadcast_key or --secret to require authorization";
+
 fn log(level: Level, msg: &str, attrs: &[Attr]) {
     let mut all = Vec::with_capacity(attrs.len() + 2);
     all.push(Attr::new("context", LogValue::String("broadcast".into())));
@@ -178,6 +183,17 @@ impl HttpBroadcaster {
         let cors_hosts = conf.add_cors_headers.then(|| http_server::AllowedOrigins::new(&conf.cors_hosts));
         *self.inner.prepared.write().unwrap_or_else(|e| e.into_inner()) = Prepared { auth_header, cors_hosts };
         Ok(())
+    }
+
+    /// The startup record of the endpoint at `url` (once prepared).
+    fn announcement(&self, url: &str) -> (Level, String) {
+        let prepared = self.inner.prepared.read().unwrap_or_else(|e| e.into_inner());
+        crate::server::endpoint_record(
+            &format!("Accept broadcast requests at {url}"),
+            !prepared.auth_header.is_empty(),
+            prepared.cors_hosts.is_some(),
+            OPEN_BROADCAST_ENDPOINT,
+        )
     }
 
     /// Serves one request and returns the response status (upstream `Handler`).
@@ -292,14 +308,8 @@ impl Broadcaster for HttpBroadcaster {
         self.prepare()?;
         server.setup_handler(&path, self.http_handler());
 
-        let prepared = self.inner.prepared.read().unwrap_or_else(|e| e.into_inner());
-        let mut verified_via =
-            if prepared.auth_header.is_empty() { "no authorization" } else { "authorization required" }.to_owned();
-        if prepared.cors_hosts.is_some() {
-            verified_via.push_str(", CORS enabled");
-        }
-        drop(prepared);
-        log(Level::Info, &format!("Accept broadcast requests at {}{path} ({verified_via})", server.address()), &[]);
+        let (level, msg) = self.announcement(&format!("{}{path}", server.address()));
+        log(level, &msg, &[]);
 
         server
             .start_and_announce("broadcasting HTTP server")
@@ -692,6 +702,52 @@ mod tests {
         assert_eq!(Some("POST, OPTIONS"), preflight.header("access-control-allow-methods"));
         assert_eq!(1, recorder.0.lock().unwrap().len());
         server.shutdown();
+    }
+
+    /// The startup record says whether broadcasts need authorization: at info
+    /// level when they do; at warn level when they don't, with what anyone who
+    /// can reach the endpoint can do and the settings that require
+    /// authorization.
+    #[test]
+    fn an_endpoint_without_authorization_is_announced_as_a_warning() {
+        let announcement = |secret: &str, secret_base: &str, cors: bool| {
+            let mut config = HttpConfig::new();
+            config.secret = secret.into();
+            config.secret_base = secret_base.into();
+            config.add_cors_headers = cors;
+            let broadcaster = HttpBroadcaster::new(Arc::new(Recorder::default()) as Arc<dyn Handler>, &config);
+            broadcaster.prepare().unwrap();
+            broadcaster.announcement("http://0.0.0.0:8090/_broadcast")
+        };
+        assert_eq!(
+            (
+                Level::Warn,
+                "Accept broadcast requests at http://0.0.0.0:8090/_broadcast (no authorization): anyone who can \
+reach it can broadcast to any stream and disconnect clients; set --broadcast_key or --secret to require authorization"
+                    .to_owned()
+            ),
+            announcement("", "", false)
+        );
+        assert_eq!(
+            (
+                Level::Warn,
+                "Accept broadcast requests at http://0.0.0.0:8090/_broadcast (no authorization, CORS enabled): \
+anyone who can reach it can broadcast to any stream and disconnect clients; set --broadcast_key or --secret to \
+require authorization"
+                    .to_owned()
+            ),
+            announcement("", "", true)
+        );
+        for (secret, secret_base) in [("s3cr3t", ""), ("", "app-secret")] {
+            assert_eq!(
+                (
+                    Level::Info,
+                    "Accept broadcast requests at http://0.0.0.0:8090/_broadcast (authorization required)".to_owned()
+                ),
+                announcement(secret, secret_base, false),
+                "{secret:?} {secret_base:?}"
+            );
+        }
     }
 
     /// M6 (independent review): Go compares the `Authorization` header as raw

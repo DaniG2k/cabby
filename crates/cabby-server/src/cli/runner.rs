@@ -918,16 +918,12 @@ impl Runner {
         api.start().map_err(|e| decorate(e, "failed to start API server"))?;
         srv.setup_handler(&format!("{}/*", c.api.path), server::api_handler(api.clone(), c.api.max_body_size));
 
-        let mut verified_via =
-            if api.authenticator().is_enabled() { "authorization required" } else { "no authorization" }.to_owned();
-        if c.api.add_cors_headers {
-            verified_via.push_str(", CORS enabled");
-        }
-        crate::metrics::log(
-            Level::Info,
-            &format!("Handle API requests at {}{} ({verified_via})", srv.address(), c.api.path),
-            &[Attr::new("context", LogValue::String("api".into()))],
+        let (level, msg) = api_announcement(
+            &format!("{}{}", srv.address(), c.api.path),
+            api.authenticator().is_enabled(),
+            c.api.add_cors_headers,
         );
+        crate::metrics::log(level, &msg, &[Attr::new("context", LogValue::String("api".into()))]);
         srv.start_and_announce("API server")
             .map_err(|e| CliError(format!("API HTTP server at {} stopped: {e}", srv.address())))?;
 
@@ -1144,6 +1140,15 @@ warning",
             })
         })
         .collect()
+}
+
+/// What the API's startup record says when it requires no authorization.
+const OPEN_API: &str = "anyone who can reach it can broadcast to any stream, disconnect clients and read \
+presence; set --api_secret or --secret to require authorization";
+
+/// The startup record of the API at `url`.
+fn api_announcement(url: &str, authorized: bool, cors: bool) -> (Level, String) {
+    server::endpoint_record(&format!("Handle API requests at {url}"), authorized, cors, OPEN_API)
 }
 
 /// Upstream's public mode warning.
@@ -1481,6 +1486,41 @@ can open WebSocket connections too (set allowed_origins to limit them)",
             with_origins("", true)
         );
         assert_eq!(Some(("Server is running in the public mode", false)), with_origins("app.example.com", true));
+    }
+
+    /// The API's startup record says whether requests need authorization: at
+    /// info level when they do; at warn level when they don't, with what
+    /// anyone who can reach the API can do and the settings that require
+    /// authorization.
+    #[test]
+    fn an_api_without_authorization_is_announced_as_a_warning() {
+        const URL: &str = "http://0.0.0.0:8080/api";
+        assert_eq!(
+            (
+                Level::Warn,
+                "Handle API requests at http://0.0.0.0:8080/api (no authorization): anyone who can reach it can \
+broadcast to any stream, disconnect clients and read presence; set --api_secret or --secret to require authorization"
+                    .to_owned()
+            ),
+            api_announcement(URL, false, false)
+        );
+        assert_eq!(
+            (
+                Level::Warn,
+                "Handle API requests at http://0.0.0.0:8080/api (no authorization, CORS enabled): anyone who can \
+reach it can broadcast to any stream, disconnect clients and read presence; set --api_secret or --secret to require \
+authorization"
+                    .to_owned()
+            ),
+            api_announcement(URL, false, true)
+        );
+        assert_eq!(
+            (
+                Level::Info,
+                "Handle API requests at http://0.0.0.0:8080/api (authorization required, CORS enabled)".to_owned()
+            ),
+            api_announcement(URL, true, true)
+        );
     }
 
     /// Pins D-081: TLS without verification (turned off, D-138), and TLS asked
