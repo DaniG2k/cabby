@@ -155,8 +155,8 @@ pub struct Received {
 }
 
 /// An Action Cable client (extended protocol, so messages carry offsets)
-/// subscribed to `identifier` on `sut`.
-pub fn cable_subscriber(sut: &Sut, identifier: &str) -> CableClient {
+/// connected to `sut`, past its welcome.
+pub fn cable_client(sut: &Sut) -> CableClient {
     let opts = Options {
         ignore: vec!["ping".into()],
         protocol: crate::sqlite_broker::EXT_PROTOCOL.into(),
@@ -165,6 +165,12 @@ pub fn cable_subscriber(sut: &Sut, identifier: &str) -> CableClient {
     let mut client = CableClient::connect(&format!("ws://{}/cable", sut.addr()), opts).expect("connect");
     let welcome = client.receive_within(RECEIVE_DEADLINE).expect("welcome");
     assert_eq!(Some("welcome"), welcome["type"].as_str(), "unexpected first message {welcome}");
+    client
+}
+
+/// A [`cable_client`] subscribed to `identifier` on `sut`.
+pub fn cable_subscriber(sut: &Sut, identifier: &str) -> CableClient {
+    let mut client = cable_client(sut);
     client.send(&json!({"command": "subscribe", "identifier": identifier}));
     let ack = client.receive_within(RECEIVE_DEADLINE).expect("subscription reply");
     assert_eq!(Some("confirm_subscription"), ack["type"].as_str(), "unexpected reply {ack}");

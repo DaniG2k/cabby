@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 
 use cabby_core::broker::{
     Broadcaster, Broker, BrokerError, Cacheable, Config as BrokerConfig, DeliveryOrder, PresenceInfoOptions,
-    StreamsTracker,
+    StreamPosition, StreamsTracker,
 };
 use cabby_core::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use cabby_core::logger::Logger;
@@ -107,6 +107,8 @@ struct Sql {
     since: String,
     epoch_get: String,
     epoch_ensure: String,
+    /// `$1`: stream names. The epoch, and `[stream, max_seq]` for each live one.
+    positions: String,
     commit: String,
     restore: String,
     touch: String,
@@ -190,6 +192,11 @@ impl Sql {
             from: state("seq > $4"),
             since: state("ts_sec >= $4"),
             epoch_get: format!("SELECT value FROM {meta} WHERE key = 'epoch'"),
+            positions: format!(
+                "SELECT (SELECT value FROM {meta} WHERE key = 'epoch'), \
+                 (SELECT COALESCE(json_agg(json_build_array(s.stream, s.max_seq)), '[]'::json) FROM {streams} s \
+                  WHERE s.stream = ANY($1) AND s.deadline_sec >= {NOW_S})::text"
+            ),
             // DO UPDATE (to the same value) returns the row even when another
             // node inserted it concurrently: DO NOTHING would return nothing,
             // and a read in the same statement can't see that insert.
@@ -818,6 +825,36 @@ impl Broker for PostgresBroker {
 
     fn shares_history(&self) -> bool {
         true
+    }
+
+    /// One query for all of `streams`: their `max_seq` (by primary key) and
+    /// the epoch. Reads no message; a stream without a live row is empty.
+    fn stream_positions(&self, streams: &[&str]) -> Result<Vec<StreamPosition>, BrokerError> {
+        if streams.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names: Vec<String> = streams.iter().map(|s| (*s).to_owned()).collect();
+        let (epoch, found) = run(&self.inner, |inner| async move {
+            let params: Params = vec![Box::new(names)];
+            let rows = inner.pool.query(&inner.sql.positions, &params).await?;
+            let row = rows.first().ok_or_else(|| PgError("no result".into()))?;
+            let epoch: Option<String> = row.get(0);
+            let found: String = row.get(1);
+            Ok((epoch.map(|e| inner.observe_epoch(&e)), found))
+        })
+        .map_err(|e| decorate("failed to read stream positions from Postgres", &e))?;
+        let found: std::collections::HashMap<String, i64> = serde_json::from_str::<Vec<(String, i64)>>(&found)
+            .map_err(|e| err(format!("unexpected stream rows from Postgres: {e}")))?
+            .into_iter()
+            .collect();
+        Ok(streams
+            .iter()
+            .map(|stream| match (found.get(*stream).and_then(|&seq| u64::try_from(seq).ok()), &epoch) {
+                (Some(offset), Some(epoch)) if offset > 0 => StreamPosition::At { epoch: epoch.clone(), offset },
+                (Some(_), _) => StreamPosition::Unknown,
+                (None, _) => StreamPosition::Empty,
+            })
+            .collect())
     }
 }
 

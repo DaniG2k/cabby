@@ -31,7 +31,7 @@ use tokio_stream::StreamExt;
 
 use super::{
     Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, Memory, NatsConfig, PresenceInfoOptions,
-    StreamsTracker, SystemClock, lock, nanoid, read, write,
+    StreamPosition, StreamsTracker, SystemClock, lock, nanoid, read, write,
 };
 use crate::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use crate::logger::Logger;
@@ -1136,6 +1136,41 @@ impl Broker for Nats {
 
     fn shares_history(&self) -> bool {
         true
+    }
+
+    /// The last sequence of each stream's JetStream stream (one `STREAM.INFO`
+    /// request per stream, one at a time) with the shared epoch. Reads no
+    /// message and creates no consumer; a stream without a JetStream stream
+    /// is empty.
+    fn stream_positions(&self, streams: &[&str]) -> Result<Vec<StreamPosition>, BrokerError> {
+        let js = self.inner.js_ready()?;
+        let epoch = self.epoch();
+        let names: Vec<String> = streams.iter().map(|s| format!("{STREAM_PREFIX}{s}")).collect();
+        let last = block_on(async move {
+            let mut last = Vec::with_capacity(names.len());
+            for name in names {
+                last.push(match js.js.get_stream(&name).await {
+                    Ok(stream) => Some(stream.cached_info().state.last_sequence),
+                    Err(e) => match e.kind() {
+                        jetstream::context::GetStreamErrorKind::JetStream(js)
+                            if js.error_code() == ErrorCode::STREAM_NOT_FOUND =>
+                        {
+                            Some(0)
+                        }
+                        _ => None,
+                    },
+                });
+            }
+            last
+        });
+        Ok(last
+            .into_iter()
+            .map(|seq| match seq {
+                Some(0) => StreamPosition::Empty,
+                Some(offset) if !epoch.is_empty() => StreamPosition::At { epoch: epoch.clone(), offset },
+                _ => StreamPosition::Unknown,
+            })
+            .collect())
     }
 }
 

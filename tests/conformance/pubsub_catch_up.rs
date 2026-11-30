@@ -76,9 +76,14 @@ struct Broadcasts<'a> {
 
 impl Broadcasts<'_> {
     fn send(&mut self, count: usize) {
+        self.send_through(self.a, "a", count);
+    }
+
+    /// `count` broadcasts through `server`, marked with `origin`.
+    fn send_through(&mut self, server: &Sut, origin: &str, count: usize) {
         for _ in 0..count {
             self.n += 1;
-            order::http_broadcast(self.a, &self.stream, &order::data("a", 0, self.n as usize));
+            order::http_broadcast(server, &self.stream, &order::data(origin, 0, self.n as usize));
         }
     }
 }
@@ -155,16 +160,8 @@ fn deviation_d146_redis_server_delivers_what_its_clients_missed_while_pubsub_was
 /// note: Deviation D-146: as `deviation_d146_redis_server_delivers_what_its_clients_missed_while_pubsub_was_down`, with the NATS broker and NATS pub/sub (B's pub/sub connection is the one that subscribes to the internal channel): B's subscriber gets all 22 once, in offset order. Go delivers the warm-up and the last message only.
 #[test]
 fn deviation_d146_nats_server_delivers_what_its_clients_missed_while_pubsub_was_down() {
-    let nats = services::nats();
-    let proxy = FaultProxy::start(nats.addr);
-    let stream = services::unique("d146nats");
-    let args =
-        |url: String| vec!["--broker=nats".to_owned(), "--pubsub=nats".to_owned(), format!("--nats_servers={url}")];
-    let (a, b) = (server(&args(nats.url.clone())), server(&args(format!("nats://{}", proxy.addr()))));
-    let resubscribed =
-        || nats.monitor.wait_subscriptions(&stream, 1, RECEIVE_DEADLINE).unwrap_or_else(|e| panic!("{e:#}"));
-    let link = PubSubLink { proxy: &proxy, marker: b"SUB __anycable_internal__", resubscribed: Box::new(resubscribed) };
-    let received = missed_while_down(&a, &b, &stream, &link);
+    let t = NatsPair::start();
+    let received = missed_while_down(&t.a, &t.b, &t.stream, &t.link());
     match backend() {
         Backend::Rust => assert_caught_up(&received),
         Backend::Go => assert_missed(&received),
@@ -176,26 +173,8 @@ fn deviation_d146_nats_server_delivers_what_its_clients_missed_while_pubsub_was_
 /// note: Deviation D-146: as `deviation_d146_redis_server_delivers_what_its_clients_missed_while_pubsub_was_down`, with the Postgres broker and Postgres pub/sub (B's LISTEN connection): B's subscriber gets all 22 once, in offset order. not_observable on Go: AnyCable has no Postgres adapters (D-070, D-071).
 #[test]
 fn deviation_d146_postgres_server_delivers_what_its_clients_missed_while_pubsub_was_down() {
-    cabby_testkit::postgres::rust_only();
-    let scope = PgScope::new("d146");
-    let proxy = FaultProxy::start(scope.addr());
-    let config = scope.plain_config();
-    let stream = services::unique("d146pg");
-    let args = |url: &str| {
-        vec![
-            "--broker=postgres".to_owned(),
-            "--pubsub=postgres".to_owned(),
-            format!("--postgres_url={url}"),
-            format!("--postgres_schema={}", config.schema),
-            format!("--postgres_channel={}", config.channel),
-        ]
-    };
-    let (a, b) = (server(&args(&config.url)), server(&args(&scope.url_via(proxy.addr()))));
-    let listener = scope.pubsub_listener();
-    let before = scope.pids(&listener);
-    let resubscribed = || scope.wait_listening_again(&listener, &before);
-    let link = PubSubLink { proxy: &proxy, marker: b"pubsub-listen", resubscribed: Box::new(resubscribed) };
-    assert_caught_up(&missed_while_down(&a, &b, &stream, &link));
+    let t = PgPair::start();
+    assert_caught_up(&missed_while_down(&t.a, &t.b, &t.stream, &t.link()));
 }
 
 /// regression-for: pubsub/redis_test.go#TestRedisReconnect
@@ -291,13 +270,13 @@ fn outage(
 
 /// regression-for: pubsub/redis_test.go#TestRedisReconnect
 /// regression-for: node/broker_integration_test.go#TestIntegrationHistory_Memory/Subscribe_+_History
-/// note: Deviation D-146: a stream with a subscriber on B that has had no message yet (B takes the stream's position when it gets its first subscriber); 5 messages broadcast through A while B's pub/sub connection is down reach B's subscriber once it is back, before the next one. not_observable on Go: AnyCable rejects --broker=redis.
+/// note: Deviation D-146: a stream with a subscriber on B that has had no message yet (B reads the stream's position once it has kept a subscriber for a second); 5 messages broadcast through A while B's pub/sub connection is down reach B's subscriber once it is back, before the next one. not_observable on Go: AnyCable rejects --broker=redis.
 #[test]
 fn deviation_d146_a_stream_quiet_until_the_outage_is_caught_up() {
     let t = RedisPair::start("d146quiet", &[]);
     let mut subscriber = order::cable_subscriber(&t.b, &order::pubsub_identifier(&t.stream));
-    // B reads the stream's position once it has a subscriber.
-    std::thread::sleep(Duration::from_millis(300));
+    // B reads the stream's position once it has kept a subscriber for the seed delay.
+    std::thread::sleep(cabby_core::pubsub::SEED_DELAY + Duration::from_millis(700));
     let mut broadcasts = t.broadcasts();
     let received = outage(&t, &mut subscriber, &mut broadcasts, |b| b.send(5));
     assert_eq!((1..=6).collect::<Vec<u64>>(), numbers(&received));
@@ -456,4 +435,192 @@ fn deviation_d146_a_server_stops_during_a_catch_up() {
     t.b.process.stop(Duration::from_secs(20)).expect("B stops");
     let took = stopping.elapsed();
     assert!(took < Duration::from_secs(5), "stopped after {took:?}");
+}
+
+/// Two servers with the NATS broker and NATS pub/sub; B reaches NATS
+/// through a fault proxy, and its pub/sub connection is the one that
+/// subscribes to the internal channel.
+struct NatsPair {
+    proxy: FaultProxy,
+    stream: String,
+    a: Sut,
+    b: Sut,
+}
+
+impl NatsPair {
+    fn start() -> Self {
+        let nats = services::nats();
+        let proxy = FaultProxy::start(nats.addr);
+        let args =
+            |url: String| vec!["--broker=nats".to_owned(), "--pubsub=nats".to_owned(), format!("--nats_servers={url}")];
+        let (a, b) = (server(&args(nats.url.clone())), server(&args(format!("nats://{}", proxy.addr()))));
+        Self { proxy, stream: services::unique("d146nats"), a, b }
+    }
+
+    fn link(&self) -> PubSubLink<'_> {
+        let resubscribed = || {
+            services::nats()
+                .monitor
+                .wait_subscriptions(&self.stream, 1, RECEIVE_DEADLINE)
+                .unwrap_or_else(|e| panic!("{e:#}"))
+        };
+        PubSubLink { proxy: &self.proxy, marker: b"SUB __anycable_internal__", resubscribed: Box::new(resubscribed) }
+    }
+}
+
+/// Two servers with the Postgres broker and Postgres pub/sub; B reaches
+/// Postgres through a fault proxy, and its pub/sub connection is its
+/// `LISTEN` connection.
+struct PgPair {
+    scope: PgScope,
+    proxy: FaultProxy,
+    stream: String,
+    a: Sut,
+    b: Sut,
+}
+
+impl PgPair {
+    fn start() -> Self {
+        cabby_testkit::postgres::rust_only();
+        let scope = PgScope::new("d146");
+        let proxy = FaultProxy::start(scope.addr());
+        let config = scope.plain_config();
+        let args = |url: &str| {
+            vec![
+                "--broker=postgres".to_owned(),
+                "--pubsub=postgres".to_owned(),
+                format!("--postgres_url={url}"),
+                format!("--postgres_schema={}", config.schema),
+                format!("--postgres_channel={}", config.channel),
+            ]
+        };
+        let (a, b) = (server(&args(&config.url)), server(&args(&scope.url_via(proxy.addr()))));
+        Self { stream: services::unique("d146pg"), scope, proxy, a, b }
+    }
+
+    /// B's `LISTEN` connection as it is now (made before the cut).
+    fn link(&self) -> PubSubLink<'_> {
+        let listener = self.scope.pubsub_listener();
+        let before = self.scope.pids(&listener);
+        let resubscribed = move || self.scope.wait_listening_again(&listener, &before);
+        PubSubLink { proxy: &self.proxy, marker: b"pubsub-listen", resubscribed: Box::new(resubscribed) }
+    }
+}
+
+/// A subscriber on B; broadcasts alternate between B and A before the cut
+/// and while B's pub/sub connection is down, go through B right after it
+/// may reconnect, and once more through B after it has subscribed again.
+/// What the subscriber received.
+fn own_and_others(a: &Sut, b: &Sut, stream: &str, link: &PubSubLink<'_>) -> Vec<Received> {
+    let mut subscriber = order::cable_subscriber(b, &order::pubsub_identifier(stream));
+    let mut broadcasts = Broadcasts { a, stream: stream.to_owned(), n: 0 };
+    let both = |broadcasts: &mut Broadcasts<'_>| {
+        broadcasts.send_through(b, "b", 1);
+        broadcasts.send_through(a, "a", 1);
+    };
+    both(&mut broadcasts);
+    let mut received = order::receive_cable(&mut subscriber, 2);
+    link.cut();
+    (0..5).for_each(|_| both(&mut broadcasts));
+    std::thread::sleep(REFUSED_FOR);
+    link.mend();
+    broadcasts.send_through(b, "b", 3);
+    (link.resubscribed)();
+    broadcasts.send_through(b, "b", 1);
+    received.extend(receive_through(&mut subscriber, broadcasts.n));
+    received
+}
+
+/// Every message once; those through one server in offset order.
+fn assert_each_once(received: &[Received]) {
+    let mut numbers = numbers(received);
+    numbers.sort_unstable();
+    assert_eq!((1..=16).collect::<Vec<u64>>(), numbers, "every message exactly once");
+    for (origin, offsets) in order::offsets_by_origin(received) {
+        order::assert_in_offset_order(&format!("messages through server {origin}"), &offsets);
+    }
+}
+
+/// regression-for: pubsub/redis_test.go#TestRedisReconnect
+/// note: Deviation D-146: broadcasts accepted by B itself reach B's clients through Redis (the broadcast script publishes them, B's pub/sub brings them back). B and A take turns broadcasting before and during the cut of B's pub/sub connection, then B broadcasts 4 more: B's subscriber gets all 16 exactly once, in offset order. not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d146_redis_server_delivers_its_own_broadcasts_once() {
+    let t = RedisPair::start("d146own", &[]);
+    let received = own_and_others(&t.a, &t.b, &t.stream, &t.link());
+    assert_each_once(&received);
+    order::assert_all_in_offset_order("B's subscriber", &order::offsets(&received), 16);
+}
+
+/// regression-for: pubsub/nats_test.go#TestNATSReconnect
+/// note: Deviation D-146: as `deviation_d146_redis_server_delivers_its_own_broadcasts_once`, with the NATS broker and pub/sub: B publishes what it stores on its pub/sub connection, which holds the publications made while it reconnects and sends them before B reads the history; B's subscriber gets all 16 exactly once, each server's in offset order. not_observable on Go: Go misses the messages published while the connection is down, which this case does not pin.
+#[test]
+fn deviation_d146_nats_server_delivers_its_own_broadcasts_once() {
+    order::rust_only();
+    let t = NatsPair::start();
+    assert_each_once(&own_and_others(&t.a, &t.b, &t.stream, &t.link()));
+}
+
+/// regression-for: pubsub/redis_test.go#TestRedisReconnect
+/// note: Deviation D-146: as `deviation_d146_redis_server_delivers_its_own_broadcasts_once`, with the Postgres broker and pub/sub: B's notifications go out on its publishing connection while its LISTEN connection is down, so B reads its own messages back from the history; B's subscriber gets all 16 exactly once, each server's in offset order. not_observable on Go: AnyCable has no Postgres adapters (D-070, D-071).
+#[test]
+fn deviation_d146_postgres_server_delivers_its_own_broadcasts_once() {
+    let t = PgPair::start();
+    assert_each_once(&own_and_others(&t.a, &t.b, &t.stream, &t.link()));
+}
+
+/// The broadcasts a client keeps under `@cabby/web`'s rule: a message whose
+/// offset is not above the highest one seen for the stream is a repeat.
+fn kept_by_offset(received: &[Received]) -> (Vec<u64>, Vec<(u64, u64)>) {
+    let (mut highest, mut kept, mut repeats) = (0, Vec::new(), Vec::new());
+    for r in received {
+        let n = r.data["n"].as_u64().unwrap_or_default();
+        if r.offset > highest {
+            highest = r.offset;
+            kept.push(n);
+        } else {
+            repeats.push((r.offset, n));
+        }
+    }
+    (kept, repeats)
+}
+
+/// regression-for: pubsub/redis_test.go#TestRedisReconnect
+/// regression-for: node/broker_integration_test.go#TestIntegrationHistory_Memory/Subscribe_+_History
+/// note: Deviation D-146: while B's pub/sub connection is down and A broadcasts 5 messages, a client (extended protocol) connects to B and subscribes with history since a minute ago; another subscriber stays on B the whole time. The returning client gets the 6 messages from its history, then the 5 missed ones again as live messages once B catches up (same offsets, same data), then the next one; dropping a message whose offset is not above the highest seen, as `@cabby/web` does, leaves all 7 once, in order. The subscriber that stayed gets each once. not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d146_a_client_back_during_a_catch_up_gets_repeats_it_can_drop_by_offset() {
+    let t = RedisPair::start("d146back", &[]);
+    let identifier = order::pubsub_identifier(&t.stream);
+    let mut stayed = order::cable_subscriber(&t.b, &identifier);
+    let mut broadcasts = t.broadcasts();
+    broadcasts.send(1);
+    order::receive_cable(&mut stayed, 1);
+    let link = t.link();
+    link.cut();
+    broadcasts.send(5);
+
+    let mut back = order::cable_client(&t.b);
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 60;
+    back.send(&serde_json::json!({"command": "subscribe", "identifier": identifier, "history": {"since": since}}));
+    let mut frames = Vec::new();
+    loop {
+        let m = back.receive_within(RECEIVE_DEADLINE).expect("history");
+        if m["type"] == "confirm_history" {
+            break;
+        }
+        if m.get("message").is_some() {
+            frames.push(order::received(&m));
+        }
+    }
+    assert_eq!(vec![1, 2, 3, 4, 5, 6], numbers(&frames), "the client's own history");
+
+    std::thread::sleep(REFUSED_FOR);
+    link.mend();
+    t.resubscribed();
+    broadcasts.send(1);
+    frames.extend(receive_through(&mut back, broadcasts.n));
+    let (kept, repeats) = kept_by_offset(&frames);
+    assert_eq!((1..=7).collect::<Vec<u64>>(), kept, "kept by offset: {frames:?}");
+    assert_eq!(vec![(2, 2), (3, 3), (4, 4), (5, 5), (6, 6)], repeats, "the missed messages again, as live ones");
+    assert_eq!((2..=7).collect::<Vec<u64>>(), numbers(&receive_through(&mut stayed, broadcasts.n)));
 }

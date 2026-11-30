@@ -16,3 +16,4 @@ mod nats_test;
 mod postgres_test;
 mod redis_presence_model;
 mod redis_test;
+mod stream_positions_test;

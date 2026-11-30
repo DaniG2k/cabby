@@ -21,9 +21,25 @@
 //! The reads need a broker whose history all servers share
 //! ([`Handler::shared_history`]); without one (the memory and SQLite brokers,
 //! where each server keeps only its own history) nothing is tracked, held or
-//! read. A stream that gets its first subscriber on this server takes its
-//! position from the broker (its newest message), so a stream that is quiet
-//! until the connection drops is caught up too.
+//! read.
+//!
+//! A stream that has had no message here has no position. It takes one from
+//! the broker ([`Broker::stream_positions`]: its epoch and newest offset, no
+//! message read) once it has kept a subscriber on this server for
+//! [`SEED_DELAY`], so that a stream that is quiet until the connection drops
+//! is caught up too. Seeds are cheap and never urgent: one thread asks for
+//! the due streams in batches of up to [`SEED_BATCH`] (one request at a time,
+//! so at most one of the broker's connections), a stream that got a message
+//! or lost its subscribers meanwhile is not asked for, a stream asked for is
+//! not asked for again within [`SEED_COOLDOWN`] (a page that subscribes and
+//! leaves again and again), and at most [`SEED_QUEUE_LIMIT`] streams wait
+//! (others are counted and not caught up unless they get a message). A
+//! broker without such a request tells nothing, and only streams that got a
+//! message are caught up.
+//!
+//! After a catch-up, a live copy of a message the read already delivered
+//! (a publication that was queued while the connection was down and sent
+//! late) is dropped: a stream remembers the offsets the read delivered.
 //!
 //! [`READERS`] threads read, one stream at a time each: a slow read holds
 //! back its own stream only. A read that fails is tried again, with growing
@@ -41,7 +57,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use super::{Activations, Handler};
-use crate::broker::{Broker, BrokerError};
+use crate::broker::{Broker, BrokerError, StreamPosition};
 use crate::common::{RemoteCommandMessage, StreamMessage};
 use crate::logger::Logger;
 use crate::{log_debug, log_error, log_info, log_warn};
@@ -52,6 +68,18 @@ pub const READERS: usize = 4;
 pub const CATCH_UP_DEADLINE: Duration = Duration::from_secs(10);
 /// The most live messages a stream holds while it is caught up.
 pub const HOLD_LIMIT: usize = 10_000;
+/// How long a stream keeps a subscriber here before its position is read:
+/// long enough that a page that subscribes and is left right away (a
+/// redirect, a prefetch, a quick navigation) costs nothing, short enough
+/// that a pub/sub outage seldom falls in it.
+pub const SEED_DELAY: Duration = Duration::from_secs(1);
+/// A stream whose position was read is not read again within this time,
+/// however often its subscribers come and go.
+pub const SEED_COOLDOWN: Duration = Duration::from_secs(60);
+/// The most streams asked for in one request.
+pub const SEED_BATCH: usize = 100;
+/// The most streams waiting for their position.
+pub const SEED_QUEUE_LIMIT: usize = 10_000;
 /// The first and the longest wait before a failed read is tried again.
 const RETRY_FIRST: Duration = Duration::from_millis(100);
 const RETRY_MAX: Duration = Duration::from_secs(2);
@@ -65,26 +93,14 @@ fn place(msg: &StreamMessage) -> Option<(&str, u64)> {
     (msg.offset > 0 && !msg.epoch.is_empty()).then_some((msg.epoch.as_str(), msg.offset))
 }
 
-/// The last message of a stream handed to this server's clients.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-enum Position {
-    /// Not known yet: the stream is not caught up.
-    #[default]
-    Unknown,
-    /// The stream had no message when it got its first subscriber here.
-    Empty,
-    At {
-        epoch: String,
-        offset: u64,
-    },
-}
-
-impl Position {
+/// The last message of a stream handed to this server's clients
+/// ([`StreamPosition::Unknown`]: none, and none read from the broker yet).
+impl StreamPosition {
     /// Whether `msg` comes after this position (a message without a place
     /// always does, and so does one of another epoch).
     fn precedes(&self, msg: &StreamMessage) -> bool {
         match (self, place(msg)) {
-            (Position::At { epoch, offset }, Some((e, o))) => e != epoch || o > *offset,
+            (StreamPosition::At { epoch, offset }, Some((e, o))) => e != epoch || o > *offset,
             _ => true,
         }
     }
@@ -92,8 +108,8 @@ impl Position {
     fn advance(&mut self, msg: &StreamMessage) {
         let Some((e, o)) = place(msg) else { return };
         match self {
-            Position::At { epoch, offset } if epoch == e => *offset = (*offset).max(o),
-            _ => *self = Position::At { epoch: e.to_owned(), offset: o },
+            StreamPosition::At { epoch, offset } if epoch == e => *offset = (*offset).max(o),
+            _ => *self = StreamPosition::At { epoch: e.to_owned(), offset: o },
         }
     }
 }
@@ -149,11 +165,16 @@ struct Lane(Mutex<LaneState>);
 
 #[derive(Default)]
 struct LaneState {
-    position: Position,
+    position: StreamPosition,
     /// Set from the loss of the connection until the stream is caught up.
     hold: Option<Hold>,
     /// The stream has no subscribers here any more.
     removed: bool,
+    /// Waiting in the seed queue.
+    seed_queued: bool,
+    /// The offsets the last catch-up delivered from its read, per epoch
+    /// (inclusive): a live copy of one of them is dropped.
+    recovered: Vec<(String, u64, u64)>,
 }
 
 struct Hold {
@@ -165,6 +186,20 @@ struct Hold {
 impl LaneState {
     fn waits_for(&self, round: u64) -> bool {
         !self.removed && self.hold.as_ref().is_some_and(|h| h.round == round)
+    }
+
+    /// Whether the last catch-up's read delivered `msg` already.
+    fn recovered(&self, msg: &StreamMessage) -> bool {
+        place(msg).is_some_and(|(e, o)| self.recovered.iter().any(|(re, lo, hi)| re == e && (*lo..=*hi).contains(&o)))
+    }
+
+    /// Notes that the read delivered `msg`.
+    fn note_recovered(&mut self, msg: &StreamMessage) {
+        let Some((e, o)) = place(msg) else { return };
+        match self.recovered.iter_mut().find(|(re, _, _)| re == e) {
+            Some((_, lo, hi)) => (*lo, *hi) = ((*lo).min(o), (*hi).max(o)),
+            None => self.recovered.push((e.to_owned(), o, o)),
+        }
     }
 }
 
@@ -221,23 +256,31 @@ struct Read {
     round: Arc<Round>,
 }
 
+/// A stream waiting for its position.
 struct Seed {
     stream: Box<str>,
     lane: Arc<Lane>,
-    /// [`Shared::generation`] when it was queued.
-    generation: u64,
+    due: Instant,
 }
 
 #[derive(Default)]
 struct Queue {
     reads: VecDeque<Read>,
-    seeds: VecDeque<Seed>,
     stopped: bool,
 }
 
-enum Job {
-    Read(Read),
-    Seed(Seed),
+#[derive(Default)]
+struct Seeds {
+    /// In the order they are due.
+    waiting: VecDeque<Seed>,
+    /// When each recently asked-for stream was asked for.
+    asked: HashMap<Box<str>, Instant>,
+    /// Streams not queued because the queue was full, and how many of them
+    /// were logged.
+    dropped: u64,
+    dropped_logged: u64,
+    logged_at: Option<Instant>,
+    stopped: bool,
 }
 
 /// What a stream's clients missed, oldest first.
@@ -264,14 +307,17 @@ struct Shared {
     lanes: Lanes,
     queue: Mutex<Queue>,
     work: Condvar,
+    seeds: Mutex<Seeds>,
+    seeding: Condvar,
     /// Counts the losses of the connection: a position read before one is
     /// not used after it.
     generation: AtomicU64,
     /// Lost and not restored since.
     down: AtomicBool,
     rounds: AtomicU64,
-    /// [`CATCH_UP_DEADLINE`] (shorter in tests).
+    /// [`CATCH_UP_DEADLINE`] and [`SEED_DELAY`] (shorter in tests).
     deadline: Duration,
+    seed_delay: Duration,
 }
 
 /// Remembers what a subscriber handed over and delivers what was missed
@@ -284,10 +330,10 @@ pub struct CatchUp {
 impl CatchUp {
     /// Hands messages to `node`; nothing is tracked until [`CatchUp::start`].
     pub fn new(node: Arc<dyn Handler>, log: Logger) -> Arc<Self> {
-        Self::with_deadline(node, log, CATCH_UP_DEADLINE)
+        Self::with_timing(node, log, CATCH_UP_DEADLINE, SEED_DELAY)
     }
 
-    fn with_deadline(node: Arc<dyn Handler>, log: Logger, deadline: Duration) -> Arc<Self> {
+    fn with_timing(node: Arc<dyn Handler>, log: Logger, deadline: Duration, seed_delay: Duration) -> Arc<Self> {
         Arc::new(Self {
             shared: Arc::new(Shared {
                 node,
@@ -297,10 +343,13 @@ impl CatchUp {
                 lanes: Lanes::new(),
                 queue: Mutex::default(),
                 work: Condvar::new(),
+                seeds: Mutex::default(),
+                seeding: Condvar::new(),
                 generation: AtomicU64::new(0),
                 down: AtomicBool::new(false),
                 rounds: AtomicU64::new(0),
                 deadline,
+                seed_delay,
             }),
         })
     }
@@ -320,6 +369,11 @@ impl CatchUp {
                 .spawn(move || shared.work())
                 .expect("failed to spawn a catch-up thread");
         }
+        let seeder = Arc::clone(shared);
+        std::thread::Builder::new()
+            .name("cabby-catch-up-seed".to_owned())
+            .spawn(move || seeder.seed_loop())
+            .expect("failed to spawn a catch-up thread");
         shared.enabled.store(true, Ordering::Release);
     }
 
@@ -335,10 +389,7 @@ impl CatchUp {
             return;
         }
         let Some(lane) = shared.lanes.add(stream) else { return };
-        // While the connection is down, the stream's position is taken once it is back.
-        if !shared.down.load(Ordering::Acquire) {
-            shared.queue_seeds(vec![(stream.into(), lane)]);
-        }
+        shared.queue_seed(stream.into(), lane, Instant::now() + shared.seed_delay);
     }
 
     /// `stream` has no subscribers on this server any more.
@@ -361,7 +412,7 @@ impl CatchUp {
         shared.down.store(true, Ordering::Release);
         for (_, lane) in shared.lanes.all() {
             let mut st = lock(&lane.0);
-            if st.position != Position::Unknown && st.hold.is_none() {
+            if st.position != StreamPosition::Unknown && st.hold.is_none() {
                 st.hold = Some(Hold { round: 0, held: Vec::new() });
             }
         }
@@ -379,7 +430,7 @@ impl CatchUp {
         let (mut held, mut unknown) = (Vec::new(), Vec::new());
         for (stream, lane) in shared.lanes.all() {
             let mut st = lock(&lane.0);
-            let unknown_position = st.position == Position::Unknown;
+            let unknown_position = st.position == StreamPosition::Unknown && !st.seed_queued;
             match &mut st.hold {
                 Some(hold) => {
                     hold.round = id;
@@ -393,7 +444,13 @@ impl CatchUp {
                 None => {}
             }
         }
-        shared.queue_seeds(unknown);
+        // Streams whose position was not read before the loss (or was read
+        // across it) are asked for now.
+        let now = Instant::now();
+        for (stream, lane) in unknown {
+            shared.queue_seed(stream, lane, now);
+        }
+        shared.seeding.notify_all();
         if held.is_empty() {
             return;
         }
@@ -455,6 +512,9 @@ impl Handler for CatchUp {
             let held = st.hold.take().map(|h| h.held).unwrap_or_default();
             shared.hand_over(&mut st, held);
         }
+        if st.recovered(msg) {
+            return;
+        }
         st.position.advance(msg);
         shared.node.broadcast(msg);
     }
@@ -477,18 +537,24 @@ impl Shared {
         self.lanes.get(stream)
     }
 
-    fn queue_seeds(&self, lanes: Vec<(Box<str>, Arc<Lane>)>) {
-        if lanes.is_empty() {
+    /// Queues `stream` to have its position read once `due`, unless it was
+    /// asked for within [`SEED_COOLDOWN`] or the queue is full.
+    fn queue_seed(&self, stream: Box<str>, lane: Arc<Lane>, due: Instant) {
+        let mut seeds = lock(&self.seeds);
+        if seeds.stopped || seeds.asked.get(&stream).is_some_and(|at| at.elapsed() < SEED_COOLDOWN) {
             return;
         }
-        let generation = self.generation.load(Ordering::Acquire);
-        let mut queue = lock(&self.queue);
-        if queue.stopped {
+        if seeds.waiting.len() >= SEED_QUEUE_LIMIT {
+            seeds.dropped += 1;
             return;
         }
-        queue.seeds.extend(lanes.into_iter().map(|(stream, lane)| Seed { stream, lane, generation }));
-        drop(queue);
-        self.work.notify_all();
+        lock(&lane.0).seed_queued = true;
+        let wake = seeds.waiting.is_empty();
+        seeds.waiting.push_back(Seed { stream, lane, due });
+        drop(seeds);
+        if wake {
+            self.seeding.notify_all();
+        }
     }
 
     /// Hands `messages` over, those after the stream's position only.
@@ -513,7 +579,16 @@ impl Shared {
             return None;
         }
         let held = st.hold.take().map(|h| h.held).unwrap_or_default();
-        let delivered = self.hand_over(&mut st, missed);
+        st.recovered.clear();
+        let mut delivered = 0;
+        for msg in missed {
+            if st.position.precedes(&msg) {
+                st.note_recovered(&msg);
+                st.position.advance(&msg);
+                self.node.broadcast(&msg);
+                delivered += 1;
+            }
+        }
         self.hand_over(&mut st, held);
         Some(delivered)
     }
@@ -527,18 +602,12 @@ impl Shared {
                         return;
                     }
                     if let Some(read) = queue.reads.pop_front() {
-                        break Job::Read(read);
-                    }
-                    if let Some(seed) = queue.seeds.pop_front() {
-                        break Job::Seed(seed);
+                        break read;
                     }
                     queue = self.work.wait(queue).unwrap_or_else(PoisonError::into_inner);
                 }
             };
-            match job {
-                Job::Read(read) => self.catch_up(read),
-                Job::Seed(seed) => self.seed(seed),
-            }
+            self.catch_up(job);
         }
     }
 
@@ -554,24 +623,83 @@ impl Shared {
         self.generation.load(Ordering::Acquire) == generation && !self.down.load(Ordering::Acquire)
     }
 
-    /// Takes the position of a stream that just got its first subscriber.
-    fn seed(&self, Seed { stream, lane, generation }: Seed) {
+    /// The seeder: asks the broker for the positions of the streams that are
+    /// due, a batch at a time, while the connection is up.
+    fn seed_loop(&self) {
         let Some(broker) = self.broker.get() else { return };
-        if !self.generation_is(generation) {
-            return;
-        }
-        let read = position(broker.as_ref(), &stream);
-        let mut st = lock(&lane.0);
-        // A position read across a loss of the connection may be past messages missed since.
-        if st.removed || st.position != Position::Unknown || !self.generation_is(generation) {
-            return;
-        }
-        match read {
-            Ok(position) => st.position = position,
-            Err(e) => {
-                log_debug!(self.log, "failed to read a stream's position for pub/sub catch-up", "stream" => &*stream, "error" => e.message);
+        loop {
+            let Some(batch) = self.due_seeds() else { return };
+            let generation = self.generation.load(Ordering::Acquire);
+            let batch: Vec<Seed> = batch
+                .into_iter()
+                .filter(|seed| {
+                    let mut st = lock(&seed.lane.0);
+                    st.seed_queued = false;
+                    // A stream that got a message has a position for free.
+                    !st.removed && st.position == StreamPosition::Unknown
+                })
+                .collect();
+            if batch.is_empty() {
+                continue;
             }
+            let streams: Vec<&str> = batch.iter().map(|s| &*s.stream).collect();
+            let positions = broker.stream_positions(&streams).unwrap_or_else(|e| {
+                log_debug!(self.log, "failed to read streams' positions for pub/sub catch-up", "streams" => batch.len(), "error" => e.message);
+                Vec::new()
+            });
+            let mut answered = Vec::with_capacity(batch.len());
+            for (seed, position) in batch.into_iter().zip(positions) {
+                let mut st = lock(&seed.lane.0);
+                // A position read across a loss of the connection may be past messages
+                // missed since: it is read again once the connection is back.
+                if !st.removed && st.position == StreamPosition::Unknown && self.generation_is(generation) {
+                    st.position = position;
+                    drop(st);
+                    answered.push(seed.stream);
+                }
+            }
+            let now = Instant::now();
+            let mut seeds = lock(&self.seeds);
+            seeds.asked.retain(|_, at| now.duration_since(*at) < SEED_COOLDOWN);
+            seeds.asked.extend(answered.into_iter().map(|s| (s, now)));
         }
+    }
+
+    /// Waits for seeds that are due while the connection is up and returns up
+    /// to [`SEED_BATCH`] of them; `None` once stopped.
+    fn due_seeds(&self) -> Option<Vec<Seed>> {
+        let mut seeds = lock(&self.seeds);
+        loop {
+            if seeds.stopped {
+                return None;
+            }
+            let now = Instant::now();
+            let wait = match seeds.waiting.front() {
+                _ if self.down.load(Ordering::Acquire) => None,
+                Some(seed) if seed.due <= now => break,
+                Some(seed) => Some(seed.due - now),
+                None => None,
+            };
+            seeds = match wait {
+                Some(wait) => self.seeding.wait_timeout(seeds, wait).unwrap_or_else(PoisonError::into_inner).0,
+                None => self.seeding.wait(seeds).unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+        self.log_dropped(&mut seeds);
+        let now = Instant::now();
+        let due = seeds.waiting.iter().take(SEED_BATCH).take_while(|s| s.due <= now).count();
+        Some(seeds.waiting.drain(..due).collect())
+    }
+
+    /// Logs the streams the full seed queue turned away, at most once a minute.
+    fn log_dropped(&self, seeds: &mut Seeds) {
+        if seeds.dropped == seeds.dropped_logged || seeds.logged_at.is_some_and(|at| at.elapsed() < SEED_COOLDOWN) {
+            return;
+        }
+        log_warn!(self.log, "too many new streams to read their positions for pub/sub catch-up; those left out are caught up only once they get a message",
+            "streams" => seeds.dropped - seeds.dropped_logged, "queue" => SEED_QUEUE_LIMIT);
+        seeds.dropped_logged = seeds.dropped;
+        seeds.logged_at = Some(Instant::now());
     }
 
     fn catch_up(&self, Read { stream, lane, round }: Read) {
@@ -659,9 +787,14 @@ impl Shared {
             }
             queue.stopped = true;
             queue.reads.clear();
-            queue.seeds.clear();
         }
         self.work.notify_all();
+        {
+            let mut seeds = lock(&self.seeds);
+            seeds.stopped = true;
+            seeds.waiting.clear();
+        }
+        self.seeding.notify_all();
         for (_, lane) in self.lanes.all() {
             let mut st = lock(&lane.0);
             if let Some(hold) = st.hold.take() {
@@ -671,44 +804,32 @@ impl Shared {
     }
 }
 
-/// Where `stream` is now: its newest message ([`Broker::peak`], or the last
-/// kept one for a broker whose `peak` tells nothing, as NATS).
-fn position(broker: &dyn Broker, stream: &str) -> Result<Position, BrokerError> {
-    let newest = match broker.peak(stream)? {
-        Some(msg) => Some(msg),
-        None => broker.history_since(stream, 0)?.and_then(|mut kept| kept.pop()),
-    };
-    let mut position = Position::Empty;
-    if let Some(msg) = newest.filter(|m| place(m).is_some()) {
-        position.advance(&msg);
-    }
-    Ok(position)
-}
-
 /// Reads what came after `from` in `stream`.
-fn read(broker: &dyn Broker, stream: &str, from: &Position) -> Result<Missed, BrokerError> {
+fn read(broker: &dyn Broker, stream: &str, from: &StreamPosition) -> Result<Missed, BrokerError> {
     let kept = || broker.history_since(stream, 0).map(Option::unwrap_or_default);
     match from {
-        Position::Unknown => Ok(Missed::default()),
-        Position::Empty => Ok(Missed { messages: kept()?, gap: None }),
-        Position::At { epoch, offset } => match broker.history_from(stream, epoch, *offset) {
+        StreamPosition::Unknown => Ok(Missed::default()),
+        StreamPosition::Empty => Ok(Missed { messages: kept()?, gap: None }),
+        StreamPosition::At { epoch, offset } => match broker.history_from(stream, epoch, *offset) {
             Ok(messages) => Ok(Missed { messages, gap: None }),
             // The position is no longer in the history (trimmed, expired, or
             // another epoch): what is left.
-            Err(_) => left_after(kept()?, epoch, *offset, || broker.peak(stream)),
+            Err(_) => left_after(kept()?, epoch, *offset, || {
+                Ok(broker.stream_positions(&[stream])?.pop().unwrap_or_default())
+            }),
         },
     }
 }
 
 /// The messages of `kept` (every kept message, oldest first, each with its
 /// epoch) after (`epoch`, `offset`): the later ones of that epoch, then every
-/// message after the last one of it (a newer epoch). `peak` tells, when
+/// message after the last one of it (a newer epoch). `now` tells, when
 /// nothing of the epoch is kept, whether messages after the position existed.
 fn left_after(
     mut kept: Vec<StreamMessage>,
     epoch: &str,
     offset: u64,
-    peak: impl FnOnce() -> Result<Option<StreamMessage>, BrokerError>,
+    now: impl FnOnce() -> Result<StreamPosition, BrokerError>,
 ) -> Result<Missed, BrokerError> {
     let last_of_epoch = kept.iter().rposition(|m| m.epoch == epoch);
     let newer = kept.split_off(last_of_epoch.map_or(0, |i| i + 1));
@@ -719,9 +840,9 @@ fn left_after(
     } else if trimmed {
         Some(Gap::Trimmed)
     } else if last_of_epoch.is_none() {
-        match peak()? {
-            Some(p) if p.epoch == epoch && p.offset > offset => Some(Gap::Trimmed),
-            Some(p) if !p.epoch.is_empty() && p.epoch != epoch => Some(Gap::NewEpoch),
+        match now()? {
+            StreamPosition::At { epoch: e, offset: o } if e == epoch && o > offset => Some(Gap::Trimmed),
+            StreamPosition::At { epoch: e, .. } if e != epoch => Some(Gap::NewEpoch),
             _ => None,
         }
     } else {
@@ -749,60 +870,60 @@ mod tests {
         missed.messages.iter().map(|m| (m.epoch.clone(), m.offset)).collect()
     }
 
-    fn no_peak() -> Result<Option<StreamMessage>, BrokerError> {
+    fn not_read() -> Result<StreamPosition, BrokerError> {
         panic!("not read")
     }
 
     #[test]
     fn a_position_follows_the_highest_offset_of_its_epoch() {
-        let mut p = Position::Unknown;
+        let mut p = StreamPosition::Unknown;
         assert!(p.precedes(&msg("e", 1)));
         p.advance(&msg("e", 3));
-        assert_eq!(Position::At { epoch: "e".into(), offset: 3 }, p);
+        assert_eq!(StreamPosition::At { epoch: "e".into(), offset: 3 }, p);
         p.advance(&msg("e", 2));
-        assert_eq!(Position::At { epoch: "e".into(), offset: 3 }, p, "a lower offset does not move it back");
+        assert_eq!(StreamPosition::At { epoch: "e".into(), offset: 3 }, p, "a lower offset does not move it back");
         assert!(!p.precedes(&msg("e", 3)) && p.precedes(&msg("e", 4)) && p.precedes(&msg("f", 1)));
         p.advance(&msg("f", 1));
-        assert_eq!(Position::At { epoch: "f".into(), offset: 1 }, p, "another epoch replaces it");
+        assert_eq!(StreamPosition::At { epoch: "f".into(), offset: 1 }, p, "another epoch replaces it");
         p.advance(&StreamMessage::default());
-        assert_eq!(Position::At { epoch: "f".into(), offset: 1 }, p, "a message without a place leaves it");
+        assert_eq!(StreamPosition::At { epoch: "f".into(), offset: 1 }, p, "a message without a place leaves it");
         assert!(p.precedes(&StreamMessage::default()));
     }
 
     #[test]
     fn what_is_left_of_the_epoch_after_the_position() {
         let kept = vec![msg("e", 5), msg("e", 6), msg("e", 7)];
-        let missed = left_after(kept, "e", 5, no_peak).unwrap();
+        let missed = left_after(kept, "e", 5, not_read).unwrap();
         assert_eq!(vec![("e".to_owned(), 6), ("e".to_owned(), 7)], places(&missed));
         assert_eq!(None, missed.gap);
     }
 
     #[test]
     fn missed_messages_no_longer_kept_are_a_gap() {
-        let missed = left_after(vec![msg("e", 8), msg("e", 9)], "e", 5, no_peak).unwrap();
+        let missed = left_after(vec![msg("e", 8), msg("e", 9)], "e", 5, not_read).unwrap();
         assert_eq!(vec![("e".to_owned(), 8), ("e".to_owned(), 9)], places(&missed));
         assert_eq!(Some(Gap::Trimmed), missed.gap);
 
-        let peak = || Ok(Some(msg("e", 9)));
-        let missed = left_after(Vec::new(), "e", 5, peak).unwrap();
+        let now = || Ok(StreamPosition::At { epoch: "e".into(), offset: 9 });
+        let missed = left_after(Vec::new(), "e", 5, now).unwrap();
         assert_eq!(
             (Vec::new(), Some(Gap::Trimmed)),
             (places(&missed), missed.gap),
             "nothing kept, but offset 9 existed"
         );
-        let missed = left_after(Vec::new(), "e", 5, || Ok(None)).unwrap();
+        let missed = left_after(Vec::new(), "e", 5, || Ok(StreamPosition::Empty)).unwrap();
         assert_eq!(Missed::default(), missed, "nothing kept, nothing known");
     }
 
     #[test]
     fn a_new_epoch_follows_the_rest_of_the_old_one() {
         let kept = vec![msg("old", 9), msg("e", 5), msg("e", 6), msg("f", 7), msg("f", 8)];
-        let missed = left_after(kept, "e", 5, no_peak).unwrap();
+        let missed = left_after(kept, "e", 5, not_read).unwrap();
         let expected: Vec<(String, u64)> = [("e", 6), ("f", 7), ("f", 8)].map(|(e, o)| (e.to_owned(), o)).into();
         assert_eq!(expected, places(&missed));
         assert_eq!(Some(Gap::NewEpoch), missed.gap);
 
-        let missed = left_after(vec![msg("f", 1), msg("f", 2)], "e", 5, no_peak).unwrap();
+        let missed = left_after(vec![msg("f", 1), msg("f", 2)], "e", 5, not_read).unwrap();
         assert_eq!(vec![("f".to_owned(), 1), ("f".to_owned(), 2)], places(&missed), "nothing of the old epoch is kept");
         assert_eq!(Some(Gap::NewEpoch), missed.gap);
     }
@@ -817,6 +938,8 @@ mod tests {
         blocked: Mutex<HashSet<String>>,
         unblocked: Condvar,
         reads: Mutex<Vec<String>>,
+        /// The size of each `stream_positions` request.
+        position_requests: Mutex<Vec<usize>>,
         reading: AtomicUsize,
         most_reading: AtomicUsize,
     }
@@ -831,6 +954,7 @@ mod tests {
                 blocked: Mutex::default(),
                 unblocked: Condvar::new(),
                 reads: Mutex::default(),
+                position_requests: Mutex::default(),
                 reading: AtomicUsize::new(0),
                 most_reading: AtomicUsize::new(0),
             })
@@ -856,6 +980,10 @@ mod tests {
         fn unblock(&self, stream: &str) {
             lock(&self.blocked).remove(stream);
             self.unblocked.notify_all();
+        }
+
+        fn position_requests(&self) -> Vec<usize> {
+            lock(&self.position_requests).clone()
         }
 
         fn reads_of(&self, stream: &str) -> usize {
@@ -936,6 +1064,20 @@ mod tests {
         fn shares_history(&self) -> bool {
             true
         }
+        fn stream_positions(&self, streams: &[&str]) -> Result<Vec<StreamPosition>, BrokerError> {
+            lock(&self.position_requests).push(streams.len());
+            self.read(streams[0], || {
+                streams
+                    .iter()
+                    .map(|s| {
+                        Ok(match self.memory.peak(s)? {
+                            Some(m) => StreamPosition::At { epoch: m.epoch, offset: m.offset },
+                            None => StreamPosition::Empty,
+                        })
+                    })
+                    .collect()
+            })
+        }
     }
 
     /// The node: records what it is handed, as (stream, data).
@@ -961,6 +1103,7 @@ mod tests {
     }
 
     const WAIT: Duration = Duration::from_secs(10);
+    const SEED_DELAY_IN_TESTS: Duration = Duration::from_millis(30);
 
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + WAIT;
@@ -978,7 +1121,7 @@ mod tests {
         fn with(history_limit: usize, deadline: Duration) -> Self {
             let broker = SharedBroker::new(history_limit);
             let node = Arc::new(Node { broker: Some(broker.clone()), handed: Mutex::default() });
-            let catch_up = CatchUp::with_deadline(node.clone(), Logger::default(), deadline);
+            let catch_up = CatchUp::with_timing(node.clone(), Logger::default(), deadline, SEED_DELAY_IN_TESTS);
             catch_up.start();
             assert!(catch_up.is_enabled());
             Self { broker, node, catch_up }
@@ -988,7 +1131,7 @@ mod tests {
         fn subscribe(&self, stream: &str) {
             self.catch_up.subscribed(stream);
             let lane = self.catch_up.shared.lane(stream).expect("a lane");
-            wait_until("the position is known", || lock(&lane.0).position != Position::Unknown);
+            wait_until("the position is known", || lock(&lane.0).position != StreamPosition::Unknown);
         }
 
         /// A message stored and delivered live.
@@ -1240,9 +1383,9 @@ mod tests {
         f.broker.unblock("s");
         std::thread::sleep(Duration::from_millis(50));
         let lane = f.catch_up.shared.lane("s").expect("a lane");
-        assert_eq!(Position::Unknown, lock(&lane.0).position);
+        assert_eq!(StreamPosition::Unknown, lock(&lane.0).position);
         f.catch_up.restored();
-        wait_until("the position is read again", || lock(&lane.0).position != Position::Unknown);
+        wait_until("the position is read again", || lock(&lane.0).position != StreamPosition::Unknown);
         f.live("s", "later");
         f.wait_handed("s", &["later"]);
     }
@@ -1259,5 +1402,104 @@ mod tests {
         catch_up.broadcast(&msg("e", 1));
         assert_eq!(0, catch_up.streams());
         assert_eq!(1, lock(&node.handed).len());
+    }
+
+    // --- What learning the streams' positions costs ---
+
+    #[test]
+    fn deviation_d146_a_stream_left_within_the_delay_costs_no_request() {
+        let f = Fixture::new();
+        f.catch_up.subscribed("s");
+        f.catch_up.unsubscribed("s");
+        std::thread::sleep(SEED_DELAY_IN_TESTS * 5);
+        assert_eq!(Vec::<usize>::new(), f.broker.position_requests());
+    }
+
+    #[test]
+    fn deviation_d146_a_stream_kept_costs_one_small_request_and_no_read() {
+        let f = Fixture::new();
+        f.broker.store("s", "1");
+        f.subscribe("s");
+        assert_eq!(vec![1], f.broker.position_requests());
+        assert_eq!(1, f.broker.reads_of("s"), "the position request only, no history read");
+    }
+
+    #[test]
+    fn deviation_d146_a_stream_with_a_message_before_the_delay_costs_no_request() {
+        let f = Fixture::new();
+        f.catch_up.subscribed("s");
+        f.live("s", "1");
+        std::thread::sleep(SEED_DELAY_IN_TESTS * 5);
+        assert_eq!(Vec::<usize>::new(), f.broker.position_requests());
+        f.catch_up.lost();
+        f.broker.store("s", "missed");
+        f.catch_up.restored();
+        f.wait_handed("s", &["1", "missed"]);
+    }
+
+    #[test]
+    fn deviation_d146_streams_subscribed_together_are_asked_for_in_batches() {
+        let f = Fixture::new();
+        let streams: Vec<String> = (0..250).map(|i| format!("s{i}")).collect();
+        for s in &streams {
+            f.catch_up.subscribed(s);
+        }
+        wait_until("every position is known", || f.broker.position_requests().iter().sum::<usize>() == 250);
+        assert_eq!(vec![SEED_BATCH, SEED_BATCH, 50], f.broker.position_requests());
+        assert_eq!(1, f.broker.most_reading.load(Ordering::SeqCst), "one request at a time");
+    }
+
+    #[test]
+    fn deviation_d146_a_stream_asked_for_is_not_asked_for_again_soon() {
+        let f = Fixture::new();
+        f.subscribe("s");
+        f.catch_up.unsubscribed("s");
+        f.catch_up.subscribed("s");
+        std::thread::sleep(SEED_DELAY_IN_TESTS * 5);
+        assert_eq!(vec![1], f.broker.position_requests());
+        let lane = f.catch_up.shared.lane("s").expect("a lane");
+        assert_eq!(StreamPosition::Unknown, lock(&lane.0).position, "not caught up unless it gets a message");
+    }
+
+    #[test]
+    fn deviation_d146_the_seed_queue_is_bounded_and_counts_what_it_turns_away() {
+        let f = Fixture::new();
+        f.broker.block("s0");
+        f.catch_up.subscribed("s0");
+        wait_until("the first request waits", || f.broker.position_requests().len() == 1);
+        for i in 1..=SEED_QUEUE_LIMIT + 5 {
+            f.catch_up.subscribed(&format!("s{i}"));
+        }
+        assert_eq!(5, lock(&f.catch_up.shared.seeds).dropped);
+        f.broker.unblock("s0");
+        wait_until("the queue drains", || f.broker.position_requests().iter().sum::<usize>() == 1 + SEED_QUEUE_LIMIT);
+    }
+
+    #[test]
+    fn deviation_d146_seeds_wait_while_the_connection_is_down() {
+        let f = Fixture::new();
+        f.subscribe("known");
+        f.catch_up.lost();
+        f.catch_up.subscribed("s");
+        std::thread::sleep(SEED_DELAY_IN_TESTS * 5);
+        assert_eq!(vec![1], f.broker.position_requests(), "nothing asked while down");
+        f.catch_up.restored();
+        wait_until("the new stream is asked for", || f.broker.position_requests().len() == 2);
+    }
+
+    #[test]
+    fn deviation_d146_a_late_live_copy_of_a_recovered_message_is_dropped() {
+        let f = Fixture::new();
+        f.subscribe("s");
+        f.live("s", "1");
+        f.catch_up.lost();
+        let late = f.broker.store("s", "2");
+        f.catch_up.restored();
+        f.wait_handed("s", &["1", "2"]);
+        wait_until("the hold ends", || f.held("s").is_none());
+        // A publication queued while the connection was down arrives now.
+        f.catch_up.broadcast(&late);
+        f.live("s", "3");
+        f.wait_handed("s", &["1", "2", "3"]);
     }
 }

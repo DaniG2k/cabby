@@ -220,6 +220,25 @@ pub trait Broker: Send + Sync {
     fn shares_history(&self) -> bool {
         false
     }
+    /// Where each of `streams` is (one entry per stream, in order), read
+    /// without reading any message: one small request per stream at most,
+    /// batched where the broker can (D-146). The default tells nothing
+    /// ([`StreamPosition::Unknown`]) and makes no request.
+    fn stream_positions(&self, streams: &[&str]) -> Result<Vec<StreamPosition>, BrokerError> {
+        Ok(vec![StreamPosition::Unknown; streams.len()])
+    }
+}
+
+/// Where a stream is ([`Broker::stream_positions`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum StreamPosition {
+    /// The broker can't tell.
+    #[default]
+    Unknown,
+    /// No message has been stored in the stream (or it is gone).
+    Empty,
+    /// The epoch and the newest offset assigned.
+    At { epoch: String, offset: u64 },
 }
 
 /// Reference-counted stream registrations (upstream `StreamsTracker`).

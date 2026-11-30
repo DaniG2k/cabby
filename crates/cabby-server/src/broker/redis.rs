@@ -48,7 +48,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cabby_core::broker::{
-    Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, PresenceInfoOptions, Presenter, StreamsTracker,
+    Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, PresenceInfoOptions, Presenter, StreamPosition,
+    StreamsTracker,
 };
 use cabby_core::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use cabby_core::logger::Logger;
@@ -244,6 +245,22 @@ fn bytes(v: &Value) -> Option<&[u8]> {
         Value::SimpleString(s) => Some(s.as_bytes()),
         Value::VerbatimString { text, .. } => Some(text.as_bytes()),
         _ => None,
+    }
+}
+
+/// A stream's position from its meta hash (`HMGET meta offset epoch`): the
+/// offset and epoch the broadcast script last assigned.
+fn meta_position(v: &Value) -> StreamPosition {
+    match v {
+        Value::Array(fields) => match (fields.first(), fields.get(1)) {
+            (Some(Value::Nil), Some(Value::Nil)) => StreamPosition::Empty,
+            (Some(offset), Some(epoch)) => match (text(offset).and_then(|o| o.parse::<u64>().ok()), text(epoch)) {
+                (Some(offset), Some(epoch)) if offset > 0 && !epoch.is_empty() => StreamPosition::At { epoch, offset },
+                _ => StreamPosition::Unknown,
+            },
+            _ => StreamPosition::Unknown,
+        },
+        _ => StreamPosition::Unknown,
     }
 }
 
@@ -1460,6 +1477,28 @@ impl Broker for RedisBroker {
 
     fn shares_history(&self) -> bool {
         true
+    }
+
+    /// One `HMGET` of each stream's meta hash, pipelined (on a Redis Cluster,
+    /// sent at once to the nodes that hold them). Reads no message.
+    fn stream_positions(&self, streams: &[&str]) -> Result<Vec<StreamPosition>, BrokerError> {
+        if streams.is_empty() {
+            return Ok(Vec::new());
+        }
+        let calls = streams
+            .iter()
+            .map(|stream| {
+                let mut c = redis::cmd("HMGET");
+                c.arg(self.inner.keys.meta(stream)).arg("offset").arg("epoch");
+                Call::Cmd(c)
+            })
+            .collect();
+        let replies = self.inner.op_each(
+            || "failed to read stream positions from Redis".to_owned(),
+            calls,
+            Mode { idempotent: true, parallel: true },
+        )?;
+        Ok(replies.into_iter().map(|r| r.map_or(StreamPosition::Unknown, |v| meta_position(&v))).collect())
     }
 }
 
