@@ -29,10 +29,11 @@ use super::{Config, Connection, ConnectionError, Controller, Executor, Node, Nod
 const DEADLINE: Duration = Duration::from_secs(5);
 const STREAM: &str = "room";
 
-/// Every subscription enables presence on [`STREAM`] and streams from it; the
-/// answer to a channel named `joined...` also joins the session to presence
-/// as `1`. A perform answers with the presence event its data names:
-/// `{"join":{"id":...,"info":...}}` or `{"leave":"<id>"}`.
+/// Every subscription streams from [`STREAM`] and, except on a channel named
+/// `plain...`, enables presence on it; the answer to a channel named
+/// `joined...` also joins the session to presence as `1`. A perform answers
+/// with the presence event its data names: `{"join":{"id":...,"info":...}}`
+/// or `{"leave":"<id>"}`.
 struct App;
 
 fn presence_event(script: &Value) -> Option<PresenceEvent> {
@@ -67,7 +68,8 @@ impl Controller for App {
                 status: Status::Success,
                 streams: vec![STREAM.into()],
                 transmissions: vec![json!({"type": "confirm_subscription", "identifier": channel}).to_string()],
-                istate: Some(StringMap::from([(PRESENCE_STREAM_STATE.to_owned(), STREAM.to_owned())])),
+                istate: (!channel.starts_with("plain"))
+                    .then(|| StringMap::from([(PRESENCE_STREAM_STATE.to_owned(), STREAM.to_owned())])),
                 presence: presence.as_ref().and_then(presence_event),
                 ..Default::default()
             }),
@@ -421,4 +423,21 @@ fn an_answer_whose_join_the_broker_refuses_still_sets_presence() {
     rig.subscribe(&client, "enabled");
     let err = rig.join(&client, "enabled", "42", json!({"name": "Sasha"})).expect_err("no presence in this broker");
     assert!(!err.0.contains("set by the application"), "{}", err.0);
+}
+
+/// Without a presence stream, the client's `join` and `leave` fail as they
+/// always have, even after an answer's join: the missing stream is reported
+/// first.
+#[test]
+fn without_a_presence_stream_the_client_is_told_so_first() {
+    let rig = rig();
+    let (client, _rx) = rig.session("client");
+    rig.subscribe(&client, "plain");
+    let missing = "presence stream not found for identifier: plain";
+    assert_eq!(missing, rig.join(&client, "plain", "42", json!({"name": "Sasha"})).expect_err("no stream").0);
+
+    rig.perform(&client, "plain", json!({"join": {"id": "1", "info": {"name": "one"}}}));
+    assert_eq!(missing, rig.join(&client, "plain", "42", json!({"name": "Sasha"})).expect_err("no stream").0);
+    assert_eq!(missing, rig.leave(&client, "plain").expect_err("no stream").0);
+    assert_eq!(Vec::<(String, Option<Value>)>::new(), rig.members());
 }
