@@ -24,11 +24,11 @@ libmruby_a_sha256 = "6f5279914cf62329e8f322b30eddc1b565abdcda1024d5b48cc2e8c89d6
 [ruby]
 gemfile_sha256 = "c7c7b06819e88299f67f8b7755ea5781defe24b453e656e32b63eb0dfe90cd57"
 lockfile = "compat/reference-adapters/ruby/Gemfile.lock"   # upstream ships no lockfile
-lockfile_sha256 = "9ba73d287e14b9a9ee75e7523bf19e24230a81913ea29f5e17ab6f5ede8ea9e8"
+lockfile_sha256 = "eead2de1d461c7f33564de968b9cb719991446d010bc29991937093e993abc69"
 anyt = "1.4.0"
 wsdirector-cli = "1.1.1"
 anycable = "1.6.4"
-anycable-rails = "1.6.2"
+anycable-rails = "1.6.3"
 activesupport = "7.0.10"
 
 [images]

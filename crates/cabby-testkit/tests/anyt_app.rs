@@ -1,7 +1,7 @@
 //! Self-tests of the AnyT RPC application (`cabby_testkit::anyt_app`), driven
 //! through its gRPC and HTTP RPC endpoints. Expected values follow the Ruby
 //! stack the application reimplements (anyt-core 1.4.0, anycable 1.6.4,
-//! anycable-rails 1.6.2, Action Cable 7.0).
+//! anycable-rails 1.6.3, Action Cable 7.0).
 
 use std::collections::HashMap;
 

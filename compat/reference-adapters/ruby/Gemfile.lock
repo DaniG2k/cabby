@@ -83,10 +83,10 @@ GEM
       base64 (>= 0.2)
       google-protobuf (~> 4)
       stringio (~> 3)
-    anycable-rails (1.6.2)
+    anycable-rails (1.6.3)
       anycable
-      anycable-rails-core (= 1.6.2)
-    anycable-rails-core (1.6.2)
+      anycable-rails-core (= 1.6.3)
+    anycable-rails-core (1.6.3)
       actioncable (>= 7.0, < 9.0)
       anycable-core (~> 1.6.0)
       globalid

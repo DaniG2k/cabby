@@ -5,7 +5,7 @@
 //! files, whose `channel do … end` blocks define `Anyt::TestChannels::*` and
 //! whose `connect_handler` blocks define authentication rules, on top of
 //! `anyt/dummy/application.rb` (`ApplicationCable::Connection identified_by
-//! :uid`, `BenchmarkChannel`), served by anycable 1.6.4 / anycable-rails 1.6.2
+//! :uid`, `BenchmarkChannel`), served by anycable 1.6.4 / anycable-rails 1.6.3
 //! (Action Cable 7.0). This module answers `Connect`, `Command` and `Disconnect`
 //! the way that stack does:
 //!
