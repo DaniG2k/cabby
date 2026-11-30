@@ -18,7 +18,8 @@ A connection that breaks is tried again in the background:
 | later ones | 16-30 s, then 30 s |
 
 The attempts go on until NATS answers: `max_reconnect_attempts` in `[nats]` is `-1` (no limit) by
-default. A connection made starts the count again.
+default. A connection made starts the count again. The setting exists in a configuration file
+only: it has no flag and no environment variable.
 
 What the server says meanwhile:
 
@@ -46,9 +47,9 @@ them up is closed for good, and the server exits with status 1 and
 attempts: a supervisor (systemd, Docker, Kubernetes) then starts it again. `0` allows one attempt
 (deviation D-024).
 
-`--print-config` writes the setting with its value. A configuration file printed by Cabby 0.5.10
-or earlier holds `max_reconnect_attempts = 5`: with it, a server that loses NATS for 15 to 30
-seconds exits. Remove the line, or set it to `-1`, to keep trying.
+`--print-config` writes the setting with its value. A configuration file printed by Cabby 0.5
+holds `max_reconnect_attempts = 5`: with it, a server exits once 5 attempts in a row have failed,
+15 to 30 seconds after it lost NATS. Remove the line, or set it to `-1`, to keep trying.
 
 ## The NATS broker's copy of the history
 

@@ -109,8 +109,9 @@ Differences from the AnyCable Go server are listed by ID in
   `connection failed` once (D-151).
 
   Who is affected: anyone whose configuration sets `max_reconnect_attempts` in `[nats]`,
-  including a file written by `--print-config`, which holds `max_reconnect_attempts = 5`: such a
-  server now exits after 15 to 30 seconds without NATS instead of running on without it; and
+  including a file written by `--print-config` of Cabby 0.5, which holds
+  `max_reconnect_attempts = 5`: such a server now exits once 5 attempts in a row have failed, 15
+  to 30 seconds after it lost NATS, instead of running on without it; and
   anyone who relied on a server running on without NATS once its attempts ran out. To keep trying
   for ever, remove the setting or set it to `-1`; to limit the attempts and let a supervisor
   restart the server, set a positive number ([`docs/nats.md`](docs/nats.md)).
