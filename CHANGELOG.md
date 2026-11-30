@@ -163,6 +163,14 @@ Differences from the AnyCable Go server are listed by ID in
   origins to silence this warning context=config`. With `--public`, the public mode warning says
   it instead of a second line. No default changes
   ([`docs/configuration.md`](docs/configuration.md#allowed-origins)).
+- Without a secret, the HTTP broadcast endpoint and the API are announced at warn level, with what
+  they accept: `WRN Accept broadcast requests at http://0.0.0.0:8090/_broadcast (no authorization):
+  anyone who can reach it can broadcast to any stream and disconnect clients; set --broadcast_key
+  or --secret to require authorization` and `WRN Handle API requests at ... (no authorization):
+  anyone who can reach it can broadcast to any stream, disconnect clients and read presence; set
+  --api_secret or --secret to require authorization`. Before, both were info lines ending in
+  `(no authorization)`. With authorization the lines are unchanged. No default changes
+  ([`docs/configuration.md`](docs/configuration.md#endpoints-without-a-secret)).
 
 ### Fixed
 

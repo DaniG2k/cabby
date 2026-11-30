@@ -145,6 +145,22 @@ treated as not set too, with a similar warning. AnyCable 1.6.22 treats the appli
 `none` and the `[rpc]` and `[http_broadcast]` keys the same way, without a warning; AnyCable
 1.6.21 used `none` as the application secret (deviation D-086).
 
+## Endpoints without a secret
+
+Without a secret, the HTTP broadcast endpoint (`--broadcast_adapter=http`, port 8090 by default)
+takes broadcasts to any stream and remote disconnect commands from anyone who can reach it, and
+the API (mounted with `--api_port`, or in the public mode) also answers presence requests. Cabby
+then announces them at warn level:
+
+```text
+WRN Accept broadcast requests at http://0.0.0.0:8090/_broadcast (no authorization): anyone who can reach it can broadcast to any stream and disconnect clients; set --broadcast_key or --secret to require authorization context=broadcast provider=http
+WRN Handle API requests at http://localhost:8080/api (no authorization): anyone who can reach it can broadcast to any stream, disconnect clients and read presence; set --api_secret or --secret to require authorization context=api
+```
+
+Set `--secret` (or `--broadcast_key` and `--api_secret`) to require authorization, or make sure
+only your application can reach these ports. With authorization the lines are logged at info
+level and end in `(authorization required)`.
+
 ## Allowed origins
 
 `--allowed_origins` (`CABBY_ALLOWED_ORIGINS`, `allowed_origins` under `[server]`) is a

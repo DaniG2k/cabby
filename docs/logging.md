@@ -118,7 +118,7 @@ call sites are found by the message text (`grep -rn '"<message>"' crates`).
 
 | Go call site | Level | Message | Cabby call site | Status | Note |
 |---|---|---|---|---|---|
-| `api/server.go:114` | INF | `Handle API requests at %s%s (%s)` | `crates/cabby-server/src/cli/runner.rs:887` | matched |  |
+| `api/server.go:114` | INF | `Handle API requests at %s%s (%s)` | `crates/cabby-server/src/cli/runner.rs` (`api_announcement`) | matched (level and text differ without authorization) | without authorization: WRN, followed by `: anyone who can reach it can broadcast to any stream, disconnect clients and read presence; set --api_secret or --secret to require authorization` |
 | `api/server.go:168` | DBG | `invalid request method` | `crates/cabby-server/src/api.rs:317`, `crates/cabby-server/src/api.rs:352`, `crates/cabby-server/src/pusher.rs:1209` | matched |  |
 | `api/server.go:186` | DBG | `request body is too large` | `crates/cabby-server/src/api.rs:334`, `crates/cabby-server/src/pusher.rs:1274`, `crates/cabby-server/src/broadcast.rs:202`, `crates/cabby-server/src/broadcast.rs:230` | matched |  |
 | `api/server.go:191` | ERR | `failed to read request body` | `crates/cabby-server/src/pusher.rs:1278`, `crates/cabby-server/src/server/mounts.rs:61`, `crates/cabby-server/src/broadcast.rs:236` | matched |  |
@@ -127,7 +127,7 @@ call sites are found by the message text (`grep -rn '"<message>"' crates`).
 | `api/server.go:222` | DBG | `invalid path for get users` | `crates/cabby-server/src/api.rs:361`, `crates/cabby-server/src/pusher.rs:1395` | matched |  |
 | `api/server.go:238` | DBG | `failed to get presence info` | `crates/cabby-server/src/api.rs:369`, `crates/cabby-server/src/api.rs:375`, `crates/cabby-server/src/pusher.rs:1417` | matched |  |
 | `broadcast/http.go:130` | INF | `auto-generated authorization secret from the application secret` | `crates/cabby-server/src/rpc/mod.rs:415`, `crates/cabby-server/src/broadcast.rs:175` | matched |  |
-| `broadcast/http.go:180` | INF | `Accept broadcast requests at %s%s (%s)` | `crates/cabby-server/src/broadcast.rs:308` | matched |  |
+| `broadcast/http.go:180` | INF | `Accept broadcast requests at %s%s (%s)` | `crates/cabby-server/src/broadcast.rs` (`announcement`) | matched (level and text differ without authorization) | without authorization: WRN, followed by `: anyone who can reach it can broadcast to any stream and disconnect clients; set --broadcast_key or --secret to require authorization` |
 | `broadcast/http.go:216` | DBG | `invalid request method` | `crates/cabby-server/src/api.rs:317`, `crates/cabby-server/src/api.rs:352`, `crates/cabby-server/src/pusher.rs:1209` | matched |  |
 | `broadcast/http.go:237` | DBG | `request body is too large` | `crates/cabby-server/src/api.rs:334`, `crates/cabby-server/src/pusher.rs:1274`, `crates/cabby-server/src/broadcast.rs:202`, `crates/cabby-server/src/broadcast.rs:230` | matched |  |
 | `broadcast/http.go:242` | ERR | `failed to read request body` | `crates/cabby-server/src/pusher.rs:1278`, `crates/cabby-server/src/server/mounts.rs:61`, `crates/cabby-server/src/broadcast.rs:236` | matched |  |
