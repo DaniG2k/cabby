@@ -982,7 +982,22 @@ mod tests {
         reading: AtomicUsize,
         most_reading: AtomicUsize,
         /// Where each read reports that it waits for the test ([`Fixture::manual`]).
-        gate: Mutex<Option<mpsc::Sender<Gated>>>,
+        gate: Mutex<Option<mpsc::Sender<ReadEvent>>>,
+    }
+
+    /// What a read run by the test did last.
+    enum ReadEvent {
+        Stopped(Gated),
+        Ended,
+    }
+
+    /// Reports the end of a read run by the test, when it returns or panics.
+    struct Ended(mpsc::Sender<ReadEvent>);
+
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            let _ = self.0.send(ReadEvent::Ended);
+        }
     }
 
     /// A read stopped in the broker: it reads the history once let go, then
@@ -1056,12 +1071,16 @@ mod tests {
             let Some(gate) = lock(&self.gate).clone() else { return f() };
             let (go, wait) = mpsc::channel();
             let (done, read) = mpsc::channel();
-            gate.send(Gated { go, read }).expect("the test takes the read");
+            gate.send(ReadEvent::Stopped(Gated { go, read })).expect("the test takes the read");
             let _ = wait.recv();
             let result = f();
             let _ = done.send(());
             match wait.recv() {
-                Ok(false) => Err(refused()),
+                Ok(false) => {
+                    // Unreachable: the read's next request fails too.
+                    self.failures.fetch_add(1, Ordering::SeqCst);
+                    Err(refused())
+                }
                 _ => result,
             }
         }
@@ -1169,7 +1188,7 @@ mod tests {
         node: Arc<Node>,
         catch_up: Arc<CatchUp>,
         /// The reads stopped in the broker ([`Fixture::manual`]).
-        gated: Option<mpsc::Receiver<Gated>>,
+        gated: Option<mpsc::Receiver<ReadEvent>>,
     }
 
     /// A read the test runs in place of the reader threads, stopped in the
@@ -1235,7 +1254,18 @@ mod tests {
         fn start_read(&self) -> Option<Reader> {
             let read = lock(&self.catch_up.shared.queue).reads.pop_front().expect("a queued read");
             let shared = Arc::clone(&self.catch_up.shared);
-            self.settle(std::thread::spawn(move || shared.catch_up(read)))
+            let ended = Ended(lock(&self.broker.gate).clone().expect("a manual fixture"));
+            self.settle(std::thread::spawn(move || {
+                let _ended = ended;
+                shared.catch_up(read);
+            }))
+        }
+
+        /// Subscribes to `stream` and hands its first message, "1", over live,
+        /// which gives it a position without a seed.
+        fn follow(&self, stream: &str) {
+            self.catch_up.subscribed(stream);
+            self.live(stream, "1");
         }
 
         fn queued_reads(&self) -> usize {
@@ -1261,19 +1291,16 @@ mod tests {
             }
         }
 
-        /// Waits until `thread` stops in the broker or ends.
+        /// Waits until `thread`, the only read let go, stops in the broker or
+        /// ends.
         fn settle(&self, thread: JoinHandle<()>) -> Option<Reader> {
-            let gated = self.gated.as_ref().expect("a manual fixture");
-            let deadline = Instant::now() + WAIT;
-            loop {
-                if let Ok(gated) = gated.recv_timeout(Duration::from_millis(1)) {
-                    return Some(Reader { thread, gated, has_read: false });
-                }
-                if thread.is_finished() {
+            let events = self.gated.as_ref().expect("a manual fixture");
+            match events.recv_timeout(WAIT).expect("the read stops or ends") {
+                ReadEvent::Stopped(gated) => Some(Reader { thread, gated, has_read: false }),
+                ReadEvent::Ended => {
                     thread.join().expect("the read ends");
-                    return None;
+                    None
                 }
-                assert!(Instant::now() < deadline, "timed out waiting for a read");
             }
         }
 
@@ -1663,8 +1690,7 @@ mod tests {
     #[test]
     fn deviation_d146_a_second_loss_while_a_stream_is_read_is_caught_up_too() {
         let f = Fixture::manual();
-        f.catch_up.subscribed("s");
-        f.live("s", "1");
+        f.follow("s");
         f.catch_up.lost();
         f.broker.store("s", "2");
         f.restore();
@@ -1683,8 +1709,7 @@ mod tests {
     #[test]
     fn deviation_d146_a_restore_reported_after_a_later_loss_is_ignored() {
         let f = Fixture::manual();
-        f.catch_up.subscribed("s");
-        f.live("s", "1");
+        f.follow("s");
         f.catch_up.lost();
         f.broker.store("s", "2");
         // The connection comes back, and is lost again before its restore is
@@ -1698,5 +1723,248 @@ mod tests {
         f.read_all();
         f.live("s", "4");
         assert_eq!(vec!["1", "2", "3", "4"], f.handed("s"));
+    }
+
+    #[test]
+    fn deviation_d146_reads_of_two_connections_in_flight_deliver_once_in_order() {
+        // The read made for the first connection returns before the second
+        // one's starts, between its reading and its return, or after it.
+        for old_returns in 0..3 {
+            let f = Fixture::manual();
+            f.follow("s");
+            f.catch_up.lost();
+            f.broker.store("s", "2");
+            f.restore();
+            let mut old = f.start_read().expect("the stream is read");
+            old.read_history();
+            f.live("s", "3");
+            f.catch_up.lost();
+            f.broker.store("s", "4");
+            f.restore();
+            f.live("s", "5");
+            assert_eq!(Some(2), f.held("s"));
+            let mut old = Some(old);
+            if old_returns == 0 {
+                assert!(f.finish_read(old.take().expect("the old read"), true).is_none());
+            }
+            let mut new = f.start_read().expect("the stream is read again");
+            new.read_history();
+            if old_returns == 1 {
+                assert!(f.finish_read(old.take().expect("the old read"), true).is_none());
+            }
+            assert!(f.finish_read(new, true).is_none());
+            if let Some(old) = old {
+                assert!(f.finish_read(old, true).is_none());
+            }
+            assert_eq!(vec!["1", "2", "3", "4", "5"], f.handed("s"), "the old read returns {old_returns}");
+            assert_eq!(None, f.held("s"));
+        }
+    }
+
+    #[test]
+    fn deviation_d146_a_read_failing_across_a_loss_stops_and_the_stream_is_read_again() {
+        let f = Fixture::manual();
+        f.follow("s");
+        f.catch_up.lost();
+        f.broker.store("s", "2");
+        f.restore();
+        let reader = f.start_read().expect("the stream is read");
+        f.catch_up.lost();
+        assert!(f.finish_read(reader, false).is_none(), "not tried again once the connection is lost");
+        assert_eq!(vec!["1"], f.handed("s"));
+        assert_eq!(Some(0), f.held("s"), "the stream still waits");
+        f.broker.store("s", "3");
+        f.restore();
+        let reader = f.start_read().expect("the stream is read again");
+        let reader = f.finish_read(reader, false).expect("tried again");
+        assert!(f.finish_read(reader, true).is_none());
+        assert_eq!(vec!["1", "2", "3"], f.handed("s"));
+    }
+
+    #[test]
+    fn deviation_d146_three_losses_in_a_row_are_caught_up() {
+        let f = Fixture::manual();
+        f.follow("s");
+        let mut readers = Vec::new();
+        for n in 2..=4 {
+            f.catch_up.lost();
+            f.broker.store("s", &n.to_string());
+            f.restore();
+            readers.push(f.start_read().expect("the stream is read"));
+            readers.last_mut().expect("a read").read_history();
+        }
+        f.catch_up.lost();
+        f.catch_up.lost();
+        f.broker.store("s", "5");
+        f.catch_up.lost();
+        for reader in readers {
+            assert!(f.finish_read(reader, true).is_none());
+        }
+        assert_eq!(vec!["1"], f.handed("s"), "nothing while the connection is down");
+        f.restore();
+        assert_eq!(1, f.queued_reads(), "one read for the stream");
+        f.read_all();
+        f.live("s", "6");
+        assert_eq!(vec!["1", "2", "3", "4", "5", "6"], f.handed("s"));
+    }
+
+    #[test]
+    fn deviation_d146_a_position_asked_for_across_each_loss_is_asked_for_again() {
+        let f = Fixture::new();
+        f.subscribe("known");
+        f.live("known", "1");
+        f.broker.block("s");
+        f.catch_up.subscribed("s");
+        let lane = f.catch_up.shared.lane("s").expect("a lane");
+        for asked in 1..=2 {
+            wait_until("the position is asked for", || f.broker.reads_of("s") == asked);
+            f.catch_up.lost();
+            f.broker.store("known", &format!("missed {asked}"));
+            f.broker.unblock("s");
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(StreamPosition::Unknown, lock(&lane.0).position, "read across a loss");
+            f.broker.block("s");
+            f.restore();
+        }
+        f.broker.unblock("s");
+        wait_until("the position is known", || lock(&lane.0).position != StreamPosition::Unknown);
+        f.wait_handed("known", &["1", "missed 1", "missed 2"]);
+        f.catch_up.lost();
+        f.broker.store("s", "missed");
+        f.restore();
+        f.wait_handed("s", &["missed"]);
+    }
+
+    /// SplitMix64: the same numbers for the same seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) % n as u64) as usize
+        }
+    }
+
+    /// A step of [`losses_restores_and_reads`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Step {
+        Publish,
+        Lose,
+        Connect,
+        Restore,
+        StartRead,
+        ReadHistory,
+        Return,
+        Fail,
+    }
+
+    /// One stream through a random run of publications, losses, connections,
+    /// restores (some reported late, after a later loss), and reads that
+    /// start, read the history, fail or return in any order. What has been
+    /// handed over is always every message up to some offset, once and in
+    /// order; once the connection is back and every read is done, it is every
+    /// message.
+    fn losses_restores_and_reads(seed: u64) {
+        const STEPS: usize = 60;
+        let mut rng = Rng(seed);
+        let may_fail = rng.below(4) == 0;
+        let f = Fixture::manual();
+        let (mut published, mut up, mut pending, mut readers) = (0, true, Vec::new(), Vec::<Reader>::new());
+        let mut trace = Vec::new();
+        let publish = |published: &mut usize, up: bool| {
+            let m = f.broker.store("s", &published.to_string());
+            if up {
+                f.catch_up.broadcast(&m);
+            }
+            *published += 1;
+        };
+        let check = |published: usize, trace: &[Step]| {
+            let handed = f.handed("s");
+            let expected: Vec<String> = (0..handed.len()).map(|n| n.to_string()).collect();
+            assert!(
+                handed == expected && handed.len() <= published,
+                "seed {seed}: {handed:?} of {published} after {trace:?}"
+            );
+        };
+        f.catch_up.subscribed("s");
+        publish(&mut published, up);
+        for _ in 0..STEPS {
+            let mut steps = vec![Step::Publish, if up { Step::Lose } else { Step::Connect }];
+            if !pending.is_empty() {
+                steps.push(Step::Restore);
+            }
+            if f.queued_reads() > 0 {
+                steps.push(Step::StartRead);
+            }
+            if readers.iter().any(|r| !r.has_read) {
+                steps.push(Step::ReadHistory);
+            }
+            if !readers.is_empty() {
+                steps.extend([Step::Return, Step::Return]);
+                // A failed read is tried again after a pause: one in a run, in
+                // some runs.
+                if may_fail && !trace.contains(&Step::Fail) {
+                    steps.push(Step::Fail);
+                }
+            }
+            let step = steps[rng.below(steps.len())];
+            match step {
+                Step::Publish => publish(&mut published, up),
+                Step::Lose => {
+                    up = false;
+                    f.catch_up.lost();
+                }
+                Step::Connect => {
+                    up = true;
+                    pending.push(f.catch_up.generation());
+                }
+                Step::Restore => f.catch_up.restored(pending.remove(rng.below(pending.len()))),
+                Step::StartRead => readers.extend(f.start_read()),
+                Step::ReadHistory => {
+                    let unread: Vec<usize> = (0..readers.len()).filter(|&i| !readers[i].has_read).collect();
+                    readers[unread[rng.below(unread.len())]].read_history();
+                }
+                Step::Return | Step::Fail => {
+                    let reader = readers.swap_remove(rng.below(readers.len()));
+                    readers.extend(f.finish_read(reader, step == Step::Return));
+                }
+            }
+            trace.push(step);
+            check(published, &trace);
+        }
+        // The connection comes back and every restore is reported; every
+        // read returns.
+        if !up {
+            pending.push(f.catch_up.generation());
+        }
+        while !pending.is_empty() {
+            f.catch_up.restored(pending.remove(rng.below(pending.len())));
+        }
+        while f.queued_reads() > 0 || !readers.is_empty() {
+            if f.queued_reads() > 0 && (readers.is_empty() || rng.below(2) == 0) {
+                readers.extend(f.start_read());
+            } else {
+                let reader = readers.swap_remove(rng.below(readers.len()));
+                readers.extend(f.finish_read(reader, true));
+            }
+        }
+        publish(&mut published, true);
+        check(published, &trace);
+        assert_eq!(published, f.handed("s").len(), "seed {seed}: every message after {trace:?}");
+        assert_eq!(None, f.held("s"), "seed {seed}");
+    }
+
+    #[test]
+    fn deviation_d146_every_message_once_in_order_whatever_the_losses_restores_and_reads() {
+        const SEEDS: u64 = 512;
+        const THREADS: u64 = 8;
+        std::thread::scope(|scope| {
+            for first in 0..THREADS {
+                scope.spawn(move || (first..SEEDS).step_by(THREADS as usize).for_each(losses_restores_and_reads));
+            }
+        });
     }
 }
