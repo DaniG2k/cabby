@@ -724,6 +724,43 @@ fn deviation_d143_presence_set_by_the_application_holds_across_servers() {
     assert_eq!(none, events_before_all(&one, &stream, &mut [&mut obs1, &mut obs2, &mut client], "after"));
 }
 
+/// regression-for: node/node_test.go#TestPresence/join_on_perform
+/// note: The application's first join replaces presence the client set, across servers: two cabby processes with --broker=redis on one Redis; a client subscribes to `Enabled` (presence enabled, not joined) on server one and joins as `alice` itself, and an observer on each server gets the join. The application then joins the client as `2` (a perform): each observer gets the leave of `alice`, then the join of `2`, once each and in that order, and both servers list `2` alone. The client's own `join` and `leave` are refused from then on.
+/// note: ordering: as `deviation_d143_presence_set_by_the_application_holds_across_servers`. not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn the_applications_first_join_replaces_presence_the_client_set_across_servers() {
+    rb::rust_only();
+    let scope = services::redis().scope("pareplace");
+    let stream = scope.name("room");
+    let fake = presence_app(&stream);
+    let (one, two) = app_servers(&scope, &fake);
+
+    let (mut obs1, _) = ext::connect(&one, None);
+    let id1 = subscribe_to(&mut obs1, "Enabled");
+    let (mut obs2, _) = ext::connect(&two, None);
+    let id2 = subscribe_to(&mut obs2, "Enabled");
+    scope.wait_numsub(&stream, 2, DEADLINE).unwrap_or_else(|e| panic!("{e:#}"));
+
+    let (mut client, _) = ext::connect(&one, None);
+    let id = subscribe_to(&mut client, "Enabled");
+    join(&mut client, &id, "alice", "Alice (admin)");
+    assert_eq!(joined(&id1, "alice", "Alice (admin)"), next_event(&mut obs1, DEADLINE));
+    assert_eq!(joined(&id2, "alice", "Alice (admin)"), next_event(&mut obs2, DEADLINE));
+    assert_eq!(joined(&id, "alice", "Alice (admin)"), next_event(&mut client, DEADLINE));
+
+    perform(&mut client, &id, json!({"join": {"id": "2", "name": "two"}}));
+    for (observer, oid) in [(&mut obs1, &id1), (&mut obs2, &id2), (&mut client, &id)] {
+        assert_eq!(left(oid, "alice"), next_event(observer, DEADLINE));
+        assert_eq!(joined(oid, "2", "two"), next_event(observer, DEADLINE));
+    }
+    let listed = vec![member("2", "two")];
+    refused_join_and_leave(&mut client, &id, &listed);
+    assert_eq!((listed.clone(), vec![]), members(&mut obs1, &id1));
+    assert_eq!((listed, vec![]), members(&mut obs2, &id2));
+    let none = vec![Vec::<Value>::new(); 3];
+    assert_eq!(none, events_before_all(&two, &stream, &mut [&mut obs1, &mut obs2, &mut client], "after"));
+}
+
 /// regression-for: node/node_test.go#TestPresence/leave_on_unsubscribe
 /// regression-for: node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state
 /// note: Deviation D-143 with the rule of Cabby 0.5.9: the application joins a client's subscription to presence as `1` on server one; the client reconnects to server two and restores its session (X-ANYCABLE-RESTORE-SID). The restored session keeps both its presence (moved, no leave and no join for the observers on either server) and the application's hold on it: its own `join` and `leave` are refused on server two. The application's leave (a perform on server two) reaches both observers once. Unsubscribing ends the application's hold: subscribed again to a channel that only enables presence, the client's own join as `42` reaches both observers and both servers list it.

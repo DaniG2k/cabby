@@ -215,6 +215,20 @@ pub trait Broker: Send + Sync {
         pid: &str,
         info: Value,
     ) -> Result<Option<PresenceEvent>, BrokerError>;
+    /// [`Broker::presence_add`], replacing the presence the session holds in
+    /// the stream under another ID, in the same step: that one is removed
+    /// first, as [`Broker::presence_remove`] removes it (its leave is
+    /// announced when the session was its last), then the session joins as
+    /// `pid`. Returns the join, as `presence_add` does.
+    fn presence_replace(
+        &self,
+        stream: &str,
+        sid: &str,
+        pid: &str,
+        info: Value,
+    ) -> Result<Option<PresenceEvent>, BrokerError> {
+        self.presence_add(stream, sid, pid, info)
+    }
     fn presence_remove(&self, stream: &str, sid: &str) -> Result<Option<PresenceEvent>, BrokerError>;
     fn presence_info(&self, stream: &str, opts: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError>;
     fn touch_presence(&self, sid: &str) -> Result<(), BrokerError>;
@@ -1530,6 +1544,19 @@ mod tests {
         }
     }
 
+    /// Records the joins and leaves it is told of: `join <stream> <id>`.
+    #[derive(Default)]
+    struct Announced(Mutex<Vec<String>>);
+
+    impl Presenter for Announced {
+        fn handle_join(&self, stream: &str, msg: &PresenceEvent) {
+            lock(&self.0).push(format!("join {stream} {}", msg.id));
+        }
+        fn handle_leave(&self, stream: &str, msg: &PresenceEvent) {
+            lock(&self.0).push(format!("leave {stream} {}", msg.id));
+        }
+    }
+
     fn msg(stream: &str, transient: bool) -> StreamMessage {
         StreamMessage {
             stream: stream.into(),
@@ -1894,6 +1921,42 @@ mod tests {
             broker.history_from("s", &epoch, 5).unwrap_err().message
         );
         assert_eq!(Vec::<StreamMessage>::new(), broker.history_from("s", &epoch, 3).unwrap());
+    }
+
+    /// A replace removes the presence the session holds in the stream under
+    /// another ID (its leave announced when the session was the ID's last),
+    /// then joins it: other streams and sessions keep theirs. Without such
+    /// presence it is a join; with the same ID, a join's update.
+    #[test]
+    fn memory_presence_replace_removes_the_other_id_first() {
+        let presenter = Arc::new(Announced::default());
+        let broker = Memory::new(None, Some(presenter.clone()), &Config::new(), TestClock::new());
+        broker.presence_add("room", "s1", "alice", Value::from("a")).unwrap();
+        broker.presence_add("room", "s2", "alice", Value::from("a")).unwrap();
+        broker.presence_add("hall", "s1", "alice", Value::from("a")).unwrap();
+        lock(&presenter.0).clear();
+
+        let joined = broker.presence_replace("room", "s1", "bob", Value::from("b")).unwrap();
+        assert_eq!(
+            Some(PresenceEvent { kind: PRESENCE_JOIN_TYPE.into(), id: "bob".into(), info: Some("b".into()) }),
+            joined
+        );
+        assert_eq!(*lock(&presenter.0), ["join room bob"], "alice still has s2");
+        broker.presence_replace("room", "s2", "carol", Value::from("c")).unwrap();
+        assert_eq!(*lock(&presenter.0), ["join room bob", "leave room alice", "join room carol"]);
+        let ids = |stream: &str| {
+            let mut ids: Vec<String> =
+                broker.presence_info(stream, None).unwrap().records.into_iter().map(|r| r.id).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(vec!["bob", "carol"], ids("room"));
+        assert_eq!(vec!["alice"], ids("hall"), "the session's other streams keep theirs");
+
+        assert_eq!(None, broker.presence_replace("room", "s1", "bob", Value::from("b2")).unwrap(), "same ID");
+        broker.presence_replace("lobby", "s3", "dan", Value::Null).unwrap();
+        assert_eq!(Some("join lobby dan"), lock(&presenter.0).last().map(String::as_str), "nothing to replace");
+        assert_eq!(Ok(Some("bob".to_owned())), broker.presence_remove("room", "s1").map(|e| e.map(|e| e.id)));
     }
 
     #[test]

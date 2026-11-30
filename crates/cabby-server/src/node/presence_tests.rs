@@ -378,6 +378,56 @@ fn a_client_joins_and_leaves_presence_its_channel_only_enables() {
     assert_eq!(Vec::<(String, Option<Value>)>::new(), rig.members());
 }
 
+/// A client that joins before the application does: the application's first
+/// join replaces the client's presence. Every member gets the leave of the
+/// client's id, then the join of the application's; the set holds the
+/// application's alone, and the client's own `leave` and `join` are refused
+/// from then on.
+#[test]
+fn the_applications_first_join_replaces_presence_the_client_set() {
+    let rig = rig();
+    let (observer, observer_rx) = rig.session("observer");
+    rig.subscribe(&observer, "enabled");
+    let (client, client_rx) = rig.session("client");
+    rig.subscribe(&client, "enabled");
+    rig.join(&client, "enabled", "alice", json!({"name": "Alice (admin)"})).expect("join");
+    rig.mark("client joined");
+    assert_eq!(vec![joined("alice", json!({"name": "Alice (admin)"}))], presence_before(&observer_rx, "client joined"));
+
+    rig.perform(&client, "enabled", json!({"join": {"id": "2", "info": {"name": "two"}}}));
+    rig.mark("application joined");
+    let replaced = vec![left("alice"), joined("2", json!({"name": "two"}))];
+    assert_eq!(replaced, presence_before(&observer_rx, "application joined"));
+    assert_eq!(
+        [vec![joined("alice", json!({"name": "Alice (admin)"}))], replaced].concat(),
+        presence_before(&client_rx, "application joined")
+    );
+    assert_eq!(vec![("2".to_owned(), Some(json!({"name": "two"})))], rig.members());
+
+    refused(rig.leave(&client, "enabled"));
+    refused(rig.join(&client, "enabled", "alice", json!({"name": "Alice (admin)"})));
+    assert_eq!(vec![("2".to_owned(), Some(json!({"name": "two"})))], rig.members());
+}
+
+/// An application join over the application's own join with another id
+/// changes nothing (the broker refuses it: `presence ID mismatch`): the set
+/// keeps the first id, and nobody is told anything.
+#[test]
+fn an_application_join_over_its_own_join_with_another_id_changes_nothing() {
+    let rig = rig();
+    let (observer, observer_rx) = rig.session("observer");
+    rig.subscribe(&observer, "enabled");
+    let (client, _rx) = rig.session("client");
+    rig.subscribe(&client, "joined");
+    rig.mark("joined");
+    assert_eq!(vec![joined("1", json!({"name": "one"}))], presence_before(&observer_rx, "joined"));
+
+    rig.perform(&client, "joined", json!({"join": {"id": "2", "info": {"name": "two"}}}));
+    rig.mark("joined again");
+    assert_eq!(Vec::<Value>::new(), presence_before(&observer_rx, "joined again"));
+    assert_eq!(vec![("1".to_owned(), Some(json!({"name": "one"})))], rig.members());
+}
+
 /// The subscription keeps presence set by the application only until it ends:
 /// subscribed again, the client joins as before.
 #[test]

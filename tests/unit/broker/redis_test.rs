@@ -1270,6 +1270,58 @@ mod presence {
         }
     }
 
+    /// Records each announcement with its number: `(kind, id, seq)`.
+    #[derive(Default)]
+    struct Numbered(Mutex<Vec<(String, String, u64)>>);
+
+    impl Numbered {
+        fn take(&self) -> Vec<(String, String, u64)> {
+            std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+    }
+
+    impl Presenter for Numbered {
+        fn handle_join(&self, _: &str, _: &PresenceEvent) {}
+        fn handle_leave(&self, _: &str, _: &PresenceEvent) {}
+        fn handle_announcement(&self, _: &str, msg: &PresenceEvent, seq: u64) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push((msg.kind.clone(), msg.id.clone(), seq));
+        }
+    }
+
+    /// regression-for: broker/memory_test.go#TestMemory_Presence
+    /// note: A replace (the application's first join over presence the client set) removes the session's presence under another ID and joins it, in one script: on two brokers on one Redis, replacing one of alice's two sessions announces only bob's join; replacing her last one, on the other broker, announces her leave, then carol's join, numbered in that order; both brokers list bob and carol; the replaced presence leaves as usual; with the same ID nothing is announced. not_observable on Go: AnyCable rejects --broker=redis.
+    #[test]
+    fn a_replace_removes_the_other_id_then_joins() {
+        rb::rust_only();
+        let scope = scope();
+        let (on_a, on_b) = (Arc::new(Numbered::default()), Arc::new(Numbered::default()));
+        let a = broker(&scope, &Config::new(), on_a.clone());
+        let b = broker(&scope, &Config::new(), on_b.clone());
+        a.presence_add("room", "s1", "alice", json!("a")).expect("add");
+        b.presence_add("room", "s2", "alice", json!("a")).expect("add");
+        on_a.take();
+
+        let joined = a.presence_replace("room", "s1", "bob", json!("b")).expect("replace");
+        assert_eq!(Some(event(PRESENCE_JOIN_TYPE, "bob", Some(json!("b")))), joined);
+        let bob = on_a.take();
+        assert_eq!(
+            vec![("join".to_owned(), "bob".to_owned())],
+            bob.iter().map(|(k, i, _)| (k.clone(), i.clone())).collect::<Vec<_>>()
+        );
+
+        b.presence_replace("room", "s2", "carol", json!("c")).expect("replace");
+        let announced = on_b.take();
+        let kinds: Vec<(&str, &str)> = announced.iter().map(|(k, i, _)| (k.as_str(), i.as_str())).collect();
+        assert_eq!(vec![("leave", "alice"), ("join", "carol")], kinds);
+        assert!(bob[0].2 < announced[0].2 && announced[0].2 < announced[1].2, "{bob:?} {announced:?}");
+        assert_eq!(vec!["bob", "carol"], ids(&a, "room"));
+        assert_eq!(vec!["bob", "carol"], ids(&b, "room"));
+
+        assert_eq!(Ok(None), a.presence_replace("room", "s1", "bob", json!("b2")));
+        assert_eq!(Ok(Some("carol".to_owned())), b.presence_remove("room", "s2").map(|e| e.map(|e| e.id)));
+        assert_eq!(vec!["bob"], ids(&a, "room"));
+    }
+
     /// regression-for: broker/memory_test.go#TestMemory_Presence
     /// note: Deviation D-143: upstream's memory broker scenario against the Redis broker: the first session of a presence ID joins (reported through the presenter and returned), another session of it adds nobody, a different ID for the same session in a stream fails with `presence ID mismatch`, another stream is another list, the latest info is listed, a leave is reported when the ID's last session leaves; not_observable on Go: AnyCable rejects --broker=redis.
     #[test]
