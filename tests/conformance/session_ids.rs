@@ -217,12 +217,32 @@ fn deviation_d137_pusher_socket_id_is_chosen_by_the_server() {
     }
 }
 
+/// The value of the counter `anycable_go_<name>` on the metrics endpoint.
+fn counter(sut: &Sut, name: &str) -> Option<u64> {
+    let r = raw_http::request(sut.addr(), "GET", "/metrics", &[], None).expect("metrics request");
+    let prefix = format!("anycable_go_{name} ");
+    String::from_utf8_lossy(&r.body).lines().find_map(|l| l.strip_prefix(&prefix)?.trim().parse().ok())
+}
+
+/// The restore counters (D-145), once they equal `want` (bounded).
+fn restore_counters(sut: &Sut, want: [Option<u64>; 2]) -> [Option<u64>; 2] {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let got = ["restored_sessions_total", "failed_session_restores_total"].map(|name| counter(sut, name));
+        if got == want || Instant::now() >= deadline {
+            return got;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// regression-for: node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state
 /// note: Deviation D-137: a session restores (`X-AnyCable-Restore-Sid` with the previous session's id, extended protocol, `--broker=memory`) without an RPC Connect call on both backends. On Cabby both sessions have generated ids although each request has a valid `X-Request-ID`.
+/// note: On Cabby the restore counts in `restored_sessions_total` (D-145), and a restore asked for with the second request's `X-Request-ID`, which is not a session id there, does not happen and counts in `failed_session_restores_total`; Go has no such metrics.
 #[test]
 fn deviation_d137_a_session_with_a_generated_id_restores() {
     let fake = session_app();
-    let sut = start(&fake, &["--broker=memory"], &[]);
+    let sut = start(&fake, &["--broker=memory", "--metrics_http=/metrics"], &[]);
     let ext = "actioncable-v1-ext-json";
     let (client, welcome) = connect(&sut, ext, &[("X-Request-ID", "req-d137-first")]);
     let first = welcome["sid"].as_str().expect("sid in the welcome").to_owned();
@@ -237,4 +257,11 @@ fn deviation_d137_a_session_with_a_generated_id_restores() {
     let second = welcome["sid"].as_str().expect("sid in the welcome").to_owned();
     assert_session_id(&second, "req-d137-second", false);
     assert_ne!(first, second);
+
+    if cabby() {
+        assert_eq!([Some(1), Some(0)], restore_counters(&sut, [Some(1), Some(0)]));
+        let (_new, welcome) = connect(&sut, ext, &[("X-AnyCable-Restore-Sid", "req-d137-second")]);
+        assert_eq!(None, welcome["restored"].as_bool(), "the request id is not a session id: {welcome}");
+        assert_eq!([Some(1), Some(1)], restore_counters(&sut, [Some(1), Some(1)]));
+    }
 }
