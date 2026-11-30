@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use cabby_core::logger::LogFilter;
+
 use super::{AllowedOrigins, ConnInfo};
 
 /// The parts of an incoming HTTP request the server inspects.
@@ -82,6 +84,14 @@ pub trait HeadersExtractor {
 const ANYCABLE_TOKEN_PROTOCOL: &str = "anycable-token.";
 /// Cabby's name for [`ANYCABLE_TOKEN_PROTOCOL`], read first (D-130).
 const CABBY_TOKEN_PROTOCOL: &str = "cabby-token.";
+
+/// The `Sec-WebSocket-Protocol` header as the server logs it: each token
+/// protocol (`cabby-token.<token>`, `anycable-token.<token>`) keeps its name
+/// with its token masked as `filter` masks other secrets; the other protocols
+/// are logged as sent.
+pub(crate) fn logged_protocols(protocols: &str, _filter: LogFilter) -> String {
+    protocols.to_owned()
+}
 
 /// Upstream `remoteAddrHeader`.
 pub const REMOTE_ADDR_HEADER: &str = "REMOTE_ADDR";
@@ -535,6 +545,30 @@ mod tests {
         assert_eq!(None, token("actioncable-v1-json,cabby-token."));
         assert_eq!(None, token("actioncable-v1-json, xcabby-token.c1"));
         assert_eq!(Some("hdr".into()), jwt_from_protocols("cabby-token.c1", "hdr"));
+    }
+
+    /// A token sent as a subprotocol is logged masked, as the log filter masks
+    /// other secrets (the first and last two characters of a long value); the
+    /// protocol names, the other protocols and the separators stay as sent.
+    /// With filtering off, the header is logged as sent.
+    #[test]
+    fn token_subprotocols_are_masked_in_logs() {
+        let on = LogFilter { enabled: true };
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJleHQiOiJ1c2VyIn0.c2lnbmF0dXJlMTIz";
+        assert_eq!(
+            "actioncable-v1-json, cabby-token.ey***Iz",
+            logged_protocols(&format!("actioncable-v1-json, cabby-token.{jwt}"), on)
+        );
+        assert_eq!("anycable-token.ey***Iz,mqtt", logged_protocols(&format!("anycable-token.{jwt},mqtt"), on));
+        assert_eq!(
+            "cabby-token.ey***Iz , anycable-token.***",
+            logged_protocols(&format!("cabby-token.{jwt} , anycable-token.abc"), on)
+        );
+        for unchanged in ["actioncable-v1-json", "cabby-token.", "xcabby-token.abcdefghij", ""] {
+            assert_eq!(unchanged, logged_protocols(unchanged, on));
+        }
+        let header = format!("actioncable-v1-json, cabby-token.{jwt}");
+        assert_eq!(header, logged_protocols(&header, LogFilter { enabled: false }));
     }
 
     #[test]

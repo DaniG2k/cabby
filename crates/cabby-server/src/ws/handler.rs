@@ -8,13 +8,14 @@ use hyper_util::rt::TokioIo;
 use tokio_tungstenite::WebSocketStream;
 use tungstenite::protocol::{Role, WebSocketConfig};
 
-use cabby_core::logger::{Level, LogValue, Logger};
+use cabby_core::logger::{Level, LogFilter, LogValue, Logger};
 use cabby_core::{log_debug, log_error};
 
 use super::connection::{self, CLOSE_ABNORMAL_CLOSURE, WsConnection};
 use super::{Config, OriginCheck, check_origin};
 use crate::server::{
     self, ConnInfo, Handler, HeadersExtractor, HttpRequest, Request, RequestInfo, Response, ResponseFuture,
+    logged_protocols,
 };
 
 /// Called when a session ends (upstream `callback`).
@@ -214,7 +215,7 @@ impl Inner {
                 let client_protocols = request.header("Sec-Websocket-Protocol");
                 if conn.subprotocol().is_empty() && !client_protocols.is_empty() {
                     log_debug!(session_log, "no subprotocol negotiated",
-                        "client" => client_protocols,
+                        "client" => logged_protocols(client_protocols, LogFilter::global()),
                         "server" => LogValue::List(self.subprotocols.iter().map(LogValue::from).collect()));
                 }
                 let handler = Arc::clone(&self.session_handler);
