@@ -858,6 +858,8 @@ fn left_after(
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::sync::mpsc;
+    use std::thread::JoinHandle;
 
     use serde_json::Value;
 
@@ -945,6 +947,15 @@ mod tests {
         position_requests: Mutex<Vec<usize>>,
         reading: AtomicUsize,
         most_reading: AtomicUsize,
+        /// Where each read reports that it waits for the test ([`Fixture::manual`]).
+        gate: Mutex<Option<mpsc::Sender<Gated>>>,
+    }
+
+    /// A read stopped in the broker: it reads the history once let go, then
+    /// returns (or fails, when let go with `false`) once let go again.
+    struct Gated {
+        go: mpsc::Sender<bool>,
+        read: mpsc::Receiver<()>,
     }
 
     impl SharedBroker {
@@ -960,6 +971,7 @@ mod tests {
                 position_requests: Mutex::default(),
                 reading: AtomicUsize::new(0),
                 most_reading: AtomicUsize::new(0),
+                gate: Mutex::default(),
             })
         }
 
@@ -1000,10 +1012,29 @@ mod tests {
             let blocked = lock(&self.blocked);
             drop(self.unblocked.wait_while(blocked, |b| b.contains(stream)).unwrap_or_else(PoisonError::into_inner));
             let failed = self.failures.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
-            let result = if failed { Err(BrokerError { message: "connection refused".into() }) } else { f() };
+            let result = if failed { Err(refused()) } else { self.gated(f) };
             self.reading.fetch_sub(1, Ordering::SeqCst);
             result
         }
+
+        /// Runs `f` when the test lets the read go, if it gates reads.
+        fn gated<T>(&self, f: impl FnOnce() -> Result<T, BrokerError>) -> Result<T, BrokerError> {
+            let Some(gate) = lock(&self.gate).clone() else { return f() };
+            let (go, wait) = mpsc::channel();
+            let (done, read) = mpsc::channel();
+            gate.send(Gated { go, read }).expect("the test takes the read");
+            let _ = wait.recv();
+            let result = f();
+            let _ = done.send(());
+            match wait.recv() {
+                Ok(false) => Err(refused()),
+                _ => result,
+            }
+        }
+    }
+
+    fn refused() -> BrokerError {
+        BrokerError { message: "connection refused".into() }
     }
 
     impl Broker for SharedBroker {
@@ -1103,6 +1134,27 @@ mod tests {
         broker: Arc<SharedBroker>,
         node: Arc<Node>,
         catch_up: Arc<CatchUp>,
+        /// The reads stopped in the broker ([`Fixture::manual`]).
+        gated: Option<mpsc::Receiver<Gated>>,
+    }
+
+    /// A read the test runs in place of the reader threads, stopped in the
+    /// broker before it reads the history, or after.
+    struct Reader {
+        thread: JoinHandle<()>,
+        gated: Gated,
+        has_read: bool,
+    }
+
+    impl Reader {
+        /// Lets the read take what the history holds now.
+        fn read_history(&mut self) {
+            if !self.has_read {
+                self.gated.go.send(true).expect("the read waits");
+                self.gated.read.recv().expect("the read reads");
+                self.has_read = true;
+            }
+        }
     }
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -1127,7 +1179,68 @@ mod tests {
             let catch_up = CatchUp::with_timing(node.clone(), Logger::default(), deadline, SEED_DELAY_IN_TESTS);
             catch_up.start();
             assert!(catch_up.is_enabled());
-            Self { broker, node, catch_up }
+            Self { broker, node, catch_up, gated: None }
+        }
+
+        /// A catch-up without reader or seed threads: the test runs each read
+        /// itself ([`Fixture::start_read`]), and decides when it reads the
+        /// history and when it returns.
+        fn manual() -> Self {
+            let broker = SharedBroker::new(100);
+            let (gate, gated) = mpsc::channel();
+            *lock(&broker.gate) = Some(gate);
+            let node = Arc::new(Node { broker: Some(broker.clone()), handed: Mutex::default() });
+            let catch_up = CatchUp::new(node.clone(), Logger::default());
+            assert!(catch_up.shared.broker.set(broker.clone()).is_ok());
+            catch_up.shared.enabled.store(true, Ordering::Release);
+            Self { broker, node, catch_up, gated: Some(gated) }
+        }
+
+        /// Starts the next queued read; `None` when it ended without reading
+        /// (its stream no longer waits for it).
+        fn start_read(&self) -> Option<Reader> {
+            let read = lock(&self.catch_up.shared.queue).reads.pop_front().expect("a queued read");
+            let shared = Arc::clone(&self.catch_up.shared);
+            self.settle(std::thread::spawn(move || shared.catch_up(read)))
+        }
+
+        fn queued_reads(&self) -> usize {
+            lock(&self.catch_up.shared.queue).reads.len()
+        }
+
+        /// Lets `reader` return, after reading the history if it has not, and
+        /// waits until its stream has what it read; `Some` when it failed and
+        /// reads again.
+        fn finish_read(&self, mut reader: Reader, succeeds: bool) -> Option<Reader> {
+            reader.read_history();
+            reader.gated.go.send(succeeds).expect("the read waits");
+            self.settle(reader.thread)
+        }
+
+        /// Runs every queued read to its end.
+        fn read_all(&self) {
+            while self.queued_reads() > 0 {
+                let mut reader = self.start_read();
+                while let Some(r) = reader {
+                    reader = self.finish_read(r, true);
+                }
+            }
+        }
+
+        /// Waits until `thread` stops in the broker or ends.
+        fn settle(&self, thread: JoinHandle<()>) -> Option<Reader> {
+            let gated = self.gated.as_ref().expect("a manual fixture");
+            let deadline = Instant::now() + WAIT;
+            loop {
+                if let Ok(gated) = gated.recv_timeout(Duration::from_millis(1)) {
+                    return Some(Reader { thread, gated, has_read: false });
+                }
+                if thread.is_finished() {
+                    thread.join().expect("the read ends");
+                    return None;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for a read");
+            }
         }
 
         /// Subscribes to `stream` and waits until its position is known.
@@ -1504,5 +1617,46 @@ mod tests {
         f.catch_up.broadcast(&late);
         f.live("s", "3");
         f.wait_handed("s", &["1", "2", "3"]);
+    }
+
+    // --- The connection is lost again before a catch-up is done ---
+
+    #[test]
+    fn deviation_d146_a_second_loss_while_a_stream_is_read_is_caught_up_too() {
+        let f = Fixture::manual();
+        f.catch_up.subscribed("s");
+        f.live("s", "1");
+        f.catch_up.lost();
+        f.broker.store("s", "2");
+        f.catch_up.restored();
+        let mut reader = f.start_read().expect("the stream is read");
+        reader.read_history();
+        f.catch_up.lost();
+        f.broker.store("s", "3");
+        assert!(f.finish_read(reader, true).is_none());
+        assert_eq!(vec!["1"], f.handed("s"), "a read made before the loss delivers nothing after it");
+        f.catch_up.restored();
+        f.read_all();
+        f.live("s", "4");
+        assert_eq!(vec!["1", "2", "3", "4"], f.handed("s"));
+    }
+
+    #[test]
+    fn deviation_d146_a_restore_reported_after_a_later_loss_is_ignored() {
+        let f = Fixture::manual();
+        f.catch_up.subscribed("s");
+        f.live("s", "1");
+        f.catch_up.lost();
+        f.broker.store("s", "2");
+        // The connection comes back, and is lost again before its restore is
+        // reported.
+        f.catch_up.lost();
+        f.catch_up.restored();
+        f.read_all();
+        f.broker.store("s", "3");
+        f.catch_up.restored();
+        f.read_all();
+        f.live("s", "4");
+        assert_eq!(vec!["1", "2", "3", "4"], f.handed("s"));
     }
 }
