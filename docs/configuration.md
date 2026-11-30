@@ -239,6 +239,30 @@ default, and has no `ANYCABLE_*` name (deviation D-137). Session restore
 (`X-Cabby-Restore-Sid`, `X-AnyCable-Restore-Sid`, `?sid=`) works the same with the setting on or
 off.
 
+## Session restore
+
+With the extended protocol (`actioncable-v1-ext-json`) and a broker that keeps sessions, a client
+that reconnects with its previous session id gets that session back without the application's
+`connect` being called. Cabby restores a session once, and only after it has gone:
+
+- A restore takes the session's state from the cache, so the id restores one connection. A later
+  connection with the same id, or a second one at the same moment, gets an ordinary new session:
+  the application's `connect` is called, and the client subscribes again and asks for history.
+  The restored session has an id of its own, which the next reconnect uses.
+- A session that is still connected is not restored: a connection that presents its id gets a
+  new session too. While a session is connected, its cache entry names the server run it is
+  connected to; its disconnect writes the entry again without that name. A restore that finds
+  the session still connected tries again for up to 100 ms, for a client that closed and came
+  back at once.
+- With a broker every server shares (Redis, NATS, Postgres), this holds across servers. A server
+  that stops without disconnecting its sessions (killed, or crashed) leaves their entries naming
+  it until they expire (`--sessions_ttl`): those clients get new sessions, and their history
+  requests still bring back the messages they missed. With the memory and SQLite brokers, an
+  entry that names an earlier run of the server (the SQLite file after a restart) is restored.
+
+A rolling restart restores sessions as before: each server disconnects its sessions on
+shutdown, which releases their entries, before the clients come back.
+
 ## Redis TLS
 
 With `rediss://` (or `valkeys://`) in `--redis_url` or in the first of `--redis_sentinels`,
@@ -371,7 +395,7 @@ or `cabby_history_requests_total` with `--metrics_namespace=cabby`) and start at
 | `rejected_history_requests_total` | History requests that could not be served | The client gets `reject_history` (WebSocket, SSE) or `410 Gone` (Durable Streams): an unknown epoch, an offset no longer kept, a broker error |
 | `history_msg_total` | Messages sent from history | A history request is answered, by the number of messages it sends (none for a Durable Streams `304 Not Modified`, or a long-poll that finds none and waits) |
 | `restored_sessions_total` | Sessions restored from the session cache | A client that gives a previous session ID gets its session back (`welcome` with `"restored":true`) |
-| `failed_session_restores_total` | Restores asked for that did not happen | A client gives a previous session ID and is not restored: the session is not in the cache (expired or never cached), was disconnected remotely (D-084) or cannot be read, or the cache read fails. The client is then authenticated as a new one. A client that leaves during the restore is not counted |
+| `failed_session_restores_total` | Restores asked for that did not happen | A client gives a previous session ID and is not restored: the session is not in the cache (expired, never cached, or restored already), is still connected, was disconnected remotely (D-084) or cannot be read, or the cache read fails. The client is then authenticated as a new one. A client that leaves during the restore is not counted |
 
 Each request counts once, on the node that serves it. Pusher clients have no stream history or
 session restore, so they move none of these counters.

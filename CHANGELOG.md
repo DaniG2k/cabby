@@ -171,6 +171,18 @@ Differences from the AnyCable Go server are listed by ID in
   --api_secret or --secret to require authorization`. Before, both were info lines ending in
   `(no authorization)`. With authorization the lines are unchanged. No default changes
   ([`docs/configuration.md`](docs/configuration.md#endpoints-without-a-secret)).
+- A session is restored once, and only after it has gone. With the extended protocol and a
+  broker that keeps sessions, a restore (`?sid=`, `X-Cabby-Restore-Sid`,
+  `X-AnyCable-Restore-Sid`) now takes the session's state from the cache: a later connection with
+  the same id, or a second one at the same moment, gets an ordinary new session (the
+  application's `connect` is called; the client subscribes again and asks for history). A
+  connection that presents the id of a session still connected gets a new session too; with the
+  Redis, NATS and Postgres brokers this holds across servers. Before, an id restored any number of
+  connections for the whole `--sessions_ttl`, the connected one's included. Rolling restarts
+  restore as before, since a server disconnects its sessions when it stops. A server killed
+  without disconnecting its sessions leaves them unrestorable until `--sessions_ttl` passes: their
+  clients get new sessions, and history requests still bring back what they missed
+  ([`docs/configuration.md`](docs/configuration.md#session-restore)).
 
 ### Fixed
 
