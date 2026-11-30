@@ -10,6 +10,7 @@ use std::sync::mpsc::Sender;
 use cabby_core::common::{PubSubMessage, RemoteCommandMessage, StreamMessage, pub_sub_message_from_json};
 use cabby_core::gojson;
 use cabby_core::logger::{LogValuer, Logger, compact_value_bytes};
+use cabby_core::nats::NatsError;
 use cabby_core::nats::client::{Connection, Incoming};
 use cabby_core::pubsub::{CatchUp, Handler, PubSubError, Published, Subscriber};
 use cabby_core::toml_config::{self, TomlSection, toml_quote};
@@ -306,14 +307,19 @@ impl NatsSubscriber {
 }
 
 impl Subscriber for NatsSubscriber {
-    fn start(&self, _done: Sender<PubSubError>) -> Result<(), PubSubError> {
+    fn start(&self, done: Sender<PubSubError>) -> Result<(), PubSubError> {
         let nats = self.config.nats.clone().ok_or_else(|| PubSubError("NATS configuration is missing".into()))?;
         self.catch_up.start();
         let node = self.catch_up.clone();
         let log = self.log.clone();
         let on_message = move |msg: Incoming| handle_message(node.as_ref(), &log, &msg.subject, &msg.payload, true);
-        let conn = Connection::open_watched(&nats, "cabby-nats-pubsub", self.log.clone(), on_message, &self.catch_up)
-            .map_err(|e| PubSubError(e.0))?;
+        // Out of reconnect attempts: fatal, as for Redis pub/sub.
+        let gave_up = move |e: NatsError| {
+            let _ = done.send(PubSubError(e.0));
+        };
+        let conn =
+            Connection::open_watched(&nats, "cabby-nats-pubsub", self.log.clone(), on_message, &self.catch_up, gave_up)
+                .map_err(|e| PubSubError(e.0))?;
         log_info!(self.log, &format!("Starting NATS pub/sub: {}", nats.filtered_servers()));
         conn.subscribe(&self.config.channel);
         *self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(conn));

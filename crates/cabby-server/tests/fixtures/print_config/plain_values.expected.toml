@@ -267,7 +267,7 @@ servers = "nats://localhost:4222,nats://localhost:4223"
 # Don't randomize servers during connection
 # dont_randomize_servers = true
 # Max number of reconnect attempts
-max_reconnect_attempts = 5
+max_reconnect_attempts = -1
 
 # Broadcast adapters configuration
 [http_broadcast]

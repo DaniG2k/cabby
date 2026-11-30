@@ -33,17 +33,18 @@ use std::borrow::Cow;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use async_nats::{Client, ConnectOptions, ServerAddr};
 use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 
 use super::{NatsConfig, NatsError};
+use crate::broker::go_duration;
 use crate::logger::Logger;
 use crate::pubsub::CatchUp;
 use crate::utils::{backpressure, redact_refused_url, url_list};
-use crate::{log_error, log_info, log_warn};
+use crate::{log_debug, log_error, log_info, log_warn};
 
 /// The process-wide runtime that runs NATS I/O.
 pub fn runtime() -> &'static Runtime {
@@ -81,9 +82,26 @@ pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
-/// Go nats.go `ReconnectWait`: the delay before retrying a server that was
-/// just tried (the first attempt after a disconnect is immediate).
-const RECONNECT_WAIT: Duration = Duration::from_secs(2);
+/// The longest wait between two connection attempts (as the Postgres
+/// adapters wait at most).
+const MAX_RECONNECT_WAIT: Duration = Duration::from_secs(30);
+
+/// The delay before connection attempt `attempt` (async-nats counts from 1,
+/// and again from 1 after each connection made): the first attempt after a
+/// disconnect is immediate; then the `next_retry` back-off, as Redis pub/sub
+/// waits (250 ms, then 2-4 s, 4-8 s, ...), at most
+/// [`MAX_RECONNECT_WAIT`].
+fn reconnect_delay(attempt: usize) -> Duration {
+    match attempt.checked_sub(2) {
+        None => Duration::ZERO,
+        // From step 5 on, `next_retry` is above the bound.
+        Some(step) => next_retry(step.min(5) as u32).min(MAX_RECONNECT_WAIT),
+    }
+}
+
+/// The error a client reports once it has used up its reconnect attempts
+/// (as Redis pub/sub words it).
+pub const ATTEMPTS_EXCEEDED: &str = "failed to reconnect to NATS: attempts exceeded";
 
 /// Parses the comma-separated server list (`nats.Connect(servers)`). Errors leave
 /// out credentials (D-080), and all of a URL that may hold part of a password
@@ -118,18 +136,26 @@ fn with_local_host(url: &str) -> Cow<'_, str> {
     Cow::Owned(format!("{before}127.0.0.1{after}"))
 }
 
-/// Connects as upstream does (`RetryOnFailedConnect(true)`,
-/// `MaxReconnects(max_reconnect_attempts)`, optional `DontRandomize()`): the
-/// client is returned at once and connects (and reconnects) in the background.
-///
-/// See [`max_reconnects`] for the reconnect limit.
+/// Connects in the background (`RetryOnFailedConnect(true)`, optional
+/// `DontRandomize()`): the client is returned at once and connects (and
+/// reconnects) in the background, waiting [`reconnect_delay`] before each
+/// attempt. It keeps trying unless `max_reconnect_attempts` sets a limit
+/// (see [`max_reconnects`]); a client that runs out of attempts in a row
+/// is closed for good and calls `gave_up` with [`ATTEMPTS_EXCEEDED`], once.
 ///
 /// Connection changes are logged to `log` as upstream's handlers do
 /// (`DisconnectErrHandler`: `connection failed`, `ReconnectHandler`:
-/// `connection restored`).
-pub async fn connect(config: &NatsConfig, log: Logger) -> Result<Client, NatsError> {
-    connect_watched(config, log, None).await
+/// `connection restored`), and so is a first connection that fails, once.
+pub async fn connect(
+    config: &NatsConfig,
+    log: Logger,
+    gave_up: impl FnOnce(NatsError) + Send + 'static,
+) -> Result<Client, NatsError> {
+    connect_watched(config, log, None, Box::new(gave_up)).await
 }
+
+/// What a client calls once it has used up its reconnect attempts.
+type GaveUp = Box<dyn FnOnce(NatsError) + Send>;
 
 /// [`connect`], telling `catch_up` when the connection is lost and when a
 /// new one has its subscriptions back (D-146).
@@ -137,16 +163,26 @@ async fn connect_watched(
     config: &NatsConfig,
     log: Logger,
     catch_up: Option<Arc<CatchUp>>,
+    gave_up: GaveUp,
 ) -> Result<Client, NatsError> {
     let addrs = server_addrs(&config.servers)?;
     let client_slot: Arc<OnceLock<Client>> = Arc::new(OnceLock::new());
+    let attempts = Attempts::new(log.clone(), gave_up);
+    let delay_log = log.clone();
     let events = ConnectionEvents { log, servers: config.servers.clone(), client: Arc::clone(&client_slot), catch_up };
     let disconnected = Arc::new(AtomicBool::new(false));
     let mut options = ConnectOptions::new()
         .retry_on_initial_connect()
         .max_reconnects(max_reconnects(config.max_reconnect_attempts))
-        .reconnect_delay_callback(|attempts| if attempts <= 1 { Duration::ZERO } else { RECONNECT_WAIT })
+        .reconnect_delay_callback(move |attempt| {
+            let delay = reconnect_delay(attempt);
+            if !delay.is_zero() {
+                log_debug!(delay_log, &format!("next NATS reconnect attempt in {}", go_duration(delay)));
+            }
+            delay
+        })
         .event_callback(move |event| {
+            attempts.on_event(&event);
             events.on_event(&event, &disconnected);
             std::future::ready(())
         });
@@ -156,6 +192,47 @@ async fn connect_watched(
     let client = options.connect(addrs).await.map_err(|e| NatsError(e.to_string()))?;
     let _ = client_slot.set(client.clone());
     Ok(client)
+}
+
+/// The reconnect policy's events, next to [`ConnectionEvents`]: a first
+/// connection that fails is logged once (until a connection is made), and a
+/// client that has used up its attempts calls `gave_up`.
+struct Attempts {
+    log: Logger,
+    connected: AtomicBool,
+    failure_logged: AtomicBool,
+    gave_up: Mutex<Option<GaveUp>>,
+}
+
+impl Attempts {
+    fn new(log: Logger, gave_up: GaveUp) -> Self {
+        Self {
+            log,
+            connected: AtomicBool::new(false),
+            failure_logged: AtomicBool::new(false),
+            gave_up: Mutex::new(Some(gave_up)),
+        }
+    }
+
+    fn on_event(&self, event: &async_nats::Event) {
+        use async_nats::{ClientError, Event};
+        match event {
+            Event::Connected => self.connected.store(true, Ordering::SeqCst),
+            Event::ClientError(ClientError::MaxReconnects) => {
+                let gave_up = self.gave_up.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if let Some(gave_up) = gave_up {
+                    gave_up(NatsError(ATTEMPTS_EXCEEDED.to_owned()));
+                }
+            }
+            // The reconnection's attempts fail after a `connection failed` already.
+            Event::ClientError(ClientError::Other(e))
+                if !self.connected.load(Ordering::SeqCst) && !self.failure_logged.swap(true, Ordering::SeqCst) =>
+            {
+                log_warn!(self.log, "connection failed", "error" => e.as_str());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// How long a reconnected client waits for the server to confirm that its
@@ -347,15 +424,17 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Connects (retrying in the background, see [`connect`]) and starts the
+    /// Connects (retrying in the background, see [`connect`]; `gave_up` is
+    /// called if the client runs out of reconnect attempts) and starts the
     /// actor and the dispatcher thread named `name`.
     pub fn open(
         config: &NatsConfig,
         name: &str,
         log: Logger,
         on_message: impl FnMut(Incoming) + Send + 'static,
+        gave_up: impl FnOnce(NatsError) + Send + 'static,
     ) -> Result<Self, NatsError> {
-        Self::open_with(config, name, log, on_message, None)
+        Self::open_with(config, name, log, on_message, None, Box::new(gave_up))
     }
 
     /// [`Connection::open`], telling `catch_up` when the connection is lost
@@ -366,8 +445,9 @@ impl Connection {
         log: Logger,
         on_message: impl FnMut(Incoming) + Send + 'static,
         catch_up: &Arc<CatchUp>,
+        gave_up: impl FnOnce(NatsError) + Send + 'static,
     ) -> Result<Self, NatsError> {
-        Self::open_with(config, name, log, on_message, Some(Arc::clone(catch_up)))
+        Self::open_with(config, name, log, on_message, Some(Arc::clone(catch_up)), Box::new(gave_up))
     }
 
     fn open_with(
@@ -376,10 +456,11 @@ impl Connection {
         log: Logger,
         on_message: impl FnMut(Incoming) + Send + 'static,
         catch_up: Option<Arc<CatchUp>>,
+        gave_up: GaveUp,
     ) -> Result<Self, NatsError> {
         let config = config.clone();
         let conn_log = log.clone();
-        let client = block_on(async move { connect_watched(&config, conn_log, catch_up).await })?;
+        let client = block_on(async move { connect_watched(&config, conn_log, catch_up, gave_up).await })?;
         let dispatcher = Dispatcher::spawn(name, on_message);
         let (publications, publications_rx) = tokio::sync::mpsc::channel(PUBLISH_QUEUE_CAPACITY);
         let (control, control_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -620,6 +701,39 @@ mod tests {
     #[test]
     fn by_default_a_lost_connection_is_retried_without_limit() {
         assert_eq!(None, max_reconnects(NatsConfig::new().max_reconnect_attempts));
+    }
+
+    /// The first attempt after a disconnect is immediate; then the wait backs
+    /// off from 250 ms to at most 30 s, however many attempts follow.
+    #[test]
+    fn reconnect_delays_back_off_to_a_bound() {
+        assert_eq!(Duration::ZERO, reconnect_delay(1));
+        assert_eq!(Duration::from_millis(250), reconnect_delay(2));
+        for (attempt, secs) in [(3, 2..4), (4, 4..8), (5, 8..16), (6, 16..31)] {
+            let delay = reconnect_delay(attempt).as_secs();
+            assert!(secs.contains(&delay), "attempt {attempt}: {delay}s");
+        }
+        for attempt in [7, 100, usize::MAX] {
+            assert_eq!(MAX_RECONNECT_WAIT, reconnect_delay(attempt), "attempt {attempt}");
+        }
+    }
+
+    /// A client that runs out of reconnect attempts (2 here, with nothing
+    /// listening) reports it once, with the error the server exits with.
+    #[test]
+    fn a_client_out_of_attempts_reports_it_once() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let config =
+            NatsConfig { servers: format!("nats://127.0.0.1:{port}"), max_reconnect_attempts: 2, ..NatsConfig::new() };
+        let (tx, rx) = mpsc::channel();
+        let gave_up = move |e| {
+            let _ = tx.send(e);
+        };
+        let client = block_on(async move { connect(&config, Logger::root(), gave_up).await }).unwrap();
+
+        assert_eq!(Ok(NatsError(ATTEMPTS_EXCEEDED.to_owned())), rx.recv_timeout(Duration::from_secs(10)));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "reported once");
+        drop(client);
     }
 
     #[test]

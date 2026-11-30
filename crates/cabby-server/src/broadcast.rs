@@ -600,16 +600,26 @@ impl LegacyNatsBroadcaster {
 }
 
 impl Broadcaster for LegacyNatsBroadcaster {
-    fn start(&self, _done: Sender<BroadcastError>) -> Result<(), BroadcastError> {
+    fn start(&self, done: Sender<BroadcastError>) -> Result<(), BroadcastError> {
         let nats = self.config.nats.clone().ok_or_else(|| BroadcastError("NATS configuration is missing".into()))?;
         let node = self.node.clone();
         let log = self.log.clone();
-        let conn =
-            cabby_core::nats::client::Connection::open(&nats, "cabby-nats-broadcast", self.log.clone(), move |msg| {
-                log_debug!(log, "received pubsub message");
-                node.handle_pubsub(&msg.payload)
-            })
-            .map_err(|e| BroadcastError(e.0))?;
+        let on_message = move |msg: cabby_core::nats::client::Incoming| {
+            log_debug!(log, "received pubsub message");
+            node.handle_pubsub(&msg.payload)
+        };
+        // Out of reconnect attempts: fatal, as for the NATS pub/sub.
+        let gave_up = move |e: cabby_core::nats::NatsError| {
+            let _ = done.send(BroadcastError(e.0));
+        };
+        let conn = cabby_core::nats::client::Connection::open(
+            &nats,
+            "cabby-nats-broadcast",
+            self.log.clone(),
+            on_message,
+            gave_up,
+        )
+        .map_err(|e| BroadcastError(e.0))?;
         if let Err(e) = conn.subscribe_sync(&self.config.channel) {
             conn.close();
             return Err(BroadcastError(e.0));

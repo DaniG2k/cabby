@@ -449,7 +449,8 @@ impl Nats {
     }
 
     /// Where to report a JetStream initialization that failed for good after
-    /// [`Broker::start`] (upstream `Start(done)`; the runner exits with it).
+    /// [`Broker::start`] (upstream `Start(done)`; the runner exits with it),
+    /// or a connection that ran out of reconnect attempts.
     pub fn set_done(&self, done: std::sync::mpsc::Sender<BrokerError>) {
         *lock(&self.inner.done) = Some(done);
     }
@@ -973,7 +974,16 @@ impl Broker for Nats {
     /// Connects (in the background, retrying) and initializes JetStream asynchronously.
     fn start(&self) -> Result<(), BrokerError> {
         let nconf = self.inner.nconf.clone();
-        let client = block_on(async move { client::connect(&nconf, log().clone()).await }).map_err(|e| err(e.0))?;
+        // A client that runs out of reconnect attempts is closed for good: the
+        // runner exits with it, as with a JetStream that never initializes.
+        let weak = Arc::downgrade(&self.inner);
+        let gave_up = move |e: crate::nats::NatsError| {
+            if let Some(done) = weak.upgrade().and_then(|inner| lock(&inner.done).take()) {
+                let _ = done.send(err(e.0));
+            }
+        };
+        let client =
+            block_on(async move { client::connect(&nconf, log().clone(), gave_up).await }).map_err(|e| err(e.0))?;
         *lock(&self.inner.client) = Some(client.clone());
         let inner = self.inner.clone();
         let task = runtime().spawn(async move {

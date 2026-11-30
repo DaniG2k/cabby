@@ -26,6 +26,8 @@ pub struct NatsConfig {
     /// Comma-separated server URLs.
     pub servers: String,
     pub dont_randomize_servers: bool,
+    /// Reconnect attempts in a row before a client gives up for good (the
+    /// server then exits); negative: no limit (the default).
     pub max_reconnect_attempts: i64,
 }
 
@@ -55,7 +57,8 @@ crate::toml_section!(NatsConfig, "nats.NATSConfig" {
 impl NatsConfig {
     /// Upstream `nats.NewNATSConfig()`.
     pub fn new() -> Self {
-        Self { servers: DEFAULT_URL.to_owned(), dont_randomize_servers: false, max_reconnect_attempts: 5 }
+        // Upstream's default is 5 (D-151).
+        Self { servers: DEFAULT_URL.to_owned(), dont_randomize_servers: false, max_reconnect_attempts: -1 }
     }
 
     /// Server list with credentials masked, for logs. A URL that may hold part
