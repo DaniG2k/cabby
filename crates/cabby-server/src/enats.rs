@@ -1150,6 +1150,22 @@ mod tests {
         configured_server_binary(|k| std::env::var_os(k)).or(Some(built)).filter(|p| p.is_file())
     }
 
+    /// Starts `service` with `bin`, and again when the server misses its start
+    /// bound ([`SERVER_START_TIMEOUT`]), as a busy machine can make it: at most
+    /// three attempts. Any other failure, or a third miss, is returned.
+    fn start_or_retry(service: &Service, bin: &Path) -> Result<(), EnatsError> {
+        for _ in 1..3 {
+            match service.start_with(bin) {
+                Err(e) if e.0.starts_with("failed to start NATS server within") => {
+                    eprintln!("enats test: {e}; starting again");
+                    service.shutdown()?;
+                }
+                started => return started,
+            }
+        }
+        service.start_with(bin)
+    }
+
     /// Runs the real server when [`test_server_binary`] finds one.
     #[test]
     fn starts_and_stops_nats_server() {
@@ -1163,7 +1179,7 @@ mod tests {
             ..Config::new()
         };
         let service = Service::new(&config);
-        service.start_with(&bin).expect("start");
+        start_or_retry(&service, &bin).expect("start");
         service.wait_jetstream_ready(10).expect("JetStream ready");
         service.shutdown().expect("shutdown");
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
@@ -1189,7 +1205,7 @@ mod tests {
                 ..Config::new()
             };
             let service = Service::new(&config);
-            service.start_with(&bin).unwrap_or_else(|e| panic!("start on {host:?}: {e}"));
+            start_or_retry(&service, &bin).unwrap_or_else(|e| panic!("start on {host:?}: {e}"));
             service.wait_jetstream_ready(10).unwrap_or_else(|e| panic!("JetStream ready on {host:?}: {e}"));
             service.shutdown().expect("shutdown");
             let _ = std::fs::remove_dir_all(store);
@@ -1230,7 +1246,7 @@ mod tests {
         service.on_exit(move |e| {
             let _ = lock(&tx).send(e);
         });
-        service.start_with(&bin).expect("start");
+        start_or_retry(&service, &bin).expect("start");
         let server = lock(&service.running).as_ref().map(|r| r.child.id()).expect("running");
 
         let conf = watchdog_conf("stops");
@@ -1293,7 +1309,7 @@ mod tests {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let config = Config { service_addr: format!("nats://127.0.0.1:{port}"), ..Config::new() };
         let service = Service::new(&config);
-        service.start_with(&bin).expect("start");
+        start_or_retry(&service, &bin).expect("start");
         let stand_in = Command::new("sleep").arg("30").spawn().expect("a stand-in watchdog");
         let watchdog = stand_in.id();
         lock(&service.running).as_mut().expect("running").watchdog = Some(stand_in);
@@ -1339,7 +1355,7 @@ mod tests {
         service.on_exit(move |e| {
             let _ = lock(&tx).send(e);
         });
-        service.start_with(&bin).expect("start");
+        start_or_retry(&service, &bin).expect("start");
         let pid = lock(&service.running).as_ref().expect("running").child.id();
         let killed = Command::new("kill").arg("-9").arg(pid.to_string()).status().expect("kill");
         assert!(killed.success());

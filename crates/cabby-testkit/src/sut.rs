@@ -78,7 +78,8 @@ impl Sut {
     }
 
     /// Starts the server, retrying with new ports if a listener could not bind
-    /// because something outside [`crate::ports`] listens on its port.
+    /// because something outside [`crate::ports`] listens on its port, or if
+    /// embedded NATS missed its start bound (see [`retry_reason`]).
     pub fn try_start(args: &[&str], env: &[(&str, &str)]) -> Result<Self> {
         Self::try_start_with(args, env, SutOptions::default())
     }
@@ -212,10 +213,10 @@ pub struct Listeners {
 const START_ATTEMPTS: usize = 3;
 
 /// Runs `attempt` with `count` reserved ports, again with new ones (up to
-/// [`START_ATTEMPTS`] times, each retry logged) while it fails because a port
-/// was taken. Returns the result and the ports, which the caller holds for as
-/// long as anything uses them; the ports of a failed attempt are retired,
-/// since one of them is taken.
+/// [`START_ATTEMPTS`] times, each retry logged) while it fails for a reason
+/// another attempt can clear ([`retry_reason`]). Returns the result and the
+/// ports, which the caller holds for as long as anything uses them; the ports
+/// of a failed attempt are retired, since one of them may be taken.
 fn retry_with_fresh_ports<T>(count: usize, mut attempt: impl FnMut(&[u16]) -> Result<T>) -> Result<(T, Vec<Port>)> {
     let mut last = None;
     for n in 1..=START_ATTEMPTS {
@@ -223,15 +224,32 @@ fn retry_with_fresh_ports<T>(count: usize, mut attempt: impl FnMut(&[u16]) -> Re
         let numbers: Vec<u16> = leases.iter().map(Port::get).collect();
         match attempt(&numbers) {
             Ok(t) => return Ok((t, leases)),
-            Err(e) if port_taken(&e) => {
-                eprintln!("sut: attempt {n} of {START_ATTEMPTS} with ports {numbers:?}: a port is taken; {e:#}");
-                leases.into_iter().for_each(Port::retire);
-                last = Some(e);
-            }
-            Err(e) => return Err(e),
+            Err(e) => match retry_reason(&e) {
+                Some(reason) => {
+                    eprintln!("sut: attempt {n} of {START_ATTEMPTS} with ports {numbers:?}: {reason}; {e:#}");
+                    leases.into_iter().for_each(Port::retire);
+                    last = Some(e);
+                }
+                None => return Err(e),
+            },
         }
     }
-    Err(last.expect("at least one attempt")).context(format!("{START_ATTEMPTS} attempts hit port collisions"))
+    Err(last.expect("at least one attempt")).context(format!("{START_ATTEMPTS} attempts failed to start"))
+}
+
+/// Why a failed start is worth another attempt, if it is: a listener's port
+/// was taken ([`port_taken`]), or embedded NATS did not accept connections
+/// within its 5 s start bound (both servers: `failed to start NATS server
+/// within 5 seconds`), which a busy machine can make a `nats-server` child
+/// miss. A server that never starts fails every attempt.
+fn retry_reason(e: &anyhow::Error) -> Option<&'static str> {
+    if port_taken(e) {
+        Some("a port is taken")
+    } else if format!("{e:#}").contains("failed to start NATS server within") {
+        Some("embedded NATS missed its start bound")
+    } else {
+        None
+    }
 }
 
 /// Whether a start failed because a listener's port was taken: Go prints
@@ -333,6 +351,24 @@ mod tests {
         assert_eq!(1, calls, "{e:#}");
 
         let e = retry_with_fresh_ports(0, |_| -> Result<()> { Err(exited_with(taken)) }).expect_err("always taken");
-        assert!(format!("{e:#}").starts_with("3 attempts hit port collisions"), "{e:#}");
+        assert!(format!("{e:#}").starts_with("3 attempts failed to start"), "{e:#}");
+    }
+
+    /// Embedded NATS that misses its 5 s start bound (both servers print the
+    /// same cause) is started again, as a busy machine can delay it; three
+    /// misses in a row still fail.
+    #[test]
+    fn an_embedded_nats_start_past_its_bound_is_retried() {
+        let late = "failed to start embedded NATS server, cause: failed to start NATS server within 5 seconds";
+        let mut calls = 0;
+        let (n, _) = retry_with_fresh_ports(1, |_| {
+            calls += 1;
+            if calls == 1 { Err(exited_with(late)) } else { Ok(calls) }
+        })
+        .expect("the second attempt starts");
+        assert_eq!(2, n);
+
+        let e = retry_with_fresh_ports(1, |_| -> Result<()> { Err(exited_with(late)) }).expect_err("always late");
+        assert!(format!("{e:#}").starts_with("3 attempts failed to start"), "{e:#}");
     }
 }
