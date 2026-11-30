@@ -116,7 +116,8 @@ impl Rec {
     }
 }
 
-struct RecConn(Arc<Rec>);
+/// A connection whose writes go to the [`Rec`].
+pub(super) struct RecConn(pub Arc<Rec>);
 
 impl Connection for RecConn {
     fn write(&self, msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
