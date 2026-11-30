@@ -199,6 +199,53 @@ fn websocket_upgrade_failures_are_logged() {
     );
 }
 
+/// Two tokens offered as WebSocket subprotocols, with no protocol the server
+/// speaks: the header the client sends and how the log filter masks it.
+const TOKEN_PROTOCOLS: &str = "cabby-token.eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvbmUifQ.c2lnbmF0dXJlLW9uZQ, \
+anycable-token.eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0d28ifQ.c2lnbmF0dXJlLXR3bw";
+const MASKED_TOKEN_PROTOCOLS: &str = "cabby-token.ey***ZQ, anycable-token.ey***bw";
+
+/// The `client=` value of the server's `no subprotocol negotiated` line after
+/// a WebSocket upgrade that offers [`TOKEN_PROTOCOLS`] only.
+fn logged_token_protocols(env: &[(&str, &str)]) -> String {
+    let sut = Sut::try_start(&["--debug", "--broadcast_adapter=http", "--norpc", "--noauth"], env)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    raw(
+        sut.addr(),
+        &format!(
+            "GET /cable HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Protocol: {TOKEN_PROTOCOLS}\r\n\r\n"
+        ),
+    );
+    let deadline = Instant::now() + LOG_DEADLINE;
+    loop {
+        let output = sut.process.output();
+        if let Some(line) = output.lines().find(|l| l.contains(" DBG no subprotocol negotiated ")) {
+            let client = line.split_once(" client=\"").and_then(|(_, rest)| rest.split_once('"'));
+            return client.unwrap_or_else(|| panic!("no client= value in {line}")).0.to_owned();
+        }
+        assert!(Instant::now() < deadline, "no `no subprotocol negotiated` line\nSUT output:\n{output}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// regression-for: ws/handler_test.go#TestCheckOrigin
+/// note: A client that offers only token subprotocols (`cabby-token.<jwt>`, `anycable-token.<jwt>`) gets the `no subprotocol negotiated` debug line with each token masked as the log filter masks secrets (the first and last two characters), the protocol names and separators as sent; with `CABBY_FILTER_LOGS=false`, the header as sent.
+/// note: not_observable on Go: the masked value and `CABBY_FILTER_LOGS` are Cabby's.
+#[test]
+fn token_subprotocols_are_logged_masked() {
+    if cabby_testkit::backend() == cabby_testkit::Backend::Go {
+        unimplemented!("not_observable: the masked value and CABBY_FILTER_LOGS are Cabby's");
+    }
+    let masked = logged_token_protocols(&[]);
+    assert_eq!(MASKED_TOKEN_PROTOCOLS, masked);
+    for part in ["eyJzdWIi", "c2lnbmF0dXJl"] {
+        assert!(!masked.contains(part), "{part} logged: {masked}");
+    }
+    assert_eq!(TOKEN_PROTOCOLS, logged_token_protocols(&[("CABBY_FILTER_LOGS", "false")]));
+}
+
 /// regression-for: sse/handler_test.go#TestSSEHandler
 /// note: Review finding H7: debug lines of the API (`context=api`), SSE (`sid`, `transport=sse`), Durable Streams (`transport=ds` before a session, then the session logger `context=node sid ds=<path>`) handlers and the streams controller (`context=streams`, including its line with an empty message).
 #[test]

@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 390
+      "cases": 391
     },
     "translation": {
       "reviewed": 919,
@@ -29065,6 +29065,15 @@
         "ef995afb:metrics/metrics_test.go#TestRunWithDedicatedServerStartsRotation"
       ],
       "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::logging_server::token_subprotocols_are_logged_masked",
+      "relation": "regression",
+      "links": [
+        "ef995afb:ws/handler_test.go#TestCheckOrigin"
+      ],
+      "reference_status": "not_observable",
       "rust_status": "pass"
     },
     {
