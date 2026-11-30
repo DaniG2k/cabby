@@ -61,7 +61,9 @@ pub fn new_config_from_cli(args: &[&str], env: &EnvMap, custom_flags: &[CustomFl
                 })
                 .collect();
             let opts = if flags.is_empty() { vec![] } else { vec![CliOption::CustomOptions(flags.clone())] };
-            let res = rs::new_config_from_cli(args, env, opts);
+            // Not to stdout: usage text written there lands between the test harness's own
+            // result lines, and a runner that reads them then misses a result.
+            let res = rs::new_config_from_cli_to(args, env, opts, &mut std::io::sink());
             let custom = flags.iter().map(|f| (f.name.clone(), f.destination.lock().unwrap().clone())).collect();
             match res {
                 Ok((config, interrupted)) => CliRun { result: Ok(config), interrupted, custom, go_toml: None },
