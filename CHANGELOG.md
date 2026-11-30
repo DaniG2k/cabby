@@ -16,6 +16,13 @@ Differences from the AnyCable Go server are listed by ID in
   through the NATS and Redis clients, which parse the URLs of the configuration, and Cabby's own
   code does not call that function. `compat/scripts/check-deps.sh` now also fails on a RustSec
   advisory for any locked dependency.
+- A connection whose request head (the request line and headers) is over 64 KiB is closed after the
+  response to that request, which says `Connection: close`, on every listener (D-TBD-large-head).
+  Before, one request with a head near the 1 MiB + 4 KiB limit left about 1 MiB of memory held by
+  its connection for as long as the client kept it open, idle: in a local test, 60 such connections
+  took the server from 12 to 72 MiB, where it now stays at 13 MiB. Smaller heads keep the
+  connection for further requests as before, a streamed response (SSE, Durable Streams, long polls)
+  is written whole before the close, and WebSocket upgrades are not affected.
 
 ### Fixed
 

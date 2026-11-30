@@ -181,6 +181,12 @@ a larger body is answered `413`. `0` turns the limit off. As in AnyCable 1.6.22:
 
 The Pusher REST API keeps its own `max_body_size` key under `[pusher]` (no flag).
 
+## Connections
+
+A request's head (the request line and headers) may take up to 1 MiB + 4 KiB. After a request
+whose head is over 64 KiB, the response says `Connection: close` and the server closes the
+connection; WebSocket upgrades are not affected (D-TBD-large-head).
+
 ## Cabby's names for request and response headers
 
 Each name AnyCable uses on the wire has a Cabby name next to it. The AnyCable names work as before.
