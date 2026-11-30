@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 389
+      "cases": 390
     },
     "translation": {
       "reviewed": 919,
@@ -28615,6 +28615,15 @@
         "ef995afb:broker/nats_test.go#TestNATSBroker_Sessions"
       ],
       "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::several_sessions_are_touched_in_one_operation",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/nats_test.go#TestNATSBroker_Sessions"
+      ],
+      "reference_status": "unverified",
       "rust_status": "pass"
     },
     {

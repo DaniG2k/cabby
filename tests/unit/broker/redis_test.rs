@@ -355,6 +355,7 @@ fn sessions() {
     assert_eq!(Ok(None), another_broker.restore_session("test567"));
 }
 
+/// regression-for: broker/nats_test.go#TestNATSBroker_Sessions
 /// note: Deviation D-069: several sessions are touched in one operation (the node's background touches); an unknown one is skipped; not_observable on Go: AnyCable rejects --broker=redis.
 #[test]
 fn several_sessions_are_touched_in_one_operation() {
