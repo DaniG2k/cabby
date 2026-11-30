@@ -186,6 +186,12 @@ the message to the other nodes, so a server subscribed through any node gets the
 same order. Transient broadcasts and remote commands still go through Redis pub/sub's own
 publishing connection.
 
+Presence events are transient broadcasts and take that connection too. The events of one member
+stay in order on every server, whichever servers announced them ([Presence](#presence)), but they
+are not ordered with stored broadcasts: a broadcast that a server stores right after announcing a
+presence event can reach clients before that event, by at most the publications still waiting on
+the server's publishing connection.
+
 With another pub/sub (NATS, Postgres, or Redis pub/sub with other settings), each server hands
 its broadcasts to pub/sub in offset order; messages that went through different servers are not
 ordered with each other ([Delivery order](compatibility.md#delivery-order)).
