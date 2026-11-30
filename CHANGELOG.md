@@ -10,6 +10,15 @@ Differences from the AnyCable Go server are listed by ID in
 
 ## [Unreleased]
 
+### Added
+
+- Recovery metrics (D-145): `history_requests_total` (client requests for stream history over
+  WebSocket, SSE and Durable Streams), `rejected_history_requests_total` (those answered with
+  `reject_history` or `410 Gone`), `history_msg_total` (messages sent from history),
+  `restored_sessions_total` (sessions restored from the session cache) and
+  `failed_session_restores_total` (restores asked for that did not happen). They carry the metrics
+  namespace like the others; see [Recovery metrics](docs/configuration.md#recovery-metrics).
+
 ### Fixed
 
 - Live order follows history order (D-144). Two broadcasts to one stream handled at the same

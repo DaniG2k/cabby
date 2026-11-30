@@ -532,6 +532,18 @@ impl Node {
 
         m.register_counter(METRICS_DATA_SENT, "The total amount of bytes sent to clients");
         m.register_counter(METRICS_DATA_RECEIVED, "The total amount of bytes received from clients");
+
+        m.register_counter(METRICS_HISTORY_REQUESTS, "The total number of history requests from clients");
+        m.register_counter(
+            METRICS_HISTORY_REJECTED,
+            "The total number of history requests rejected because the history could not be read",
+        );
+        m.register_counter(METRICS_HISTORY_MSG, "The total number of messages sent to clients from history");
+        m.register_counter(METRICS_RESTORED_SESSIONS, "The total number of sessions restored from the cache");
+        m.register_counter(
+            METRICS_FAILED_RESTORES,
+            "The total number of session restores requested by clients that did not restore the session",
+        );
     }
 
     /// Disconnects active sessions, then stops the hub, the disconnector and the
@@ -874,13 +886,26 @@ impl Node {
         s.set_connected(true);
     }
 
+    /// Restores the session from the cache when the client gives a previous
+    /// session ID, and counts the outcome (D-145): restored, or not restored
+    /// (the client is then authenticated as a new one; a client that leaves
+    /// meanwhile is not counted).
     pub fn try_restore_session(&self, s: &Arc<Session>) -> bool {
-        let sid = s.get_id();
         let prev_sid = s.prev_sid();
         if prev_sid.is_empty() {
             return false;
         }
+        let restored = self.restore_from_cache(s, prev_sid);
+        if restored {
+            self.metrics.counter_increment(METRICS_RESTORED_SESSIONS);
+        } else if !s.is_closed() {
+            self.metrics.counter_increment(METRICS_FAILED_RESTORES);
+        }
+        restored
+    }
 
+    fn restore_from_cache(&self, s: &Arc<Session>, prev_sid: String) -> bool {
+        let sid = s.get_id();
         let broker = self.broker();
         let cached = match broker.restore_session(&prev_sid) {
             Ok(Some(cached)) => cached,
@@ -1190,6 +1215,7 @@ impl Node {
         let backlog = self.retrieve_history(history, &streams);
 
         if s.is_closed() {
+            self.count_history_request(Some(0));
             log_debug!(s.logger(), "skip history result: closed");
             return Ok(());
         }
@@ -1197,6 +1223,7 @@ impl Node {
         let backlog = match backlog {
             Ok(backlog) => backlog,
             Err(e) => {
+                self.count_history_request(None);
                 s.send(&Reply { kind: HISTORY_REJECTED_TYPE.to_owned(), identifier: id.clone(), ..Default::default() });
                 return Err(broker_error(e));
             }
@@ -1205,11 +1232,24 @@ impl Node {
         for el in &backlog {
             s.send(&el.to_reply_for(id));
         }
+        self.count_history_request(Some(backlog.len()));
 
         s.send(&Reply { kind: HISTORY_CONFIRMED_TYPE.to_owned(), identifier: id.clone(), ..Default::default() });
         s.release_live(id, &backlog);
 
         Ok(())
+    }
+
+    /// Counts a client's history request (D-145) with its outcome: `Some(n)`
+    /// when it was answered with `n` messages from history, `None` when it was
+    /// rejected. Every transport's requests count here: WebSocket and SSE
+    /// through [`Node::history`], Durable Streams reads from their handler.
+    pub(crate) fn count_history_request(&self, sent: Option<usize>) {
+        self.metrics.counter_increment(METRICS_HISTORY_REQUESTS);
+        match sent {
+            Some(n) => self.metrics.counter_add(METRICS_HISTORY_MSG, n as u64),
+            None => self.metrics.counter_increment(METRICS_HISTORY_REJECTED),
+        }
     }
 
     fn retrieve_history(

@@ -1551,6 +1551,7 @@ impl Handler {
             Err(e) => {
                 log_error!(slog, "failed to fetch history", "err" => e.to_string());
                 // Either the offset is unreachable or the epoch has changed.
+                self.count_history(&s.params, None);
                 poll.close(410, "");
                 return None;
             }
@@ -1582,6 +1583,7 @@ impl Handler {
         poll.hold();
         if let Err(e) = self.node.subscribe(&guard.session, &s.params.to_subscribe_command()) {
             log_error!(slog, "failed to subscribe", "err" => e.to_string());
+            self.count_history(&s.params, Some(0));
             poll.close(500, "");
             return None;
         }
@@ -1590,6 +1592,7 @@ impl Handler {
             Ok(read) => read,
             Err(e) => {
                 log_error!(slog, "failed to fetch history", "err" => e.to_string());
+                self.count_history(&s.params, None);
                 poll.close(410, "");
                 return None;
             }
@@ -1599,8 +1602,18 @@ impl Handler {
             return None;
         }
 
+        self.count_history(&s.params, Some(0));
         poll.release(mark);
         Some(Live::LongPoll(poll.clone()))
+    }
+
+    /// Counts the history request of a read (D-145) with its outcome: `Some(n)`
+    /// when `n` messages from history were written, `None` when it was answered
+    /// `410`. A `now` read asks for no history.
+    fn count_history(&self, sp: &StreamParams, sent: Option<usize>) {
+        if sp.raw_offset != NOW_OFFSET {
+            self.node.count_history_request(sent);
+        }
     }
 
     /// The data response of a catch-up or long-poll read (`304` when the client
@@ -1633,12 +1646,14 @@ impl Handler {
 
             if etag_matches(req.header("If-None-Match"), &etag) {
                 log_debug!(slog, "not modified");
+                self.count_history(&s.params, Some(0));
                 poll.close(304, "");
                 return;
             }
         }
 
         log_debug!(slog, "write history", "len" => backlog.len());
+        self.count_history(&s.params, Some(backlog.len()));
         poll.close(200, "");
         // Upstream ignores this error too.
         let _ = lock_writer(w).write(&encode_json_batch(backlog));
@@ -1728,10 +1743,12 @@ impl Handler {
             Ok(read) => read,
             Err(e) => {
                 log_error!(slog, "failed to fetch history", "err" => e.to_string());
+                self.count_history(&s.params, None);
                 poll.close(410, "");
                 return None;
             }
         };
+        self.count_history(&s.params, Some(backlog.len()));
         let tail = backlog.last().unwrap_or(&tail);
 
         poll.close(200, "");

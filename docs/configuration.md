@@ -203,6 +203,23 @@ under `[metrics]`) names them `cabby_clients_num` and `cabby.clients_num`; a `--
 other than the default is kept. `anycable_go` and `cabby` are the only values; another one stops
 the server at startup (deviation D-133).
 
+## Recovery metrics
+
+Five counters show how clients recover what they missed, through stream history and session
+restores (deviation D-145). They are named like the other metrics (`anycable_go_history_requests_total`,
+or `cabby_history_requests_total` with `--metrics_namespace=cabby`) and start at 0.
+
+| Metric | Counts | Moves when |
+|---|---|---|
+| `history_requests_total` | Client requests for stream history | A WebSocket or SSE subscription asks for history (`history` in the `subscribe` command; SSE's `history_since` or `Last-Event-ID`), a client sends the `history` command, or a Durable Streams read starts from an offset other than `now` (catch-up, long-poll or SSE) |
+| `rejected_history_requests_total` | History requests that could not be served | The client gets `reject_history` (WebSocket, SSE) or `410 Gone` (Durable Streams): an unknown epoch, an offset no longer kept, a broker error |
+| `history_msg_total` | Messages sent from history | A history request is answered, by the number of messages it sends (none for a Durable Streams `304 Not Modified`, or a long-poll that finds none and waits) |
+| `restored_sessions_total` | Sessions restored from the session cache | A client that gives a previous session ID gets its session back (`welcome` with `"restored":true`) |
+| `failed_session_restores_total` | Restores asked for that did not happen | A client gives a previous session ID and is not restored: the session is not in the cache (expired or never cached), was disconnected remotely (D-084) or cannot be read, or the cache read fails. The client is then authenticated as a new one. A client that leaves during the restore is not counted |
+
+Each request counts once, on the node that serves it. Pusher clients have no stream history or
+session restore, so they move none of these counters.
+
 ## Reserved names
 
 `CABBY_NATS_SERVER_BIN` (or its older spelling `CABBY_NATS_SERVER`) names the `nats-server`
