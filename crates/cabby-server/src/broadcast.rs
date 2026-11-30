@@ -705,6 +705,15 @@ mod tests {
         server.shutdown();
     }
 
+    /// D-TBD-large-head on the broadcast endpoint's server.
+    #[test]
+    fn deviation_dtbd_a_large_head_closes_the_connection() {
+        let (server, addr, _) = served(crate::server::BODY_READ_TIMEOUT);
+        let prefix = "POST /_broadcast HTTP/1.1\r\nHost: x\r\nContent-Length: 0";
+        crate::server::tests::support::assert_closes_after_a_large_head(addr, prefix, 401);
+        server.shutdown();
+    }
+
     /// A broadcaster on a server bound to port 0 whose body reads may take
     /// `body_timeout`.
     fn served(body_timeout: std::time::Duration) -> (Arc<HttpServer>, std::net::SocketAddr, Arc<Recorder>) {

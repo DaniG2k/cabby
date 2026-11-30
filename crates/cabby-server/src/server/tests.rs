@@ -115,6 +115,57 @@ pub(crate) mod support {
         assert_eq!(Some("close"), resp.header("connection"));
         assert!(elapsed >= SHORT_BODY_TIMEOUT && elapsed < SHORT_BODY_TIMEOUT + PROMPTLY, "answered after {elapsed:?}");
     }
+
+    /// Reads until the server closes the connection: how long that took and what
+    /// was received, or `None` if it stays open for `within`.
+    pub(crate) fn closed_within(stream: &mut TcpStream, within: Duration) -> Option<(Duration, Vec<u8>)> {
+        let started = std::time::Instant::now();
+        stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        while started.elapsed() < within {
+            match stream.read(&mut buf) {
+                Ok(0) => return Some((started.elapsed(), data)),
+                Ok(n) => data.extend_from_slice(&buf[..n]),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(_) => return Some((started.elapsed(), data)),
+            }
+        }
+        None
+    }
+
+    /// The largest request head after which the server keeps the connection
+    /// for another request (D-TBD-large-head).
+    pub(crate) const LARGE_HEAD: usize = 64 * 1024;
+
+    /// `prefix` (a request line and headers, without the final blank line)
+    /// with an `X-Pad` header that makes the whole head `len` bytes long.
+    pub(crate) fn head_of_len(prefix: &str, len: usize) -> String {
+        let pad = len - prefix.len() - "\r\nX-Pad: \r\n\r\n".len();
+        format!("{prefix}\r\nX-Pad: {}\r\n\r\n", "a".repeat(pad))
+    }
+
+    /// Pins D-TBD-large-head on the server at `addr`, for the request `prefix`
+    /// (answered `status`): after a head of [`LARGE_HEAD`] bytes the connection
+    /// serves another request; after a head one byte longer, the response says
+    /// `Connection: close` and the server closes the connection.
+    pub(crate) fn assert_closes_after_a_large_head(addr: SocketAddr, prefix: &str, status: u16) {
+        let mut kept = connect(addr);
+        kept.write_all(head_of_len(prefix, LARGE_HEAD).as_bytes()).unwrap();
+        let resp = read_response(&mut kept);
+        assert_eq!(status, resp.status, "{prefix}");
+        assert_eq!(None, resp.header("connection"), "a head of {LARGE_HEAD} bytes: {prefix}");
+        write!(kept, "{prefix}\r\n\r\n").unwrap();
+        assert_eq!(status, read_response(&mut kept).status, "a second request on the connection: {prefix}");
+
+        let mut closed = connect(addr);
+        closed.write_all(head_of_len(prefix, LARGE_HEAD + 1).as_bytes()).unwrap();
+        let resp = read_response(&mut closed);
+        assert_eq!(status, resp.status, "{prefix}");
+        assert_eq!(Some("close"), resp.header("connection"), "a head of {} bytes: {prefix}", LARGE_HEAD + 1);
+        let (_, rest) = closed_within(&mut closed, IO_DEADLINE).unwrap_or_else(|| panic!("left open: {prefix}"));
+        assert!(rest.is_empty(), "nothing after the response: {rest:?}");
+    }
 }
 
 use support::*;
@@ -379,24 +430,6 @@ fn mounts_metrics_and_the_api() {
 
 // --- Go `http.Server` timeouts (independent review H5) ------------------------
 
-/// Reads until the server closes the connection: how long that took and what
-/// was received, or `None` if it stays open for `within`.
-fn closed_within(stream: &mut TcpStream, within: Duration) -> Option<(Duration, Vec<u8>)> {
-    let started = std::time::Instant::now();
-    stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-    let mut data = Vec::new();
-    let mut buf = [0u8; 4096];
-    while started.elapsed() < within {
-        match stream.read(&mut buf) {
-            Ok(0) => return Some((started.elapsed(), data)),
-            Ok(n) => data.extend_from_slice(&buf[..n]),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-            Err(_) => return Some((started.elapsed(), data)),
-        }
-    }
-    None
-}
-
 /// H5: Go's `ReadHeaderTimeout` does not run between requests and upstream
 /// sets no idle timeout, so a keep-alive connection idle for 12 s still
 /// serves the next request. Before, hyper's header read timeout closed it
@@ -490,10 +523,9 @@ fn header_timeout_runs_while_a_head_is_read() {
 
 /// H5: an upgraded connection (WebSocket) is not subject to the header
 /// timeout, however long it stays quiet.
-#[test]
-fn upgraded_connections_have_no_header_timeout() {
-    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
-    server.setup_handler("/echo", |mut req: Request| async move {
+/// A handler that upgrades the connection and echoes what it reads.
+fn echo_upgrade() -> impl Handler {
+    |mut req: Request| async move {
         let on_upgrade = hyper::upgrade::on(&mut req);
         tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -509,7 +541,13 @@ fn upgraded_connections_have_no_header_timeout() {
         resp.headers_mut().insert("upgrade", ::http::HeaderValue::from_static("echo"));
         resp.headers_mut().insert("connection", ::http::HeaderValue::from_static("upgrade"));
         resp
-    });
+    }
+}
+
+#[test]
+fn upgraded_connections_have_no_header_timeout() {
+    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+    server.setup_handler("/echo", echo_upgrade());
     let addr = start(&server);
 
     let mut stream = connect(addr);
@@ -544,6 +582,89 @@ fn accepts_net_http_sized_headers() {
     let mut stream = connect(addr);
     let _ = write!(stream, "GET /health HTTP/1.1\r\nHost: x\r\nX-Big: {huge}\r\n\r\n");
     assert_eq!(431, read_response(&mut stream).status);
+    server.shutdown();
+}
+
+// --- Connections after a large request head (D-TBD-large-head) -----------------
+
+/// Pins D-TBD-large-head: a request whose head is over 64 KiB is answered,
+/// then the connection is closed instead of being kept for another request;
+/// smaller heads keep the connection, also when a large head is still
+/// accepted. The API server and the other listeners are pinned in their
+/// modules.
+#[test]
+fn deviation_dtbd_a_large_head_closes_the_connection_after_its_response() {
+    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+    server.setup_handler("/health", health_endpoint());
+    let addr = start(&server);
+
+    assert_closes_after_a_large_head(addr, "GET /health HTTP/1.1\r\nHost: x", 200);
+    assert_closes_after_a_large_head(addr, "GET /missing HTTP/1.1\r\nHost: x", 404);
+    // The largest head accepted is answered too, then the connection closes.
+    let mut stream = connect(addr);
+    stream.write_all(head_of_len("GET /health HTTP/1.1\r\nHost: x", 1 << 20).as_bytes()).unwrap();
+    let resp = read_response(&mut stream);
+    assert_eq!((200, Some("close")), (resp.status, resp.header("connection")));
+    assert!(closed_within(&mut stream, IO_DEADLINE).is_some(), "left open");
+    server.shutdown();
+}
+
+/// D-TBD-large-head on the API server, as the CLI mounts it.
+#[test]
+fn deviation_dtbd_a_large_head_closes_the_connection_on_the_api_server() {
+    let (server, addr, _) = api_support::api_server("sekret", crate::api::DEFAULT_MAX_BODY_SIZE);
+    assert_closes_after_a_large_head(addr, "POST /api/publish HTTP/1.1\r\nHost: x\r\nContent-Length: 0", 401);
+    server.shutdown();
+}
+
+/// A streamed response (as SSE, Durable Streams and long polls write them) to
+/// a large head is written whole, as to any request, and the connection is
+/// closed once it ends; after a small head it is kept, as before.
+#[test]
+fn deviation_dtbd_a_streamed_response_to_a_large_head_is_written_whole_then_closed() {
+    use futures_util::StreamExt as _;
+
+    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+    server.setup_handler("/stream", |_req: Request| async {
+        let chunks = futures_util::stream::iter(["first", "second"]).then(|chunk| async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok::<_, BoxError>(hyper::body::Frame::data(bytes::Bytes::from_static(chunk.as_bytes())))
+        });
+        let mut resp = ::http::Response::new(http_body_util::BodyExt::boxed(http_body_util::StreamBody::new(chunks)));
+        resp.headers_mut().insert("content-type", ::http::HeaderValue::from_static("text/event-stream"));
+        resp
+    });
+    let addr = start(&server);
+
+    let prefix = "GET /stream HTTP/1.1\r\nHost: x";
+    let streamed = "\r\n\r\n5\r\nfirst\r\n6\r\nsecond\r\n0\r\n\r\n";
+    let large = exchange(addr, head_of_len(prefix, LARGE_HEAD + 1).as_bytes());
+    assert!(large.contains("\r\nConnection: close\r\n"), "{large}");
+    assert!(large.ends_with(&format!("{streamed}<EOF>")), "{large}");
+
+    let small = exchange(addr, head_of_len(prefix, LARGE_HEAD).as_bytes());
+    assert!(!small.contains("Connection:"), "{small}");
+    assert!(small.ends_with(streamed), "kept open: {small}");
+    server.shutdown();
+}
+
+/// A WebSocket-style upgrade with a large head is upgraded as before: the
+/// `101` keeps its `Connection: upgrade` and the socket is handed over.
+#[test]
+fn deviation_dtbd_an_upgrade_with_a_large_head_is_upgraded() {
+    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+    server.setup_handler("/echo", echo_upgrade());
+    let addr = start(&server);
+
+    let mut stream = connect(addr);
+    let head = head_of_len("GET /echo HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: echo", 1 << 20);
+    stream.write_all(head.as_bytes()).unwrap();
+    let resp = read_response(&mut stream);
+    assert_eq!((101, Some("upgrade")), (resp.status, resp.header("connection")));
+    write!(stream, "ping").unwrap();
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).unwrap();
+    assert_eq!(b"ping", &buf);
     server.shutdown();
 }
 

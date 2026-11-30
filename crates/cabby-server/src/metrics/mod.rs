@@ -615,6 +615,16 @@ mod dedicated_server_tests {
         assert_eq!(7, server.max_conn());
     }
 
+    /// D-TBD-large-head on the dedicated metrics server.
+    #[test]
+    fn deviation_dtbd_a_large_head_closes_the_connection_on_the_dedicated_server() {
+        let metrics = Metrics::new(Vec::new(), 0);
+        let server = metrics.dedicated_server("127.0.0.1", 0, "/metrics", &ServerDefaults::default()).unwrap();
+        let addr = start(&server);
+        crate::server::tests::support::assert_closes_after_a_large_head(addr, "GET /metrics HTTP/1.1\r\nHost: x", 200);
+        server.shutdown();
+    }
+
     /// Pins D-133: with the `cabby` namespace, Prometheus names start with
     /// `cabby_`; the default namespace (also when empty, as in a
     /// `MetricsConfig::default()`) keeps `anycable_go_`. Another namespace is
