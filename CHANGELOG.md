@@ -48,8 +48,14 @@ Differences from the AnyCable Go server are listed by ID in
   host in the URL (for example a URL with an IP address and a certificate for a host name). With
   Sentinel, the master's certificate must be valid for the address the Sentinel gives for the
   master or for the host of the first `--redis_sentinels` address; a certificate valid for
-  neither is refused. Such a deployment logs, for pub/sub and each Redis broadcaster, and again
-  on each reconnect attempt:
+  neither is refused. With a Redis Cluster, a node given in `--redis_url` needs a certificate
+  valid for the host there, and a node the cluster names needs one valid for the address it
+  announces (its IP address, unless the cluster announces host names). A refused cluster node is
+  named, at startup as `Redis Cluster
+  node 10.0.0.7:6380: invalid peer certificate: ...; its certificate must be valid for 10.0.0.7,
+  the address the node announces` and later as `ERR Redis Cluster node refused ...
+  node=10.0.0.7:6380`. Otherwise such a deployment logs, for pub/sub and each Redis broadcaster,
+  and again on each reconnect attempt:
 
   ```text
   ERR failed to connect to Redis nodeid=Q4Zm-E context=pubsub error="invalid peer certificate: UnknownIssuer"
@@ -60,14 +66,16 @@ Differences from the AnyCable Go server are listed by ID in
   failed to start the Redis broker, cause: invalid peer certificate: UnknownIssuer`. To fix it,
   either give the CA that signed the server's certificate with `--redis_tls_ca_cert_path`
   (`CABBY_REDIS_TLS_CA_CERT_PATH`, `tls_ca_cert_path` under `[redis]`) and use a host name the
-  certificate is issued for, or keep the old behavior with `--redis_tls_verify=false`
+  certificate is issued for (for a cluster that announces IP addresses, certificates that carry
+  the nodes' addresses), or keep the old behavior with `--redis_tls_verify=false`
   (`CABBY_REDIS_TLS_VERIFY=false`, `ANYCABLE_REDIS_TLS_VERIFY=false`, or `tls_verify = false`
   under `[redis]`), which logs `Redis server TLS certificate is not verified; set
   --redis_tls_verify=true to enable verification` at startup
-  ([`docs/configuration.md`](docs/configuration.md#redis-tls)). A Redis server whose certificate
-  the system trust store accepts and that is issued for the host in the URL, as managed Redis
-  services with publicly trusted certificates present it, needs no change. Plain `redis://`
-  connections are not affected.
+  ([`docs/configuration.md`](docs/configuration.md#redis-tls)). A single Redis server whose
+  certificate the system trust store accepts and that is issued for the host in the URL, as
+  managed Redis services with publicly trusted certificates present it, needs no change; a
+  managed Redis Cluster whose nodes announce IP addresses with certificates for its endpoint's
+  name does. Plain `redis://` connections are not affected.
 - The startup warning that a Redis certificate is not verified now also covers an adapter whose
   own Redis section in a configuration file (`[redis_pubsub.Redis]`,
   `[redis_stream_broadcast.redis]`, `[redis_pubsub_broadcast.redis]`) turns verification off,

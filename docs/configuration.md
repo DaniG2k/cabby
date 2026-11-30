@@ -232,12 +232,25 @@ verification is on or off.
 Turn on `--redis_sentinel_tls` as well when the Sentinel nodes support TLS: the master's address
 then comes over a verified connection too.
 
-With a Redis Cluster, the certificate of every node is checked, also of the nodes the cluster
-names in its slot map or in a `MOVED` redirect, and the client certificate goes to every node. A
-node whose certificate is refused fails the commands sent to it: at startup with the error above;
-for a command redirected to it, the Redis client retries until the caller's timeout, so the Redis
-broker logs `failed to add message to Redis stream: stream=..., cause: operation timed out after 5s`
-and answers the broadcast with 501.
+With a Redis Cluster, the certificate of every node is checked and the client certificate goes to
+every node. A node given in `--redis_url` needs a certificate valid for the host there; a node the
+cluster names in its slot map or in a `MOVED` redirect needs one valid for the address it announces:
+its IP address, or its host name with `cluster-preferred-endpoint-type hostname`. A certificate
+issued only for the name in `--redis_url` is therefore refused for nodes that announce IP
+addresses. A refused node is named; at startup the connection fails with it (with `--broker=redis`
+the server stops):
+
+```text
+Redis Cluster node 10.0.0.7:6380: invalid peer certificate: certificate not valid for name "10.0.0.7"; certificate is only valid for DnsName("redis.internal"); its certificate must be valid for 10.0.0.7, the address the node announces
+```
+
+A node that is refused later, for example when a slot moves to it, is logged once while the other
+nodes keep serving; commands for its slots fail (the Redis broker answers those broadcasts with
+501):
+
+```text
+ERR Redis Cluster node refused nodeid=Q4Zm-E context=redis node=10.0.0.7:6380 error="invalid peer certificate: ..."
+```
 
 AnyCable does not verify Redis certificates unless `--redis_tls_verify` is set; Cabby verifies
 them unless it is set to `false` (deviation D-138). `cabby --print-config` writes
