@@ -20,9 +20,12 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use async_nats::connection::State;
+use async_nats::jetstream::consumer::pull;
+use async_nats::jetstream::context::{GetStreamErrorKind, PublishErrorKind};
 use async_nats::jetstream::{self, consumer, kv, stream};
 use async_nats::{Client, jetstream::ErrorCode};
 use serde_json::Value;
@@ -34,9 +37,9 @@ use super::{
     StreamPosition, StreamsTracker, SystemClock, lock, nanoid, read, write,
 };
 use crate::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
-use crate::logger::Logger;
+use crate::logger::{Level, Logger};
 use crate::nats::client::{self, block_on, blocking, runtime};
-use crate::{log_debug, log_error, log_info, log_warn};
+use crate::{log_at, log_debug, log_error, log_info, log_warn};
 
 const KV_BUCKET: &str = "_anycable_";
 const EPOCH_BUCKET: &str = "_anycable_epoch_";
@@ -203,17 +206,34 @@ impl Ready {
     }
 }
 
-/// A JetStream consumer copying a stream into the local broker.
+/// A JetStream consumer copying a stream into the local broker. Its task
+/// makes the consumer again when NATS reports it gone (see [`copy_messages`]).
 #[derive(Clone)]
 struct ConsumerHandle {
     stream: String,
-    name: String,
+    state: Arc<CopyState>,
     task: AbortHandle,
+}
+
+/// What a consumer's task shares with its handle.
+#[derive(Default)]
+struct CopyState {
+    /// The consumer's name in NATS; a consumer made again has a new one.
+    name: Mutex<String>,
+    /// Set while the consumer is made again: the copy may lack the latest
+    /// messages, so it serves no history.
+    stale: AtomicBool,
+    /// Tells the task that NATS lost the stream: the consumer went with it.
+    lost: tokio::sync::Notify,
 }
 
 /// Upstream `lru`: values created on first use and dropped (handed back to the
 /// caller for cleanup) once unused for the TTL. Creation runs without the map
 /// lock held; concurrent fetches of one key share a single creation.
+///
+/// A value is used once its use has worked: callers [`Lru::touch`] it then,
+/// so a failed use does not keep a value NATS may no longer have, and
+/// [`Lru::invalidate`] one that NATS no longer has.
 struct Lru<T: Clone> {
     ttl: Duration,
     entries: Mutex<HashMap<String, Slot<T>>>,
@@ -234,8 +254,14 @@ impl<T: Clone> Lru<T> {
     }
 
     /// Returns the value for `key` (creating it when missing or expired) and
-    /// the values evicted on the way, which the caller must clean up.
-    async fn fetch<E, Fut>(&self, key: &str, create: impl FnOnce() -> Fut) -> (Result<T, E>, Vec<T>)
+    /// the values evicted on the way, which the caller must clean up. A value
+    /// whose key is `in_use` does not expire.
+    async fn fetch<E, Fut>(
+        &self,
+        key: &str,
+        in_use: impl Fn(&str) -> bool,
+        create: impl FnOnce() -> Fut,
+    ) -> (Result<T, E>, Vec<T>)
     where
         Fut: Future<Output = Result<T, E>>,
     {
@@ -243,11 +269,8 @@ impl<T: Clone> Lru<T> {
         let cell = {
             let mut entries = lock(&self.entries);
             let now = Instant::now();
-            match entries.get_mut(key) {
-                Some(slot) if !self.expired(slot, now) => {
-                    slot.last_active = now;
-                    slot.cell.clone()
-                }
+            match entries.get(key) {
+                Some(slot) if !self.expired(slot, now) || in_use(key) => slot.cell.clone(),
                 _ => {
                     let cell = Arc::new(tokio::sync::OnceCell::new());
                     let old = entries.insert(key.to_owned(), Slot { cell: cell.clone(), last_active: now });
@@ -262,7 +285,7 @@ impl<T: Clone> Lru<T> {
         match cell.get_or_try_init(create).await {
             Ok(v) => {
                 let v = v.clone();
-                evicted.extend(self.expire(key));
+                evicted.extend(self.expire(key, in_use));
                 (Ok(v), evicted)
             }
             Err(e) => {
@@ -275,13 +298,35 @@ impl<T: Clone> Lru<T> {
         }
     }
 
-    /// Removes expired, initialized entries other than `keep`.
-    fn expire(&self, keep: &str) -> Vec<T> {
+    /// Marks the value of `key` as used now.
+    fn touch(&self, key: &str) {
+        if let Some(slot) = lock(&self.entries).get_mut(key) {
+            slot.last_active = Instant::now();
+        }
+    }
+
+    /// The value of `key`, if it has one (not a use).
+    fn peek(&self, key: &str) -> Option<T> {
+        lock(&self.entries).get(key).and_then(|s| s.cell.get().cloned())
+    }
+
+    /// Every value (not a use).
+    fn values(&self) -> Vec<T> {
+        lock(&self.entries).values().filter_map(|s| s.cell.get().cloned()).collect()
+    }
+
+    /// Forgets the value of `key`: the next fetch creates it again.
+    fn invalidate(&self, key: &str) -> Option<T> {
+        lock(&self.entries).remove(key).and_then(|s| s.cell.get().cloned())
+    }
+
+    /// Removes expired, initialized entries other than `keep` and those `in_use`.
+    fn expire(&self, keep: &str, in_use: impl Fn(&str) -> bool) -> Vec<T> {
         let now = Instant::now();
         let mut entries = lock(&self.entries);
         let stale: Vec<String> = entries
             .iter()
-            .filter(|(k, s)| k.as_str() != keep && s.cell.initialized() && self.expired(s, now))
+            .filter(|(k, s)| k.as_str() != keep && s.cell.initialized() && self.expired(s, now) && !in_use(k))
             .map(|(k, _)| k.clone())
             .collect();
         stale.into_iter().filter_map(|k| entries.remove(&k).and_then(|s| s.cell.get().cloned())).collect()
@@ -408,11 +453,18 @@ struct Inner {
     client: Mutex<Option<Client>>,
     js: RwLock<Option<Js>>,
     backlog: Mutex<Vec<StreamMessage>>,
-    jstreams: Lru<()>,
+    /// The JetStream streams made, by stream: when NATS created each one (unix
+    /// nanoseconds), which tells a stream from one made again under its name.
+    jstreams: Lru<i128>,
     jconsumers: Lru<ConsumerHandle>,
     stream_sync: StreamsSynchronizer,
     /// Background tasks (initialization, epoch watcher), aborted on shutdown.
     tasks: Mutex<Vec<AbortHandle>>,
+    /// The epoch watcher's task, replaced when the epoch bucket is made again.
+    watcher: Mutex<Option<AbortHandle>>,
+    /// Serializes what follows the loss of a stream, and holds when it last
+    /// ended ([`Inner::after_stream_loss`]).
+    recovering: tokio::sync::Mutex<Option<Instant>>,
     closed: AtomicBool,
     /// Where a failed JetStream initialization is reported (upstream `done`).
     done: Mutex<Option<std::sync::mpsc::Sender<BrokerError>>>,
@@ -441,6 +493,8 @@ impl Nats {
                 jconsumers: Lru::new(history_ttl),
                 stream_sync: StreamsSynchronizer::default(),
                 tasks: Mutex::new(Vec::new()),
+                watcher: Mutex::new(None),
+                recovering: tokio::sync::Mutex::new(None),
                 closed: AtomicBool::new(false),
                 done: Mutex::new(None),
                 retry_delay: client::next_retry,
@@ -543,6 +597,94 @@ async fn stream_names(js: &jetstream::Context, subject: &str) -> Result<Vec<Stri
     }
 }
 
+/// The boxed error of JetStream requests.
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Why a consumer could not be made, by the step that failed (upstream logs
+/// each with its own record).
+#[derive(Debug)]
+enum ConsumerError {
+    Create(BoxError),
+    FirstMessages(BoxError),
+}
+
+impl ConsumerError {
+    fn create(cause: impl Into<BoxError>) -> Self {
+        Self::Create(cause.into())
+    }
+
+    fn log(&self, level: Level, stream: &str) {
+        match self {
+            Self::Create(e) => {
+                log_at!(log(), level, "failed to create JetStream stream consumer", "stream" => stream, "error" => e.to_string());
+            }
+            Self::FirstMessages(e) => {
+                log_at!(log(), level, "failed to fetch initial messages from JetStream", "error" => e.to_string());
+            }
+        }
+    }
+
+    fn into_cause(self) -> BoxError {
+        match self {
+            Self::Create(e) | Self::FirstMessages(e) => e,
+        }
+    }
+}
+
+/// The longest wait between two attempts to make a consumer again.
+const CONSUMER_RETRY_MAX: Duration = Duration::from_secs(5);
+
+/// When NATS created a stream (unix nanoseconds).
+fn created(info: &stream::Info) -> i128 {
+    info.created.unix_timestamp_nanos()
+}
+
+/// One JetStream publication and its acknowledgement.
+async fn publish_to(
+    js: &jetstream::Context,
+    subject: &str,
+    payload: bytes::Bytes,
+) -> Result<jetstream::publish::PublishAck, jetstream::context::PublishError> {
+    js.publish(subject.to_owned(), payload).await?.await
+}
+
+/// A consumer's task: copies the consumer's messages into the local broker.
+/// When its message stream fails or ends (NATS deleted the consumer, a pull
+/// was lost with the connection, ...), or the stream is lost, the failure is
+/// logged, the copy serves no history, and the consumer is made again
+/// ([`Inner::reopen`]).
+async fn copy_messages(
+    inner: Weak<Inner>,
+    js: Js,
+    stream: String,
+    mut created: i128,
+    state: Arc<CopyState>,
+    mut messages: pull::Stream,
+) {
+    loop {
+        let failure = loop {
+            tokio::select! {
+                msg = messages.next() => match msg {
+                    Some(Ok(m)) => match inner.upgrade() {
+                        Some(inner) => inner.consume_message(&stream, &m),
+                        None => return,
+                    },
+                    Some(Err(e)) => break e.to_string(),
+                    None => break "the consumer's messages ended".to_owned(),
+                },
+                () = state.lost.notified() => break "NATS lost the stream".to_owned(),
+            }
+        };
+        state.stale.store(true, Ordering::SeqCst);
+        let consumer = lock(&state.name).clone();
+        log_warn!(log(), "JetStream consumer failed, creating it again",
+            "stream" => &stream, "consumer" => consumer, "error" => failure);
+        let Some((next, now_created)) = Inner::reopen(&inner, &js, &stream, created, &state).await else { return };
+        (messages, created) = (next, now_created);
+        state.stale.store(false, Ordering::SeqCst);
+    }
+}
+
 impl Inner {
     fn epoch(&self) -> String {
         read(&self.epoch).clone()
@@ -627,6 +769,9 @@ impl Inner {
                 }
             }
         });
+        if let Some(previous) = lock(&self.watcher).replace(task.abort_handle()) {
+            previous.abort();
+        }
         self.track(task.abort_handle());
     }
 
@@ -661,31 +806,37 @@ impl Inner {
     }
 
     /// Upstream `ensureStreamExists`: creates the JetStream stream once per
-    /// LRU period. An existing stream with another configuration is reused.
-    async fn ensure_stream_exists(&self, js: &jetstream::Context, stream: &str) -> Result<(), BrokerError> {
+    /// LRU period, and returns when NATS created it. An existing stream with
+    /// another configuration is reused.
+    async fn ensure_stream_exists(&self, js: &jetstream::Context, stream: &str) -> Result<i128, BrokerError> {
         let name = format!("{STREAM_PREFIX}{stream}");
         let mut attempts = 5;
         loop {
             let (res, _) = self
                 .jstreams
-                .fetch(stream, || async {
-                    let config = stream::Config {
-                        name: name.clone(),
-                        max_messages: i64::try_from(self.conf.history_limit).unwrap_or(i64::MAX),
-                        max_age: secs(self.conf.history_ttl),
-                        num_replicas: 1,
-                        ..Default::default()
-                    };
-                    match js.create_stream(config).await {
-                        Ok(_) => Ok(()),
-                        Err(e) if stream_name_in_use(&e) => Ok(()),
-                        Err(e) => Err(e),
-                    }
-                })
+                .fetch(
+                    stream,
+                    |_| false,
+                    || async {
+                        let config = stream::Config {
+                            name: name.clone(),
+                            max_messages: i64::try_from(self.conf.history_limit).unwrap_or(i64::MAX),
+                            max_age: secs(self.conf.history_ttl),
+                            num_replicas: 1,
+                            ..Default::default()
+                        };
+                        let info = match js.create_stream(config).await {
+                            Ok(made) => made.cached_info().clone(),
+                            Err(e) if stream_name_in_use(&e) => js.get_stream(&name).await?.cached_info().clone(),
+                            Err(e) => return Err(BoxError::from(e)),
+                        };
+                        Ok(created(&info))
+                    },
+                )
                 .await;
             match res {
-                Ok(()) => return Ok(()),
-                Err(e) if attempts > 0 && is_retryable(&e) => {
+                Ok(created) => return Ok(created),
+                Err(e) if attempts > 0 && is_retryable(e.as_ref()) => {
                     attempts -= 1;
                     log_retry(Duration::from_millis(500), &e);
                     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -696,25 +847,92 @@ impl Inner {
     }
 
     /// Upstream `add`: publishes to the stream's JetStream stream and returns
-    /// the sequence number (the offset).
+    /// the sequence number (the offset). A publication NATS answers with "no
+    /// stream" means that NATS lost a stream the cache says exists (restarted
+    /// without its store, or the stream deleted): the stream is made again
+    /// and the publication sent once more. A healthy publication costs no
+    /// round trip but its own.
     async fn add(self: Arc<Self>, js: Js, stream: String, data: String) -> Result<u64, BrokerError> {
-        self.ensure_stream_exists(&js.js, &stream)
-            .await
-            .map_err(|e| decorate("failed to create JetStream Stream", e))?;
+        let made = |e| decorate("failed to create JetStream Stream", e);
+        self.ensure_stream_exists(&js.js, &stream).await.map_err(made)?;
         // Touch on publish so that a following history read sees this message.
         self.stream_sync.touch(&stream);
-        let ack = async { js.js.publish(format!("{STREAM_PREFIX}{stream}"), data.into()).await?.await }
-            .await
-            .map_err(|e| decorate("failed to publish message to JetStream", e))?;
+        let subject = format!("{STREAM_PREFIX}{stream}");
+        let payload = bytes::Bytes::from(data);
+        let ack = match publish_to(&js.js, &subject, payload.clone()).await {
+            Err(e) if e.kind() == PublishErrorKind::StreamNotFound => {
+                log_warn!(log(), "JetStream stream is gone, creating it again", "stream" => &stream);
+                self.jstreams.invalidate(&stream);
+                // The consumers went with the stream (with every stream, when
+                // the epoch went too): their copies start again.
+                let lost = if self.after_stream_loss(&js).await {
+                    self.jconsumers.values()
+                } else {
+                    self.jconsumers.peek(&stream).into_iter().collect()
+                };
+                lost.iter().for_each(|handle| handle.state.lost.notify_one());
+                self.ensure_stream_exists(&js.js, &stream).await.map_err(made)?;
+                publish_to(&js.js, &subject, payload).await
+            }
+            sent => sent,
+        }
+        .map_err(|e| decorate("failed to publish message to JetStream", e))?;
+        self.jstreams.touch(&stream);
         Ok(ack.sequence)
     }
 
+    /// NATS no longer has a stream this broker made or copied: it may have
+    /// lost its JetStream store (restarted without it), and the buckets with
+    /// it. Makes the session bucket again if it is gone, and takes the epoch
+    /// from the epoch bucket: a store that was lost has none, so a new one is
+    /// made (here, or by the first server that gets there) and the offsets
+    /// that start again at 1 are not taken for old ones. A stream deleted
+    /// alone keeps the epoch. True when the epoch changed. Losses found while
+    /// another one is handled are handled with it (the copies of many streams
+    /// find the same loss at once).
+    async fn after_stream_loss(self: &Arc<Self>, js: &Js) -> bool {
+        let found = Instant::now();
+        let mut last = self.recovering.lock().await;
+        if last.is_some_and(|ended| ended >= found) {
+            return false;
+        }
+        let changed = self.refresh_after_loss(js).await;
+        *last = Some(Instant::now());
+        changed
+    }
+
+    /// [`Inner::after_stream_loss`]'s work: the session bucket and the epoch.
+    async fn refresh_after_loss(self: &Arc<Self>, js: &Js) -> bool {
+        if let Err(e) = fetch_bucket_with_ttl(&js.js, KV_BUCKET, secs(self.conf.sessions_ttl)).await {
+            log_error!(log(), "failed to connect to JetStream KV", "error" => e.message);
+        }
+        match self.calculate_epoch(&js.js).await {
+            Ok((epoch, _)) if epoch == self.epoch() => false,
+            Ok((epoch, bucket)) => {
+                log_warn!(log(), "epoch updated", "epoch" => &epoch);
+                self.write_epoch(&epoch);
+                match bucket.watch_with_history(EPOCH_KEY).await {
+                    Err(e) => log_warn!(log(), "failed to set up epoch watcher", "error" => e.to_string()),
+                    Ok(watch) => self.watch_epoch(watch),
+                }
+                true
+            }
+            Err(e) => {
+                log_error!(log(), "failed to calculate epoch", "error" => e);
+                false
+            }
+        }
+    }
+
     /// Stores, publishes and broadcasts a message (JetStream must be ready).
+    /// A failure is logged and returned.
     fn publish(self: &Arc<Self>, msg: &StreamMessage) -> Result<(), BrokerError> {
         let js = self.js().ok_or_else(|| err("NATS broker is shut down"))?;
         let ticket = self.delivery.begin(&msg.stream);
-        let offset = block_on(self.clone().add(js, msg.stream.clone(), msg.data.clone()))
-            .map_err(|e| decorate(format!("failed to add message to JetStream Stream: stream={}", msg.stream), e))?;
+        let offset = block_on(self.clone().add(js, msg.stream.clone(), msg.data.clone())).map_err(|e| {
+            log_error!(log(), "failed to add message to JetStream stream", "stream" => &msg.stream, "error" => &e.message);
+            decorate(format!("failed to add message to JetStream Stream: stream={}", msg.stream), e)
+        })?;
         ticket.deliver(StreamMessage { epoch: self.epoch(), offset, ..msg.clone() });
         Ok(())
     }
@@ -741,7 +959,8 @@ impl Inner {
     }
 
     /// Upstream `addStreamConsumer`: makes sure the stream exists and a
-    /// consumer copies it into the local broker.
+    /// consumer copies it into the local broker. The consumers of streams
+    /// subscribed here are kept.
     async fn add_stream_consumer(self: Arc<Self>, js: Js, stream: String) {
         if let Err(e) = self.ensure_stream_exists(&js.js, &stream).await {
             log_error!(log(), "failed to create JetStream stream", "stream" => &stream, "error" => e.message);
@@ -749,12 +968,16 @@ impl Inner {
         }
         let mut attempts = 5;
         loop {
-            let (res, evicted) = self.jconsumers.fetch(&stream, || self.create_consumer(&js, &stream)).await;
+            let in_use = |s: &str| self.tracker.has(s);
+            let (res, evicted) = self.jconsumers.fetch(&stream, in_use, || self.create_consumer(&js, &stream)).await;
             for handle in evicted {
                 self.drop_consumer(&js, handle).await;
             }
             match res {
-                Ok(_) => return,
+                Ok(_) => {
+                    self.jconsumers.touch(&stream);
+                    return;
+                }
                 Err(e) if attempts > 0 && is_retryable(e.as_ref()) => {
                     attempts -= 1;
                     log_retry(Duration::from_millis(500), &e);
@@ -765,59 +988,116 @@ impl Inner {
         }
     }
 
-    async fn create_consumer(
+    async fn create_consumer(self: &Arc<Self>, js: &Js, stream: &str) -> Result<ConsumerHandle, BoxError> {
+        let state = Arc::new(CopyState::default());
+        let (messages, created) = self.open_consumer(js, stream, None, &state).await.map_err(|e| {
+            e.log(Level::Error, stream);
+            e.into_cause()
+        })?;
+        let copy =
+            copy_messages(Arc::downgrade(self), js.clone(), stream.to_owned(), created, Arc::clone(&state), messages);
+        let task = runtime().spawn(copy);
+        Ok(ConsumerHandle { stream: stream.to_owned(), state, task: task.abort_handle() })
+    }
+
+    /// Makes a consumer that goes on with the copy of `stream`: from the
+    /// message after the last one the copy holds, or from the stream's start
+    /// when the copy holds none or comes from a stream NATS has made again
+    /// since (`copied_from`: when NATS created the stream the copy comes from,
+    /// if known). Copies the messages there are, and returns the consumer's
+    /// later messages and when NATS created the stream.
+    async fn open_consumer(
         self: &Arc<Self>,
         js: &Js,
         stream: &str,
-    ) -> Result<ConsumerHandle, Box<dyn std::error::Error + Send + Sync>> {
+        copied_from: Option<i128>,
+        state: &CopyState,
+    ) -> Result<(pull::Stream, i128), ConsumerError> {
         let prefixed = format!("{STREAM_PREFIX}{stream}");
-        let cons = js
-            .js
-            .create_consumer_on_stream(
-                consumer::pull::Config { ack_policy: consumer::AckPolicy::None, ..Default::default() },
-                &prefixed,
-            )
-            .await
-            .inspect_err(|e| {
-                log_error!(log(), "failed to create JetStream stream consumer", "stream" => stream, "error" => e.to_string());
-            })?;
+        let mut last = self.local.last_offset(stream);
+        let created = if last == 0 && copied_from.is_none() {
+            self.ensure_stream_exists(&js.js, stream).await.map_err(ConsumerError::create)?
+        } else {
+            // The copy goes on: check that it continues the stream NATS has
+            // (one request, made only when the copy holds messages already).
+            let (created, last_sequence) = match js.js.get_stream(&prefixed).await {
+                Ok(found) => (created(found.cached_info()), found.cached_info().state.last_sequence),
+                Err(e) if matches!(e.kind(), GetStreamErrorKind::JetStream(js) if js.error_code() == ErrorCode::STREAM_NOT_FOUND) =>
+                {
+                    self.jstreams.invalidate(stream);
+                    (self.ensure_stream_exists(&js.js, stream).await.map_err(ConsumerError::create)?, 0)
+                }
+                Err(e) => return Err(ConsumerError::create(e)),
+            };
+            if last_sequence < last || copied_from.is_some_and(|c| c != created) {
+                log_warn!(log(), "JetStream stream was made again, copying it from its start", "stream" => stream);
+                self.after_stream_loss(js).await;
+                self.restart_copy(stream, 0);
+                last = 0;
+            }
+            created
+        };
+        let deliver_policy = match last {
+            0 => consumer::DeliverPolicy::All,
+            last => consumer::DeliverPolicy::ByStartSequence { start_sequence: last + 1 },
+        };
+        let config = pull::Config { ack_policy: consumer::AckPolicy::None, deliver_policy, ..Default::default() };
+        let cons = js.js.create_consumer_on_stream(config, &prefixed).await.map_err(ConsumerError::create)?;
         log_debug!(log(), "created JetStream consumer", "consumer" => &cons.cached_info().name, "stream" => stream);
+        *lock(&state.name) = cons.cached_info().name.clone();
         self.stream_sync.touch(stream);
 
         let batch_size = if self.conf.history_limit == 0 { 100 } else { self.conf.history_limit };
-        let mut batch = cons.fetch().max_messages(batch_size).messages().await.inspect_err(|e| {
-            log_error!(log(), "failed to fetch initial messages from JetStream", "error" => e.to_string());
-        })?;
+        let mut batch = cons
+            .fetch()
+            .max_messages(batch_size)
+            .messages()
+            .await
+            .map_err(|e| ConsumerError::FirstMessages(e.into()))?;
         while let Some(msg) = batch.next().await {
             match msg {
                 Ok(m) => self.consume_message(stream, &m),
                 Err(_) => break,
             }
         }
+        Ok((cons.messages().await.map_err(ConsumerError::create)?, created))
+    }
 
-        let mut messages = cons.messages().await?;
-        let inner = Arc::downgrade(self);
-        let name = stream.to_owned();
-        let task = runtime().spawn(async move {
-            while let Some(msg) = messages.next().await {
-                let Some(inner) = inner.upgrade() else { return };
-                if let Ok(m) = msg {
-                    inner.consume_message(&name, &m);
+    /// Makes the consumer of `stream` again ([`Inner::open_consumer`]) until
+    /// it works or the broker is gone. Each attempt waits for the connection;
+    /// failed ones back off from 100 ms to at most 5 s, and the first is
+    /// logged. The old consumer is deleted if NATS still has it.
+    async fn reopen(
+        inner: &Weak<Self>,
+        js: &Js,
+        stream: &str,
+        copied_from: i128,
+        state: &CopyState,
+    ) -> Option<(pull::Stream, i128)> {
+        let client = js.js.client();
+        let old = lock(&state.name).clone();
+        for attempt in 0u32.. {
+            if client.connection_state() == State::Connected {
+                let inner = inner.upgrade().filter(|i| !i.closed.load(Ordering::SeqCst))?;
+                match inner.open_consumer(js, stream, Some(copied_from), state).await {
+                    Ok(opened) => {
+                        let _ = js.js.delete_consumer_from_stream(&old, format!("{STREAM_PREFIX}{stream}")).await;
+                        return Some(opened);
+                    }
+                    Err(e) => e.log(if attempt == 0 { Level::Error } else { Level::Debug }, stream),
                 }
             }
-        });
-        Ok(ConsumerHandle {
-            stream: stream.to_owned(),
-            name: cons.cached_info().name.clone(),
-            task: task.abort_handle(),
-        })
+            tokio::time::sleep(Duration::from_millis(100 << attempt.min(6)).min(CONSUMER_RETRY_MAX)).await;
+        }
+        None
     }
 
     async fn drop_consumer(&self, js: &Js, handle: ConsumerHandle) {
-        log_debug!(log(), "deleting JetStream consumer", "consumer" => &handle.name, "stream" => &handle.stream);
+        let name = lock(&handle.state.name).clone();
+        log_debug!(log(), "deleting JetStream consumer", "consumer" => &name, "stream" => &handle.stream);
         handle.task.abort();
         self.stream_sync.remove(&handle.stream);
-        let _ = js.js.delete_consumer_from_stream(&handle.name, format!("{STREAM_PREFIX}{}", handle.stream)).await;
+        let _ = js.js.delete_consumer_from_stream(&name, format!("{STREAM_PREFIX}{}", handle.stream)).await;
     }
 
     fn consume_message(&self, stream: &str, msg: &jetstream::Message) {
@@ -831,8 +1111,41 @@ impl Inner {
         };
         let nanos = info.published.unix_timestamp_nanos();
         let ts = u64::try_from(nanos).map(|n| UNIX_EPOCH + Duration::from_nanos(n)).unwrap_or(UNIX_EPOCH);
-        if let Err(e) = self.local.store(stream, &msg.payload, info.stream_sequence, Some(ts)) {
+        self.copy_message(stream, &msg.payload, info.stream_sequence, ts);
+    }
+
+    /// Stores a message of `stream` in the copy at `offset`. When the copy
+    /// stops before `offset - 1`, NATS no longer has the messages in between
+    /// (`--history_limit`, `--history_ttl`): the copy starts again at this
+    /// one, so a history request from before it is rejected rather than
+    /// answered without them.
+    fn copy_message(&self, stream: &str, payload: &[u8], offset: u64, ts: SystemTime) {
+        let last = self.local.last_offset(stream);
+        if last > 0 && offset > last + 1 {
+            log_warn!(log(), "JetStream no longer has messages the copy lacks, history before them is not served",
+                "stream" => stream, "missing" => format!("{}..{}", last + 1, offset - 1));
+            self.restart_copy(stream, offset - 1);
+        }
+        if let Err(e) = self.local.store(stream, payload, offset, Some(ts)) {
             log_error!(log(), "failed to store message in local broker", "error" => e.message);
+        }
+    }
+
+    /// Empties the copy of `stream`, which goes on after `offset`.
+    fn restart_copy(&self, stream: &str, offset: u64) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let deadline = i64::try_from(now).unwrap_or(i64::MAX).saturating_add(self.conf.history_ttl.saturating_mul(10));
+        let _ = self.local.restore_stream(stream, offset, deadline, Vec::new());
+    }
+
+    /// Fails while the consumer of `stream` is made again: the copy may lack
+    /// the latest messages.
+    fn copy_is_current(&self, stream: &str) -> Result<(), BrokerError> {
+        match self.jconsumers.peek(stream) {
+            Some(handle) if handle.state.stale.load(Ordering::SeqCst) => {
+                Err(err(format!("the history of {stream} is being copied from JetStream again")))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -843,6 +1156,9 @@ impl Inner {
         }
         for task in lock(&self.tasks).drain(..) {
             task.abort();
+        }
+        if let Some(watcher) = lock(&self.watcher).take() {
+            watcher.abort();
         }
         for handle in self.jconsumers.drain() {
             handle.task.abort();
@@ -1054,8 +1370,14 @@ impl Broker for Nats {
                 b.subscribe(stream);
             }
         });
+        // A later subscriber makes the consumer that a failed first try left
+        // missing (a lookup in memory; no wait while JetStream is not ready).
+        let missing =
+            !is_new && self.inner.ready.state() == ReadyState::Ready && self.inner.jconsumers.peek(stream).is_none();
         // Without JetStream there is no history to copy (upstream requires it).
-        if is_new && let Ok(js) = self.inner.js_ready() {
+        if (is_new || missing)
+            && let Ok(js) = self.inner.js_ready()
+        {
             block_on(self.inner.clone().add_stream_consumer(js, stream.to_owned()));
         }
         stream.to_owned()
@@ -1072,12 +1394,14 @@ impl Broker for Nats {
 
     fn history_from(&self, stream: &str, epoch: &str, offset: u64) -> Result<Vec<StreamMessage>, BrokerError> {
         self.inner.ready.wait(JETSTREAM_READY_TIMEOUT)?;
+        self.inner.copy_is_current(stream)?;
         self.inner.stream_sync.sync(stream);
         self.inner.local.history_from(stream, epoch, offset)
     }
 
     fn history_since(&self, stream: &str, ts: i64) -> Result<Option<Vec<StreamMessage>>, BrokerError> {
         self.inner.ready.wait(JETSTREAM_READY_TIMEOUT)?;
+        self.inner.copy_is_current(stream)?;
         self.inner.stream_sync.sync(stream);
         self.inner.local.history_since(stream, ts)
     }
@@ -1314,9 +1638,28 @@ mod tests {
             let dir = scratch_dir(tag);
             let cmd = Self::command(bin, jetstream, &port.to_string(), &dir);
             let mut server = Self::spawn(cmd, dir, port);
-            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-            server.wait_for(|_| std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok());
+            server.wait_listening();
             server
+        }
+
+        fn wait_listening(&mut self) {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));
+            self.wait_for(|_| std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok());
+        }
+
+        /// Stops the server; its directory (and JetStream store) stays.
+        fn stop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+
+        /// Starts a stopped JetStream server again, on its port, with its store.
+        fn start_again(&mut self, bin: &std::path::Path) {
+            let mut cmd = Self::command(bin, true, &self.port.to_string(), &self.dir);
+            let log = std::fs::OpenOptions::new().append(true).open(self.dir.join("output.log")).unwrap();
+            cmd.stdout(log.try_clone().unwrap()).stderr(log);
+            self.child = cmd.spawn().unwrap_or_else(|e| panic!("spawning {cmd:?}: {e}"));
+            self.wait_listening();
         }
 
         /// Polls `ready` until it gives a value; panics with the server's
@@ -1741,10 +2084,48 @@ mod tests {
 
     /// A started broker whose JetStream is ready, connected to `url`.
     fn ready_broker(url: &str) -> Nats {
-        let broker = Nats::new(None, &Config::new(), &NatsConfig { servers: url.to_owned(), ..NatsConfig::new() });
+        ready_broker_with(url, None)
+    }
+
+    /// [`ready_broker`], handing what it broadcasts to `broadcaster`.
+    fn ready_broker_with(url: &str, broadcaster: Option<Arc<dyn Broadcaster>>) -> Nats {
+        let nats = NatsConfig { servers: url.to_owned(), ..NatsConfig::new() };
+        let broker = Nats::new(broadcaster, &Config::new(), &nats);
         broker.start().unwrap();
         broker.ready(SERVER_START).unwrap();
         broker
+    }
+
+    /// Waits until the broker's client is connected and the JetStream of the
+    /// server at `url` answers.
+    fn wait_connected(broker: &Nats, url: &str) -> Option<()> {
+        let url = url.to_owned();
+        let answers = block_on(async move {
+            let deadline = Instant::now() + SERVER_START;
+            while Instant::now() < deadline {
+                if let Ok(client) = async_nats::connect(&url).await
+                    && jetstream::new(client).query_account().await.is_ok()
+                {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        });
+        let client = lock(&broker.inner.client).clone()?;
+        let connected = || (client.connection_state() == State::Connected).then_some(());
+        answers.then(|| eventually(SERVER_START, connected)).flatten()
+    }
+
+    /// When NATS created the JetStream stream of `stream`, and its last
+    /// sequence; `None` when NATS has no such stream.
+    fn stream_state(url: &str, stream: &str) -> Option<(i128, u64)> {
+        let (url, name) = (url.to_owned(), format!("{STREAM_PREFIX}{stream}"));
+        block_on(async move {
+            let js = jetstream::new(async_nats::connect(url).await.ok()?);
+            let found = js.get_stream(name).await.ok()?;
+            Some((created(found.cached_info()), found.cached_info().state.last_sequence))
+        })
     }
 
     /// The names of the consumers NATS has on the JetStream stream of `stream`.
@@ -1832,19 +2213,151 @@ mod tests {
         assert_eq!(Ok(None), sessions.map_err(|e| e.message), "the session cache answers");
     }
 
+    /// NATS restarted without its JetStream store, on a server where no
+    /// client copies the stream: the first broadcast to it after the
+    /// reconnection is stored (offset 1, in a new epoch), at once, and the
+    /// stream is made again once. Only the broadcast itself can find the
+    /// loss here: there is no consumer whose failure would.
+    #[test]
+    fn the_broadcast_that_meets_a_lost_stream_is_stored() {
+        let Some(bin) = nats_server_binary() else { return };
+        let port = unique_port();
+        let first = NatsProcess::start_on(&bin, true, "lost-publish", port);
+        let rec = Arc::new(Recorder::default());
+        let broker = ready_broker_with(&first.url(), Some(rec.clone()));
+        broker.handle_broadcast(&message("s", "before")).unwrap();
+        let old_epoch = broker.epoch();
+
+        drop(first);
+        let second = NatsProcess::start_on(&bin, true, "empty-publish", port);
+        let connected = wait_connected(&broker, &second.url());
+        let started = Instant::now();
+        let stored = broker.handle_broadcast(&message("s", "after"));
+        let took = started.elapsed();
+        let made = stream_state(&second.url(), "s");
+        std::thread::sleep(Duration::from_secs(1));
+        let later = stream_state(&second.url(), "s");
+        let delivered = lock(&rec.0).last().map(|m| (m.data.clone(), m.offset, m.epoch.clone()));
+        broker.shutdown().unwrap();
+        drop(second);
+
+        assert!(connected.is_some(), "the broker reconnects");
+        assert_eq!(Ok(()), stored.map_err(|e| e.message), "the broadcast that finds the stream gone");
+        assert!(took < Duration::from_secs(3), "stored at once: {took:?}");
+        let epoch = delivered.as_ref().map(|d| d.2.clone()).unwrap_or_default();
+        assert_eq!(Some(("after".to_owned(), 1, epoch.clone())), delivered);
+        assert_ne!(old_epoch, epoch, "a new epoch");
+        assert_eq!(made.map(|(created, _)| (created, 1)), later, "the stream is made again once, with the broadcast");
+    }
+
+    /// While the consumer of a stream is made again, history requests for the
+    /// stream are rejected (the copy may lack the latest messages); once the
+    /// consumer is back, history is served again, complete. Here NATS is down
+    /// when the consumer fails, so it cannot be made again until NATS is back.
+    #[test]
+    fn history_is_refused_while_the_consumer_is_made_again() {
+        let Some(bin) = nats_server_binary() else { return };
+        let mut server = NatsProcess::start_on(&bin, true, "remade", unique_port());
+        let url = server.url();
+        let broker = ready_broker(&url);
+        broker.subscribe("s");
+        for data in ["1", "2", "3"] {
+            broker.handle_broadcast(&message("s", data)).unwrap();
+        }
+        let copied = eventually(Duration::from_secs(10), || (history(&broker, "s").len() == 3).then_some(()));
+
+        server.stop();
+        let client = lock(&broker.inner.client).clone().unwrap();
+        let down = eventually(SERVER_START, || (client.connection_state() != State::Connected).then_some(()));
+        // The consumer's messages fail (as they do once its heartbeats stop).
+        let handle = broker.inner.jconsumers.peek("s").unwrap();
+        handle.state.lost.notify_one();
+        let failed = eventually(Duration::from_secs(5), || handle.state.stale.load(Ordering::SeqCst).then_some(()));
+        let refused = (broker.history_since("s", 0), broker.history_from("s", &broker.epoch(), 1));
+
+        server.start_again(&bin);
+        let back = wait_connected(&broker, &url);
+        broker.handle_broadcast(&message("s", "4")).unwrap();
+        let expected: Vec<(String, u64)> = (1..=4).map(|n| (n.to_string(), n)).collect();
+        let served = eventually(Duration::from_secs(15), || (history(&broker, "s") == expected).then_some(()));
+        let got = history(&broker, "s");
+        broker.shutdown().unwrap();
+        drop(server);
+
+        assert!(copied.is_some() && down.is_some() && failed.is_some(), "{copied:?} {down:?} {failed:?}");
+        let refused = (refused.0.map(|_| ()).map_err(|e| e.message), refused.1.map(|_| ()).map_err(|e| e.message));
+        let reason = "the history of s is being copied from JetStream again".to_owned();
+        assert_eq!((Err(reason.clone()), Err(reason)), refused, "history while the consumer is made again");
+        assert!(back.is_some(), "the broker reconnects");
+        assert!(served.is_some(), "history is served again, complete: {got:?}");
+    }
+
+    /// A fetch is not a use: only a value touched after a use that worked
+    /// stays; one whose key is in use is never evicted; one NATS no longer
+    /// has is forgotten.
+    #[test]
+    fn lru_keeps_values_used_with_success_or_in_use_only() {
+        let lru = Lru::<u32>::new(Duration::from_millis(40));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let unused = |_: &str| false;
+            for key in ["used", "failed", "in use"] {
+                let _ = lru.fetch(key, unused, || async { Ok::<_, ()>(1) }).await;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = lru.fetch("failed", unused, || async { Ok::<_, ()>(2) }).await;
+            let _ = lru.fetch("used", unused, || async { Ok::<_, ()>(2) }).await;
+            lru.touch("used");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+
+            let (_, evicted) = lru.fetch("new", |k: &str| k == "in use", || async { Ok::<_, ()>(3) }).await;
+            assert_eq!(vec![1], evicted, "the value whose use failed");
+            assert_eq!((Some(1), Some(1), None), (lru.peek("used"), lru.peek("in use"), lru.peek("failed")));
+
+            assert_eq!(Some(1), lru.invalidate("used"));
+            let (v, _) = lru.fetch("used", unused, || async { Ok::<_, ()>(4) }).await;
+            assert_eq!(Ok(4), v, "made again");
+        });
+    }
+
+    /// When NATS no longer has the messages between the copy's last one and
+    /// the next it delivers, the copy starts again at that one: history from
+    /// before it is rejected, not answered without them.
+    #[test]
+    fn a_gap_the_copy_cannot_close_restarts_it() {
+        let broker = Nats::new(None, &Config::new(), &nats_config(unique_port()));
+        let (inner, now) = (&broker.inner, SystemTime::now());
+        for offset in [1, 2, 6] {
+            inner.copy_message("s", offset.to_string().as_bytes(), offset, now);
+        }
+        let epoch = inner.local.epoch();
+        let offsets = |from| inner.local.history_from("s", &epoch, from).map(|h| h.iter().map(|m| m.offset).collect());
+
+        assert_eq!(
+            Err("requested offset couldn't be found: 2, lowest: 6".to_owned()),
+            offsets(2).map_err(|e| e.message)
+        );
+        assert!(offsets(5).is_err(), "the copy has no message 5 to go on from");
+        assert_eq!(Ok(vec![]), offsets(6).map_err(|e| e.message));
+        let since = inner.local.history_since("s", 0).unwrap().unwrap_or_default();
+        assert_eq!(vec![6], since.iter().map(|m| m.offset).collect::<Vec<_>>());
+        broker.shutdown().unwrap();
+    }
+
     #[test]
     fn lru_reuses_values_and_evicts_expired_ones() {
         let lru = Lru::<u32>::new(Duration::from_millis(30));
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         rt.block_on(async {
-            let (v, ev) = lru.fetch("a", || async { Ok::<_, ()>(1) }).await;
+            let unused = |_: &str| false;
+            let (v, ev) = lru.fetch("a", unused, || async { Ok::<_, ()>(1) }).await;
             assert_eq!((Ok(1), vec![]), (v, ev));
-            let (v, _) = lru.fetch("a", || async { Ok::<_, ()>(2) }).await;
+            let (v, _) = lru.fetch("a", unused, || async { Ok::<_, ()>(2) }).await;
             assert_eq!(Ok(1), v);
             tokio::time::sleep(Duration::from_millis(50)).await;
-            let (v, ev) = lru.fetch("b", || async { Ok::<_, ()>(3) }).await;
+            let (v, ev) = lru.fetch("b", unused, || async { Ok::<_, ()>(3) }).await;
             assert_eq!((Ok(3), vec![1]), (v, ev));
-            let (v, _) = lru.fetch("c", || async { Err::<u32, _>("boom") }).await;
+            let (v, _) = lru.fetch("c", unused, || async { Err::<u32, _>("boom") }).await;
             assert_eq!(Err("boom"), v);
             assert!(!lock(&lru.entries).contains_key("c"));
         });

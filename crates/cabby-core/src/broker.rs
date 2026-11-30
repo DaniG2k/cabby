@@ -813,6 +813,12 @@ impl Memory {
         self.inner.on_stream(stream, |s| s.add_recorded(data, &self.inner.wakes, &mut drop)).offset
     }
 
+    /// The last offset `stream` holds or held (kept when its entries expire),
+    /// 0 for a stream the broker does not have.
+    pub fn last_offset(&self, stream: &str) -> u64 {
+        self.inner.get(stream).map_or(0, |s| read(&s.state).offset)
+    }
+
     /// Stores a message at an explicit offset; `ts: None` means "now".
     pub fn store(&self, stream: &str, data: &[u8], offset: u64, ts: Option<SystemTime>) -> Result<u64, BrokerError> {
         // Go converts the bytes with `string(data)`, which keeps invalid UTF-8;
