@@ -165,6 +165,9 @@ fn run_binary(
     if std::env::var_os("CABBY_GO_MRUBY_BRIDGE").is_none() {
         cmd.env("CABBY_GO_MRUBY_BRIDGE", root().join("target/reference-adapters/mruby-bridge"));
     }
+    if backend == Backend::Go && std::env::var_os("CABBY_GO_BENCHI_BRIDGE").is_none() {
+        cmd.env("CABBY_GO_BENCHI_BRIDGE", root().join(BENCHI_BRIDGE));
+    }
     if let Some(f) = filter {
         cmd.arg(f);
     }
@@ -309,6 +312,31 @@ fn ensure_nats_server() -> Result<()> {
         .current_dir(root().join("compat/reference")))
 }
 
+/// The Go Benchi bridge the test processes use on the Go backend (where
+/// `cabby_testkit::benchi_bridge` would build it).
+const BENCHI_BRIDGE: &str = "target/reference-adapters/benchi/bridge";
+
+/// Builds the Go Benchi bridge once for the run. Without it, each test process
+/// builds it (`go build`, about a second even when nothing changed) when its
+/// first test starts a bridge session, and every test starting one meanwhile
+/// waits for it inside whatever that test times
+/// (`etc/benchi/lib/server_test.go#TestBuildServer_StartsAndStops_InOneSecond`
+/// took 1.2 s instead of a few milliseconds).
+fn build_benchi_bridge() -> Result<()> {
+    if std::env::var_os("CABBY_GO_BENCHI_BRIDGE").is_some() {
+        return Ok(());
+    }
+    let out = root().join(BENCHI_BRIDGE);
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    sh(Command::new("go")
+        .args(["build", "-o"])
+        .arg(&out)
+        .arg(".")
+        .current_dir(root().join("compat/reference-adapters/benchi-bridge")))
+}
+
 pub fn run(backend: Backend, record: bool, filter: Option<&str>) -> Result<()> {
     let root = root();
     let sut_bin = match backend {
@@ -333,6 +361,7 @@ pub fn run(backend: Backend, record: bool, filter: Option<&str>) -> Result<()> {
             if !bin.exists() || !root.join("target/reference-adapters/bridge").exists() || mruby_missing {
                 crate::reference::build()?;
             }
+            build_benchi_bridge()?;
             bin
         }
     };
