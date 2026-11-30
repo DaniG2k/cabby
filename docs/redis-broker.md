@@ -14,7 +14,8 @@ the open-source AnyCable server has no such broker and stops at startup with
 cabby --broker=redis --redis_url=redis://redis.internal:6379/0 --broadcast_adapter=http,redisx
 ```
 
-Run every node with the same Redis URL and the same key prefix. Without `--pubsub`, the Redis
+Run every node with the same Redis URL, the same key prefix and the same channel prefix, if any
+([Two applications on one Redis](#two-applications-on-one-redis)). Without `--pubsub`, the Redis
 broker also selects Redis pub/sub, so a broadcast received by one node reaches the clients of
 every node. To use NATS for pub/sub instead, set `--pubsub=nats`.
 
@@ -64,12 +65,50 @@ timeout = 5
 The prefix names the keys of one application: every node of that application uses the same
 one. A prefix must not be empty or contain `{` or `}`.
 
-Give each application its own Redis, and each of its environments too (staging, production). A
-prefix, or another database number, keeps the keys apart, not the broadcasts: broadcasts travel
-over Redis pub/sub, whose channels carry no prefix and are shared by every client of a Redis
-server, whatever database it uses. Two applications on one Redis receive each other's
-broadcasts on streams with the same name; presence events and remote disconnect commands travel
-the same way.
+### Two applications on one Redis
+
+The key prefix, or another database number, keeps the keys apart, not the broadcasts: they
+travel over Redis pub/sub, whose channels belong to the whole Redis server, whatever database a
+client uses. Without a channel prefix, a stream's channel is its name and remote commands travel
+on `__anycable_internal__`, so two applications on one Redis receive each other's broadcasts on
+streams with the same name, and each other's presence events and remote disconnect commands. Each
+application, and each of its environments (staging, production), needs one of:
+
+- its own Redis, or
+- on a shared Redis, names of its own for everything it puts there: a key prefix
+  (`--redis_broker_key_prefix`), a channel prefix (`--redis_pubsub_channel_prefix`), and its
+  broadcast input, the `redisx` stream (`--redisx_stream`) or the `redis` broadcast channel
+  (`--redis_channel`), with the application publishing there.
+
+| Flag | Variable | `[redis_pubsub]` key | Default | Meaning |
+|---|---|---|---|---|
+| `--redis_pubsub_channel_prefix` | `CABBY_REDIS_PUBSUB_CHANNEL_PREFIX` | `channel_prefix` | none | Prefix of every Redis pub/sub channel: `<prefix>:<stream>`, and `<prefix>:__anycable_internal__` for remote commands |
+
+```toml
+[redis_broker]
+key_prefix = "myapp"
+
+[redis_pubsub]
+channel_prefix = "myapp"
+
+[redis_stream_broadcast]
+stream = "myapp_broadcasts"
+```
+
+Every server of one application sets the same channel prefix: servers with different prefixes,
+or with and without one, don't hear each other, so set it on all of them at once. A prefix must
+not contain `{` or `}`. Unset (the default), the channels are those of Cabby 0.5 and of AnyCable,
+so servers of either share pub/sub with Cabby during an upgrade or a migration. Each consumer
+group of a `redisx` stream reads every entry, so another group (`--redisx_group`) on the same
+stream does not keep two applications apart: give each its own stream. The channel prefix is a
+Cabby-only setting with no `ANYCABLE_*` variable.
+
+With a key prefix other than the default and Redis pub/sub without a channel prefix, the server
+logs at startup:
+
+```text
+WRN the Redis broker's key prefix separates this application's keys, not its Redis pub/sub channels; to share one Redis with another application, set --redis_pubsub_channel_prefix on every server of this application
+```
 
 ### Redis ACL
 
@@ -82,12 +121,21 @@ ACL SETUSER cabby on >secret ~myapp:* resetchannels &* +eval +evalsha +script|lo
 
 With Redis pub/sub on the same Redis settings (the default), the broadcast script publishes each
 message on its stream's channel ([Delivery order](#delivery-order)), so the user needs `PUBLISH`
-on the streams' channels: `&*`, or patterns that match your stream names. Redis pub/sub uses the
-same user and needs them anyway, with `SUBSCRIBE` and its internal channel; the Redis broadcast
-adapters need their own commands on top (the stream commands of `redisx`). On Redis 7 and later,
-a broadcast the user may not publish fails with `NOPERM this user has no permissions to publish
-on the channel <stream>` and is not stored; Redis 6.2 stores it first, then fails it.
-With another pub/sub, the broker publishes nothing and `+publish` and the channels can go.
+on the streams' channels: `&*`, or patterns that match your stream names. With a channel prefix
+([Two applications on one Redis](#two-applications-on-one-redis)), the channels are
+`&<channel prefix>:*`, which covers the streams' channels and the internal channel, and no other
+application's:
+
+```text
+ACL SETUSER cabby on >secret ~myapp:* resetchannels &myapp:* +eval +evalsha +script|load +info +time +hmget +hset +exists +xinfo|stream +xadd +xrevrange +expire +get +set +publish +hget +hdel +hincrby +hgetall +hlen +zadd +zscore +zrem +zrange +zrangebyscore +pexpire +del +incr +hkeys +hexists +hsetnx
+```
+
+Redis pub/sub uses the same user and needs the channels anyway, with `SUBSCRIBE` and its
+internal channel; the Redis broadcast adapters need their own commands on top (the stream
+commands of `redisx`, on its stream). On Redis 7 and later, a broadcast the user may not publish
+fails with `NOPERM this user has no permissions to publish on the channel <channel>` (the
+stream's channel) and is not stored; Redis 6.2 stores it first, then fails it. With another
+pub/sub, the broker publishes nothing and `+publish` and the channels can go.
 
 ### Memory policy
 

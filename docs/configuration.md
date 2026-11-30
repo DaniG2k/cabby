@@ -69,6 +69,7 @@ means `false`.
 | `--strict-config` | `CABBY_STRICT_CONFIG`, `ANYCABLE_STRICT_CONFIG` |
 | `--sqlite_path` | `CABBY_SQLITE_PATH` only |
 | `--redis_broker_key_prefix`, `--redis_broker_timeout` | `CABBY_REDIS_BROKER_KEY_PREFIX`, `CABBY_REDIS_BROKER_TIMEOUT` only |
+| `--redis_pubsub_channel_prefix` | `CABBY_REDIS_PUBSUB_CHANNEL_PREFIX` only |
 | `--redis_sentinel_tls` | `CABBY_REDIS_SENTINEL_TLS` only |
 | `--metrics_namespace` | `CABBY_METRICS_NAMESPACE` only |
 | `--request_id_as_session_id` | `CABBY_REQUEST_ID_AS_SESSION_ID` only |
@@ -84,7 +85,10 @@ Settings the AnyCable server doesn't have read only their `CABBY_*` name. Today 
 `--sqlite_path` (`CABBY_SQLITE_PATH`, the SQLite broker, deviation D-065): `ANYCABLE_SQLITE_PATH`
 does nothing. The same goes for the Redis broker's `--redis_broker_key_prefix` and
 `--redis_broker_timeout` (`CABBY_REDIS_BROKER_KEY_PREFIX`, `CABBY_REDIS_BROKER_TIMEOUT`,
-`[redis_broker]`, deviation D-069; see [`redis-broker.md`](redis-broker.md)), and for
+`[redis_broker]`, deviation D-069; see [`redis-broker.md`](redis-broker.md)), and for Redis
+pub/sub's `--redis_pubsub_channel_prefix` (`CABBY_REDIS_PUBSUB_CHANNEL_PREFIX`, `channel_prefix`
+in `[redis_pubsub]`; see
+[Two applications on one Redis](redis-broker.md#two-applications-on-one-redis)), and for
 `--redis_sentinel_tls` (`CABBY_REDIS_SENTINEL_TLS`, `sentinel_tls` in `[redis]`, deviation D-115;
 see [Sentinel and TLS](redis-broker.md#sentinel-and-tls)), and for `--metrics_namespace`
 (`CABBY_METRICS_NAMESPACE`, `namespace` in `[metrics]`, deviation D-133; see

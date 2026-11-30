@@ -10,6 +10,22 @@ Differences from the AnyCable Go server are listed by ID in
 
 ## [Unreleased]
 
+### Added
+
+- `--redis_pubsub_channel_prefix` (`CABBY_REDIS_PUBSUB_CHANNEL_PREFIX`, `channel_prefix` under
+  `[redis_pubsub]`) puts every Redis pub/sub channel under a prefix: a stream's channel becomes
+  `<prefix>:<stream>` and remote commands travel on `<prefix>:__anycable_internal__`, in Redis
+  pub/sub and in the Redis broker's broadcast script. Redis pub/sub channels belong to the whole
+  Redis server, whatever database a client uses, and the Redis broker's key prefix covers keys
+  only, so two applications on one Redis received each other's broadcasts, presence events and
+  remote disconnect commands. With a channel prefix, a key prefix and a broadcast stream or
+  channel of its own, an application shares a Redis with others and stays apart from them. Every
+  server of one application sets the same prefix. Unset (the default), the channels are the stream
+  names and `__anycable_internal__` as before, so Cabby 0.5 and AnyCable servers share pub/sub
+  with it. With a prefix, a Redis ACL user needs the channels `&<prefix>:*` instead of `&*`. It
+  is a Cabby-only setting with no `ANYCABLE_*` name
+  ([`docs/redis-broker.md`](docs/redis-broker.md#two-applications-on-one-redis)).
+
 ### Changed (new defaults)
 
 - **Breaking:** the server generates every session id. A WebSocket, SSE or Durable Streams
@@ -101,6 +117,11 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Changed
 
+- With the Redis broker on a key prefix other than the default (`--redis_broker_key_prefix`),
+  Redis pub/sub and no `--redis_pubsub_channel_prefix`, the server logs once at startup: `WRN the
+  Redis broker's key prefix separates this application's keys, not its Redis pub/sub channels; to
+  share one Redis with another application, set --redis_pubsub_channel_prefix on every server of
+  this application`.
 - The Postgres broker (`--broker=postgres`) gives each stream an epoch of its own, stored in a new
   `epoch` column of `cabby_streams`. The first upgraded server to start adds the column; with
   `--postgres_auto_migrate=false`, run the statement in
