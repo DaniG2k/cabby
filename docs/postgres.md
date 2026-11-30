@@ -285,6 +285,10 @@ node resumes its session and catches up on what it missed.
 
 - **Offsets.** Each broadcast takes the stream's next offset and is stored in one statement;
   offsets are gap-free and increase across nodes.
+- **Order.** A node hands its broadcasts to pub/sub in offset order per stream, and a stream's
+  broadcasts are still stored concurrently. Messages that went through different nodes reach
+  clients in the order their nodes published them, which can differ from their offsets
+  ([Delivery order](compatibility.md#delivery-order)).
 - **History** follows `--history_limit` and `--history_ttl`, with the same answers as the memory
   broker (unknown epoch, missing stream, an offset older than the oldest kept one, an offset past
   the latest). A stream keeps its offsets for 10 times `--history_ttl` after its last message.

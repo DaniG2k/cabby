@@ -79,3 +79,41 @@ builds contain neither.
 - **Pusher presence channels**: the socket that joins gets no `pusher_internal:member_added` for
   its own user; only the other subscribers do, as with Pusher. The Go server sends it to the
   joining socket too, so Laravel Echo's `joining` callback runs for the current user (D-136).
+- **Live order of concurrent broadcasts**: in the Go server, storing a broadcast and handing it
+  to the fan-out are separate steps, so two broadcasts to one stream handled at the same moment
+  can reach subscribers in the reverse order of their offsets. Cabby hands a stream's broadcasts
+  over in offset order ([Delivery order](#delivery-order), D-144).
+
+## Delivery order
+
+Every broadcast to a stream gets the next offset, and clients that miss messages catch up by
+offset. On one server, every client (Action Cable, Turbo Streams, SSE, Pusher) gets a stream's
+stored broadcasts in offset order. With several servers, each server delivers what reaches it
+through pub/sub:
+
+| Broker | Pub/sub | What a subscriber on any server gets in offset order |
+|---|---|---|
+| memory, SQLite | none (one server) | every message of the stream |
+| memory, SQLite | Redis, NATS, Postgres | the messages of each server (every server has its own history and offsets) |
+| Redis | Redis, same Redis settings (the default) | every message of the stream, whichever server stored it |
+| Redis | NATS, Postgres, or Redis elsewhere | the messages that went through each server |
+| NATS | any | the messages that went through each server |
+| Postgres | any | the messages that went through each server |
+
+How:
+
+- **Memory and SQLite brokers** store a broadcast and hand it over as one step per stream; other
+  streams don't wait.
+- **Redis broker with Redis pub/sub** on the same Redis: the script that stores a broadcast also
+  publishes it on the stream's channel. Redis runs a stream's scripts one after the other, so
+  the channel carries the stream in offset order to every server, and a stored broadcast is
+  always published ([Redis broker](redis-broker.md#delivery-order)).
+- **The other brokers** store over the network. A server hands its broadcasts to pub/sub in
+  offset order: a message waits until the broadcasts to the same stream that this server sent
+  before its store was answered are answered too, and the stream's broadcasts keep going to the
+  store without waiting for each other. Another server's broadcasts go through that server's
+  own pub/sub connection, so messages that went through different servers can arrive in either
+  order.
+
+Not covered: transient broadcasts (they have no offset), and messages a server misses while its
+pub/sub connection is down (clients catch up from history).

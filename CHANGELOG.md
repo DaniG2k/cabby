@@ -8,6 +8,36 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Fixed
+
+- Live order follows history order (D-144). Two broadcasts to one stream handled at the same
+  moment could reach subscribers in the reverse order of their offsets (with the Redis broker,
+  about a third of 2000 concurrent broadcasts in a local test). Each server now hands a stream's
+  stored broadcasts to its clients and to pub/sub in offset order, for every client (Action
+  Cable, Turbo Streams, SSE, Pusher):
+  - memory and SQLite brokers: the store and the hand-off are one step per stream; other streams
+    don't wait;
+  - Redis broker with Redis pub/sub on the same Redis: the broadcast script publishes the message
+    it stores, so every server gets a stream's messages in offset order, whichever server stored
+    them, without a separate `PUBLISH` per broadcast. A stored broadcast is now always published: before,
+    a broadcast whose publication failed twice was stored and never delivered live;
+  - NATS and Postgres brokers, and the Redis broker with another pub/sub: broadcasts of one server
+    are handed over in offset order without waiting for each other's store. Messages that went
+    through different servers are not ordered with each other.
+
+  See [Delivery order](docs/compatibility.md#delivery-order).
+
+### Changed
+
+- Redis broker with Redis pub/sub on the same Redis settings (the default for `--broker=redis`):
+  the broker's user needs `PUBLISH` on the streams' channels (`+publish` and `&*`, or patterns
+  that match the stream names); Redis pub/sub on the same user needed them already. Without them,
+  a broadcast fails with `NOPERM` and is not stored (Redis 7 and later). The startup line reads
+  `Redis broker is ready (Redis 7.4.12, epochs per stream, publishing to Redis pub/sub)`. See
+  [Redis ACL](docs/redis-broker.md#redis-acl).
+
 ## [0.5.9] - 2026-11-30
 
 Cabby 0.5.9 settles who sets presence on a channel the application runs: once the application
