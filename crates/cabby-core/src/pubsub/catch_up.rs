@@ -400,6 +400,8 @@ struct Shared {
     lanes: Lanes,
     queue: Mutex<Queue>,
     work: Condvar,
+    /// Lane locks are taken under it (see [`Lane::state`]), so it is taken
+    /// with [`blocking::lock`] too.
     seeds: Mutex<Seeds>,
     seeding: Condvar,
     /// Held by [`CatchUp::lost`] and [`CatchUp::restored`]: one change of
@@ -674,7 +676,7 @@ impl Shared {
     /// Queues `stream` to have its position read once `due`, unless it was
     /// asked for within [`SEED_COOLDOWN`] or the queue is full.
     fn queue_seed(&self, stream: Box<str>, lane: Arc<Lane>, due: Instant) {
-        let mut seeds = lock(&self.seeds);
+        let mut seeds = blocking::lock(&self.seeds);
         if seeds.stopped || seeds.asked.get(&stream).is_some_and(|at| at.elapsed() < SEED_COOLDOWN) {
             return;
         }
@@ -810,7 +812,7 @@ impl Shared {
                 }
             }
             let now = Instant::now();
-            let mut seeds = lock(&self.seeds);
+            let mut seeds = blocking::lock(&self.seeds);
             seeds.asked.retain(|_, at| now.duration_since(*at) < SEED_COOLDOWN);
             seeds.asked.extend(answered.into_iter().map(|s| (s, now)));
             self.ask_again(&mut seeds, unanswered, now, error.as_deref());
@@ -850,7 +852,7 @@ impl Shared {
     /// Waits for seeds that are due while the connection is up and returns up
     /// to [`SEED_BATCH`] of them; `None` once stopped.
     fn due_seeds(&self) -> Option<Vec<Seed>> {
-        let mut seeds = lock(&self.seeds);
+        let mut seeds = blocking::lock(&self.seeds);
         loop {
             if seeds.stopped {
                 return None;
@@ -971,7 +973,7 @@ impl Shared {
         }
         self.work.notify_all();
         {
-            let mut seeds = lock(&self.seeds);
+            let mut seeds = blocking::lock(&self.seeds);
             seeds.stopped = true;
             seeds.waiting.clear();
         }
