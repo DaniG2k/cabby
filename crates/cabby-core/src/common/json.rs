@@ -112,10 +112,11 @@ impl EncodedMessage {
 
 impl Serialize for StreamMessageMetadata {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut st = s.serialize_struct("StreamMessageMetadata", 3)?;
+        let mut st = s.serialize_struct("StreamMessageMetadata", 4)?;
         field(&mut st, !self.exclude_socket.is_empty(), "exclude_socket", &self.exclude_socket)?;
         field(&mut st, !self.broadcast_type.is_empty(), "broadcast_type", &self.broadcast_type)?;
         field(&mut st, self.transient, "transient", &self.transient)?;
+        field(&mut st, self.presence_seq != 0, "presence_seq", &self.presence_seq)?;
         st.end()
     }
 }
@@ -456,13 +457,14 @@ impl GoStruct for StreamMessage {
 }
 
 impl GoStruct for StreamMessageMetadata {
-    const FIELDS: &'static [&'static str] = &["exclude_socket", "broadcast_type", "transient"];
+    const FIELDS: &'static [&'static str] = &["exclude_socket", "broadcast_type", "transient", "presence_seq"];
 
     fn field<'de, A: MapAccess<'de>>(&mut self, idx: usize, map: &mut A) -> Result<(), A::Error> {
         match idx {
             0 => scalar(map, &mut self.exclude_socket),
             1 => scalar(map, &mut self.broadcast_type),
-            _ => scalar(map, &mut self.transient),
+            2 => scalar(map, &mut self.transient),
+            _ => scalar(map, &mut self.presence_seq),
         }
     }
 }
@@ -697,6 +699,31 @@ mod tests {
         );
         let meta = decode_pub_sub_message(br#"{"stream":"s","data":"d","meta":{"transient":true}}"#);
         assert!(matches!(meta, Ok(PubSubMessage::Stream(m)) if m.meta.as_ref().is_some_and(|m| m.transient)));
+    }
+
+    /// Deviation D-143: a presence announcement's sequence number travels in
+    /// the broadcast's metadata through pub/sub; it is left out when 0.
+    #[test]
+    fn deviation_d143_the_presence_sequence_number_travels_in_the_metadata() {
+        let mut msg = StreamMessage {
+            stream: "s".into(),
+            data: "d".into(),
+            meta: Some(StreamMessageMetadata {
+                broadcast_type: "presence".into(),
+                transient: true,
+                presence_seq: 1_801_234_567_890_123,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let json = gojson::to_string(&msg);
+        assert_eq!(
+            r#"{"stream":"s","data":"d","meta":{"broadcast_type":"presence","transient":true,"presence_seq":1801234567890123}}"#,
+            json
+        );
+        assert_eq!(Ok(PubSubMessage::Stream(msg.clone())), decode_pub_sub_message(json.as_bytes()));
+        msg.meta.as_mut().unwrap().presence_seq = 0;
+        assert!(!gojson::to_string(&msg).contains("presence_seq"));
     }
 
     fn reply_json(data: &str) -> String {

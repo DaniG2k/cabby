@@ -1203,7 +1203,7 @@ mod presence {
 
     /// The keys a stream's presence uses (see the module docs of the broker).
     fn presence_keys(scope: &RedisScope, stream: &str) -> Vec<String> {
-        ["pinfo", "prefs", "psids", "pdl", "pout", "pdue"]
+        ["pinfo", "prefs", "psids", "pdl", "pout", "pdue", "pseq"]
             .iter()
             .map(|k| format!("{}:{{s:{stream}}}:{k}", scope.prefix))
             .collect()
@@ -1427,7 +1427,7 @@ mod presence {
     }
 
     /// regression-for: broker/memory_test.go#TestMemory_Presence
-    /// note: Deviation D-143: when the last member leaves, the stream's presence keys are gone (its announcement once acknowledged), and the expiry index forgets the stream at its next pass; every presence key has a TTL (2 x presence_ttl + 60 s), so nothing outlives the nodes that wrote it; not_observable on Go: AnyCable rejects --broker=redis.
+    /// note: Deviation D-143: when the last member leaves, the stream's presence keys are gone (its announcement once acknowledged), and the expiry index forgets the stream at its next pass; every presence key has a TTL (2 x presence_ttl + 60 s), so nothing outlives the nodes that wrote it; the number of the stream's latest announcement (`pseq`) stays for an hour; not_observable on Go: AnyCable rejects --broker=redis.
     #[test]
     fn presence_keys_go_away_and_expire() {
         rb::rust_only();
@@ -1446,7 +1446,10 @@ mod presence {
 
         broker.presence_remove("chat/1", "s1").expect("remove");
         assert_eq!(0, exists(&scope, &keys[..4]));
-        eventually("the leave's announcement is acknowledged", || exists(&scope, &keys[4..]) == 0);
+        eventually("the leave's announcement is acknowledged", || exists(&scope, &keys[4..6]) == 0);
+        // The announcement number outlives the stream's presence for an hour.
+        let ttl = scope.command(&["PTTL", &keys[6]]).expect("PTTL").as_int().expect("PTTL reply");
+        assert!((1..=3_600_000).contains(&ttl), "{}: PTTL {ttl}", keys[6]);
         eventually("the index forgets the stream", || {
             scope.command(&["ZSCORE", &due, "chat/1"]).ok().and_then(|r| r.as_text()).is_none()
         });
@@ -1718,9 +1721,13 @@ mod presence_edges {
 }
 
 /// Deviation D-143, the third round: a session restore that hits a Redis
-/// error, and the acknowledgements a broker holds when it shuts down.
+/// error, the acknowledgements a broker holds when it shuts down, and the
+/// numbers of the announcements.
 mod presence_followups {
-    use cabby_core::common::PRESENCE_LEAVE_TYPE;
+    use std::sync::Mutex;
+
+    use cabby_core::broker::{DeliveredPresence, Presenter};
+    use cabby_core::common::{PRESENCE_JOIN_TYPE, PRESENCE_LEAVE_TYPE, PresenceEvent};
     use cabby_testkit::fault_proxy::FaultProxy;
     use serde_json::json;
 
@@ -1805,5 +1812,90 @@ mod presence_followups {
             .filter(|s| scope.command(&["EXISTS", &key(&scope, s, "pout")]).ok().and_then(|r| r.as_int()) == Some(1))
             .collect();
         assert!(pending.is_empty(), "announcements left to deliver again: {pending:?}");
+    }
+
+    /// Records the announcements brokers report, with their numbers (0 for
+    /// an event without one); can make a proxy drop requests when a member
+    /// is announced (before its broker acknowledges the announcement).
+    #[derive(Default)]
+    struct Numbered {
+        seen: Mutex<Vec<(String, String, u64)>>,
+        drop_on: Mutex<Option<(String, Arc<FaultProxy>)>>,
+    }
+
+    impl Numbered {
+        fn of(&self, id: &str) -> Vec<(String, u64)> {
+            let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            seen.iter().filter(|(_, i, _)| i == id).map(|(k, _, n)| (k.clone(), *n)).collect()
+        }
+    }
+
+    impl Presenter for Numbered {
+        fn handle_join(&self, stream: &str, msg: &PresenceEvent) {
+            self.handle_announcement(stream, msg, 0);
+        }
+        fn handle_leave(&self, stream: &str, msg: &PresenceEvent) {
+            self.handle_announcement(stream, msg, 0);
+        }
+        fn handle_announcement(&self, _stream: &str, msg: &PresenceEvent, seq: u64) {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).push((msg.kind.clone(), msg.id.clone(), seq));
+            let mut drop_on = self.drop_on.lock().unwrap_or_else(|e| e.into_inner());
+            if drop_on.as_ref().is_some_and(|(id, _)| *id == msg.id)
+                && let Some((_, proxy)) = drop_on.take()
+            {
+                proxy.start_dropping();
+            }
+        }
+    }
+
+    /// regression-for: broker/memory_test.go#TestMemory_Presence
+    /// note: Deviation D-143: every announcement is reported with a number that grows with each announcement of the stream (so with each of a member), whichever broker records it; an announcement delivered and not acknowledged (its broker's requests dropped right after it delivered it) is delivered again after the lease with the same number, which a node's memory of delivered announcements drops. not_observable on Go: AnyCable rejects --broker=redis.
+    #[test]
+    fn deviation_d143_announcements_are_numbered_and_a_copy_keeps_its_number() {
+        rb::rust_only();
+        let scope = scope();
+        let presenter = Arc::new(Numbered::default());
+        let options = rb::RedisBrokerConfig { timeout: 1, ..rb::options(&scope) };
+        let mut config = Config::new();
+        config.presence_ttl = 3;
+        let pa = Arc::new(FaultProxy::start(services::redis().addr()));
+        let pb = FaultProxy::start(services::redis().addr());
+        let new = |proxy: &FaultProxy| {
+            let url = scope.url_via(proxy.addr());
+            let reporter: Arc<dyn Presenter> = presenter.clone();
+            let b =
+                rb::try_new_broker_with_presenter(&url, &config, &options, None, Some(reporter), None).expect("broker");
+            b.start().expect("start");
+            b
+        };
+        let (a, b) = (new(&pa), new(&pb));
+
+        a.presence_add("room", "a1", "alice", json!(1)).expect("add");
+        b.presence_add("room", "b1", "bob", json!(2)).expect("add");
+        a.presence_remove("room", "a1").expect("remove");
+        b.presence_add("room", "b2", "alice", json!(3)).expect("add");
+        let alice = presenter.of("alice");
+        let kinds: Vec<&str> = alice.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(vec![PRESENCE_JOIN_TYPE, PRESENCE_LEAVE_TYPE, PRESENCE_JOIN_TYPE], kinds);
+        let bob = presenter.of("bob")[0].1;
+        let numbers = [alice[0].1, bob, alice[1].1, alice[2].1];
+        assert!(numbers[0] > 0 && numbers.windows(2).all(|w| w[0] < w[1]), "{numbers:?}");
+
+        *presenter.drop_on.lock().unwrap() = Some(("carol".to_owned(), pa.clone()));
+        a.presence_add("room", "a2", "carol", json!(4)).expect("add");
+        thread::sleep(Duration::from_millis(1500));
+        pa.stop_dropping();
+        let deadline = Instant::now() + EXPIRY_DEADLINE;
+        while presenter.of("carol").len() < 2 {
+            assert!(Instant::now() < deadline, "the join delivered again: {:?}", presenter.of("carol"));
+            for (broker, sid) in [(&a, "a2"), (&b, "b1"), (&b, "b2")] {
+                let _ = broker.touch_presence(sid);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let carol = presenter.of("carol");
+        assert_eq!(carol[0], carol[1], "the copy has the same number");
+        let node = DeliveredPresence::default();
+        assert_eq!(1, carol.iter().filter(|(_, n)| node.admit("room", "carol", *n)).count(), "a node delivers it once");
     }
 }

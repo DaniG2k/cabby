@@ -628,7 +628,7 @@ fn deviation_d143_pusher_presence_lost_in_redis_comes_back_without_own_member_ad
     assert_eq!(Vec::<String>::new(), frames_before(&mut alice, "m1-rest"));
     assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m1-rest"));
 
-    let keys: Vec<String> = ["pinfo", "prefs", "psids", "pdl", "pout", "pdue"]
+    let keys: Vec<String> = ["pinfo", "prefs", "psids", "pdl", "pout", "pdue", "pseq"]
         .iter()
         .map(|k| format!("{}:{{s:{channel}}}:{k}", scope.prefix))
         .collect();

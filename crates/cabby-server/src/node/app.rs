@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cabby_core::broker::{Broker, BrokerError, Cacheable, PresenceInfoOptions, Presenter};
+use cabby_core::broker::{Broker, BrokerError, Cacheable, DeliveredPresence, PresenceInfoOptions, Presenter};
 use cabby_core::common::{
     CommandResult, ConnectResult, ControllerError, DisconnectMessage, ERROR_TYPE, HISTORY_CONFIRMED_TYPE,
     HISTORY_REJECTED_TYPE, HistoryRequest, Message, MessageData, Outcome, PRESENCE_JOIN_TYPE, PRESENCE_LEAVE_TYPE,
@@ -382,6 +382,9 @@ pub struct Node {
     /// Identifiers disconnected remotely: their earlier sessions are not
     /// restored or written to the cache (D-084).
     revocations: Revocations,
+    /// The numbered presence announcements delivered to the node's sessions
+    /// (D-143): a copy or an older one of the same member is dropped.
+    delivered_presence: DeliveredPresence,
     /// How long cache entries live (milliseconds; see [`Node::set_sessions_ttl`]).
     sessions_ttl_ms: AtomicU64,
 }
@@ -427,6 +430,7 @@ impl Node {
             pusher_channel_reserved: AtomicBool::new(false),
             activations: Arc::new(Activations::new()),
             revocations: Revocations::new(),
+            delivered_presence: DeliveredPresence::default(),
             sessions_ttl_ms: AtomicU64::new(
                 u64::try_from(cabby_core::broker::Config::new().sessions_ttl).unwrap_or(0).saturating_mul(1000),
             ),
@@ -1374,9 +1378,21 @@ impl Node {
     }
 
     /// Delivers a stream message to local sessions (upstream `Broadcast`).
+    /// A numbered presence announcement (D-143) that this node delivered
+    /// already, or that is older than one it delivered for the same member,
+    /// is dropped.
     pub fn broadcast(&self, msg: &StreamMessage) {
         self.metrics.counter_increment(METRICS_BROADCAST_MSG);
         log_debug!(self.log, "incoming broadcast message", "payload" => msg.log_value());
+        if let Some(seq) = msg.meta.as_ref().map(|m| m.presence_seq).filter(|seq| *seq != 0)
+            && let Ok(event) = serde_json::from_str::<serde_json::Value>(&msg.data)
+            && let Some(id) = event.get("id").and_then(serde_json::Value::as_str)
+            && !self.delivered_presence.admit(&msg.stream, id, seq)
+        {
+            log_debug!(self.log, "presence announcement delivered already", "stream" => &msg.stream,
+                "id" => id, "seq" => seq);
+            return;
+        }
         self.hub.broadcast_message(msg.clone());
     }
 
@@ -1498,15 +1514,22 @@ impl Node {
     /// reported while a Pusher session joins on this thread skips that
     /// session's socket (D-136, see [`JoiningPusherSocket`]).
     pub fn handle_join(&self, stream: &str, msg: &PresenceEvent) {
-        let exclude_socket = JOINING_PUSHER_SOCKET.take().unwrap_or_default();
-        self.broadcast_presence_event(stream, msg, exclude_socket);
+        self.handle_announcement(stream, msg, 0);
     }
 
     pub fn handle_leave(&self, stream: &str, msg: &PresenceEvent) {
-        self.broadcast_presence_event(stream, msg, String::new());
+        self.handle_announcement(stream, msg, 0);
     }
 
-    fn broadcast_presence_event(&self, stream: &str, msg: &PresenceEvent, exclude_socket: String) {
+    /// [`Presenter::handle_announcement`]: the event goes to every node with
+    /// its number `seq` (0 for none), which each node delivers once (see
+    /// [`Node::broadcast`]).
+    pub fn handle_announcement(&self, stream: &str, msg: &PresenceEvent, seq: u64) {
+        let exclude_socket = if msg.kind == PRESENCE_LEAVE_TYPE {
+            String::new()
+        } else {
+            JOINING_PUSHER_SOCKET.take().unwrap_or_default()
+        };
         let _ = self.broker().handle_broadcast(&StreamMessage {
             stream: stream.to_owned(),
             data: cabby_core::gojson::to_string(msg),
@@ -1514,6 +1537,7 @@ impl Node {
                 exclude_socket,
                 broadcast_type: PRESENCE_TYPE.to_owned(),
                 transient: true,
+                presence_seq: seq,
             }),
             ..Default::default()
         });
@@ -1768,6 +1792,10 @@ impl Presenter for Node {
 
     fn handle_leave(&self, stream: &str, msg: &PresenceEvent) {
         Node::handle_leave(self, stream, msg);
+    }
+
+    fn handle_announcement(&self, stream: &str, msg: &PresenceEvent, seq: u64) {
+        Node::handle_announcement(self, stream, msg, seq);
     }
 }
 

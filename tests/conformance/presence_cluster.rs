@@ -782,3 +782,46 @@ fn deviation_d143_a_restored_session_keeps_presence_set_by_the_application() {
     assert_eq!(sasha, members(&mut obs1, &id1).0);
     assert_eq!(sasha, members(&mut restored, &id3).0);
 }
+
+/// A presence announcement as a server publishes it through pub/sub, with
+/// its number.
+fn announcement(stream: &str, kind: &str, user: &str, seq: u64) -> String {
+    let mut event = json!({"type": kind, "id": user});
+    if kind == "join" {
+        event["info"] = json!({"name": user});
+    }
+    let meta = json!({"broadcast_type": "presence", "transient": true, "presence_seq": seq});
+    json!({"stream": stream, "data": event.to_string(), "meta": meta}).to_string()
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_Presence
+/// note: Deviation D-143: numbered presence announcements published through Redis pub/sub (as the servers publish them) reach the clients of each of two servers once each and in the members' order: a copy of a delivered announcement (one delivered again) is dropped, and so is an announcement older than one already delivered for the same member (two servers' announcements arriving in the other order); other members are not affected.
+/// note: ordering: the announcements and the marker are published on one Redis connection, which every server receives in that order. not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d143_each_server_delivers_an_announcement_once_and_in_order() {
+    rb::rust_only();
+    let scope = services::redis().scope("d143seq");
+    let (one, two) = (start(&scope), start(&scope));
+    let stream = scope.name("room");
+    let (mut c1, _) = connect(&one);
+    let id = ext::subscribe(&mut c1, &stream);
+    let (mut c2, _) = connect(&two);
+    ext::subscribe(&mut c2, &stream);
+    scope.wait_numsub(&stream, 2, DEADLINE).unwrap_or_else(|e| panic!("{e:#}"));
+
+    for (kind, user, seq) in [
+        ("join", "u1", 10),
+        ("join", "u1", 10),
+        ("leave", "u1", 9),
+        ("join", "u2", 5),
+        ("leave", "u1", 11),
+        ("join", "u1", 10),
+    ] {
+        scope.publish(&stream, &announcement(&stream, kind, user, seq)).expect("PUBLISH");
+    }
+    let marker = json!({"stream": stream, "data": json!("published").to_string()}).to_string();
+    scope.publish(&stream, &marker).expect("PUBLISH");
+    let expected = vec![joined(&id, "u1", "u1"), joined(&id, "u2", "u2"), left(&id, "u1")];
+    assert_eq!(expected, events_before(&mut c1, "published"), "server one");
+    assert_eq!(expected, events_before(&mut c2, "published"), "server two");
+}

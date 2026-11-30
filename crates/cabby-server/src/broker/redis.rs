@@ -48,8 +48,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cabby_core::broker::{
-    Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, PresenceInfoOptions, Presenter,
-    StreamsTracker,
+    Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, PresenceInfoOptions, Presenter, StreamsTracker,
 };
 use cabby_core::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use cabby_core::logger::Logger;
@@ -150,9 +149,10 @@ impl Keys {
     }
 
     /// The stream's presence (see [`presence`]): `pinfo`, `prefs`, `psids`,
-    /// `pdl`, `pout` and `pdue`, in the order the presence scripts take them.
+    /// `pdl`, `pout`, `pdue` and `pseq`, in the order the presence scripts
+    /// take them.
     pub(crate) fn presence(&self, stream: &str) -> Vec<String> {
-        ["pinfo", "prefs", "psids", "pdl", "pout", "pdue"]
+        ["pinfo", "prefs", "psids", "pdl", "pout", "pdue", "pseq"]
             .iter()
             .map(|k| format!("{}:{{s:{stream}}}:{k}", self.prefix))
             .collect()
@@ -1507,7 +1507,8 @@ mod tests {
                 "app:{s:chat/1}:psids",
                 "app:{s:chat/1}:pdl",
                 "app:{s:chat/1}:pout",
-                "app:{s:chat/1}:pdue"
+                "app:{s:chat/1}:pdue",
+                "app:{s:chat/1}:pseq"
             ],
             keys.presence("chat/1")
         );
@@ -1613,6 +1614,7 @@ mod tests {
             exclude_socket: "42".into(),
             broadcast_type: "whisper".into(),
             transient: false,
+            presence_seq: 0,
         };
         for meta in [None, Some(meta)] {
             let msg = StreamMessage { stream: "s<1>".into(), data: "{\"a\":\"&\"}".into(), meta, ..Default::default() };

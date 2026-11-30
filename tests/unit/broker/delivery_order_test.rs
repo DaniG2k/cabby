@@ -201,8 +201,12 @@ fn deviation_d144_redis_broker_publishes_from_its_script_in_offset_order() {
     let payloads = published(&mut subscriber, PUBLISHERS * 150);
     order::assert_all_in_offset_order("Redis subscriber", &published_offsets(&payloads, &stream), PUBLISHERS * 150);
 
-    let meta =
-        StreamMessageMetadata { exclude_socket: "42".into(), broadcast_type: "whisper".into(), transient: false };
+    let meta = StreamMessageMetadata {
+        exclude_socket: "42".into(),
+        broadcast_type: "whisper".into(),
+        transient: false,
+        presence_seq: 0,
+    };
     let with_meta = StreamMessage { meta: Some(meta), ..msg(&stream, 0, 0) };
     broker.handle_broadcast(&with_meta).expect("broadcast");
     let payload = published(&mut subscriber, 1).remove(0);

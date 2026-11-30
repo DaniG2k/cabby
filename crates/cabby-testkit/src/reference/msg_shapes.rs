@@ -93,6 +93,7 @@ impl From<GoStreamMessage> for StreamMessage {
                 exclude_socket: m.exclude_socket,
                 broadcast_type: m.broadcast_type,
                 transient: m.transient,
+                ..Default::default()
             }),
             offset: g.offset,
             epoch: g.epoch,

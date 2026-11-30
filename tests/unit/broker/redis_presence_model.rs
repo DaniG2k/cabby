@@ -2,18 +2,30 @@
 //!
 //! Three brokers on the shared test Redis, each through its own fault proxy,
 //! run a random sequence of presence operations: joins, re-joins with new
-//! info, a second session of a member on another broker, leaves, removals of
-//! presence a session never joined, sessions that stop touching, a broker
-//! stopped or dropped, and faults (a connection cut before a request or
+//! info, a second session of a member on another broker, a member that moves
+//! to another broker (its session leaves, a new one joins there), leaves,
+//! removals of presence a session never joined, sessions that stop touching,
+//! a broker stopped or dropped, and faults (a connection cut before a request or
 //! between a request and its reply, one broker or every broker cut off for
 //! longer than the presence TTL, the scope's keys deleted as `FLUSHALL`
 //! would). After each step the test waits (bounded) until it settles, and
 //! checks: every broker lists the model's members (each once, with an info
-//! one of its live sessions joined with); the announcements, replayed in the
-//! order the brokers reported them, give the same members; and no member
-//! that kept a touched session was announced as leaving, except where the
-//! docs say so (its sessions' broker was cut off for longer than the TTL, or
-//! Redis lost its data).
+//! one of its live sessions joined with); every announcement carries a
+//! number; the announcements each simulated server delivers give the same
+//! members, and no server delivers one twice; and no member that kept a
+//! touched session was announced as leaving, except where the docs say so
+//! (its sessions' broker was cut off for longer than the TTL, or Redis lost
+//! its data).
+//!
+//! The servers receive the announcements as pub/sub delivers them: the first
+//! in the order the brokers reported them, the others with the brokers'
+//! reports interleaved at random and some of a broker's held back until
+//! after other brokers' later ones (pub/sub orders the messages of one
+//! publisher only), and with random copies, also of the previous batch's
+//! announcements (an announcement delivered again). Each server delivers
+//! them through a [`DeliveredPresence`], as a node does;
+//! `CABBY_PRESENCE_MODEL_DELIVER_ALL=1` delivers every announcement as it
+//! arrives instead, which the checks catch.
 //!
 //! The seeds are fixed: `CABBY_PRESENCE_MODEL_SEEDS=<n>` runs n seeds from
 //! `CABBY_PRESENCE_MODEL_FIRST_SEED` (1 by default), that is seeds 1 to n,
@@ -21,12 +33,12 @@
 //! one seed of 12 steps, which runs in seconds); a failure names its seed and
 //! steps, so it can be replayed.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cabby_core::broker::{Broker, Config, Presenter};
+use cabby_core::broker::{Broker, Config, DeliveredPresence, Presenter};
 use cabby_core::common::{PRESENCE_LEAVE_TYPE, PresenceEvent};
 use cabby_testkit::fault_proxy::FaultProxy;
 use cabby_testkit::redis_broker::{self as rb, RedisBroker};
@@ -51,29 +63,96 @@ impl Rng {
     }
 }
 
-/// Every announcement any broker reported, in order (as a subscriber that
-/// receives all of them through pub/sub sees them).
-#[derive(Default)]
-struct Log(Mutex<Vec<(String, PresenceEvent)>>);
-
-impl Presenter for Log {
-    fn handle_join(&self, stream: &str, msg: &PresenceEvent) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push((stream.to_owned(), msg.clone()));
-    }
-    fn handle_leave(&self, stream: &str, msg: &PresenceEvent) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push((stream.to_owned(), msg.clone()));
-    }
+/// An announcement a broker reported: the broker, the stream, the event and
+/// its number.
+#[derive(Clone)]
+struct Reported {
+    broker: usize,
+    stream: String,
+    event: PresenceEvent,
+    seq: u64,
 }
+
+/// Every announcement any broker reported, in order.
+#[derive(Default)]
+struct Log(Mutex<Vec<Reported>>);
 
 impl Log {
     fn len(&self) -> usize {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    fn since(&self, from: usize) -> Vec<(String, PresenceEvent)> {
+    fn since(&self, from: usize) -> Vec<Reported> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())[from..].to_vec()
     }
 }
+
+/// Broker `broker`'s presenter: reports to the log.
+struct Reporter {
+    broker: usize,
+    log: Arc<Log>,
+}
+
+impl Presenter for Reporter {
+    fn handle_join(&self, stream: &str, msg: &PresenceEvent) {
+        self.handle_announcement(stream, msg, 0);
+    }
+    fn handle_leave(&self, stream: &str, msg: &PresenceEvent) {
+        self.handle_announcement(stream, msg, 0);
+    }
+    fn handle_announcement(&self, stream: &str, msg: &PresenceEvent, seq: u64) {
+        let reported = Reported { broker: self.broker, stream: stream.to_owned(), event: msg.clone(), seq };
+        self.log.0.lock().unwrap_or_else(|e| e.into_inner()).push(reported);
+    }
+}
+
+/// A server receiving the announcements through pub/sub (see the module
+/// docs).
+struct Server {
+    delivered: DeliveredPresence,
+    /// stream -> the members its deliveries give
+    members: BTreeMap<String, BTreeSet<String>>,
+    /// (stream, member, number) of every delivery
+    seen: HashSet<(String, String, u64)>,
+    /// A delivery made twice.
+    twice: Option<String>,
+    /// Per broker, its reports held back until the next batch.
+    late: Vec<VecDeque<Reported>>,
+}
+
+impl Server {
+    fn new() -> Self {
+        Self {
+            delivered: DeliveredPresence::default(),
+            members: BTreeMap::new(),
+            seen: HashSet::new(),
+            twice: None,
+            late: Vec::new(),
+        }
+    }
+
+    fn receive(&mut self, r: &Reported, deliver_all: bool) {
+        if !deliver_all && !self.delivered.admit(&r.stream, &r.event.id, r.seq) {
+            return;
+        }
+        if !self.seen.insert((r.stream.clone(), r.event.id.clone(), r.seq)) {
+            self.twice.get_or_insert(format!("{} {} in {} (number {})", r.event.kind, r.event.id, r.stream, r.seq));
+        }
+        let members = self.members.entry(r.stream.clone()).or_default();
+        if r.event.kind == PRESENCE_LEAVE_TYPE {
+            members.remove(&r.event.id);
+        } else {
+            members.insert(r.event.id.clone());
+        }
+    }
+
+    fn replayed(&self) -> BTreeMap<String, BTreeSet<String>> {
+        self.members.iter().filter(|(_, m)| !m.is_empty()).map(|(s, m)| (s.clone(), m.clone())).collect()
+    }
+}
+
+/// Servers receiving the announcements: the first in the reported order.
+const SERVERS: usize = 3;
 
 struct Session {
     sid: String,
@@ -94,6 +173,14 @@ struct World {
     log: Arc<Log>,
     sessions: Vec<Session>,
     rng: Rng,
+    /// The pub/sub deliveries' randomness (apart, so a seed's steps stay).
+    pubsub: Rng,
+    servers: Vec<Server>,
+    /// How many reported announcements the servers received.
+    fed: usize,
+    /// The announcements of the previous batch (copies may still arrive).
+    previous: Vec<Reported>,
+    deliver_all: bool,
     next_sid: usize,
     next_info: usize,
     trace: Vec<String>,
@@ -120,6 +207,11 @@ impl World {
             log,
             sessions: Vec::new(),
             rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
+            pubsub: Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1),
+            servers: (0..SERVERS).map(|_| Server::new()).collect(),
+            fed: 0,
+            previous: Vec::new(),
+            deliver_all: std::env::var("CABBY_PRESENCE_MODEL_DELIVER_ALL").is_ok_and(|v| v == "1"),
             next_sid: 0,
             next_info: 0,
             trace: Vec::new(),
@@ -131,7 +223,7 @@ impl World {
 
     fn broker(&self, i: usize) -> RedisBroker {
         let url = self.scope.url_via(self.proxies[i].addr());
-        let presenter: Arc<dyn Presenter> = self.log.clone();
+        let presenter: Arc<dyn Presenter> = Arc::new(Reporter { broker: i, log: self.log.clone() });
         let broker = rb::try_new_broker_with_presenter(&url, &self.config, &self.options, None, Some(presenter), None)
             .expect("broker");
         broker.start().expect("start");
@@ -180,22 +272,64 @@ impl World {
         Ok(out)
     }
 
-    /// The members a client that only listens to announcements shows.
-    fn replayed(&self) -> BTreeMap<String, BTreeSet<String>> {
-        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (stream, ev) in self.log.since(0) {
-            let members = out.entry(stream).or_default();
-            if ev.kind == PRESENCE_LEAVE_TYPE {
-                members.remove(&ev.id);
+    /// The arrival order of `batch` at server `i` (not the first): the
+    /// brokers' reports interleaved at random, each broker's in order; a
+    /// broker's reports of a batch held back at random until the next (they
+    /// then come before its later ones, and may come after another broker's
+    /// later reports); and random copies of this batch's and the previous
+    /// batch's announcements.
+    fn arrivals(&mut self, i: usize, batch: &[Reported]) -> Vec<Reported> {
+        let mut queues = std::mem::take(&mut self.servers[i].late);
+        queues.resize_with(BROKERS, VecDeque::new);
+        let mut fresh: Vec<VecDeque<Reported>> = vec![VecDeque::new(); BROKERS];
+        for r in batch {
+            fresh[r.broker].push_back(r.clone());
+        }
+        let mut late = vec![VecDeque::new(); BROKERS];
+        for (b, mut reports) in fresh.into_iter().enumerate() {
+            if queues[b].is_empty() && !reports.is_empty() && self.pubsub.below(4) == 0 {
+                late[b] = reports;
             } else {
-                members.insert(ev.id);
+                queues[b].append(&mut reports);
             }
         }
-        out.retain(|_, m| !m.is_empty());
+        self.servers[i].late = late;
+        let mut out = Vec::new();
+        loop {
+            let open: Vec<usize> = (0..BROKERS).filter(|&b| !queues[b].is_empty()).collect();
+            if open.is_empty() {
+                break;
+            }
+            let b = open[self.pubsub.below(open.len())];
+            out.extend(queues[b].pop_front());
+        }
+        for r in self.previous.clone().iter().chain(batch) {
+            if self.pubsub.below(4) == 0 {
+                let at = self.pubsub.below(out.len() + 1);
+                out.insert(at, r.clone());
+            }
+        }
         out
     }
 
-    fn mismatch(&self) -> Option<String> {
+    /// The servers receive what the brokers reported since the last time
+    /// (and what was held back then).
+    fn feed(&mut self) {
+        let batch = self.log.since(self.fed);
+        self.fed += batch.len();
+        for i in 0..SERVERS {
+            let arrivals = if i == 0 { batch.clone() } else { self.arrivals(i, &batch) };
+            for r in &arrivals {
+                self.servers[i].receive(r, self.deliver_all);
+            }
+        }
+        if !batch.is_empty() {
+            self.previous = batch;
+        }
+    }
+
+    fn mismatch(&mut self) -> Option<String> {
+        self.feed();
         let expected = self.expected();
         let ids: BTreeMap<String, BTreeSet<String>> =
             expected.iter().map(|(s, m)| (s.clone(), m.keys().cloned().collect())).collect();
@@ -220,13 +354,24 @@ impl World {
                 }
             }
         }
-        let replayed = self.replayed();
-        (replayed != ids).then(|| format!("the announcements give {replayed:?}, the model {ids:?}"))
+        if let Some(r) = self.log.since(0).iter().find(|r| r.seq == 0) {
+            return Some(format!("{} {} in {} has no number", r.event.kind, r.event.id, r.stream));
+        }
+        for (i, server) in self.servers.iter().enumerate() {
+            if let Some(twice) = &server.twice {
+                return Some(format!("server {i} delivered {twice} twice"));
+            }
+            let replayed = server.replayed();
+            if replayed != ids {
+                return Some(format!("server {i}'s deliveries give {replayed:?}, the model {ids:?}"));
+            }
+        }
+        None
     }
 
     /// Touches (as the sessions' keepalive does) until the brokers agree
     /// with the model.
-    fn settle(&self) -> Result<(), String> {
+    fn settle(&mut self) -> Result<(), String> {
         let deadline = Instant::now() + SETTLE;
         loop {
             self.touch_all();
@@ -277,7 +422,7 @@ impl World {
     fn step(&mut self) -> (String, HashSet<(String, String)>) {
         let mut allowed = HashSet::new();
         let stream = STREAMS[self.rng.below(STREAMS.len())];
-        let kind = self.rng.below(14);
+        let kind = self.rng.below(15);
         let live = self.live();
         let what = match kind {
             0..=3 => {
@@ -401,6 +546,29 @@ impl World {
                 }
                 format!("every broker cut off for {} s", TTL as f64 + 1.5)
             }
+            13 => {
+                // A member moves to another broker (a reconnect without a
+                // restore): its session leaves, and a new session of it joins
+                // on another broker at once. A leave and a join of one member,
+                // reported by two brokers, which pub/sub may deliver to a
+                // server in the other order.
+                let Some(i) = self.pick(&live) else { return ("nothing".into(), allowed) };
+                let Some((stream, (pid, _))) =
+                    self.sessions[i].joined.iter().next().map(|(s, p)| (s.clone(), p.clone()))
+                else {
+                    return ("nothing".into(), allowed);
+                };
+                let from = self.sessions[i].broker;
+                let to = (from + 1 + self.rng.below(BROKERS - 1)) % BROKERS;
+                // Its leave is announced when that was its last session.
+                allowed.insert((stream.clone(), pid.clone()));
+                self.leave(i, &stream);
+                let (sid, info) = (self.new_sid(), self.new_info());
+                self.sessions.push(Session { sid, broker: to, joined: BTreeMap::new(), touching: true });
+                let j = self.sessions.len() - 1;
+                self.join(j, &stream, &pid, &info);
+                format!("{pid} moves from broker {from} to broker {to} in {stream}")
+            }
             _ => {
                 // Redis loses the scope's data (as FLUSHALL would); only when
                 // every session touches (presence of a gone session is lost
@@ -436,7 +604,7 @@ impl World {
             self.settle().map_err(|e| format!("{e}\nsteps:\n{}", self.trace.join("\n")))?;
             let after = self.expected();
             self.infos.retain(|(stream, pid), _| after.get(stream).is_some_and(|m| m.contains_key(pid)));
-            for (stream, ev) in self.log.since(from) {
+            for Reported { stream, event: ev, .. } in self.log.since(from) {
                 let kept = |m: &Members| m.get(&stream).is_some_and(|s| s.contains_key(&ev.id));
                 if ev.kind == PRESENCE_LEAVE_TYPE
                     && kept(&before)
@@ -461,7 +629,7 @@ fn env(name: &str, default: usize) -> usize {
 
 /// regression-for: broker/memory_test.go#TestMemory_Presence
 /// regression-for: broker/memory_test.go#TestMemory_expirePresence
-/// note: Deviation D-143: random presence operations and faults on three Redis brokers (fixed seeds) agree with a model after every step: the brokers' lists, the announcements replayed in order, and no leave for a member that kept a touched session except where the docs allow it. CABBY_PRESENCE_MODEL_SEEDS and CABBY_PRESENCE_MODEL_STEPS run it longer. not_observable on Go: AnyCable rejects --broker=redis.
+/// note: Deviation D-143: random presence operations and faults on three Redis brokers (fixed seeds) agree with a model after every step: the brokers' lists, the announcements three simulated servers deliver (each through a node's memory of delivered announcements; one in the reported order, two with the brokers' reports interleaved at random and random copies): the same members, none delivered twice; and no leave for a member that kept a touched session except where the docs allow it. CABBY_PRESENCE_MODEL_SEEDS and CABBY_PRESENCE_MODEL_STEPS run it longer; CABBY_PRESENCE_MODEL_DELIVER_ALL=1 turns the servers' memory off. not_observable on Go: AnyCable rejects --broker=redis.
 #[test]
 fn random_operations_and_faults_agree_with_the_model() {
     rb::rust_only();

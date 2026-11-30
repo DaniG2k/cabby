@@ -48,6 +48,10 @@ pub struct StreamMessageMetadata {
     pub exclude_socket: String,
     pub broadcast_type: String,
     pub transient: bool,
+    /// The sequence number of a presence announcement recorded by a broker
+    /// shared by several nodes (D-143, [`crate::broker::DeliveredPresence`]);
+    /// 0 for none.
+    pub presence_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

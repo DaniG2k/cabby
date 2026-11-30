@@ -103,6 +103,7 @@ pub(crate) fn stream_message_from_go(v: &Value) -> StreamMessage {
         exclude_socket: str_field(m, "exclude_socket"),
         broadcast_type: str_field(m, "broadcast_type"),
         transient: m.get("transient").and_then(Value::as_bool).unwrap_or(false),
+        ..Default::default()
     });
     StreamMessage {
         stream: str_field(v, "stream"),

@@ -15,6 +15,8 @@
 //!   announcement (join or leave) not yet acknowledged as delivered.
 //! * `<prefix>:{s:<stream>}:pdue`: a sorted set, presence ID -> when an
 //!   unacknowledged announcement is delivered again.
+//! * `<prefix>:{s:<stream>}:pseq`: the number of the stream's latest
+//!   announcement.
 //!
 //! A join or touch gives the keys a TTL of `2 x presence_ttl + 60 s`, and
 //! Redis deletes them when they are empty.
@@ -27,6 +29,13 @@
 //! reply, a node that died) is delivered again by an expiry pass, which
 //! claims it for one lease. A newer announcement of the same ID replaces an
 //! older one, so a late delivery never undoes a newer one.
+//!
+//! Each announcement is numbered: the stream's latest number plus one, and at
+//! least the Redis clock in microseconds, so numbers keep growing when `pseq`
+//! was lost. The number is the announcement's ID: it travels with the event
+//! (the broadcast's `presence_seq`), and every node delivers an announcement
+//! once, and not after a later one of the same member (see
+//! [`cabby_core::broker::DeliveredPresence`]).
 //!
 //! Expiry: the index `<prefix>:{presence}:due` (a sorted set in its own slot)
 //! holds, for every stream with presence, a time no later than the stream's
@@ -60,26 +69,39 @@ use cabby_core::common::{PRESENCE_INFO_TYPE, PRESENCE_JOIN_TYPE, PRESENCE_LEAVE_
 use cabby_core::log_debug;
 use redis::Value;
 
-use super::{Call, Inner, Keys, Lua, Mode, REPORT_GRACE, bytes, err, int, items, lock, log, text, token, unexpected};
+use super::{Call, Inner, Keys, Lua, Mode, REPORT_GRACE, bytes, err, int, items, lock, log, text, unexpected};
 
-/// The current time on the Redis clock, in unix milliseconds, and the repair
-/// of a stream whose keys were lost one by one (an eviction): counts rebuilt
-/// from the sessions, lost deadlines given one TTL (`ttl`), and, when the
-/// sessions themselves are gone, a leave recorded for every listed member.
+/// The current time on the Redis clock, in unix milliseconds; the stream's
+/// next announcement number (see the module docs); recording an
+/// announcement; and the repair of a stream whose keys were lost one by one
+/// (an eviction): counts rebuilt from the sessions, lost deadlines given one
+/// TTL (`ttl`), and, when the sessions themselves are gone, a leave recorded
+/// for every listed member.
 macro_rules! stream_lua {
     () => {
         r#"
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-local function repair(ttl, id, grace)
+local function next_seq()
+  local last = tonumber(redis.call('GET', KEYS[7]) or '0')
+  local seq = string.format('%d', math.max(last + 1, tonumber(t[1]) * 1000000 + tonumber(t[2])))
+  redis.call('SET', KEYS[7], seq, 'PX', 3600000)
+  return seq
+end
+local function announce(pid, kind, socket, info, grace)
+  local ev = next_seq() .. '\n' .. kind .. '\n' .. socket .. '\n' .. info
+  redis.call('HSET', KEYS[5], pid, ev)
+  redis.call('ZADD', KEYS[6], string.format('%d', now + grace), pid)
+  redis.call('PEXPIRE', KEYS[5], 3600000)
+  redis.call('PEXPIRE', KEYS[6], 3600000)
+  return ev
+end
+local function repair(ttl, grace)
   if redis.call('EXISTS', KEYS[3]) == 0 then
     if redis.call('EXISTS', KEYS[1]) == 1 then
       local pids = redis.call('HKEYS', KEYS[1])
-      for i, pid in ipairs(pids) do
-        redis.call('HSET', KEYS[5], pid, id .. ':r' .. i .. '\nleave\n\n')
-        redis.call('ZADD', KEYS[6], string.format('%d', now + grace), pid)
-        redis.call('PEXPIRE', KEYS[5], 3600000)
-        redis.call('PEXPIRE', KEYS[6], 3600000)
+      for _, pid in ipairs(pids) do
+        announce(pid, 'leave', '', '', grace)
       end
     end
     redis.call('DEL', KEYS[1], KEYS[2], KEYS[4])
@@ -98,12 +120,6 @@ local function repair(ttl, id, grace)
     end
   end
 end
-local function announce(pid, ev, grace)
-  redis.call('HSET', KEYS[5], pid, ev)
-  redis.call('ZADD', KEYS[6], string.format('%d', now + grace), pid)
-  redis.call('PEXPIRE', KEYS[5], 3600000)
-  redis.call('PEXPIRE', KEYS[6], 3600000)
-end
 local function keep(lifetime)
   for i = 1, 6 do
     redis.call('PEXPIRE', KEYS[i], lifetime)
@@ -113,15 +129,15 @@ end
     };
 }
 
-/// A session joins. KEYS: pinfo, prefs, psids, pdl, pout, pdue. ARGV:
-/// session, presence ID, info, TTL (ms), key lifetime (ms), announcement ID,
-/// the socket the join skips (D-136, or empty), lease (ms). Returns `{-1, ''}`
+/// A session joins. KEYS: pinfo, prefs, psids, pdl, pout, pdue, pseq. ARGV:
+/// session, presence ID, info, TTL (ms), key lifetime (ms), the socket the
+/// join skips (D-136, or empty), lease (ms). Returns `{-1, ''}`
 /// when the session is in the stream with another ID (nothing changes), `{1,
 /// announcement}` when the ID is new to the stream, `{0, ''}` otherwise.
 pub(crate) const JOIN_LUA: &str = concat!(
     stream_lua!(),
     r#"
-repair(tonumber(ARGV[4]), ARGV[6], tonumber(ARGV[8]))
+repair(tonumber(ARGV[4]), tonumber(ARGV[7]))
 local old = redis.call('HGET', KEYS[3], ARGV[1])
 if old and old ~= ARGV[2] then
   return {-1, ''}
@@ -130,8 +146,7 @@ local ev = ''
 if not old then
   redis.call('HSET', KEYS[3], ARGV[1], ARGV[2])
   if redis.call('HINCRBY', KEYS[2], ARGV[2], 1) == 1 then
-    ev = ARGV[6] .. '\njoin\n' .. ARGV[7] .. '\n' .. ARGV[3]
-    announce(ARGV[2], ev, tonumber(ARGV[8]))
+    ev = announce(ARGV[2], 'join', ARGV[6], ARGV[3], tonumber(ARGV[7]))
   end
 end
 redis.call('HSET', KEYS[1], ARGV[2], ARGV[3])
@@ -144,14 +159,14 @@ return {1, ev}
 "#
 );
 
-/// A session leaves. KEYS: as [`JOIN_LUA`]. ARGV: session, announcement ID,
-/// lease (ms), TTL (ms). Returns `{-1, '', ''}` when nobody is in the stream,
+/// A session leaves. KEYS: as [`JOIN_LUA`]. ARGV: session, lease (ms), TTL
+/// (ms). Returns `{-1, '', ''}` when nobody is in the stream,
 /// `{-2, '', ''}` when the session is not, `{1, id, announcement}` when its ID
 /// left with it, `{0, id, ''}` otherwise.
 pub(crate) const LEAVE_LUA: &str = concat!(
     stream_lua!(),
     r#"
-repair(tonumber(ARGV[4]), ARGV[2], tonumber(ARGV[3]))
+repair(tonumber(ARGV[3]), tonumber(ARGV[2]))
 if redis.call('EXISTS', KEYS[1]) == 0 and redis.call('EXISTS', KEYS[3]) == 0 then
   return {-1, '', ''}
 end
@@ -166,20 +181,18 @@ if redis.call('HINCRBY', KEYS[2], pid, -1) > 0 then
 end
 redis.call('HDEL', KEYS[2], pid)
 redis.call('HDEL', KEYS[1], pid)
-local ev = ARGV[2] .. '\nleave\n\n'
-announce(pid, ev, tonumber(ARGV[3]))
-return {1, pid, ev}
+return {1, pid, announce(pid, 'leave', '', '', tonumber(ARGV[2]))}
 "#
 );
 
 /// A session is touched. KEYS: as [`JOIN_LUA`]. ARGV: session, TTL (ms), key
-/// lifetime (ms), announcement ID, lease (ms). Returns 1; 0 when the session
+/// lifetime (ms), lease (ms). Returns 1; 0 when the session
 /// is not in the stream (nothing is added); 2 when it is but its ID's info is
 /// missing (the node adds it again, which announces nothing).
 pub(crate) const TOUCH_LUA: &str = concat!(
     stream_lua!(),
     r#"
-repair(tonumber(ARGV[2]), ARGV[4], tonumber(ARGV[5]))
+repair(tonumber(ARGV[2]), tonumber(ARGV[4]))
 local pid = redis.call('HGET', KEYS[3], ARGV[1])
 if not pid or not redis.call('ZSCORE', KEYS[4], ARGV[1]) then
   return 0
@@ -195,13 +208,13 @@ return 1
 
 /// A restored session takes over the presence of the session it restores.
 /// KEYS: as [`JOIN_LUA`]. ARGV: previous session, session, TTL (ms), key
-/// lifetime (ms), announcement ID, lease (ms). Returns `{1, id, info}` for
+/// lifetime (ms), lease (ms). Returns `{1, id, info}` for
 /// the presence the session now holds in the stream (a call run again finds
 /// it moved already), or `{0, '', ''}` when neither session is in the stream.
 pub(crate) const MOVE_LUA: &str = concat!(
     stream_lua!(),
     r#"
-repair(tonumber(ARGV[3]), ARGV[5], tonumber(ARGV[6]))
+repair(tonumber(ARGV[3]), tonumber(ARGV[5]))
 local prev = redis.call('HGET', KEYS[3], ARGV[1])
 if prev then
   redis.call('HDEL', KEYS[3], ARGV[1])
@@ -223,24 +236,24 @@ return {1, pid, redis.call('HGET', KEYS[1], pid) or 'null'}
 
 /// Removes the sessions whose deadline has passed, at most ARGV[1], and
 /// claims for one lease the announcements due again. KEYS: as [`JOIN_LUA`].
-/// ARGV: the limit, announcement ID, lease (ms), TTL (ms), when the stream
-/// was claimed, how old that claim may be (ms). Returns `{left, again,
+/// ARGV: the limit, lease (ms), TTL (ms), when the stream was claimed, how
+/// old that claim may be (ms). Returns `{left, again,
 /// next}`: `{id, announcement}` pairs of the leaves and of the announcements
 /// to deliver again, and the next deadline or redelivery (-1 when nothing is
 /// left: the keys are gone; -2 when the claim is too old: nothing done).
 pub(crate) const EXPIRE_LUA: &str = concat!(
     stream_lua!(),
     r#"
-local grace = tonumber(ARGV[3])
-if now - tonumber(ARGV[5]) > tonumber(ARGV[6]) then
+local grace = tonumber(ARGV[2])
+if now - tonumber(ARGV[4]) > tonumber(ARGV[5]) then
   -- A late request (held in the network past its timeout): the claim is
   -- stale, and passes may be holding off since.
   return {{}, {}, -2}
 end
-repair(tonumber(ARGV[4]), ARGV[2], grace)
+repair(tonumber(ARGV[3]), grace)
 local expired = redis.call('ZRANGEBYSCORE', KEYS[4], '-inf', '(' .. string.format('%d', now), 'LIMIT', 0, ARGV[1])
 local left = {}
-for i, sid in ipairs(expired) do
+for _, sid in ipairs(expired) do
   redis.call('ZREM', KEYS[4], sid)
   local pid = redis.call('HGET', KEYS[3], sid)
   if pid then
@@ -248,9 +261,7 @@ for i, sid in ipairs(expired) do
     if redis.call('HINCRBY', KEYS[2], pid, -1) <= 0 then
       redis.call('HDEL', KEYS[2], pid)
       redis.call('HDEL', KEYS[1], pid)
-      local ev = ARGV[2] .. ':' .. i .. '\nleave\n\n'
-      announce(pid, ev, grace)
-      left[#left + 1] = {pid, ev}
+      left[#left + 1] = {pid, announce(pid, 'leave', '', '', grace)}
     end
   end
 end
@@ -500,7 +511,8 @@ struct Queue {
     finished: bool,
 }
 
-/// An announcement recorded in Redis: `<id>\n<join|leave>\n<socket>\n<info>`.
+/// An announcement recorded in Redis: `<seq>\n<join|leave>\n<socket>\n<info>`
+/// (its number, see the module docs).
 struct Announcement {
     stream: String,
     pid: String,
@@ -508,6 +520,10 @@ struct Announcement {
 }
 
 impl Announcement {
+    fn seq(&self) -> u64 {
+        self.stored.split('\n').next().and_then(|n| n.parse().ok()).unwrap_or(0)
+    }
+
     fn event(&self) -> (PresenceEvent, Option<String>) {
         let mut parts = self.stored.splitn(4, '\n');
         let (_id, kind, exclude, info) = (parts.next(), parts.next(), parts.next(), parts.next());
@@ -609,7 +625,7 @@ impl Presence {
 
     fn join_call(&self, keys: &Keys, stream: &str, sid: &str, joined: &Joined) -> Call {
         let mut a = args(&[sid, &joined.pid, &joined.info]);
-        a.extend([arg(self.timing.ttl_ms), arg(self.timing.lifetime_ms), token().into_bytes()]);
+        a.extend([arg(self.timing.ttl_ms), arg(self.timing.lifetime_ms)]);
         a.push(joined.exclude.clone().unwrap_or_default().into_bytes());
         a.push(arg(self.timing.lease_ms));
         Self::script(Lua::Join, keys.presence(stream), a)
@@ -660,17 +676,13 @@ impl Presence {
         result
     }
 
-    /// Delivers an announcement on this thread (a join without the socket it
-    /// skips, D-136), then queues its acknowledgement.
+    /// Delivers an announcement with its number on this thread (a join
+    /// without the socket it skips, D-136), then queues its acknowledgement.
     fn deliver(&self, a: Announcement) {
         let (ev, exclude) = a.event();
         if let Some(p) = &self.presenter {
-            if ev.kind == PRESENCE_JOIN_TYPE {
-                let _skip = exclude.map(crate::node::JoiningPusherSocket::enter);
-                p.handle_join(&a.stream, &ev);
-            } else {
-                p.handle_leave(&a.stream, &ev);
-            }
+            let _skip = exclude.map(crate::node::JoiningPusherSocket::enter);
+            p.handle_announcement(&a.stream, &ev, a.seq());
         }
         let mut queue = lock(&self.queue);
         if !queue.stopped {
@@ -778,7 +790,7 @@ impl Presence {
             let keys = &inner.keys;
             let streams = [stream.to_owned()];
             let mut a = args(&[sid]);
-            a.extend([token().into_bytes(), arg(self.timing.lease_ms), arg(self.timing.ttl_ms)]);
+            a.extend([arg(self.timing.lease_ms), arg(self.timing.ttl_ms)]);
             let calls = vec![
                 self.index_call(keys, self.timing.lease_ms, &streams),
                 Self::script(Lua::Leave, keys.presence(stream), a),
@@ -885,12 +897,7 @@ impl Presence {
         for (sid, _, restore) in &pending {
             calls.extend(restore.streams.iter().map(|stream| {
                 let mut a = args(&[&restore.prev, sid]);
-                a.extend([
-                    arg(self.timing.ttl_ms),
-                    arg(self.timing.lifetime_ms),
-                    token().into_bytes(),
-                    arg(self.timing.lease_ms),
-                ]);
+                a.extend([arg(self.timing.ttl_ms), arg(self.timing.lifetime_ms), arg(self.timing.lease_ms)]);
                 Self::script(Lua::Move, keys.presence(stream), a)
             }));
         }
@@ -1082,12 +1089,7 @@ impl Presence {
         let indexes = calls.len();
         calls.extend(touches.iter().map(|(sid, stream)| {
             let mut a = args(&[sid]);
-            a.extend([
-                arg(self.timing.ttl_ms),
-                arg(self.timing.lifetime_ms),
-                token().into_bytes(),
-                arg(self.timing.lease_ms),
-            ]);
+            a.extend([arg(self.timing.ttl_ms), arg(self.timing.lifetime_ms), arg(self.timing.lease_ms)]);
             Self::script(Lua::Touch, keys.presence(stream), a)
         }));
         let mut ok = true;
@@ -1257,7 +1259,6 @@ impl Presence {
                 .map(|(stream, _)| {
                     let a = vec![
                         arg(EXPIRE_LIMIT as i64),
-                        token().into_bytes(),
                         arg(self.timing.lease_ms),
                         arg(self.timing.ttl_ms),
                         arg(claimed_at),
@@ -1306,5 +1307,17 @@ impl Presence {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An announcement's number is the first line of what Redis stores.
+    #[test]
+    fn deviation_d143_an_announcement_carries_its_number() {
+        let a = Announcement { stream: "room".into(), pid: "u1".into(), stored: "1796045362193749\njoin\n\n{}".into() };
+        assert_eq!(1_796_045_362_193_749, a.seq());
     }
 }

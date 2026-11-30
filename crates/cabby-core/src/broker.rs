@@ -147,6 +147,18 @@ pub trait Cacheable {
 pub trait Presenter: Send + Sync {
     fn handle_join(&self, stream: &str, msg: &PresenceEvent);
     fn handle_leave(&self, stream: &str, msg: &PresenceEvent);
+    /// A join or leave that a broker shared by several nodes recorded as the
+    /// announcement `seq` of the stream (D-143, see [`DeliveredPresence`]): a
+    /// node sends the number with the event, so that every node delivers it
+    /// once and after the member's earlier ones. By default, as an event
+    /// without a number.
+    fn handle_announcement(&self, stream: &str, msg: &PresenceEvent, _seq: u64) {
+        if msg.kind == PRESENCE_LEAVE_TYPE {
+            self.handle_leave(stream, msg);
+        } else {
+            self.handle_join(stream, msg);
+        }
+    }
 }
 
 /// Presence read options (upstream `PresenceInfoOptions`).
@@ -1268,8 +1280,10 @@ impl Broker for Memory {
 /// NATS connection settings (upstream `nats.NATSConfig`, used by the NATS broker).
 pub use crate::nats::NatsConfig;
 
+mod delivered;
 mod nats;
 
+pub use delivered::DeliveredPresence;
 pub use nats::{JETSTREAM_READY_TIMEOUT, Nats};
 
 mod order;

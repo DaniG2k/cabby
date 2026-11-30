@@ -3,7 +3,9 @@
 //! with its own `join` and `leave` commands. Once one of the application's
 //! answers joins the subscription to presence, its presence is set by the
 //! application's answers until the client unsubscribes; the client's own
-//! `join` and `leave` commands for it change nothing.
+//! `join` and `leave` commands for it change nothing. And how the node
+//! delivers the numbered announcements of a broker shared by several nodes
+//! (D-143): each once, and none after a newer one of the same member.
 //!
 //! A node with the memory broker on a single-node pub/sub (presence events come
 //! back to the node's sessions), an application whose answers enable presence
@@ -440,4 +442,44 @@ fn without_a_presence_stream_the_client_is_told_so_first() {
     assert_eq!(missing, rig.join(&client, "plain", "42", json!({"name": "Sasha"})).expect_err("no stream").0);
     assert_eq!(missing, rig.leave(&client, "plain").expect_err("no stream").0);
     assert_eq!(Vec::<(String, Option<Value>)>::new(), rig.members());
+}
+
+fn announcement(kind: &str, id: &str) -> PresenceEvent {
+    let info = (kind == PRESENCE_JOIN_TYPE).then(|| json!({"name": id}));
+    PresenceEvent { kind: kind.into(), id: id.into(), info }
+}
+
+/// Deviation D-143: the numbered announcements of a broker shared by several
+/// nodes reach the node's sessions once each: a copy (an announcement
+/// delivered again) is dropped, and so is an announcement older than one
+/// already delivered for that member (two nodes' announcements in the other
+/// order). Other members, and events without a number (the memory broker's),
+/// are delivered as they come.
+#[test]
+fn deviation_d143_each_announcement_is_delivered_once_and_in_order() {
+    let rig = rig();
+    let (observer, observer_rx) = rig.session("observer");
+    rig.subscribe(&observer, "enabled");
+    let join = |id: &str| announcement(PRESENCE_JOIN_TYPE, id);
+    let leave = |id: &str| announcement(PRESENCE_LEAVE_TYPE, id);
+
+    rig.node.handle_announcement(STREAM, &join("u1"), 10);
+    rig.node.handle_announcement(STREAM, &join("u1"), 10);
+    rig.node.handle_announcement(STREAM, &leave("u1"), 9);
+    rig.node.handle_announcement(STREAM, &join("u2"), 5);
+    rig.node.handle_announcement(STREAM, &leave("u1"), 11);
+    rig.node.handle_announcement(STREAM, &join("u1"), 10);
+    rig.node.handle_join(STREAM, &join("u3"));
+    rig.node.handle_join(STREAM, &join("u3"));
+    rig.mark("announced");
+    assert_eq!(
+        vec![
+            joined("u1", json!({"name": "u1"})),
+            joined("u2", json!({"name": "u2"})),
+            left("u1"),
+            joined("u3", json!({"name": "u3"})),
+            joined("u3", json!({"name": "u3"})),
+        ],
+        presence_before(&observer_rx, "announced")
+    );
 }

@@ -16,7 +16,9 @@
 //! [`FaultProxy::sever_on`] severs one connection at the moment the server
 //! sends given bytes: they never arrive, and its socket stays half-open.
 //! [`FaultProxy::sever_every_on`] does that to every connection that sends
-//! them, until the proxy is dropped.
+//! them, until the proxy is dropped. [`FaultProxy::start_dropping`] does it
+//! to every request until [`FaultProxy::stop_dropping`]: Redis runs none of
+//! them.
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -37,6 +39,8 @@ pub struct FaultProxy {
     conns: Arc<Mutex<Vec<Arc<Conn>>>>,
     stop: Arc<AtomicBool>,
     frozen: Arc<AtomicBool>,
+    /// See [`FaultProxy::start_dropping`].
+    dropping: Arc<AtomicBool>,
     /// See [`FaultProxy::sever_on`]; taken when it happens.
     sever_on: Arc<Mutex<Option<Vec<u8>>>>,
     /// See [`FaultProxy::sever_every_on`]; kept.
@@ -87,11 +91,13 @@ impl FaultProxy {
         let conns: Arc<Mutex<Vec<Arc<Conn>>>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let frozen = Arc::new(AtomicBool::new(false));
+        let dropping = Arc::new(AtomicBool::new(false));
         let sever_on: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
         let sever_every_on: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
         let cut_after: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
         let (c, st, fz) = (Arc::clone(&conns), Arc::clone(&stop), Arc::clone(&frozen));
-        let (sv, se, ca) = (Arc::clone(&sever_on), Arc::clone(&sever_every_on), Arc::clone(&cut_after));
+        let (sv, se) = (Arc::clone(&sever_on), Arc::clone(&sever_every_on));
+        let (ca, dr) = (Arc::clone(&cut_after), Arc::clone(&dropping));
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 if st.load(Ordering::SeqCst) {
@@ -111,7 +117,8 @@ impl FaultProxy {
                 c.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&conn));
                 // client -> Redis
                 let (mut from_client, cn) = (client.try_clone().expect("clone client"), Arc::clone(&conn));
-                let (f, sv, se, ca) = (Arc::clone(&fz), Arc::clone(&sv), Arc::clone(&se), Arc::clone(&ca));
+                let (f, sv, se) = (Arc::clone(&fz), Arc::clone(&sv), Arc::clone(&se));
+                let (ca, dr) = (Arc::clone(&ca), Arc::clone(&dr));
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 16 * 1024];
                     while let Ok(n @ 1..) = from_client.read(&mut buf) {
@@ -119,7 +126,10 @@ impl FaultProxy {
                         if cn.severed.load(Ordering::SeqCst) {
                             continue; // half-open: swallow everything
                         }
-                        if take_match(&sv, &buf[..n], true) || take_match(&se, &buf[..n], false) {
+                        if dr.load(Ordering::SeqCst)
+                            || take_match(&sv, &buf[..n], true)
+                            || take_match(&se, &buf[..n], false)
+                        {
                             cn.sever();
                             continue;
                         }
@@ -167,7 +177,7 @@ impl FaultProxy {
                 });
             }
         });
-        Self { addr, conns, stop, frozen, sever_on, sever_every_on, cut_after }
+        Self { addr, conns, stop, frozen, dropping, sever_on, sever_every_on, cut_after }
     }
 
     /// Stops forwarding on every connection, both ways, and holds new
@@ -179,6 +189,18 @@ impl FaultProxy {
     /// Resumes forwarding (data held meanwhile is delivered).
     pub fn thaw(&self) {
         self.frozen.store(false, Ordering::SeqCst);
+    }
+
+    /// Until [`FaultProxy::stop_dropping`], drops every request the server
+    /// sends and severs its connection (as [`FaultProxy::sever_on`]): Redis
+    /// runs none of them, and the server's sockets stay open and silent.
+    pub fn start_dropping(&self) {
+        self.dropping.store(true, Ordering::SeqCst);
+    }
+
+    /// Forwards the requests of new connections again.
+    pub fn stop_dropping(&self) {
+        self.dropping.store(false, Ordering::SeqCst);
     }
 
     /// Forwards the next chunk the server sends that contains `bytes` (in one
