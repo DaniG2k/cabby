@@ -61,8 +61,15 @@ key_prefix = "myapp"
 timeout = 5
 ```
 
-Give each application its own prefix to share one Redis between applications. A prefix must
-not be empty or contain `{` or `}`.
+The prefix names the keys of one application: every node of that application uses the same
+one. A prefix must not be empty or contain `{` or `}`.
+
+Give each application its own Redis, and each of its environments too (staging, production). A
+prefix, or another database number, keeps the keys apart, not the broadcasts: broadcasts travel
+over Redis pub/sub, whose channels carry no prefix and are shared by every client of a Redis
+server, whatever database it uses. Two applications on one Redis receive each other's
+broadcasts on streams with the same name; presence events and remote disconnect commands travel
+the same way.
 
 ### Redis ACL
 

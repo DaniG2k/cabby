@@ -33,6 +33,11 @@ Differences from the AnyCable Go server are listed by ID in
   counts the subscribed streams that had no known position and so were not caught up (a stream
   subscribed less than a second before, or again within a minute), and a catch-up interrupted
   by another outage no longer logs that it delivered the missed messages of 0 streams.
+- Docs: a key prefix does not let two applications share one Redis. `docs/redis-broker.md` said
+  to give each application its own prefix; the prefix separates the keys only, and broadcasts,
+  presence events and remote disconnect commands travel over Redis pub/sub, which every Cabby
+  server on the same Redis shares whatever its prefix or database number. Each application, and
+  each environment, needs its own Redis.
 
 ## [0.5.10] - 2026-11-30
 
