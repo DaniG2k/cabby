@@ -1007,12 +1007,13 @@ impl Session {
                     (s.broker.clone(), s.resume_interval, s.node.upgrade())
                 };
                 if let Some(b) = broker {
-                    let touch = || {
-                        let _ = b.touch_session(&self.get_id());
-                    };
                     match node {
-                        Some(node) => node.write_session_cache(self, touch),
-                        None if self.is_authenticated() => touch(),
+                        // Sent by the node's sender thread: a broker that does not
+                        // answer holds no timer thread.
+                        Some(node) => node.queue_session_touch(self),
+                        None if self.is_authenticated() => {
+                            let _ = b.touch_session(&self.get_id());
+                        }
                         None => {}
                     }
                 }

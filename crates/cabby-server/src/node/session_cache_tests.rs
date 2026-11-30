@@ -156,6 +156,16 @@ impl RecordingBroker {
     fn commits_for(&self, sid: &str) -> usize {
         self.writes_for(sid).iter().filter(|w| w.starts_with("commit ")).count()
     }
+
+    /// Waits until `write` (`touch <sid>`, ...) was recorded: touches are
+    /// sent by the node's sender thread.
+    fn wait_for_write(&self, write: &str) {
+        let deadline = Instant::now() + WAIT;
+        while !lock(&self.writes).iter().any(|w| w == write) {
+            assert!(Instant::now() < deadline, "no {write}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 }
 
 impl Broker for RecordingBroker {
@@ -524,7 +534,7 @@ fn authenticated_sessions_are_cached_and_restored() {
     rig.subscribe(&alice, "chat");
     assert!(rig.broker.commits_for("alice-1") >= 1);
     rig.clock.advance(SESSIONS_TTL);
-    assert!(rig.broker.writes_for("alice-1").contains(&"touch alice-1".to_owned()), "kept alive while connected");
+    rig.broker.wait_for_write("touch alice-1");
     rig.drop_connection(&alice);
 
     let (restored, first) = rig.connect("alice-2", None, Some("alice-1"));
@@ -857,9 +867,5 @@ fn a_touch_waiting_for_the_broker_delays_no_ping() {
 
     assert!(ping.as_deref().is_ok_and(|p| p.contains(r#""type":"ping""#)), "bob's ping: {ping:?}");
     assert!(timers_ran, "the timers waited for the touch");
-    let deadline = Instant::now() + WAIT;
-    while !rig.broker.writes_for("alice-1").contains(&"touch alice-1".to_owned()) {
-        assert!(Instant::now() < deadline, "the touch is written once the broker answers");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    rig.broker.wait_for_write("touch alice-1");
 }

@@ -355,6 +355,31 @@ fn sessions() {
     assert_eq!(Ok(None), another_broker.restore_session("test567"));
 }
 
+/// note: Deviation D-069: several sessions are touched in one operation (the node's background touches); an unknown one is skipped; not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn several_sessions_are_touched_in_one_operation() {
+    rb::rust_only();
+    let scope = scope();
+    let mut config = Config::new();
+    config.sessions_ttl = 30;
+    let broker = started(&scope, &config);
+    let keys = ["a", "b"].map(|sid| {
+        broker.commit_session(sid, &TestCacheable(sid.into())).expect("commit");
+        let key = format!("{}:sess:{sid}", scope.prefix);
+        scope.command(&["EXPIRE", &key, "5"]).expect("EXPIRE");
+        key
+    });
+
+    broker.touch_sessions(&["a".into(), "unknown".into(), "b".into()]).expect("touch");
+
+    for key in &keys {
+        let sess = ttl(&scope, key);
+        assert!((25..=30).contains(&sess), "session TTL {sess} of {key}");
+    }
+    assert_eq!(-2, ttl(&scope, &format!("{}:sess:unknown", scope.prefix)), "nothing is created");
+    assert_eq!(Ok(()), broker.touch_sessions(&[]));
+}
+
 /// regression-for: broker/nats_test.go#TestNATSBroker_Sessions
 /// regression-for: broker/nats_test.go#TestNATSBroker_HistorySince_expiration
 /// note: Deviation D-069: the key layout and its TTLs (history_ttl for the history, 10 x history_ttl for the stream's offset and epoch, sessions_ttl); not_observable on Go: AnyCable rejects --broker=redis.

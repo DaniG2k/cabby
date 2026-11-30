@@ -190,6 +190,13 @@ pub trait Broker: Send + Sync {
     fn commit_session(&self, sid: &str, session: &dyn Cacheable) -> Result<(), BrokerError>;
     fn restore_session(&self, sid: &str) -> Result<Option<Vec<u8>>, BrokerError>;
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError>;
+    /// [`Broker::touch_session`] for several sessions, in one request where
+    /// the broker can. The default touches them one by one and stops at the
+    /// first failure (a broker that does not answer would fail the others
+    /// after the same wait).
+    fn touch_sessions(&self, sids: &[String]) -> Result<(), BrokerError> {
+        sids.iter().try_for_each(|sid| self.touch_session(sid))
+    }
     /// Removes the session's state from the cache (upstream `DeleteSession`);
     /// an unknown session is not an error.
     fn delete_session(&self, sid: &str) -> Result<(), BrokerError>;

@@ -1306,6 +1306,13 @@ impl RedisBroker {
         StreamMessage { stream: stream.to_owned(), data: item.data, offset: item.offset, epoch: item.epoch, meta: None }
     }
 
+    /// `EXPIRE` of a session's entry ([`Broker::touch_session`]).
+    fn touch_call(&self, sid: &str) -> Call {
+        let mut c = self.session_call("EXPIRE", sid);
+        c.arg(ttl_secs(self.conf.sessions_ttl));
+        Call::Cmd(c)
+    }
+
     fn session_call(&self, cmd: &str, sid: &str) -> redis::Cmd {
         let mut c = redis::cmd(cmd);
         c.arg(self.inner.keys.session(sid));
@@ -1490,9 +1497,22 @@ impl Broker for RedisBroker {
     }
 
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
-        let mut c = self.session_call("EXPIRE", sid);
-        c.arg(ttl_secs(self.conf.sessions_ttl));
-        self.inner.op(|| "failed to touch session in Redis".to_owned(), vec![Call::Cmd(c)], Mode::RETRY, |_| Ok(()))
+        self.inner.op(
+            || "failed to touch session in Redis".to_owned(),
+            vec![self.touch_call(sid)],
+            Mode::RETRY,
+            |_| Ok(()),
+        )
+    }
+
+    /// One operation: the `EXPIRE`s pipelined (on a cluster, sent at once).
+    fn touch_sessions(&self, sids: &[String]) -> Result<(), BrokerError> {
+        if sids.is_empty() {
+            return Ok(());
+        }
+        let calls = sids.iter().map(|sid| self.touch_call(sid)).collect();
+        let mode = Mode { idempotent: true, parallel: true };
+        self.inner.op(|| format!("failed to touch {} sessions in Redis", sids.len()), calls, mode, |_| Ok(()))
     }
 
     fn delete_session(&self, sid: &str) -> Result<(), BrokerError> {

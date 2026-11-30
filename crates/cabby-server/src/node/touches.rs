@@ -1,0 +1,192 @@
+//! Session cache touches, sent by a background thread.
+//!
+//! A connected session of the extended protocol touches its cache entry
+//! every half of the sessions TTL (its keepalive timer). The timer callbacks
+//! run on the node's task pool, next to every session's ping; a touch that
+//! waited there for a broker that does not answer would hold a pool thread
+//! for the broker's timeout, and enough of them would delay pings. So the
+//! timer only queues the touch here, and one thread per node sends the
+//! queued touches in batches ([`Node::touch_sessions`], one request per
+//! batch where the broker can), as the Redis broker sends presence touches.
+//!
+//! A touch only extends an entry's TTL, so one may be lost: the queue holds
+//! at most [`QUEUE_SIZE`] touches, and a touch that finds it full (the broker
+//! is not keeping up) is dropped and counted; the count is logged at most
+//! once per [`DROP_LOG_INTERVAL`]. A commit, which writes the entry, is never
+//! queued: it runs in the session's command and the next command waits for
+//! it.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+use cabby_core::log_warn;
+use cabby_core::logger::Logger;
+
+use super::{Node, Session};
+
+/// The most touches waiting to be sent.
+pub(super) const QUEUE_SIZE: usize = 8192;
+/// The most touches sent in one batch.
+pub(super) const BATCH: usize = 512;
+/// How often dropped touches are logged at most.
+const DROP_LOG_INTERVAL: Duration = Duration::from_secs(10);
+/// How long the sender thread waits for touches before it exits.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Default)]
+struct State {
+    sessions: VecDeque<Arc<Session>>,
+    /// A sender thread runs.
+    sending: bool,
+    /// Touches dropped since the last log line.
+    dropped: u64,
+    /// When dropped touches were last logged.
+    logged: Option<Instant>,
+}
+
+struct Queue {
+    capacity: usize,
+    state: Mutex<State>,
+    queued: Condvar,
+}
+
+impl Queue {
+    /// The next batch, waiting up to [`IDLE_TIMEOUT`] for one; `None` (and
+    /// the sender is gone) when none came.
+    fn next_batch(&self) -> Option<Vec<Arc<Session>>> {
+        let st = lock(&self.state);
+        let (mut st, _) = self
+            .queued
+            .wait_timeout_while(st, IDLE_TIMEOUT, |st| st.sessions.is_empty())
+            .unwrap_or_else(PoisonError::into_inner);
+        if st.sessions.is_empty() {
+            st.sending = false;
+            return None;
+        }
+        let n = st.sessions.len().min(BATCH);
+        Some(st.sessions.drain(..n).collect())
+    }
+}
+
+/// The node's queue of session cache touches and its sender thread (see the
+/// module docs).
+pub(super) struct Touches {
+    queue: Arc<Queue>,
+    log: Logger,
+}
+
+impl Touches {
+    pub(super) fn new(log: Logger) -> Self {
+        Self::with_capacity(QUEUE_SIZE, log)
+    }
+
+    fn with_capacity(capacity: usize, log: Logger) -> Self {
+        Self { queue: Arc::new(Queue { capacity, state: Mutex::default(), queued: Condvar::new() }), log }
+    }
+
+    /// Queues `session`'s touch, sent on `node`'s behalf by the sender thread
+    /// (started when none runs); dropped when the queue is full.
+    pub(super) fn push(&self, node: &Arc<Node>, session: Arc<Session>) {
+        let mut st = lock(&self.queue.state);
+        if st.sessions.len() >= self.queue.capacity {
+            st.dropped += 1;
+            if st.logged.is_none_or(|at| at.elapsed() >= DROP_LOG_INTERVAL) {
+                let dropped = std::mem::take(&mut st.dropped);
+                st.logged = Some(Instant::now());
+                drop(st);
+                log_warn!(self.log, "session cache touches dropped: the broker is not keeping up", "dropped" => dropped);
+            }
+            return;
+        }
+        st.sessions.push_back(session);
+        if st.sending {
+            drop(st);
+            self.queue.queued.notify_one();
+            return;
+        }
+        st.sending = true;
+        drop(st);
+        let (queue, node) = (Arc::clone(&self.queue), Arc::downgrade(node));
+        let spawned = std::thread::Builder::new().name("cabby-session-touch".into()).spawn(move || send(&queue, &node));
+        if spawned.is_err() {
+            // Out of threads: the next touch tries again.
+            lock(&self.queue.state).sending = false;
+        }
+    }
+}
+
+/// The sender thread: sends the queued touches until none comes for a while
+/// or the node is gone.
+fn send(queue: &Queue, node: &Weak<Node>) {
+    while let Some(batch) = queue.next_batch() {
+        let Some(node) = node.upgrade() else {
+            lock(&queue.state).sending = false;
+            return;
+        };
+        node.touch_sessions(&batch);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::{Config, Connection, ConnectionError};
+
+    struct Silent;
+
+    impl Connection for Silent {
+        fn write(&self, _msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
+            Ok(())
+        }
+        fn write_binary(&self, _msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
+            Ok(())
+        }
+        fn write_ping(&self, _deadline: Instant) -> Result<(), ConnectionError> {
+            Ok(())
+        }
+        fn read(&self) -> Result<Vec<u8>, ConnectionError> {
+            Err(ConnectionError("closed".into()))
+        }
+        fn close(&self, _code: i32, _reason: &str) {}
+    }
+
+    /// Touches past the queue's capacity are dropped and counted; the count
+    /// is logged with the first drop of a period.
+    #[test]
+    fn touches_past_the_capacity_are_dropped_and_counted() {
+        let node = Node::new(Config::new(), Vec::new());
+        let touches = Touches::with_capacity(2, Logger::default());
+        // A sender is "running" but takes nothing: the queue only fills.
+        lock(&touches.queue.state).sending = true;
+        let session = Session::new(&node, Arc::new(Silent), "/cable", None, "s", Vec::new());
+        for _ in 0..5 {
+            touches.push(&node, Arc::clone(&session));
+        }
+        let st = lock(&touches.queue.state);
+        assert_eq!(2, st.sessions.len());
+        assert!(st.logged.is_some(), "the first drop is logged");
+        assert_eq!(2, st.dropped, "the drops after the logged one are counted for the next line");
+    }
+
+    /// The sender sends batches of at most [`BATCH`] touches, in the order
+    /// they were queued, then exits when nothing comes.
+    #[test]
+    fn batches_are_taken_in_order() {
+        let node = Node::new(Config::new(), Vec::new());
+        let queue = Queue { capacity: QUEUE_SIZE, state: Mutex::default(), queued: Condvar::new() };
+        let sessions: Vec<Arc<Session>> = (0..BATCH + 1)
+            .map(|i| Session::new(&node, Arc::new(Silent), "/cable", None, &i.to_string(), Vec::new()))
+            .collect();
+        lock(&queue.state).sessions.extend(sessions.iter().cloned());
+        let first = queue.next_batch().expect("a batch");
+        assert_eq!(BATCH, first.len());
+        assert!(first.iter().zip(&sessions).all(|(a, b)| Arc::ptr_eq(a, b)));
+        let second = queue.next_batch().expect("a batch");
+        assert!(Arc::ptr_eq(&second[0], &sessions[BATCH]));
+    }
+}

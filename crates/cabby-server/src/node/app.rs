@@ -25,6 +25,7 @@ use super::call_context::with_close_context;
 use super::disconnect_queue::context_done;
 use super::revocations::Revocations;
 use super::session::{NOT_RECOVERABLE, decode_cache_entry, go_value_text};
+use super::touches::Touches;
 use super::*;
 use crate::cli::SubscriberHandler;
 use crate::metrics::{Instrumenter, NoopMetrics};
@@ -387,6 +388,15 @@ pub struct Node {
     delivered_presence: DeliveredPresence,
     /// How long cache entries live (milliseconds; see [`Node::set_sessions_ttl`]).
     sessions_ttl_ms: AtomicU64,
+    /// Session cache touches waiting for the sender thread.
+    touches: Touches,
+}
+
+/// What a session that may write its cache entry was authenticated with
+/// ([`Node::cache_write`]).
+struct CacheWrite {
+    identifiers: String,
+    authenticated_at: Option<i64>,
 }
 
 impl std::fmt::Debug for Node {
@@ -413,6 +423,7 @@ impl Node {
 
         let log = Logger::default().with("context", "node");
         let hub = Hub::with_logger(config.hub_gopool_size.max(0) as usize, &log);
+        let touches_log = log.clone();
 
         let registered = metrics.is_some();
         let node = Arc::new(Node {
@@ -434,6 +445,7 @@ impl Node {
             sessions_ttl_ms: AtomicU64::new(
                 u64::try_from(cabby_core::broker::Config::new().sessions_ttl).unwrap_or(0).saturating_mul(1000),
             ),
+            touches: Touches::new(touches_log),
         });
 
         if registered {
@@ -797,16 +809,46 @@ impl Node {
     /// session authenticated before a remote disconnect of its identifiers
     /// leaves its entry as it is (D-084).
     pub(super) fn write_session_cache(&self, s: &Session, write: impl FnOnce()) {
-        if !s.is_resumeable() || !s.is_authenticated() {
-            return;
-        }
-        let (identifiers, authenticated_at) = (s.get_identifiers(), s.authenticated_at());
-        if self.revocations.refuses(&identifiers, authenticated_at, self.clock.now()) {
-            return;
-        }
+        let Some(cache) = self.cache_write(s) else { return };
         write();
-        // A remote disconnect recorded meanwhile outlives the entry just written.
-        self.revocations.extend(&identifiers, authenticated_at, self.clock.now(), self.sessions_ttl());
+        self.cache_written(&cache);
+    }
+
+    /// What `s` was authenticated with, when it may write its cache entry
+    /// (see [`Node::write_session_cache`]).
+    fn cache_write(&self, s: &Session) -> Option<CacheWrite> {
+        if !s.is_resumeable() || !s.is_authenticated() {
+            return None;
+        }
+        let cache = CacheWrite { identifiers: s.get_identifiers(), authenticated_at: s.authenticated_at() };
+        (!self.revocations.refuses(&cache.identifiers, cache.authenticated_at, self.clock.now())).then_some(cache)
+    }
+
+    /// After a cache write: a remote disconnect recorded meanwhile outlives
+    /// the entry just written.
+    fn cache_written(&self, cache: &CacheWrite) {
+        self.revocations.extend(&cache.identifiers, cache.authenticated_at, self.clock.now(), self.sessions_ttl());
+    }
+
+    /// Queues the cache touch of `s` (its keepalive timer): the node's sender
+    /// thread sends it, so the timer never waits for the broker (see
+    /// [`super::touches`]).
+    pub(super) fn queue_session_touch(self: &Arc<Self>, s: &Arc<Session>) {
+        self.touches.push(self, Arc::clone(s));
+    }
+
+    /// Touches the cache entries of those of `sessions` that may write theirs
+    /// ([`Node::write_session_cache`]), in one broker call (the sender
+    /// thread's batch). A failure is the broker's to report; a touch is not
+    /// tried again.
+    pub(super) fn touch_sessions(&self, sessions: &[Arc<Session>]) {
+        let (sids, caches): (Vec<String>, Vec<CacheWrite>) =
+            sessions.iter().filter_map(|s| self.cache_write(s).map(|cache| (s.get_id(), cache))).unzip();
+        if sids.is_empty() {
+            return;
+        }
+        let _ = self.broker().touch_sessions(&sids);
+        caches.iter().for_each(|cache| self.cache_written(cache));
     }
 
     fn commit_session(&self, s: &Arc<Session>) {

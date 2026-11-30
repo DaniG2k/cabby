@@ -48,6 +48,7 @@ mod subscription_state;
 mod tasks;
 #[cfg(test)]
 mod test_support;
+mod touches;
 
 /// The canonical `node.Controller` (defined in `cabby_core::common` because
 /// identity and streams, which live in `cabby-core`, implement or wrap it).
