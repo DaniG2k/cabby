@@ -66,7 +66,7 @@ use std::time::{Duration, Instant};
 
 use cabby_core::broker::{BrokerError, PresenceInfoOptions, Presenter};
 use cabby_core::common::{PRESENCE_INFO_TYPE, PRESENCE_JOIN_TYPE, PRESENCE_LEAVE_TYPE, PresenceEvent, PresenceInfo};
-use cabby_core::log_debug;
+use cabby_core::{log_debug, log_warn};
 use redis::Value;
 
 use super::{Call, Inner, Keys, Lua, Mode, REPORT_GRACE, bytes, err, int, items, lock, log, text, unexpected};
@@ -237,18 +237,20 @@ return {1, pid, redis.call('HGET', KEYS[1], pid) or 'null'}
 /// Removes the sessions whose deadline has passed, at most ARGV[1], and
 /// claims for one lease the announcements due again. KEYS: as [`JOIN_LUA`].
 /// ARGV: the limit, lease (ms), TTL (ms), when the stream was claimed, how
-/// old that claim may be (ms). Returns `{left, again,
-/// next}`: `{id, announcement}` pairs of the leaves and of the announcements
-/// to deliver again, and the next deadline or redelivery (-1 when nothing is
-/// left: the keys are gone; -2 when the claim is too old: nothing done).
+/// old that claim may be (ms). Returns `{left, again, next}`: `{id,
+/// announcement}` pairs of the leaves and of the announcements to deliver
+/// again, and the next deadline or redelivery (-1 when nothing is left: the
+/// keys are gone); `{{}, {}, -2, age}` when the claim is too old (its age
+/// in ms on this node's clock): nothing done.
 pub(crate) const EXPIRE_LUA: &str = concat!(
     stream_lua!(),
     r#"
 local grace = tonumber(ARGV[2])
 if now - tonumber(ARGV[4]) > tonumber(ARGV[5]) then
-  -- A late request (held in the network past its timeout): the claim is
-  -- stale, and passes may be holding off since.
-  return {{}, {}, -2}
+  -- A late request (held in the network past its timeout), or a clock
+  -- apart from the index node's: the claim is stale, and passes may be
+  -- holding off since.
+  return {{}, {}, -2, now - tonumber(ARGV[4])}
 end
 repair(tonumber(ARGV[3]), grace)
 local expired = redis.call('ZRANGEBYSCORE', KEYS[4], '-inf', '(' .. string.format('%d', now), 'LIMIT', 0, ARGV[1])
@@ -385,6 +387,8 @@ return 0
 
 /// How often a node runs an expiry pass (the memory broker's interval).
 const EXPIRE_INTERVAL: Duration = Duration::from_secs(1);
+/// At most one log line per this long about expiries refused as stale claims.
+const STALE_CLAIM_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// When no node claimed for this long (ms), passes hold off for a TTL.
 pub(crate) const GAP_MS: i64 = 2500;
 /// Streams claimed per index call, and the most sessions one stream's
@@ -552,6 +556,8 @@ pub(crate) struct Presence {
     indexed: Mutex<HashMap<String, Instant>>,
     /// A presence call failed: touch every session before the next pass.
     troubled: AtomicBool,
+    /// When an expiry refused as a stale claim was last logged.
+    stale_logged: Mutex<Option<Instant>>,
     started: AtomicBool,
 }
 
@@ -592,6 +598,25 @@ fn try_op(local: &Local) -> Option<MutexGuard<'_, ()>> {
     }
 }
 
+/// What an expiry call returned (see [`EXPIRE_LUA`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Expired {
+    /// The leaves and the announcements to deliver again, as `{id,
+    /// announcement}` pairs, and the next deadline or redelivery (-1:
+    /// nothing is left).
+    Done { left: Vec<(String, String)>, again: Vec<(String, String)>, next: i64 },
+    /// Refused: the claim was this old (ms) on the stream's node.
+    Stale { age_ms: i64 },
+}
+
+fn parse_expired(reply: &Value) -> Option<Expired> {
+    match items(reply)? {
+        [_, _, next, age] if int(next)? == -2 => Some(Expired::Stale { age_ms: int(age)? }),
+        [left, again, next] => Some(Expired::Done { left: pairs(left)?, again: pairs(again)?, next: int(next)? }),
+        _ => None,
+    }
+}
+
 /// `{a, b}` text pairs.
 fn pairs(v: &Value) -> Option<Vec<(String, String)>> {
     items(v)?
@@ -615,6 +640,7 @@ impl Presence {
             finished: Condvar::new(),
             indexed: Mutex::new(HashMap::new()),
             troubled: AtomicBool::new(false),
+            stale_logged: Mutex::new(None),
             started: AtomicBool::new(false),
         }
     }
@@ -1211,6 +1237,28 @@ impl Presence {
         sids.chunks(TOUCH_SESSIONS).all(|chunk| self.touch_batch(inner, chunk))
     }
 
+    /// Logs an expiry refused as a stale claim, at most once a minute;
+    /// whether it logged. Every refusal of a stream is a pass that expired
+    /// nothing there: when they keep coming, presence there no longer
+    /// expires.
+    fn stale_claim(&self, stream: &str, age_ms: i64) -> bool {
+        {
+            let mut logged = lock(&self.stale_logged);
+            if logged.is_some_and(|at| at.elapsed() < STALE_CLAIM_LOG_INTERVAL) {
+                return false;
+            }
+            *logged = Some(Instant::now());
+        }
+        log_warn!(
+            log(),
+            "presence expiry refused as a stale claim: the stream's Redis node received it later than the claim allows (a delayed request, or Redis Cluster nodes whose clocks differ by more than that)",
+            "stream" => stream,
+            "claim_age_ms" => age_ms,
+            "limit_ms" => self.timing.claim_age_ms
+        );
+        true
+    }
+
     /// Forgets the sessions that stopped touching (they disconnected; Redis
     /// expires their presence) and old index records.
     fn forget_stale(&self) {
@@ -1276,18 +1324,18 @@ impl Presence {
             for ((stream, version), reply) in claimed.iter().zip(replies) {
                 // A failed stream is claimed again after its lease.
                 let Ok(reply) = reply else { continue };
-                let parsed = items(&reply).and_then(|i| match i {
-                    [left, again, next] => Some((pairs(left)?, pairs(again)?, int(next)?)),
-                    _ => None,
-                });
-                let Some((left, again, next)) = parsed else {
-                    log_debug!(log(), "unexpected presence expiry reply", "reply" => format!("{reply:?}"));
-                    continue;
+                let (left, again, next) = match parse_expired(&reply) {
+                    Some(Expired::Done { left, again, next }) => (left, again, next),
+                    Some(Expired::Stale { age_ms }) => {
+                        // The stream is claimed again after its lease.
+                        self.stale_claim(stream, age_ms);
+                        continue;
+                    }
+                    None => {
+                        log_debug!(log(), "unexpected presence expiry reply", "reply" => format!("{reply:?}"));
+                        continue;
+                    }
                 };
-                if next == -2 {
-                    // A stale claim: the stream is claimed again after its lease.
-                    continue;
-                }
                 record.extend([stream.as_bytes().to_vec(), version.as_bytes().to_vec(), arg(next)]);
                 deliveries.extend(left.into_iter().chain(again).map(|(pid, stored)| Announcement {
                     stream: stream.clone(),
@@ -1313,6 +1361,41 @@ impl Presence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn array(items: Vec<Value>) -> Value {
+        Value::Array(items)
+    }
+
+    fn bulk(s: &str) -> Value {
+        Value::BulkString(s.as_bytes().to_vec())
+    }
+
+    /// Deviation D-143: an expiry call refused as a stale claim returns the
+    /// claim's age; the others their leaves, redeliveries and next time.
+    #[test]
+    fn deviation_d143_expiry_replies() {
+        let stale = array(vec![array(vec![]), array(vec![]), Value::Int(-2), Value::Int(7300)]);
+        assert_eq!(Some(Expired::Stale { age_ms: 7300 }), parse_expired(&stale));
+        let done =
+            array(vec![array(vec![array(vec![bulk("u1"), bulk("5\nleave\n\n")])]), array(vec![]), Value::Int(-1)]);
+        assert_eq!(
+            Some(Expired::Done { left: vec![("u1".into(), "5\nleave\n\n".into())], again: vec![], next: -1 }),
+            parse_expired(&done)
+        );
+        assert_eq!(None, parse_expired(&array(vec![Value::Int(-2)])));
+    }
+
+    /// Deviation D-143: an expiry refused as a stale claim is logged at most
+    /// once a minute.
+    #[test]
+    fn deviation_d143_a_stale_claim_is_logged_once_a_minute() {
+        let p = Presence::new(None, Timing::new(15, Duration::from_secs(5)));
+        assert!(p.stale_claim("room", 7300));
+        assert!(!p.stale_claim("room", 7400));
+        assert!(!p.stale_claim("hall", 9000));
+        *lock(&p.stale_logged) = Instant::now().checked_sub(STALE_CLAIM_LOG_INTERVAL);
+        assert!(p.stale_claim("hall", 9000));
+    }
 
     /// An announcement's number is the first line of what Redis stores.
     #[test]
