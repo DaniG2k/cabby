@@ -56,6 +56,7 @@ use cabby_core::logger::Logger;
 use cabby_core::toml_config;
 use cabby_core::{log_debug, log_error, log_info, log_warn};
 use redis::Value;
+use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo};
 
 mod presence;
 
@@ -626,8 +627,17 @@ impl ReadMode {
 /// it appended as its last argument when it is sent.
 #[derive(Clone)]
 enum Call {
-    Eval { lua: Lua, keys: Vec<String>, args: Vec<Vec<u8>> },
+    Eval {
+        lua: Lua,
+        keys: Vec<String>,
+        args: Vec<Vec<u8>>,
+    },
     Cmd(redis::Cmd),
+    /// A command every node answers the same way (the server's version, a
+    /// script's digest): on a cluster connection it goes to one node it is
+    /// connected to, so a master that can't be reached doesn't fail it, and
+    /// the reply is that node's, not a map of every master's.
+    AnyNode(redis::Cmd),
 }
 
 /// Why an operation failed, before it is described.
@@ -745,7 +755,7 @@ impl Inner {
 
     fn command(&self, call: &Call, cached: bool, instance: &str) -> redis::Cmd {
         match call {
-            Call::Cmd(c) => c.clone(),
+            Call::Cmd(c) | Call::AnyNode(c) => c.clone(),
             Call::Eval { lua, keys, args } => {
                 let mut c = match self.digests[lua.index()].get().filter(|_| cached) {
                     Some(sha) => {
@@ -879,6 +889,10 @@ impl Inner {
 
     /// Runs one call, falling back to `EVAL` when Redis doesn't know the script.
     async fn exec_one(&self, conn: &mut Commands, call: &Call, instance: &str) -> redis::RedisResult<Value> {
+        if let (Call::AnyNode(cmd), Commands::Cluster(cluster)) = (call, &mut *conn) {
+            let any = RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random);
+            return cluster.route_command(cmd.clone(), any).await;
+        }
         match self.command(call, true, instance).query_async::<Value>(conn).await {
             Err(e) if e.code() == Some("NOSCRIPT") => self.command(call, false, instance).query_async(conn).await,
             other => other,
@@ -993,10 +1007,19 @@ impl Inner {
 
     /// Runs the calls within the operation timeout; the replies come per call.
     fn run(self: &Arc<Self>, calls: Vec<Call>, mode: Mode) -> Result<Vec<redis::RedisResult<Value>>, Failure> {
+        self.run_within(self.timeout, calls, mode)
+    }
+
+    /// [`Inner::run`] within `timeout`.
+    fn run_within(
+        self: &Arc<Self>,
+        timeout: Duration,
+        calls: Vec<Call>,
+        mode: Mode,
+    ) -> Result<Vec<redis::RedisResult<Value>>, Failure> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Failure::Closed);
         }
-        let timeout = self.timeout;
         let expected = calls.len();
         let used = Arc::new(AtomicU64::new(0));
         let task = self.clone().exec(calls, mode, used.clone());
@@ -1042,8 +1065,9 @@ impl Inner {
         result
     }
 
-    /// One operation: runs `calls`, parses the replies and reports failures
-    /// (see [`Inner::failed`]); one failed call fails the operation.
+    /// One operation: runs `calls` within the operation timeout, parses the
+    /// replies and reports failures (see [`Inner::failed`]); one failed call
+    /// fails the operation.
     fn op<T>(
         self: &Arc<Self>,
         what: impl FnOnce() -> String,
@@ -1051,8 +1075,20 @@ impl Inner {
         mode: Mode,
         parse: impl FnOnce(&[Value]) -> Result<T, BrokerError>,
     ) -> Result<T, BrokerError> {
+        self.op_within(self.timeout, what, calls, mode, parse)
+    }
+
+    /// [`Inner::op`] within `timeout`.
+    fn op_within<T>(
+        self: &Arc<Self>,
+        timeout: Duration,
+        what: impl FnOnce() -> String,
+        calls: Vec<Call>,
+        mode: Mode,
+        parse: impl FnOnce(&[Value]) -> Result<T, BrokerError>,
+    ) -> Result<T, BrokerError> {
         let started = Instant::now();
-        let result = self.run(calls, mode).and_then(|replies| {
+        let result = self.run_within(timeout, calls, mode).and_then(|replies| {
             let values = replies.into_iter().collect::<redis::RedisResult<Vec<Value>>>().map_err(Failure::Redis)?;
             parse(&values).map_err(Failure::Reply)
         });
@@ -1265,22 +1301,30 @@ impl Drop for RedisBroker {
 
 impl Broker for RedisBroker {
     /// Loads the scripts and reads the server's version and instance; fails
-    /// when Redis can't be reached within the timeout.
+    /// when Redis can't be reached within the timeout and the connect timeout.
     fn start(&self) -> Result<(), BrokerError> {
+        // On a cluster, the version and the instance check come from one
+        // node, and the scripts are loaded there: the other nodes get them
+        // with `EVAL` when `EVALSHA` finds them missing.
         let mut calls: Vec<Call> = Lua::ALL
             .iter()
             .map(|lua| {
                 let mut c = redis::cmd("SCRIPT");
                 c.arg("LOAD").arg(lua.body());
-                Call::Cmd(c)
+                Call::AnyNode(c)
             })
             .collect();
         for section in ["server", "replication"] {
             let mut info = redis::cmd("INFO");
             info.arg(section);
-            calls.push(Call::Cmd(info));
+            calls.push(Call::AnyNode(info));
         }
-        let (digests, info) = self.inner.op(
+        // Opening a cluster connection waits up to the connect timeout for
+        // each node that doesn't answer; the start waits for it on top of
+        // the operation timeout.
+        let timeout = self.inner.timeout + self.inner.spec.connect_timeout();
+        let (digests, info) = self.inner.op_within(
+            timeout,
             || "failed to start the Redis broker".to_owned(),
             calls,
             Mode::RETRY,

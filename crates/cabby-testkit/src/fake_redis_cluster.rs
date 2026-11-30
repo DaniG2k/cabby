@@ -3,6 +3,9 @@
 //! RESP3), `CLUSTER SLOTS`, `PING`, `SUBSCRIBE`/`UNSUBSCRIBE` and `PUBLISH`
 //! (delivered to its subscribers), and records every `PUBLISH` with the name
 //! of the connection that sent it (`CLIENT SETNAME`, or `SETNAME` in `HELLO`).
+//! It also answers `INFO` and `SCRIPT LOAD` (for the Redis broker's start)
+//! and can report a second master at another address
+//! ([`FakeRedisCluster::with_second_master`]).
 //!
 //! A real cluster node routes keyed commands by slot; clients check that a
 //! pipeline stays within one slot. That client-side check is what the fake
@@ -39,6 +42,13 @@ struct State {
 pub struct FakeRedisCluster {
     addr: SocketAddr,
     state: Arc<Mutex<State>>,
+}
+
+/// The slots the fake owns, and those of a second master.
+#[derive(Clone, Copy)]
+enum Slots {
+    All,
+    Half { second: SocketAddr },
 }
 
 fn bulk(out: &mut Vec<u8>, b: &[u8]) {
@@ -79,6 +89,17 @@ impl FakeRedisCluster {
     /// Starts the node; each `PUBLISH` takes `publish_delay` (so that clients
     /// queue up publications and batch them).
     pub fn start(publish_delay: Duration) -> Self {
+        Self::start_with(publish_delay, Slots::All)
+    }
+
+    /// A node that owns slots 0 to 8191 and reports slots 8192 to 16383 on
+    /// a master at `second` (an address that refuses connections, a frozen
+    /// fault proxy).
+    pub fn with_second_master(second: SocketAddr) -> Self {
+        Self::start_with(Duration::ZERO, Slots::Half { second })
+    }
+
+    fn start_with(publish_delay: Duration, slots: Slots) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("binding the fake cluster");
         let addr = listener.local_addr().expect("fake cluster address");
         let state: Arc<Mutex<State>> = Arc::default();
@@ -89,7 +110,7 @@ impl FakeRedisCluster {
                 let Ok(conn) = conn else { continue };
                 let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
                 let st = Arc::clone(&st);
-                std::thread::spawn(move || serve(id, conn, addr, &st, publish_delay));
+                std::thread::spawn(move || serve(id, conn, addr, slots, &st, publish_delay));
             }
         });
         Self { addr, state }
@@ -115,7 +136,15 @@ impl FakeRedisCluster {
     }
 }
 
-fn serve(id: u64, conn: TcpStream, addr: SocketAddr, state: &Mutex<State>, publish_delay: Duration) {
+/// One `CLUSTER SLOTS` range: `[first, last, [ip, port, id]]`.
+fn slot_range(out: &mut Vec<u8>, first: u16, last: u16, node: SocketAddr, id: u8) {
+    out.extend_from_slice(format!("*3\r\n:{first}\r\n:{last}\r\n*3\r\n").as_bytes());
+    bulk(out, node.ip().to_string().as_bytes());
+    out.extend_from_slice(format!(":{}\r\n", node.port()).as_bytes());
+    bulk(out, &[id; 40]);
+}
+
+fn serve(id: u64, conn: TcpStream, addr: SocketAddr, slots: Slots, state: &Mutex<State>, publish_delay: Duration) {
     let writer: Writer = Arc::new(Mutex::new(conn.try_clone().expect("clone fake cluster connection")));
     lock(state).clients.insert(id, Client { writer: Arc::clone(&writer), resp3: false, name: None });
     let mut reader = BufReader::new(conn);
@@ -161,12 +190,27 @@ fn serve(id: u64, conn: TcpStream, addr: SocketAddr, state: &Mutex<State>, publi
             }
             b"AUTH" | b"SELECT" | b"READONLY" | b"READWRITE" | b"CLIENT" => out.extend_from_slice(b"+OK\r\n"),
             b"PING" => out.extend_from_slice(b"+PONG\r\n"),
-            b"CLUSTER" if args.get(1).is_some_and(|a| a.eq_ignore_ascii_case(b"SLOTS")) => {
-                out.extend_from_slice(b"*1\r\n*3\r\n:0\r\n:16383\r\n*3\r\n");
-                bulk(&mut out, addr.ip().to_string().as_bytes());
-                out.extend_from_slice(format!(":{}\r\n", addr.port()).as_bytes());
-                bulk(&mut out, &[b'a'; 40]);
+            b"CLUSTER" if args.get(1).is_some_and(|a| a.eq_ignore_ascii_case(b"SLOTS")) => match slots {
+                Slots::All => {
+                    out.extend_from_slice(b"*1\r\n");
+                    slot_range(&mut out, 0, 16383, addr, b'a');
+                }
+                Slots::Half { second } => {
+                    out.extend_from_slice(b"*2\r\n");
+                    slot_range(&mut out, 0, 8191, addr, b'a');
+                    slot_range(&mut out, 8192, 16383, second, b'b');
+                }
+            },
+            b"INFO" => {
+                let section = args.get(1).map(|a| a.to_ascii_lowercase());
+                let text: &[u8] = match section.as_deref() {
+                    Some(b"server") => b"# Server\r\nredis_version:7.4.0\r\nrun_id:6dd4\r\n",
+                    Some(b"replication") => b"# Replication\r\nrole:master\r\nmaster_replid:7fd9\r\n",
+                    _ => b"",
+                };
+                bulk(&mut out, text);
             }
+            b"SCRIPT" if args.get(1).is_some_and(|a| a.eq_ignore_ascii_case(b"LOAD")) => bulk(&mut out, &[b'0'; 40]),
             b"SUBSCRIBE" | b"UNSUBSCRIBE" => {
                 let sub = name.as_slice() == b"SUBSCRIBE";
                 let mut st = lock(state);

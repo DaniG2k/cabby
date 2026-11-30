@@ -165,7 +165,8 @@ every positional read. On a connection to a single node (standalone or Sentinel)
 the instance (`INFO server`, `INFO replication`) when it connects and at most once a second
 while it is in use, and passes it to the scripts; on a Redis Cluster connection, the scripts
 read it on the node that holds the stream. If Redis reports no `run_id` or `master_replid`,
-Cabby logs a warning at startup: restart and failover detection is then off.
+Cabby logs a warning at startup (on a Redis Cluster, from the node it reads at startup):
+restart and failover detection is then off.
 
 ## Delivery order
 
@@ -339,8 +340,12 @@ answer in time:
   session with a new join; announcements not yet delivered are lost with it, and so is the leave
   of a member whose sessions were already gone.
 
-At startup, Cabby connects and loads the scripts. If that fails within the timeout, the server
-stops with `failed to start broker, cause: failed to start the Redis broker, cause: ...`.
+At startup, Cabby connects, loads the scripts and reads the Redis version. If that fails within
+the timeout plus the connect timeout (`dial_timeout` in the URL, 5 s by default), the server stops
+with `failed to start broker, cause: failed to start the Redis broker, cause: ...`. On a Redis
+Cluster, the scripts and the version come from one node Cabby is connected to (the other nodes
+get the scripts with `EVAL` on first use), so a master that can't be reached doesn't stop the
+start; opening the connection waits up to the connect timeout for a node that doesn't answer.
 
 When a node's pub/sub connection breaks (Redis pub/sub, or NATS or Postgres pub/sub with this
 broker), the node reads what its streams missed from the broker once it has subscribed again,

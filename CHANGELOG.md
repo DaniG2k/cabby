@@ -111,6 +111,12 @@ Differences from the AnyCable Go server are listed by ID in
   Redis Streams, the Redis broker), with `CLIENT SETNAME` to every node once it is connected; only
   the pub/sub subscriber's connection was named. A node the connection reaches later (after a
   topology change) is not named until Cabby opens the connection again.
+- Redis broker on a Redis Cluster: the startup line names the Redis version (it read `Redis
+  unknown`, with a warning that Redis reports no `run_id`), and a master that can't be reached
+  doesn't fail the start. The version, the instance check and the scripts now come from one node
+  Cabby is connected to; `INFO` went to every master and came back as a map. The start waits for
+  the connection up to the operation timeout plus the connect timeout, since opening a cluster
+  connection waits that long for a node that doesn't answer.
 
 ### Changed
 

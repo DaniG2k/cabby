@@ -4,7 +4,9 @@
 //! pub/sub, so broadcasts reach both nodes. AnyCable rejects
 //! `--broker=redis`, so the Go arm is not observable.
 
+use cabby_testkit::fake_redis_cluster::FakeRedisCluster;
 use cabby_testkit::fake_rpc::Method;
+use cabby_testkit::fault_proxy::FaultProxy;
 use cabby_testkit::redis_broker as rb;
 use cabby_testkit::services;
 use cabby_testkit::sqlite_broker::{self as ext, DEADLINE};
@@ -75,4 +77,56 @@ fn deviation_d069_two_nodes_share_history_and_sessions_through_redis() {
         assert!(out.contains("Redis broker is ready (Redis "), "no startup line in:\n{out}");
     }
     assert!(out_a.contains("context=broker") && out_a.contains("provider=redis"), "{out_a}");
+}
+
+/// The broker's startup line in `output` (`Redis broker is ready (Redis <version>, ...`).
+fn startup_line(output: &str) -> &str {
+    output
+        .lines()
+        .find(|l| l.contains("Redis broker is ready (Redis "))
+        .unwrap_or_else(|| panic!("no startup line in:\n{output}"))
+}
+
+/// Starts a server with the Redis broker on `url` (prefix `prefix`), stops it
+/// and returns its output.
+fn start_and_stop(url: &str, prefix: &str) -> String {
+    let args = [
+        "--broadcast_adapter=http".to_owned(),
+        "--broker=redis".to_owned(),
+        format!("--redis_url={url}"),
+        format!("--redis_broker_key_prefix={prefix}"),
+    ];
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut sut = cabby_testkit::sut::Sut::try_start(&args, &[]).unwrap_or_else(|e| panic!("{e:#}"));
+    ext::stop_gracefully(&mut sut)
+}
+
+/// regression-for: redis/config_test.go#TestCluster
+/// note: Deviation D-069: on a real three-node Redis Cluster, the broker's startup line names the Redis version of a node, and no warning says Redis reports no run_id. Cabby 0.5.9 sent INFO to every master, got a map back, and logged `Redis unknown` and that warning.
+/// note: not_observable on Go: AnyCable rejects --broker=redis (Unsupported broker adapter: redis).
+#[test]
+fn deviation_d069_redis_broker_starts_on_a_redis_cluster() {
+    rb::rust_only();
+    let cluster = services::redis_cluster();
+    let prefix = services::unique("d069start");
+    let output = start_and_stop(&cluster.url, &prefix);
+    let line = startup_line(&output);
+    let version = line.split("(Redis ").nth(1).and_then(|v| v.split(',').next()).unwrap_or_default();
+    assert!(version.starts_with(|c: char| c.is_ascii_digit()), "{line}");
+    assert!(!output.contains("no run_id"), "{output}");
+    cluster.delete_keys(&prefix);
+}
+
+/// regression-for: redis/config_test.go#TestCluster
+/// note: Deviation D-069: the broker starts on a Redis Cluster with one master unreachable (a fake node owning half the slots, the other half on a fault proxy that forwards nothing): it reads the version and loads its scripts on a node it is connected to. Cabby 0.5.9 sent INFO and SCRIPT LOAD to every master, so its start failed.
+/// note: not_observable on Go: AnyCable rejects --broker=redis (Unsupported broker adapter: redis).
+#[test]
+fn deviation_d069_redis_broker_starts_with_a_cluster_master_unreachable() {
+    rb::rust_only();
+    let refused = std::net::TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr");
+    let silent = FaultProxy::start(refused);
+    silent.freeze();
+    let cluster = FakeRedisCluster::with_second_master(silent.addr());
+    let output = start_and_stop(&format!("redis://{}", cluster.addr()), &services::unique("d069half"));
+    assert!(startup_line(&output).contains("(Redis 7.4.0, "), "{output}");
 }

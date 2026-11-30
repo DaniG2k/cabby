@@ -261,6 +261,12 @@ impl ConnectSpec {
         self.tls.as_ref().map(TlsSpec::mode)
     }
 
+    /// How long opening a connection to one node may take (the URL's
+    /// `dial_timeout`, 5 s by default).
+    pub(crate) fn connect_timeout(&self) -> Duration {
+        self.dial_timeout.unwrap_or(Duration::from_secs(5))
+    }
+
     fn certificates(&self) -> Option<TlsCertificates> {
         self.tls.as_ref()?.certificates()
     }
@@ -367,7 +373,7 @@ impl ConnectSpec {
 
     fn connection_config(&self, response_timeout: Option<Duration>) -> AsyncConnectionConfig {
         AsyncConnectionConfig::new()
-            .set_connection_timeout(Some(self.dial_timeout.unwrap_or(Duration::from_secs(5))))
+            .set_connection_timeout(Some(self.connect_timeout()))
             .set_response_timeout(response_timeout)
     }
 
@@ -437,7 +443,7 @@ impl ConnectSpec {
         let nodes: Vec<ConnectionInfo> =
             addrs.iter().map(|a| self.connection_addr(a).into_connection_info()).collect::<RedisResult<_>>()?;
         let mut builder = ClusterClientBuilder::new(nodes)
-            .connection_timeout(self.dial_timeout.unwrap_or(Duration::from_secs(5)))
+            .connection_timeout(self.connect_timeout())
             .response_timeout(response_timeout.unwrap_or(Duration::from_secs(365 * 24 * 3600)))
             .tcp_settings(self.tcp_settings());
         if !self.username.is_empty() {

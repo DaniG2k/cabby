@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 332
+      "cases": 334
     },
     "translation": {
       "reviewed": 919,
@@ -29483,6 +29483,24 @@
         "ef995afb:node/node_test.go#TestRestoreSession"
       ],
       "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::redis_broker::deviation_d069_redis_broker_starts_on_a_redis_cluster",
+      "relation": "regression",
+      "links": [
+        "ef995afb:redis/config_test.go#TestCluster"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::redis_broker::deviation_d069_redis_broker_starts_with_a_cluster_master_unreachable",
+      "relation": "regression",
+      "links": [
+        "ef995afb:redis/config_test.go#TestCluster"
+      ],
+      "reference_status": "not_observable",
       "rust_status": "pass"
     },
     {
