@@ -431,6 +431,10 @@ impl Broker for StubBroker {
         unexpected(&format!("PresenceRemove({stream:?}, ...)"))
     }
 
+    fn presence_replace(&self, stream: &str, _: &str, _: &str, _: Value) -> Result<Option<PresenceEvent>, BrokerError> {
+        unexpected(&format!("PresenceReplace({stream:?}, ...)"))
+    }
+
     fn presence_info(&self, stream: &str, _: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError> {
         match &self.presence_info {
             Some(p) => Ok(p.clone()),

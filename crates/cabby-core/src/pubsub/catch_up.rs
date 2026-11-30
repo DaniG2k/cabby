@@ -1288,6 +1288,9 @@ mod tests {
         fn presence_remove(&self, _: &str, _: &str) -> Result<Option<PresenceEvent>, BrokerError> {
             Ok(None)
         }
+        fn presence_replace(&self, _: &str, _: &str, _: &str, _: Value) -> Result<Option<PresenceEvent>, BrokerError> {
+            Ok(None)
+        }
         fn presence_info(&self, _: &str, _: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError> {
             Ok(PresenceInfo::default())
         }

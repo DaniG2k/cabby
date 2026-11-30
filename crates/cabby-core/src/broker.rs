@@ -226,9 +226,7 @@ pub trait Broker: Send + Sync {
         sid: &str,
         pid: &str,
         info: Value,
-    ) -> Result<Option<PresenceEvent>, BrokerError> {
-        self.presence_add(stream, sid, pid, info)
-    }
+    ) -> Result<Option<PresenceEvent>, BrokerError>;
     fn presence_remove(&self, stream: &str, sid: &str) -> Result<Option<PresenceEvent>, BrokerError>;
     fn presence_info(&self, stream: &str, opts: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError>;
     fn touch_presence(&self, sid: &str) -> Result<(), BrokerError>;
@@ -964,6 +962,62 @@ impl Memory {
     }
 }
 
+impl Memory {
+    /// [`Broker::presence_add`], or with `replace` [`Broker::presence_replace`].
+    fn join_presence(
+        &self,
+        stream: &str,
+        sid: &str,
+        pid: &str,
+        info: Value,
+        replace: bool,
+    ) -> Result<Option<PresenceEvent>, BrokerError> {
+        let deadline = self.inner.now_millis() + self.inner.config.presence_ttl * 1000;
+        let (left, is_new) = {
+            let mut guard = lock(&self.inner.presence);
+            let st = &mut *guard;
+            // Upstream registers the stream and the session before checking
+            // for a presence ID mismatch; keep that order.
+            let stream_presence = st.streams.entry(stream.to_owned()).or_default();
+            let session = st
+                .sessions
+                .entry(sid.to_owned())
+                .or_insert_with(|| PresenceSession { streams: HashMap::new(), deadline });
+            let mut left = None;
+            if let Some(old) = session.streams.get(stream).filter(|old| *old != pid).cloned() {
+                if !replace {
+                    return Err(BrokerError { message: "presence ID mismatch".into() });
+                }
+                if stream_presence.get_mut(&old).is_some_and(|record| record.remove(sid)) {
+                    stream_presence.remove(&old);
+                    left = Some(old);
+                }
+            }
+            session.streams.insert(stream.to_owned(), pid.to_owned());
+
+            let mut is_new = false;
+            let record = stream_presence.entry(pid.to_owned()).or_insert_with(|| {
+                is_new = true;
+                PresenceEntry { info: Value::Null, id: pid.to_owned(), sessions: Vec::new() }
+            });
+            record.add(sid, info.clone());
+            (left, is_new)
+        };
+
+        if let (Some(old), Some(p)) = (left, &self.inner.presenter) {
+            p.handle_leave(stream, &PresenceEvent { kind: PRESENCE_LEAVE_TYPE.into(), id: old, info: None });
+        }
+        if !is_new {
+            return Ok(None);
+        }
+        let ev = PresenceEvent { kind: PRESENCE_JOIN_TYPE.into(), id: pid.to_owned(), info: event_info(&info) };
+        if let Some(p) = &self.inner.presenter {
+            p.handle_join(stream, &ev);
+        }
+        Ok(Some(ev))
+    }
+}
+
 impl MemoryInner {
     fn stream_or_create(&self, name: &str) -> Arc<Memstream> {
         if let Some(s) = read(&self.streams).get(name) {
@@ -1261,39 +1315,17 @@ impl Broker for Memory {
         pid: &str,
         info: Value,
     ) -> Result<Option<PresenceEvent>, BrokerError> {
-        let deadline = self.inner.now_millis() + self.inner.config.presence_ttl * 1000;
-        let is_new = {
-            let mut guard = lock(&self.inner.presence);
-            let st = &mut *guard;
-            // Upstream registers the stream and the session before checking
-            // for a presence ID mismatch; keep that order.
-            let stream_presence = st.streams.entry(stream.to_owned()).or_default();
-            let session = st
-                .sessions
-                .entry(sid.to_owned())
-                .or_insert_with(|| PresenceSession { streams: HashMap::new(), deadline });
-            if session.streams.get(stream).is_some_and(|old| old != pid) {
-                return Err(BrokerError { message: "presence ID mismatch".into() });
-            }
-            session.streams.insert(stream.to_owned(), pid.to_owned());
+        self.join_presence(stream, sid, pid, info, false)
+    }
 
-            let mut is_new = false;
-            let record = stream_presence.entry(pid.to_owned()).or_insert_with(|| {
-                is_new = true;
-                PresenceEntry { info: Value::Null, id: pid.to_owned(), sessions: Vec::new() }
-            });
-            record.add(sid, info.clone());
-            is_new
-        };
-
-        if !is_new {
-            return Ok(None);
-        }
-        let ev = PresenceEvent { kind: PRESENCE_JOIN_TYPE.into(), id: pid.to_owned(), info: event_info(&info) };
-        if let Some(p) = &self.inner.presenter {
-            p.handle_join(stream, &ev);
-        }
-        Ok(Some(ev))
+    fn presence_replace(
+        &self,
+        stream: &str,
+        sid: &str,
+        pid: &str,
+        info: Value,
+    ) -> Result<Option<PresenceEvent>, BrokerError> {
+        self.join_presence(stream, sid, pid, info, true)
     }
 
     fn presence_remove(&self, stream: &str, sid: &str) -> Result<Option<PresenceEvent>, BrokerError> {
@@ -1467,6 +1499,15 @@ impl Broker for Legacy {
         false
     }
     fn presence_add(
+        &self,
+        _stream: &str,
+        _sid: &str,
+        _pid: &str,
+        _info: Value,
+    ) -> Result<Option<PresenceEvent>, BrokerError> {
+        Err(unsupported("presence"))
+    }
+    fn presence_replace(
         &self,
         _stream: &str,
         _sid: &str,

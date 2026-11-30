@@ -509,6 +509,11 @@ impl Broker for MockBroker {
     fn presence_remove(&self, stream: &str, sid: &str) -> BrokerResult<Option<PresenceEvent>> {
         self.mock.call("PresenceRemove", vec![json!(stream), json!(sid)])
     }
+    /// The join Go makes in its place (`PresenceAdd`): a node's first join
+    /// for the application is a replace.
+    fn presence_replace(&self, stream: &str, sid: &str, pid: &str, info: Value) -> BrokerResult<Option<PresenceEvent>> {
+        self.presence_add(stream, sid, pid, info)
+    }
     fn presence_info(&self, stream: &str, _opts: Option<&PresenceInfoOptions>) -> BrokerResult<PresenceInfo> {
         self.mock.call("PresenceInfo", vec![json!(stream), Value::Null])
     }

@@ -336,6 +336,15 @@ impl core_broker::Broker for NodeBroker {
     fn presence_remove(&self, stream: &str, sid: &str) -> Result<Option<PresenceEvent>, BrokerError> {
         self.legacy.presence_remove(stream, sid)
     }
+    fn presence_replace(
+        &self,
+        stream: &str,
+        sid: &str,
+        pid: &str,
+        info: Value,
+    ) -> Result<Option<PresenceEvent>, BrokerError> {
+        self.legacy.presence_replace(stream, sid, pid, info)
+    }
     fn presence_info(&self, stream: &str, opts: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError> {
         self.legacy.presence_info(stream, opts)
     }

@@ -137,16 +137,28 @@ end
 
 /// A session joins. KEYS: pinfo, prefs, psids, pdl, pout, pdue, pseq. ARGV:
 /// session, presence ID, info, TTL (ms), key lifetime (ms), the socket the
-/// join skips (D-136, or empty), lease (ms). Returns `{-1, ''}`
-/// when the session is in the stream with another ID (nothing changes), `{1,
-/// announcement}` when the ID is new to the stream, `{0, ''}` otherwise.
+/// join skips (D-136, or empty), lease (ms), `1` for a replace. When the
+/// session is in the stream with another ID, a join returns `{-1, '', '',
+/// ''}` (nothing changes); a replace removes that ID's share first (its
+/// leave recorded when the session was its last), then joins. Returns `{1,
+/// announcement, left ID, its leave}` when the ID is new to the stream, `{0,
+/// '', left ID, its leave}` otherwise (the last two empty when nothing left).
 pub(crate) const JOIN_LUA: &str = concat!(
     stream_lua!(),
     r#"
 repair(tonumber(ARGV[4]), tonumber(ARGV[7]))
 local old = redis.call('HGET', KEYS[3], ARGV[1])
+local gone, left = '', ''
 if old and old ~= ARGV[2] then
-  return {-1, ''}
+  if ARGV[8] ~= '1' then
+    return {-1, '', '', ''}
+  end
+  if redis.call('HINCRBY', KEYS[2], old, -1) <= 0 then
+    redis.call('HDEL', KEYS[2], old)
+    redis.call('HDEL', KEYS[1], old)
+    gone, left = old, announce(old, 'leave', '', '', tonumber(ARGV[7]))
+  end
+  old = false
 end
 local ev = ''
 if not old then
@@ -159,9 +171,9 @@ redis.call('HSET', KEYS[1], ARGV[2], ARGV[3])
 redis.call('ZADD', KEYS[4], string.format('%d', now + tonumber(ARGV[4])), ARGV[1])
 keep(ARGV[5])
 if ev == '' then
-  return {0, ''}
+  return {0, '', gone, left}
 end
-return {1, ev}
+return {1, ev, gone, left}
 "#
 );
 
@@ -619,6 +631,22 @@ fn try_op(local: &Local) -> Option<MutexGuard<'_, ()>> {
     }
 }
 
+/// Why a join failed: Redis refused it (the session is in the stream with
+/// another ID), or the call failed.
+enum Refused {
+    Mismatch,
+    Failed(BrokerError),
+}
+
+impl Refused {
+    fn into_error(self) -> BrokerError {
+        match self {
+            Refused::Mismatch => err("presence ID mismatch"),
+            Refused::Failed(e) => e,
+        }
+    }
+}
+
 /// What an expiry call returned (see [`EXPIRE_LUA`]).
 #[derive(Debug, PartialEq, Eq)]
 enum Expired {
@@ -670,11 +698,13 @@ impl Presence {
         Call::Eval { lua, keys, args }
     }
 
-    fn join_call(&self, keys: &Keys, stream: &str, sid: &str, joined: &Joined) -> Call {
+    /// A join of `joined`, or with `replace` a replace (see [`JOIN_LUA`]).
+    fn join_call(&self, keys: &Keys, stream: &str, sid: &str, joined: &Joined, replace: bool) -> Call {
         let mut a = args(&[sid, &joined.pid, &joined.info]);
         a.extend([arg(self.timing.ttl_ms), arg(self.timing.lifetime_ms)]);
         a.push(joined.exclude.clone().unwrap_or_default().into_bytes());
         a.push(arg(self.timing.lease_ms));
+        a.push(arg(i64::from(replace)));
         Self::script(Lua::Join, keys.presence(stream), a)
     }
 
@@ -738,8 +768,9 @@ impl Presence {
         }
     }
 
-    /// [`cabby_core::broker::Broker::presence_add`]: the join is reported
-    /// before this returns, on this thread (D-136).
+    /// [`cabby_core::broker::Broker::presence_add`], or with `replace`
+    /// [`cabby_core::broker::Broker::presence_replace`]: the leave and the
+    /// join are reported before this returns, on this thread (D-136).
     pub(crate) fn add(
         &self,
         inner: &Arc<Inner>,
@@ -747,6 +778,7 @@ impl Presence {
         sid: &str,
         pid: &str,
         info: serde_json::Value,
+        replace: bool,
     ) -> Result<Option<PresenceEvent>, BrokerError> {
         let joined = Joined {
             pid: pid.to_owned(),
@@ -754,53 +786,80 @@ impl Presence {
             exclude: crate::node::joining_pusher_socket(),
         };
         let local = self.local(sid);
-        let announcement = {
+        let (left, announcement) = {
             let _op = lock(&local.op);
             // The restore first: the session may hold presence there already.
             // A join that fails with it is not kept (its ID may not match).
             if lock(&local.state).restores(stream) {
                 self.settle(inner, &[(sid, &local)])?;
             }
-            let fresh = {
+            let previous = {
                 let mut state = lock(&local.state);
                 match state.streams.get(stream) {
-                    Some(j) if j.pid != pid => return Err(err("presence ID mismatch")),
-                    other => {
-                        let fresh = other.is_none();
-                        // Kept when the call fails: the next touch adds it if Redis has not.
-                        state.streams.insert(stream.to_owned(), joined.clone());
-                        fresh
-                    }
+                    Some(j) if j.pid != pid && !replace => return Err(err("presence ID mismatch")),
+                    // Kept when the call fails: the next touch adds it if Redis has not.
+                    _ => state.streams.insert(stream.to_owned(), joined.clone()),
                 }
             };
-            let keys = &inner.keys;
-            let streams = [stream.to_owned()];
-            // In order: the index first, so a join that runs is always found.
-            let calls =
-                vec![self.index_call(keys, self.join_within(), &streams), self.join_call(keys, stream, sid, &joined)];
-            let what = || format!("failed to add presence in Redis: stream={stream}");
-            // Not run again after a connection error: a join that ran is
-            // announced from its record.
-            let mut replies = self.batch(inner, what, calls, Mode::ONCE)?.into_iter();
-            if replies.next().is_some_and(|r| r.is_ok()) {
-                self.indexed(&streams);
-            }
-            let reply = replies.next().unwrap_or_else(|| Err(err("no reply")))?;
-            match items(&reply).and_then(|i| Some((int(i.first()?)?, text(i.get(1)?)?))) {
-                Some((-1, _)) => {
-                    if fresh {
-                        lock(&local.state).streams.remove(stream);
-                    }
-                    return Err(err("presence ID mismatch"));
+            let joins = self.join(inner, stream, sid, &joined, replace);
+            if joins.is_err() {
+                // A join that Redis refused is not kept; nor is a replace that
+                // failed, since a touch finds the session there still.
+                let undo = previous.as_ref().map_or_else(|| matches!(joins, Err(Refused::Mismatch)), |p| p.pid != pid);
+                if undo {
+                    let mut state = lock(&local.state);
+                    match previous {
+                        Some(p) => state.streams.insert(stream.to_owned(), p),
+                        None => state.streams.remove(stream),
+                    };
                 }
-                Some((0, _)) => None,
-                Some((1, stored)) => Some(Announcement { stream: stream.to_owned(), pid: pid.to_owned(), stored }),
-                _ => return Err(unexpected("presence join", &reply)),
             }
+            joins.map_err(Refused::into_error)?
         };
+        if let Some(a) = left {
+            self.deliver(a);
+        }
         let Some(a) = announcement else { return Ok(None) };
         self.deliver(a);
         Ok(Some(join_event(pid, event_info(&info))))
+    }
+
+    /// The join script's call with the index first (so a join that runs is
+    /// always found): the announcements of the leave and of the join it
+    /// recorded, if any.
+    fn join(
+        &self,
+        inner: &Arc<Inner>,
+        stream: &str,
+        sid: &str,
+        joined: &Joined,
+        replace: bool,
+    ) -> Result<(Option<Announcement>, Option<Announcement>), Refused> {
+        let keys = &inner.keys;
+        let streams = [stream.to_owned()];
+        let calls = vec![
+            self.index_call(keys, self.join_within(), &streams),
+            self.join_call(keys, stream, sid, joined, replace),
+        ];
+        let what = || format!("failed to add presence in Redis: stream={stream}");
+        // Not run again after a connection error: a join that ran is
+        // announced from its record.
+        let mut replies = self.batch(inner, what, calls, Mode::ONCE).map_err(Refused::Failed)?.into_iter();
+        if replies.next().is_some_and(|r| r.is_ok()) {
+            self.indexed(&streams);
+        }
+        let reply = replies.next().unwrap_or_else(|| Err(err("no reply"))).map_err(Refused::Failed)?;
+        let announcement = |pid: &str, stored: String| {
+            (!stored.is_empty()).then(|| Announcement { stream: stream.to_owned(), pid: pid.to_owned(), stored })
+        };
+        match items(&reply).and_then(|i| match i {
+            [code, stored, gone, left] => Some((int(code)?, text(stored)?, text(gone)?, text(left)?)),
+            _ => None,
+        }) {
+            Some((-1, ..)) => Err(Refused::Mismatch),
+            Some((0 | 1, stored, gone, left)) => Ok((announcement(&gone, left), announcement(&joined.pid, stored))),
+            _ => Err(Refused::Failed(unexpected("presence join", &reply))),
+        }
     }
 
     /// [`cabby_core::broker::Broker::presence_remove`]. A session that holds
@@ -1236,13 +1295,13 @@ impl Presence {
         let mut calls: Vec<Call> =
             streams.chunks(INDEX_STREAMS).map(|c| self.index_call(keys, self.join_within(), c)).collect();
         let indexes = calls.len();
-        calls.extend(joins.iter().map(|(sid, stream, joined)| self.join_call(keys, stream, sid, joined)));
+        calls.extend(joins.iter().map(|(sid, stream, joined)| self.join_call(keys, stream, sid, joined, false)));
         let what = || "failed to add presence back in Redis".to_owned();
         let Ok(replies) = self.batch(inner, what, calls, Mode::ONCE) else { return };
         drop(guards);
         for ((sid, stream, joined), reply) in joins.into_iter().zip(replies.into_iter().skip(indexes)) {
             let stored = reply.ok().and_then(|r| match items(&r)? {
-                [code, stored] if int(code) == Some(1) => text(stored),
+                [code, stored, ..] if int(code) == Some(1) => text(stored),
                 _ => None,
             });
             if let Some(stored) = stored {

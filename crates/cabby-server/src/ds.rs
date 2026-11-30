@@ -2568,6 +2568,15 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         fn presence_remove(&self, stream: &str, sid: &str) -> Result<Option<PresenceEvent>, BrokerError> {
             self.memory.presence_remove(stream, sid)
         }
+        fn presence_replace(
+            &self,
+            stream: &str,
+            sid: &str,
+            pid: &str,
+            info: serde_json::Value,
+        ) -> Result<Option<PresenceEvent>, BrokerError> {
+            self.memory.presence_replace(stream, sid, pid, info)
+        }
         fn presence_info(&self, stream: &str, opts: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError> {
             self.memory.presence_info(stream, opts)
         }

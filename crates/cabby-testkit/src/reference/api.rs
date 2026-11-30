@@ -370,6 +370,15 @@ impl cabby_core::broker::Broker for MockBroker {
     fn presence_remove(&self, _stream: &str, _sid: &str) -> Result<Option<PresenceEvent>, BrokerError> {
         self.unexpected("PresenceRemove")
     }
+    fn presence_replace(
+        &self,
+        _stream: &str,
+        _sid: &str,
+        _pid: &str,
+        _info: Value,
+    ) -> Result<Option<PresenceEvent>, BrokerError> {
+        self.unexpected("PresenceReplace")
+    }
     fn presence_info(&self, stream: &str, opts: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError> {
         // `Some(opts)` is Go's single `WithPresenceInfoOptions(opts)` argument.
         match self.answer(BrokerCall::PresenceInfo { stream: stream.into(), options: usize::from(opts.is_some()) }) {

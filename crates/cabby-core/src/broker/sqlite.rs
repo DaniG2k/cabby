@@ -371,6 +371,16 @@ impl Broker for SqliteBroker {
         self.memory.presence_remove(stream, sid)
     }
 
+    fn presence_replace(
+        &self,
+        stream: &str,
+        sid: &str,
+        pid: &str,
+        info: Value,
+    ) -> Result<Option<PresenceEvent>, BrokerError> {
+        self.memory.presence_replace(stream, sid, pid, info)
+    }
+
     fn presence_info(&self, stream: &str, opts: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError> {
         self.memory.presence_info(stream, opts)
     }

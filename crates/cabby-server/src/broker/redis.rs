@@ -1565,7 +1565,17 @@ impl Broker for RedisBroker {
         pid: &str,
         info: serde_json::Value,
     ) -> Result<Option<PresenceEvent>, BrokerError> {
-        self.presence.add(&self.inner, stream, sid, pid, info)
+        self.presence.add(&self.inner, stream, sid, pid, info, false)
+    }
+
+    fn presence_replace(
+        &self,
+        stream: &str,
+        sid: &str,
+        pid: &str,
+        info: serde_json::Value,
+    ) -> Result<Option<PresenceEvent>, BrokerError> {
+        self.presence.add(&self.inner, stream, sid, pid, info, true)
     }
 
     fn presence_remove(&self, stream: &str, sid: &str) -> Result<Option<PresenceEvent>, BrokerError> {

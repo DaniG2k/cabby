@@ -213,6 +213,15 @@ impl Broker for UnsetBroker {
     fn presence_remove(&self, _stream: &str, _sid: &str) -> Result<Option<PresenceEvent>, BrokerError> {
         Ok(None)
     }
+    fn presence_replace(
+        &self,
+        _stream: &str,
+        _sid: &str,
+        _pid: &str,
+        _info: serde_json::Value,
+    ) -> Result<Option<PresenceEvent>, BrokerError> {
+        Ok(None)
+    }
     fn presence_info(&self, _stream: &str, _opts: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError> {
         Ok(PresenceInfo::default())
     }
@@ -295,6 +304,9 @@ fn filtered(identifier: &str) -> String {
 enum PresenceBy {
     /// A presence event in one of the application's answers.
     Application,
+    /// The application's first join on the subscription: it replaces the
+    /// presence the client set there, if any.
+    ApplicationFirst,
     /// The client: its `join` and `leave` commands, and the presence its `subscribe` carries.
     Client,
 }
@@ -1743,13 +1755,15 @@ impl Node {
 
             if let Some(presence) = &reply.presence {
                 // An answer's join, accepted by the broker or not, gives the
-                // subscription's presence to the application.
-                if presence.kind == PRESENCE_JOIN_TYPE {
-                    dirty |= set_presence_by_application(s, id);
-                }
-                if let Err(e) =
-                    self.handle_presence_reply(s, id, &presence.kind, Some(presence), PresenceBy::Application)
-                {
+                // subscription's presence to the application; the first one
+                // replaces what the client set.
+                let by = if presence.kind == PRESENCE_JOIN_TYPE && set_presence_by_application(s, id) {
+                    dirty = true;
+                    PresenceBy::ApplicationFirst
+                } else {
+                    PresenceBy::Application
+                };
+                if let Err(e) = self.handle_presence_reply(s, id, &presence.kind, Some(presence), by) {
                     log_warn!(s.logger(), "failed to process presence", "err" => e.0);
                 }
             }
@@ -1859,7 +1873,12 @@ impl Node {
                 // The broker keeps the info beyond this message.
                 let info = presence.info.as_ref().map_or(serde_json::Value::Null, cabby_core::gojson::deep::bounded);
                 let _joining = s.is_pusher().then(|| JoiningPusherSocket::enter(sid.clone()));
-                broker.presence_add(&stream, &sid, &presence.id, info).map(|_| ()).map_err(broker_error)
+                let joined = if by == PresenceBy::ApplicationFirst {
+                    broker.presence_replace(&stream, &sid, &presence.id, info)
+                } else {
+                    broker.presence_add(&stream, &sid, &presence.id, info)
+                };
+                joined.map(|_| ()).map_err(broker_error)
             }
             PRESENCE_LEAVE_TYPE => broker.presence_remove(&stream, &sid).map(|_| ()).map_err(broker_error),
             other => Err(NodeError(format!("unknown presence event: {other}"))),

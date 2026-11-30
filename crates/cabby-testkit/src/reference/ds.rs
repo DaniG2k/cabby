@@ -706,6 +706,9 @@ impl Broker for MockBroker {
     fn presence_remove(&self, stream: &str, _: &str) -> Result<Option<PresenceEvent>, BrokerError> {
         Err(self.forbid(format!("PresenceRemove({stream:?}, ...)")))
     }
+    fn presence_replace(&self, stream: &str, _: &str, _: &str, _: Value) -> Result<Option<PresenceEvent>, BrokerError> {
+        Err(self.forbid(format!("PresenceReplace({stream:?}, ...)")))
+    }
     fn presence_info(&self, stream: &str, _: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError> {
         Err(self.forbid(format!("PresenceInfo({stream:?}, ...)")))
     }

@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 394
+      "cases": 396
     },
     "translation": {
       "reviewed": 919,
@@ -28455,6 +28455,15 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::redis_test::presence::a_replace_removes_the_other_id_then_joins",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Presence"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::redis_test::presence::a_stopped_brokers_members_leave_once_with_two_survivors",
       "relation": "regression",
       "links": [
@@ -29394,6 +29403,15 @@
       "links": [
         "ef995afb:broker/memory_test.go#TestMemory_Presence",
         "ef995afb:broker/memory_test.go#TestMemory_expirePresence"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::presence_cluster::the_applications_first_join_replaces_presence_the_client_set_across_servers",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/node_test.go#TestPresence/join_on_perform"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
