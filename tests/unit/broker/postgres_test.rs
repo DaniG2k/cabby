@@ -62,6 +62,11 @@ fn msg(stream: &str, data: &str) -> StreamMessage {
     StreamMessage { stream: stream.into(), data: data.into(), ..Default::default() }
 }
 
+/// The epoch of `stream`, which has messages.
+fn stream_epoch(broker: &PostgresBroker, stream: &str) -> String {
+    broker.peak(stream).expect("peak").expect("a position").epoch
+}
+
 /// regression-for: broker/nats_test.go#TestNATSBroker_HistorySince_expiration
 /// regression-for: broker/memory_test.go#TestMemory_Expire
 /// note: Deviation D-071: the NATS/memory expiry case against the Postgres broker; entries older than history_ttl (database clock) are no longer returned.
@@ -125,6 +130,7 @@ mod test_postgres_broker_history_from {
 
     struct Fixture {
         broker: PostgresBroker,
+        epoch: String,
         _scope: PgScope,
     }
 
@@ -134,7 +140,7 @@ mod test_postgres_broker_history_from {
         for data in ["y", "z", "a", "b", "c", "d", "e"] {
             broker.handle_broadcast(&msg("test", data)).unwrap();
         }
-        Fixture { broker, _scope: scope }
+        Fixture { epoch: stream_epoch(&broker, "test"), broker, _scope: scope }
     }
 
     /// regression-for: broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch
@@ -142,19 +148,19 @@ mod test_postgres_broker_history_from {
     #[test]
     fn with_current_epoch() {
         let f = fixture();
-        let history = f.broker.history_from("test", &f.broker.epoch(), 4).expect("history");
+        let history = f.broker.history_from("test", &f.epoch, 4).expect("history");
         assert_eq!(3, history.len(), "{history:?}");
         assert_eq!((5, "c"), (history[0].offset, history[0].data.as_str()));
         assert_eq!((6, "d"), (history[1].offset, history[1].data.as_str()));
         assert_eq!((7, "e"), (history[2].offset, history[2].data.as_str()));
-        assert!(history.iter().all(|m| m.epoch == f.broker.epoch() && m.stream == "test"));
+        assert!(history.iter().all(|m| m.epoch == f.epoch && m.stream == "test"));
     }
 
     /// regression-for: broker/nats_test.go#TestNATSBroker_HistoryFrom/When_no_new_messages
     #[test]
     fn when_no_new_messages() {
         let f = fixture();
-        let history = f.broker.history_from("test", &f.broker.epoch(), 7).expect("history");
+        let history = f.broker.history_from("test", &f.epoch, 7).expect("history");
         assert_eq!(0, history.len());
     }
 
@@ -162,7 +168,7 @@ mod test_postgres_broker_history_from {
     #[test]
     fn when_no_stream() {
         let f = fixture();
-        let history = f.broker.history_from("unknown", &f.broker.epoch(), 4);
+        let history = f.broker.history_from("unknown", &f.epoch, 4);
         assert_eq!("stream not found", history.unwrap_err().message);
     }
 
@@ -172,7 +178,7 @@ mod test_postgres_broker_history_from {
     fn with_unknown_epoch() {
         let f = fixture();
         let err = f.broker.history_from("test", "unknown", 4).unwrap_err();
-        assert_eq!(format!("unknown epoch: unknown, current: {}", f.broker.epoch()), err.message);
+        assert_eq!(format!("unknown epoch: unknown, current: {}", f.epoch), err.message);
     }
 
     /// regression-for: broker/memory_test.go#TestMemstream_filterByOffset
@@ -180,7 +186,7 @@ mod test_postgres_broker_history_from {
     #[test]
     fn with_an_offset_past_the_latest() {
         let f = fixture();
-        let err = f.broker.history_from("test", &f.broker.epoch(), 10).unwrap_err();
+        let err = f.broker.history_from("test", &f.epoch, 10).unwrap_err();
         assert_eq!("requested offset couldn't be found: 10, latest: 7", err.message);
     }
 }
@@ -197,7 +203,7 @@ fn deviation_d071_postgres_history_from_reports_gaps_and_expiry() {
     for data in ["1", "2", "3", "4", "5"] {
         broker.handle_broadcast(&msg("gap", data)).unwrap();
     }
-    let epoch = broker.epoch();
+    let epoch = stream_epoch(&broker, "gap");
 
     let err = broker.history_from("gap", &epoch, 1).unwrap_err();
     assert_eq!("requested offset couldn't be found: 1, lowest: 3", err.message);
@@ -229,7 +235,8 @@ fn deviation_d071_postgres_peak_reports_latest_position() {
 
     let peak = broker.peak("test").expect("peak").expect("position");
     assert_eq!(2, peak.offset);
-    assert_eq!(broker.epoch(), peak.epoch);
+    assert_eq!(6, peak.epoch.len(), "the stream's own epoch: {}", peak.epoch);
+    assert_eq!(vec!["b"], datas(&broker.history_from("test", &peak.epoch, 1).expect("history")));
 
     assert_eq!(None, broker.peak("unknown").expect("peak"));
 }
@@ -319,7 +326,7 @@ fn deviation_d071_postgres_nodes_share_the_epoch() {
 }
 
 /// regression-for: broker/nats_test.go#TestNATSBroker_Epoch
-/// note: Deviation D-071: when the meta and history tables are emptied (as PostgreSQL does to UNLOGGED tables after a crash), the next write or read creates a new epoch; old offsets are then reported as an unknown epoch and the other node picks the new epoch up.
+/// note: Deviation D-071: when the meta and history tables are emptied (as PostgreSQL does to UNLOGGED tables after a crash), the next write or read creates a new shared epoch and the stream starts again at offset 1 in a new epoch of its own; old offsets are then reported as an unknown epoch and the other node picks the new shared epoch up.
 #[test]
 fn deviation_d071_postgres_epoch_rotates_when_tables_are_emptied() {
     let scope = scope();
@@ -328,6 +335,7 @@ fn deviation_d071_postgres_epoch_rotates_when_tables_are_emptied() {
     let other = self::broker(&scope, &new_config(), None);
     broker.handle_broadcast(&msg("s", "before")).unwrap();
     let old = broker.epoch();
+    let before = rec.messages().pop().unwrap();
 
     scope.execute(&format!(
         "TRUNCATE {}, {}, {}, {}",
@@ -341,15 +349,16 @@ fn deviation_d071_postgres_epoch_rotates_when_tables_are_emptied() {
     let new = broker.epoch();
     assert_ne!(old, new, "a new epoch");
     let after = rec.messages().pop().unwrap();
-    assert_eq!((1, new.as_str()), (after.offset, after.epoch.as_str()), "offsets restart with the new epoch");
+    assert_eq!(1, after.offset, "offsets restart");
+    assert_ne!(before.epoch, after.epoch, "in a new epoch");
 
-    let err = other.history_from("s", &old, 1).unwrap_err();
-    assert_eq!(format!("unknown epoch: {old}, current: {new}"), err.message);
+    let err = other.history_from("s", &before.epoch, 1).unwrap_err();
+    assert_eq!(format!("unknown epoch: {}, current: {}", before.epoch, after.epoch), err.message);
     assert_eq!(new, other.refresh_epoch().unwrap());
 }
 
 /// regression-for: broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch
-/// note: Deviation D-071: two nodes broadcasting to one stream concurrently get distinct, gap-free offsets, and every broadcast is fanned out with its offset and the shared epoch.
+/// note: Deviation D-071: two nodes broadcasting to one stream concurrently get distinct, gap-free offsets, and every broadcast is fanned out with its offset and the stream's epoch.
 #[test]
 fn deviation_d071_postgres_offsets_are_monotonic_across_nodes() {
     let scope = scope();
@@ -370,14 +379,15 @@ fn deviation_d071_postgres_offsets_are_monotonic_across_nodes() {
     let mut offsets: Vec<u64> = r1.messages().iter().chain(r2.messages().iter()).map(|m| m.offset).collect();
     offsets.sort_unstable();
     assert_eq!((1..=100).collect::<Vec<u64>>(), offsets);
+    let epoch = stream_epoch(&b1, "shared");
     for (r, tag) in [(&r1, "x"), (&r2, "y")] {
         let mine: Vec<u64> = r.messages().iter().filter(|m| m.data.starts_with(tag)).map(|m| m.offset).collect();
         assert!(mine.windows(2).all(|w| w[0] < w[1]), "a node's offsets increase: {mine:?}");
-        assert!(r.messages().iter().all(|m| m.epoch == b1.epoch()));
+        assert!(r.messages().iter().all(|m| m.epoch == epoch));
     }
-    let history = b2.history_from("shared", &b2.epoch(), 0).unwrap_err();
+    let history = b2.history_from("shared", &epoch, 0).unwrap_err();
     assert_eq!("requested offset couldn't be found: 0, lowest: 1", history.message, "as memory");
-    assert_eq!(99, b2.history_from("shared", &b2.epoch(), 1).unwrap().len());
+    assert_eq!(99, b2.history_from("shared", &epoch, 1).unwrap().len());
 }
 
 /// regression-for: broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch

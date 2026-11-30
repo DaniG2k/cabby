@@ -390,7 +390,8 @@ CREATE UNLOGGED TABLE IF NOT EXISTS "public"."cabby_streams" (
   stream       TEXT PRIMARY KEY,
   max_seq      BIGINT NOT NULL,
   deadline_sec BIGINT NOT NULL,
-  last_ts_sec  BIGINT NOT NULL
+  last_ts_sec  BIGINT NOT NULL,
+  epoch        TEXT
 );
 
 CREATE INDEX IF NOT EXISTS "cabby_streams_deadline_sec" ON "public"."cabby_streams" (deadline_sec);

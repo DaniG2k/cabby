@@ -4,7 +4,8 @@
 //! - **Offsets.** `handle_broadcast` assigns the next offset and stores the
 //!   message in one statement: an upsert of `<prefix>streams` (`max_seq + 1`)
 //!   feeding the insert into `<prefix>history`. The upsert locks the stream's
-//!   row, so offsets are monotonic per stream across nodes.
+//!   row, so offsets are monotonic per stream across nodes. A stream whose
+//!   row was pruned starts again at offset 1, in an epoch of its own.
 //! - **Time.** Timestamps, TTLs and session expiry use the database clock
 //!   (`clock_timestamp()`), so nodes with skewed clocks agree. A stream's
 //!   timestamps never go backwards (`last_ts_sec`), which keeps retained
@@ -12,17 +13,25 @@
 //! - **Reads.** History reads match the memory broker: an entry is retained
 //!   while it is within `history_ttl` and among the last `history_limit`
 //!   offsets; a stream exists until `10 x history_ttl` after its last
-//!   message. `history_from` reports an unknown epoch, a missing stream, an
+//!   message. `history_from` reports a missing stream, an unknown epoch, an
 //!   offset older than the oldest retained one (a gap), an empty stream and
 //!   an offset past the latest one with the memory broker's error texts. Each
-//!   read is one statement, so it sees one consistent snapshot.
-//! - **Epoch.** The first node to start inserts a random epoch into
-//!   `<prefix>meta`; the others get the stored one from the same statement
-//!   (`ON CONFLICT DO UPDATE ... RETURNING`), so all nodes share it, even
-//!   when they create it at the same moment. Reads and writes return the current epoch with
-//!   their results and a background task checks it every second: when the
-//!   row is gone (an `UNLOGGED` table emptied by a database crash), a new
-//!   epoch is created and clients resynchronize.
+//!   read is one statement, so it sees one consistent snapshot. Only offsets
+//!   up to the stream's last one are read: a history row left from an
+//!   earlier run of the stream is never served.
+//! - **Epochs.** Each stream has its own, a random 6-character ID stored in
+//!   its row (`epoch`) when the row is created, so a position names one
+//!   message: when the row is pruned and the stream written again, its new
+//!   offsets come in a new epoch, and a position from before is unknown.
+//!   Nothing is kept for a pruned stream. Rows written by Cabby 0.5 have no
+//!   epoch and use the shared one, which is unchanged: the first node to
+//!   start inserts a random 4-character epoch into `<prefix>meta`; the others
+//!   get the stored one from the same statement (`ON CONFLICT DO UPDATE ...
+//!   RETURNING`), so all nodes share it, even when they create it at the
+//!   same moment. Reads and writes return the shared epoch with their
+//!   results and a background task checks it every second: when the row is
+//!   gone (an `UNLOGGED` table emptied by a database crash), a new one is
+//!   created and clients resynchronize.
 //! - **Pruning.** Every 30 s, one node (the one holding a transaction-level
 //!   advisory lock) deletes expired history, streams and sessions and trims
 //!   history beyond `history_limit`, 10000 rows per transaction (each with a
@@ -92,10 +101,15 @@ fn decorate(message: &str, cause: &PgError) -> BrokerError {
     err(format!("{message}, cause: {}", cause.0))
 }
 
-/// A random epoch (the memory broker's 4-character nanoid alphabet).
-fn new_epoch() -> String {
+/// The length of the shared epoch (the memory broker's) and of a stream's
+/// own epoch (the Redis broker's): never equal to each other.
+const SHARED_EPOCH_LEN: usize = 4;
+const STREAM_EPOCH_LEN: usize = 6;
+
+/// A random epoch of `len` characters (the memory broker's nanoid alphabet).
+fn new_epoch(len: usize) -> String {
     const ALPHABET: &[u8] = b"useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
-    let mut bytes = [0u8; 4];
+    let mut bytes = vec![0u8; len];
     let _ = getrandom::fill(&mut bytes);
     bytes.iter().map(|b| ALPHABET[usize::from(b & 63)] as char).collect()
 }
@@ -107,7 +121,8 @@ struct Sql {
     since: String,
     epoch_get: String,
     epoch_ensure: String,
-    /// `$1`: stream names. The epoch, and `[stream, max_seq]` for each live one.
+    /// `$1`: stream names. The shared epoch, and `[stream, max_seq, epoch]`
+    /// for each live one.
     positions: String,
     commit: String,
     restore: String,
@@ -159,42 +174,47 @@ impl Sql {
     fn new(n: &Names) -> Self {
         let (meta, streams, history, sessions) = (n.table(META), n.table(STREAMS), n.table(HISTORY), n.table(SESSIONS));
         let [expired_history, expired_streams, expired_sessions] = expired_rows(n);
-        // $1 stream, $2 history_ttl, $3 history_limit; `kept` is the retained history.
+        // $1 stream, $2 history_ttl, $3 history_limit; `kept` is the retained
+        // history (rows past `max_seq` are left from an earlier run).
         let state = |filter: &str| {
             format!(
                 "WITH clock AS (SELECT {NOW_S} AS now), \
-                 st AS (SELECT s.max_seq FROM {streams} s, clock WHERE s.stream = $1 AND s.deadline_sec >= clock.now), \
+                 st AS (SELECT s.max_seq, s.epoch FROM {streams} s, clock \
+                        WHERE s.stream = $1 AND s.deadline_sec >= clock.now), \
                  kept AS (SELECT h.seq, h.ts_sec, h.data FROM {history} h, st, clock \
-                          WHERE h.stream = $1 AND h.ts_sec >= clock.now - $2 AND h.seq > st.max_seq - $3) \
+                          WHERE h.stream = $1 AND h.ts_sec >= clock.now - $2 AND h.seq > st.max_seq - $3 \
+                          AND h.seq <= st.max_seq) \
                  SELECT (SELECT value FROM {meta} WHERE key = 'epoch'), (SELECT max_seq FROM st), \
                         (SELECT min(seq) FROM kept), (SELECT max(seq) FROM kept), \
                         (SELECT COALESCE(json_agg(json_build_array(seq, data) ORDER BY seq), '[]'::json) \
-                         FROM kept WHERE {filter})::text"
+                         FROM kept WHERE {filter})::text, \
+                        (SELECT epoch FROM st)"
             )
         };
         Self {
             broadcast: format!(
                 "WITH clock AS (SELECT {NOW_S} AS now), \
                  next_seq AS ( \
-                   INSERT INTO {streams} AS s (stream, max_seq, deadline_sec, last_ts_sec) \
-                   SELECT $1, 1, clock.now + $3, clock.now FROM clock \
+                   INSERT INTO {streams} AS s (stream, max_seq, deadline_sec, last_ts_sec, epoch) \
+                   SELECT $1, 1, clock.now + $3, clock.now, $4 FROM clock \
                    ON CONFLICT (stream) DO UPDATE SET max_seq = s.max_seq + 1, \
                      deadline_sec = GREATEST(s.deadline_sec, EXCLUDED.deadline_sec), \
                      last_ts_sec = GREATEST(s.last_ts_sec, EXCLUDED.last_ts_sec) \
-                   RETURNING max_seq, last_ts_sec), \
+                   RETURNING max_seq, last_ts_sec, epoch), \
                  ins AS ( \
                    INSERT INTO {history} (stream, seq, ts_sec, data) \
                    SELECT $1, max_seq, last_ts_sec, $2 FROM next_seq \
                    ON CONFLICT (stream, seq) DO UPDATE SET ts_sec = EXCLUDED.ts_sec, data = EXCLUDED.data \
                    RETURNING seq) \
-                 SELECT ins.seq, (SELECT value FROM {meta} WHERE key = 'epoch') FROM ins"
+                 SELECT ins.seq, (SELECT value FROM {meta} WHERE key = 'epoch'), \
+                        (SELECT epoch FROM next_seq) FROM ins"
             ),
             from: state("seq > $4"),
             since: state("ts_sec >= $4"),
             epoch_get: format!("SELECT value FROM {meta} WHERE key = 'epoch'"),
             positions: format!(
                 "SELECT (SELECT value FROM {meta} WHERE key = 'epoch'), \
-                 (SELECT COALESCE(json_agg(json_build_array(s.stream, s.max_seq)), '[]'::json) FROM {streams} s \
+                 (SELECT COALESCE(json_agg(json_build_array(s.stream, s.max_seq, s.epoch)), '[]'::json) FROM {streams} s \
                   WHERE s.stream = ANY($1) AND s.deadline_sec >= {NOW_S})::text"
             ),
             // DO UPDATE (to the same value) returns the row even when another
@@ -234,10 +254,11 @@ impl Sql {
     }
 }
 
-/// What a history read returns: the epoch, the stream's last offset (when
-/// the stream exists), the retained offsets and the selected entries.
+/// What a history read returns: the stream's epoch (the shared one when the
+/// stream has none, or doesn't exist), its last offset (when it exists), the
+/// retained offsets and the selected entries.
 struct State {
-    epoch: Option<String>,
+    epoch: String,
     max_seq: Option<i64>,
     low: Option<i64>,
     latest: Option<i64>,
@@ -355,9 +376,17 @@ impl PostgresBroker {
         Names::from_config(pg).map(|n| expired_rows(&n)).map_err(err)
     }
 
-    /// The shared epoch as this node last saw it.
+    /// The shared epoch as this node last saw it (the epoch of the streams
+    /// written by Cabby 0.5; others have their own).
     pub fn epoch(&self) -> String {
         self.inner.epoch()
+    }
+
+    /// One history read of `stream` with `select` (`$4`: `arg`).
+    fn state(&self, select: fn(&Sql) -> &str, stream: &str, arg: i64) -> Result<State, BrokerError> {
+        let name = stream.to_owned();
+        run(&self.inner, |inner| async move { inner.state(select(&inner.sql), &name, arg).await })
+            .map_err(|e| decorate("failed to read history from Postgres", &e))
     }
 
     /// Deletes expired rows now (the background task does it every
@@ -400,7 +429,7 @@ impl Inner {
 
     /// Inserts a new epoch unless one exists; returns the shared one.
     async fn ensure_epoch(&self) -> Result<String, PgError> {
-        let params: Params = vec![Box::new(new_epoch())];
+        let params: Params = vec![Box::new(new_epoch(SHARED_EPOCH_LEN))];
         let rows = self.pool.query(&self.sql.epoch_ensure, &params).await?;
         let epoch: String = rows.first().map(|r| r.get(0)).ok_or_else(|| PgError("no epoch row".into()))?;
         Ok(self.observe_epoch(&epoch))
@@ -428,7 +457,9 @@ impl Inner {
         let entries: String = row.get(4);
         let entries: Vec<(u64, String)> =
             serde_json::from_str(&entries).map_err(|e| PgError(format!("unexpected history rows: {e}")))?;
-        Ok(State { epoch: row.get(0), max_seq: row.get(1), low: row.get(2), latest: row.get(3), entries })
+        let (shared, own): (Option<String>, Option<String>) = (row.get(0), row.get(5));
+        let shared = self.epoch_or_new(shared).await?;
+        Ok(State { epoch: own.unwrap_or(shared), max_seq: row.get(1), low: row.get(2), latest: row.get(3), entries })
     }
 
     fn messages(stream: &str, epoch: &str, entries: Vec<(u64, String)>) -> Vec<StreamMessage> {
@@ -446,14 +477,20 @@ impl Inner {
 
     async fn add(&self, msg: &StreamMessage) -> Result<StreamMessage, PgError> {
         let deadline = ttl(self.conf.history_ttl).saturating_mul(10);
-        let params: Params = vec![Box::new(msg.stream.clone()), Box::new(msg.data.clone()), Box::new(deadline)];
+        let params: Params = vec![
+            Box::new(msg.stream.clone()),
+            Box::new(msg.data.clone()),
+            Box::new(deadline),
+            Box::new(new_epoch(STREAM_EPOCH_LEN)),
+        ];
         let rows = self.pool.query_coded(&self.sql.broadcast, &params).await.map_err(|e| match e.code {
             Some(code) if unstorable(&code) => PgError(format!("{UNSTORABLE}: {}", e.error.0)),
             _ => e.error,
         })?;
         let row = rows.first().ok_or_else(|| PgError("no offset returned".into()))?;
         let seq: i64 = row.get(0);
-        let epoch = self.epoch_or_new(row.get(1)).await?;
+        let shared = self.epoch_or_new(row.get(1)).await?;
+        let epoch = row.get::<_, Option<String>>(2).unwrap_or(shared);
         Ok(StreamMessage { offset: u64::try_from(seq).unwrap_or(0), epoch, ..msg.clone() })
     }
 
@@ -708,20 +745,13 @@ impl Broker for PostgresBroker {
     }
 
     fn history_from(&self, stream: &str, epoch: &str, offset: u64) -> Result<Vec<StreamMessage>, BrokerError> {
-        let name = stream.to_owned();
-        let arg = i64::try_from(offset).unwrap_or(i64::MAX);
-        let (current, st) = run(&self.inner, |inner| async move {
-            let st = inner.state(&inner.sql.from, &name, arg).await?;
-            let current = inner.epoch_or_new(st.epoch.clone()).await?;
-            Ok((current, st))
-        })
-        .map_err(|e| decorate("failed to read history from Postgres", &e))?;
-
-        if current != epoch {
-            return Err(err(format!("unknown epoch: {epoch}, current: {current}")));
-        }
+        let st = self.state(|s| &s.from, stream, i64::try_from(offset).unwrap_or(i64::MAX))?;
+        // A stream that doesn't exist has no epoch of its own to compare with.
         if st.max_seq.is_none() {
             return Err(err("stream not found"));
+        }
+        if st.epoch != epoch {
+            return Err(err(format!("unknown epoch: {epoch}, current: {}", st.epoch)));
         }
         let low = st.low.and_then(|l| u64::try_from(l).ok()).unwrap_or(0);
         if low > offset {
@@ -733,21 +763,15 @@ impl Broker for PostgresBroker {
         if offset > latest {
             return Err(err(format!("requested offset couldn't be found: {offset}, latest: {latest}")));
         }
-        Ok(Inner::messages(stream, &current, st.entries))
+        Ok(Inner::messages(stream, &st.epoch, st.entries))
     }
 
     fn history_since(&self, stream: &str, ts: i64) -> Result<Option<Vec<StreamMessage>>, BrokerError> {
-        let name = stream.to_owned();
-        let (current, st) = run(&self.inner, |inner| async move {
-            let st = inner.state(&inner.sql.since, &name, ts).await?;
-            let current = inner.epoch_or_new(st.epoch.clone()).await?;
-            Ok((current, st))
-        })
-        .map_err(|e| decorate("failed to read history from Postgres", &e))?;
+        let st = self.state(|s| &s.since, stream, ts)?;
         if st.max_seq.is_none() {
             return Ok(None);
         }
-        Ok(Some(Inner::messages(stream, &current, st.entries)))
+        Ok(Some(Inner::messages(stream, &st.epoch, st.entries)))
     }
 
     fn commit_session(&self, sid: &str, session: &dyn Cacheable) -> Result<(), BrokerError> {
@@ -807,17 +831,11 @@ impl Broker for PostgresBroker {
     }
 
     fn peak(&self, stream: &str) -> Result<Option<StreamMessage>, BrokerError> {
-        let name = stream.to_owned();
-        let (current, st) = run(&self.inner, |inner| async move {
-            // No entries are selected past the last offset.
-            let st = inner.state(&inner.sql.from, &name, i64::MAX).await?;
-            let current = inner.epoch_or_new(st.epoch.clone()).await?;
-            Ok((current, st))
-        })
-        .map_err(|e| decorate("failed to read history from Postgres", &e))?;
+        // No entries are selected past the last offset.
+        let st = self.state(|s| &s.from, stream, i64::MAX)?;
         match st.latest.and_then(|l| u64::try_from(l).ok()) {
             Some(offset) if st.max_seq.is_some() && offset > 0 => {
-                Ok(Some(StreamMessage { offset, epoch: current, ..Default::default() }))
+                Ok(Some(StreamMessage { offset, epoch: st.epoch, ..Default::default() }))
             }
             _ => Ok(None),
         }
@@ -827,8 +845,9 @@ impl Broker for PostgresBroker {
         true
     }
 
-    /// One query for all of `streams`: their `max_seq` (by primary key) and
-    /// the epoch. Reads no message; a stream without a live row is empty.
+    /// One query for all of `streams`: their `max_seq` and epoch (by primary
+    /// key) and the shared epoch. Reads no message; a stream without a live
+    /// row is empty.
     fn stream_positions(&self, streams: &[&str]) -> Result<Vec<StreamPosition>, BrokerError> {
         if streams.is_empty() {
             return Ok(Vec::new());
@@ -843,16 +862,20 @@ impl Broker for PostgresBroker {
             Ok((epoch.map(|e| inner.observe_epoch(&e)), found))
         })
         .map_err(|e| decorate("failed to read stream positions from Postgres", &e))?;
-        let found: std::collections::HashMap<String, i64> = serde_json::from_str::<Vec<(String, i64)>>(&found)
-            .map_err(|e| err(format!("unexpected stream rows from Postgres: {e}")))?
-            .into_iter()
-            .collect();
+        let found: std::collections::HashMap<String, (i64, Option<String>)> =
+            serde_json::from_str::<Vec<(String, i64, Option<String>)>>(&found)
+                .map_err(|e| err(format!("unexpected stream rows from Postgres: {e}")))?
+                .into_iter()
+                .map(|(stream, seq, own)| (stream, (seq, own)))
+                .collect();
         Ok(streams
             .iter()
-            .map(|stream| match (found.get(*stream).and_then(|&seq| u64::try_from(seq).ok()), &epoch) {
-                (Some(offset), Some(epoch)) if offset > 0 => StreamPosition::At { epoch: epoch.clone(), offset },
-                (Some(_), _) => StreamPosition::Unknown,
-                (None, _) => StreamPosition::Empty,
+            .map(|stream| match found.get(*stream) {
+                Some((seq, own)) => match (u64::try_from(*seq).ok(), own.as_ref().or(epoch.as_ref())) {
+                    (Some(offset), Some(epoch)) if offset > 0 => StreamPosition::At { epoch: epoch.clone(), offset },
+                    _ => StreamPosition::Unknown,
+                },
+                None => StreamPosition::Empty,
             })
             .collect())
     }
@@ -864,9 +887,10 @@ mod tests {
 
     #[test]
     fn epochs_are_short_random_ids() {
-        let e = new_epoch();
+        let e = new_epoch(SHARED_EPOCH_LEN);
         assert_eq!(4, e.len());
-        assert_ne!(new_epoch() + &new_epoch() + &new_epoch(), e.repeat(3));
+        assert_ne!(new_epoch(4) + &new_epoch(4) + &new_epoch(4), e.repeat(3));
+        assert_eq!(6, new_epoch(STREAM_EPOCH_LEN).len());
     }
 
     #[test]

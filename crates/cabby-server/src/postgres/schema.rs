@@ -11,6 +11,8 @@
 //!   with a statement-level `AFTER INSERT` trigger notifying `<channel>_in`
 //!   (one notification per insert statement, empty payload);
 //! - `<prefix>streams`, `<prefix>history`, `<prefix>sessions`: the broker.
+//!   `<prefix>streams.epoch` is the stream's own epoch (NULL in rows written
+//!   by Cabby 0.5, which uses the shared one).
 //!
 //! With `unlogged`, every table but the outbox is `UNLOGGED`: PostgreSQL
 //! empties such tables after a crash, the epoch goes with them, and the next
@@ -25,7 +27,12 @@
 //! table is new; on a table that exists it is built in the background after
 //! the start with `CREATE INDEX CONCURRENTLY`, which does not block writers,
 //! by one node at a time, and a build that fails is logged and tried again at
-//! the next start.
+//! the next start. A column added to schema version 1 later
+//! ([`ADDED_COLUMNS`]) is part of a new table; on a table that exists, the
+//! start adds it when it is missing (a change of the catalog only, under the
+//! start's lock limits) and leaves the table alone otherwise. Without
+//! `auto_migrate` a missing column fails the start, naming the statement that
+//! adds it.
 
 use std::time::Duration;
 
@@ -49,6 +56,11 @@ pub(crate) const BROKER_TABLES: &[&str] = &[META, STREAMS, HISTORY, SESSIONS];
 /// Indexes added to schema version 1 after its first release, as `(table,
 /// index name without the prefix)`: older nodes ignore them.
 const ADDED_INDEXES: &[(&str, &str)] = &[(STREAMS, "streams_deadline_sec")];
+
+/// Columns added to schema version 1 after its first release, as `(table,
+/// column, type)`: nullable, so that older nodes, which don't write them,
+/// keep working.
+const ADDED_COLUMNS: &[(&str, &str, &str)] = &[(STREAMS, "epoch", "TEXT")];
 
 /// How long a background build of an added index may take.
 const INDEX_BUILD_TIMEOUT: Duration = Duration::from_secs(600);
@@ -81,7 +93,7 @@ pub(crate) fn ddl(n: &Names) -> Vec<String> {
             n.ingest_channel()
         ),
         format!(
-            "CREATE {unlogged}TABLE IF NOT EXISTS {} (\n  stream       TEXT PRIMARY KEY,\n  max_seq      BIGINT NOT NULL,\n  deadline_sec BIGINT NOT NULL,\n  last_ts_sec  BIGINT NOT NULL\n)",
+            "CREATE {unlogged}TABLE IF NOT EXISTS {} (\n  stream       TEXT PRIMARY KEY,\n  max_seq      BIGINT NOT NULL,\n  deadline_sec BIGINT NOT NULL,\n  last_ts_sec  BIGINT NOT NULL,\n  epoch        TEXT\n)",
             n.table(STREAMS)
         ),
         format!(
@@ -126,6 +138,11 @@ pub(crate) fn version_sql(n: &Names) -> String {
         "INSERT INTO {} (key, value) VALUES ('schema_version', '{SCHEMA_VERSION}') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
         n.table(META)
     )
+}
+
+/// The statement that adds an [`ADDED_COLUMNS`] column to its table.
+fn add_column_sql(n: &Names, table: &str, column: &str, kind: &str) -> String {
+    format!("ALTER TABLE {} ADD COLUMN {column} {kind}", n.table(table))
 }
 
 /// The advisory lock key of a schema and prefix (FNV-1a 64 bits).
@@ -390,6 +407,13 @@ async fn migrate(client: &mut tokio_postgres::Client, n: &Names, limits: &Limits
         }
         tx.batch_execute(&statement).await.map_err(step(&format!("run {}", summary(&statement)), limits.lock))?;
     }
+    // `ADD COLUMN IF NOT EXISTS` would lock the table even when the column exists.
+    for (table, column, kind) in ADDED_COLUMNS {
+        if !column_exists(&tx, &n.table(table), column).await? {
+            let sql = add_column_sql(n, table, column, kind);
+            tx.batch_execute(&sql).await.map_err(step(&format!("run {sql}"), limits.lock))?;
+        }
+    }
     if let Some(version) = stored_version(&tx, n, limits).await?
         && version > SCHEMA_VERSION
     {
@@ -408,6 +432,16 @@ async fn migrate(client: &mut tokio_postgres::Client, n: &Names, limits: &Limits
 /// no lock on it.
 async fn relation_exists(client: &impl tokio_postgres::GenericClient, name: &str) -> Result<bool, PgError> {
     Ok(client.query_one("SELECT to_regclass($1) IS NOT NULL", &[&name]).await.map_err(db)?.get(0))
+}
+
+/// Whether the table of this quoted name has `column`; takes no lock on it.
+async fn column_exists(
+    client: &impl tokio_postgres::GenericClient,
+    table: &str,
+    column: &str,
+) -> Result<bool, PgError> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1) AND attname = $2 AND NOT attisdropped)";
+    Ok(client.query_one(sql, &[&table, &column]).await.map_err(db)?.get(0))
 }
 
 async fn trigger_exists(client: &impl tokio_postgres::GenericClient, n: &Names) -> Result<bool, PgError> {
@@ -434,6 +468,15 @@ async fn check(
             return Err(PgError(format!(
                 "table {} is missing: create it with the DDL in docs/postgres.md or set --postgres_auto_migrate=true",
                 n.table_display(table)
+            )));
+        }
+    }
+    for (table, column, kind) in ADDED_COLUMNS.iter().filter(|(table, ..)| needed.contains(table)) {
+        if !column_exists(&tx, &n.table(table), column).await? {
+            return Err(PgError(format!(
+                "column {column} of table {} is missing: run {} or set --postgres_auto_migrate=true",
+                n.table_display(table),
+                add_column_sql(n, table, column, kind)
             )));
         }
     }
