@@ -2311,4 +2311,36 @@ mod tests {
         f.read_all();
         assert_eq!(vec!["1", "2"], f.handed("s"));
     }
+
+    /// A node that hands live messages to a hub.
+    struct HubNode {
+        broker: Arc<SharedBroker>,
+        hub: Arc<crate::hub::Hub>,
+    }
+
+    impl Handler for HubNode {
+        fn broadcast(&self, msg: &StreamMessage) {
+            self.hub.broadcast_message(msg.clone());
+        }
+        fn execute_remote_command(&self, _cmd: &RemoteCommandMessage) {}
+        fn shared_history(&self) -> Option<Arc<dyn Broker>> {
+            Some(self.broker.clone())
+        }
+    }
+
+    /// Live messages of a tracked stream that wait for a full hub gate (one
+    /// handed over under the stream's lane lock, the others waiting for it)
+    /// leave a multi-threaded runtime to its other tasks.
+    #[test]
+    fn live_messages_waiting_for_the_gate_leave_the_runtime_to_other_tasks() {
+        use crate::hub::test_doubles::{assert_waiting_publishers_leave_the_runtime, held_hub};
+        let held = held_hub();
+        let node = Arc::new(HubNode { broker: SharedBroker::new(100), hub: Arc::clone(&held.0) });
+        let catch_up = CatchUp::with_timing(node, Logger::default(), CATCH_UP_DEADLINE, SEED_DELAY_IN_TESTS);
+        catch_up.start();
+        catch_up.subscribed("s");
+        let lane = catch_up.shared.lane("s").expect("a lane");
+        wait_until("the position is known", || lock(&lane.0).position != StreamPosition::Unknown);
+        assert_waiting_publishers_leave_the_runtime(3, held, move |msg| Handler::broadcast(catch_up.as_ref(), &msg));
+    }
 }

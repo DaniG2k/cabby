@@ -433,6 +433,78 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
+    /// A pool of one worker, busy until `release` gets a message, with its
+    /// buffer full.
+    fn saturated_pool() -> (Arc<GoPool>, mpsc::Sender<()>) {
+        let pool = Arc::new(GoPool::new("t", 1));
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        pool.schedule(Box::new(move || {
+            started_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        }));
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(pool.try_schedule(Box::new(|| {})).is_ok(), "one buffer slot");
+        (pool, release_tx)
+    }
+
+    /// As many schedulers as a multi-threaded runtime has workers wait on a
+    /// saturated pool: other tasks of the runtime still run meanwhile.
+    #[test]
+    fn schedulers_waiting_on_a_saturated_pool_leave_the_runtime_to_other_tasks() {
+        let (pool, release) = saturated_pool();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).build().unwrap();
+        let started = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiting: Vec<_> = (0..2)
+            .map(|_| {
+                let (pool, started, done) = (pool.clone(), started.clone(), done_tx.clone());
+                rt.spawn(async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    pool.schedule(Box::new(move || done.send(()).unwrap()));
+                })
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while started.load(Ordering::SeqCst) < 2 {
+            assert!(Instant::now() < deadline, "the schedulers did not start");
+            std::thread::yield_now();
+        }
+
+        let (tx, rx) = mpsc::channel();
+        rt.spawn(async move { tx.send(()).unwrap() });
+        let ran = rx.recv_timeout(Duration::from_secs(2));
+
+        release.send(()).unwrap();
+        for task in waiting {
+            rt.block_on(task).unwrap();
+        }
+        assert!(ran.is_ok(), "an unrelated task waited for the pool");
+        for _ in 0..2 {
+            done_rx.recv_timeout(Duration::from_secs(5)).expect("the scheduled task runs");
+        }
+    }
+
+    /// A current-thread runtime waits on a saturated pool as a plain thread
+    /// does.
+    #[test]
+    fn a_current_thread_runtime_waits_on_a_saturated_pool() {
+        let (pool, release) = saturated_pool();
+        let (done_tx, done_rx) = mpsc::channel();
+        let scheduler = std::thread::spawn({
+            let pool = pool.clone();
+            move || {
+                let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                rt.block_on(async { pool.schedule(Box::new(move || done_tx.send(()).unwrap())) });
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!scheduler.is_finished(), "scheduled past a saturated pool");
+        release.send(()).unwrap();
+        scheduler.join().expect("no panic");
+        done_rx.recv_timeout(Duration::from_secs(5)).expect("the scheduled task runs");
+    }
+
     #[test]
     fn survives_a_panicking_task() {
         let pool = GoPool::new("t", 1);

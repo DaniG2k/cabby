@@ -284,4 +284,20 @@ mod tests {
         assert_eq!((1..=4000).collect::<Vec<u64>>(), handed.offsets());
         assert_eq!(0, order.lanes());
     }
+
+    /// Broadcasts of one stream whose hand-off waits for a full hub gate (one
+    /// handing over under the stream's lane lock, the others waiting for it)
+    /// leave a multi-threaded runtime to its other tasks.
+    #[test]
+    fn hand_offs_waiting_for_the_gate_leave_the_runtime_to_other_tasks() {
+        use crate::hub::test_doubles::{ToHub, assert_waiting_publishers_leave_the_runtime, held_hub};
+        let held = held_hub();
+        let order = DeliveryOrder::new(Some(Arc::new(ToHub(Arc::clone(&held.0)))));
+        let offsets = AtomicU64::new(0);
+        assert_waiting_publishers_leave_the_runtime(3, held, move |msg| {
+            let ticket = order.begin(&msg.stream);
+            let offset = offsets.fetch_add(1, Ordering::SeqCst) + 1;
+            ticket.deliver(StreamMessage { offset, ..msg });
+        });
+    }
 }

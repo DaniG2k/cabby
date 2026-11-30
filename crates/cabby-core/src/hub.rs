@@ -757,8 +757,158 @@ impl<S: ?Sized> Drop for Hub<S> {
     }
 }
 
+/// Test doubles for callers of a hub gate (the hub's and the brokers' tests).
+#[cfg(test)]
+pub(crate) mod test_doubles {
+    use super::*;
+
+    /// A session whose deliveries wait until the test opens it, then are
+    /// recorded: it holds its gate's loop.
+    pub(crate) struct Held {
+        state: Mutex<(bool, bool)>,
+        changed: Condvar,
+        frames: std::sync::mpsc::Sender<String>,
+    }
+
+    impl Held {
+        /// Waits until the gate's loop is inside a delivery.
+        pub(crate) fn wait_entered(&self) {
+            let st = lock(&self.state);
+            let deadline = std::time::Duration::from_secs(5);
+            let (st, _) = self.changed.wait_timeout_while(st, deadline, |(entered, _)| !*entered).unwrap();
+            assert!(st.0, "the gate's loop took no message");
+        }
+
+        pub(crate) fn open(&self) {
+            lock(&self.state).1 = true;
+            self.changed.notify_all();
+        }
+    }
+
+    impl HubSession for Held {
+        fn get_id(&self) -> String {
+            "held".into()
+        }
+
+        fn get_identifiers(&self) -> String {
+            "held".into()
+        }
+
+        fn send(&self, msg: &EncodedMessage) {
+            let mut st = lock(&self.state);
+            st.0 = true;
+            self.changed.notify_all();
+            while !st.1 {
+                st = self.changed.wait(st).unwrap_or_else(PoisonError::into_inner);
+            }
+            drop(st);
+            let reply: serde_json::Value = serde_json::from_slice(&msg.to_json()).unwrap();
+            let _ = self.frames.send(reply["message"].to_string());
+        }
+
+        fn disconnect_with_message(&self, _msg: &EncodedMessage, _code: &str) {}
+    }
+
+    /// A hub of one gate whose loop is held in a delivery to stream `s` and
+    /// whose queue is full, with the channel the deliveries arrive on.
+    pub(crate) fn held_hub() -> (Arc<Hub>, Arc<Held>, std::sync::mpsc::Receiver<String>) {
+        let (tx, frames) = std::sync::mpsc::channel();
+        let hub: Arc<Hub> = Arc::new(Hub::new(1));
+        let held = Arc::new(Held { state: Mutex::new((false, false)), changed: Condvar::new(), frames: tx });
+        let session: SessionRef = held.clone();
+        hub.add_session(Arc::clone(&session));
+        hub.subscribe_session(&session, "s", "c");
+        hub.broadcast("s", "0");
+        held.wait_entered();
+        for i in 1..=BROADCAST_QUEUE_SIZE {
+            hub.broadcast("s", &i.to_string());
+        }
+        (hub, held, frames)
+    }
+
+    /// The `n` deliveries after the ones [`held_hub`] queued.
+    pub(crate) fn deliveries_after_the_full_queue(frames: &std::sync::mpsc::Receiver<String>, n: usize) -> Vec<String> {
+        let next = || frames.recv_timeout(std::time::Duration::from_secs(5)).expect("a delivery");
+        for i in 0..=BROADCAST_QUEUE_SIZE {
+            assert_eq!(i.to_string(), next());
+        }
+        (0..n).map(|_| next()).collect()
+    }
+
+    pub(crate) fn two_worker_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).build().unwrap()
+    }
+
+    /// Waits (yielding) until `cond` holds; panics after 5 s.
+    pub(crate) fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !cond() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting: {what}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// A broker's broadcaster that hands messages to a hub.
+    pub(crate) struct ToHub(pub(crate) Arc<Hub>);
+
+    impl crate::broker::Broadcaster for ToHub {
+        fn broadcast(&self, msg: &StreamMessage) {
+            self.0.broadcast_message(msg.clone());
+        }
+        fn broadcast_command(&self, _msg: &common::RemoteCommandMessage) {}
+        fn subscribe(&self, _stream: &str) {}
+        fn unsubscribe(&self, _stream: &str) {}
+    }
+
+    /// `publishers` tasks of a two-worker runtime each publish one message
+    /// (`"p<i>"`) to stream `s` of a [`held_hub`] with `publish`, which waits
+    /// for the gate: other tasks of the runtime still run meanwhile, and every
+    /// publication is delivered once the gate catches up.
+    pub(crate) fn assert_waiting_publishers_leave_the_runtime(
+        publishers: usize,
+        (hub, held, frames): (Arc<Hub>, Arc<Held>, std::sync::mpsc::Receiver<String>),
+        publish: impl Fn(StreamMessage) + Send + Sync + 'static,
+    ) {
+        let rt = two_worker_runtime();
+        let publish = Arc::new(publish);
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let waiting: Vec<_> = (0..publishers)
+            .map(|i| {
+                let (publish, started) = (Arc::clone(&publish), Arc::clone(&started));
+                let msg = StreamMessage { stream: "s".into(), data: format!("\"p{i}\""), ..Default::default() };
+                rt.spawn(async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    publish(msg);
+                })
+            })
+            .collect();
+        // Every worker runs a publisher that waits (a publisher never yields
+        // once started); with more publishers than workers, the others run on
+        // the workers a waiting publisher handed over.
+        wait_until("the publishers run", || started.load(Ordering::SeqCst) >= publishers.min(2));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        rt.spawn(async move { tx.send(()).unwrap() });
+        let ran = rx.recv_timeout(std::time::Duration::from_secs(2));
+
+        held.open();
+        for task in waiting {
+            rt.block_on(task).expect("the publisher finishes");
+        }
+        assert!(ran.is_ok(), "an unrelated task waited for the gate");
+        let mut late = deliveries_after_the_full_queue(&frames, publishers);
+        late.sort();
+        let mut sent: Vec<String> = (0..publishers).map(|i| format!("\"p{i}\"")).collect();
+        sent.sort();
+        assert_eq!(sent, late);
+        hub.shutdown();
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_doubles::*;
     use super::*;
 
     #[test]
@@ -1056,6 +1206,92 @@ mod tests {
         assert!(a.closed.load(Ordering::SeqCst) && b.closed.load(Ordering::SeqCst));
         assert!(!failing.closed.load(Ordering::SeqCst));
         assert_eq!(1, hub.size(), "the failing session is still registered");
+        hub.shutdown();
+    }
+
+    /// As many broadcasters as the runtime has workers wait for room in a
+    /// full gate queue: other tasks of the runtime still run meanwhile, and
+    /// the waiting broadcasts are delivered once the gate catches up.
+    #[test]
+    fn broadcasters_waiting_for_a_full_gate_leave_the_runtime_to_other_tasks() {
+        let held = held_hub();
+        let hub = Arc::clone(&held.0);
+        assert_waiting_publishers_leave_the_runtime(2, held, move |msg| hub.broadcast_message(msg));
+    }
+
+    /// Callers that are not a multi-threaded runtime's workers (a plain
+    /// thread, a current-thread runtime, a thread that only entered a
+    /// multi-threaded runtime) wait for room in a full gate queue too, and
+    /// are delivered once it has room.
+    #[test]
+    fn other_callers_wait_for_a_full_gate_queue() {
+        let (hub, held, frames) = held_hub();
+        let entered_rt = two_worker_runtime();
+        let callers = [
+            std::thread::spawn({
+                let hub = Arc::clone(&hub);
+                move || hub.broadcast("s", "\"plain\"")
+            }),
+            std::thread::spawn({
+                let hub = Arc::clone(&hub);
+                move || {
+                    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                    rt.block_on(async { hub.broadcast("s", "\"current\"") });
+                }
+            }),
+            std::thread::spawn({
+                let (hub, handle) = (Arc::clone(&hub), entered_rt.handle().clone());
+                move || {
+                    let _entered = handle.enter();
+                    hub.broadcast("s", "\"entered\"");
+                }
+            }),
+        ];
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(callers.iter().all(|c| !c.is_finished()), "a broadcast went past a full queue");
+
+        held.open();
+        for caller in callers {
+            caller.join().expect("no caller panics");
+        }
+        let mut late = deliveries_after_the_full_queue(&frames, 3);
+        late.sort();
+        assert_eq!(vec!["\"current\"", "\"entered\"", "\"plain\""], late);
+        hub.shutdown();
+    }
+
+    /// Each broadcaster's messages reach the stream in the order it sent
+    /// them, while it waits for room in a full gate queue on a runtime worker.
+    #[test]
+    fn a_broadcasters_messages_keep_their_order_through_a_full_gate_queue() {
+        const EACH: usize = 300;
+        let (hub, held, frames) = held_hub();
+        let rt = two_worker_runtime();
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let senders: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|name| {
+                let (hub, started) = (Arc::clone(&hub), Arc::clone(&started));
+                rt.spawn(async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    for i in 0..EACH {
+                        hub.broadcast("s", &format!("\"{name}{i}\""));
+                    }
+                })
+            })
+            .collect();
+        wait_until("both broadcasters run", || started.load(Ordering::SeqCst) == 2);
+        held.open();
+        for task in senders {
+            rt.block_on(task).expect("the broadcaster finishes");
+        }
+
+        let late = deliveries_after_the_full_queue(&frames, 2 * EACH);
+        for name in ["a", "b"] {
+            let sent: Vec<String> = (0..EACH).map(|i| format!("\"{name}{i}\"")).collect();
+            let got: Vec<String> = late.iter().filter(|m| m.starts_with(&format!("\"{name}"))).cloned().collect();
+            assert_eq!(sent, got, "the order of {name}'s messages");
+        }
         hub.shutdown();
     }
 

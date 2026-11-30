@@ -2297,6 +2297,17 @@ mod tests {
         }
     }
 
+    /// Publishers of one stream that wait for a full hub gate (one holding
+    /// the stream's order lock, the others waiting for it) leave a
+    /// multi-threaded runtime to its other tasks.
+    #[test]
+    fn publishers_of_a_stream_waiting_for_the_gate_leave_the_runtime_to_other_tasks() {
+        use crate::hub::test_doubles::{ToHub, assert_waiting_publishers_leave_the_runtime, held_hub};
+        let held = held_hub();
+        let broker = Memory::new(Some(Arc::new(ToHub(Arc::clone(&held.0)))), None, &Config::new(), TestClock::new());
+        assert_waiting_publishers_leave_the_runtime(3, held, move |msg| broker.handle_broadcast(&msg).unwrap());
+    }
+
     /// A restore that finds its stream removed by the expiry pass installs
     /// nothing and leaves the entries with the caller, so that
     /// `restore_stream` can install them in the stream the map holds (D-087).
