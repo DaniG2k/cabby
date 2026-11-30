@@ -22,14 +22,19 @@ Differences from the AnyCable Go server are listed by ID in
   by a surviving server. Touches are sent in batches by a background thread and never make a
   session wait for Redis; presence that Redis lost comes back with the sessions' next touches.
   Every join and leave is recorded in Redis with the change and delivered at least once: a lost
-  reply or a server that dies at a bad moment no longer loses it. When every server lost Redis for
-  a while, touches come before expiry, so connected members are not announced as leaving. A
-  restored session (`X-ANYCABLE-RESTORE-SID`) keeps its presence on the server that restores it,
-  presence set by the application (0.5.9) holds on every server, also after a restore on another
-  one, and an unsubscribe from a stream without presence costs no round trip. Needs Redis 6 or
-  later; the ACL in [`docs/redis-broker.md`](docs/redis-broker.md#redis-acl) lists the extra
-  commands. The memory and SQLite brokers keep presence per server, and the NATS and Postgres
-  brokers keep none.
+  reply or a server that dies at a bad moment no longer loses it, and each server delivers it to
+  its clients once and in order (the announcement carries a number through pub/sub, and a server
+  drops a copy, or an announcement that arrives after a later one of the same user; it remembers
+  the last 8,192 users for 5 minutes). A session restore that hits a Redis error is completed at
+  the session's next touch instead of the user being announced as leaving; a shutdown acknowledges
+  the announcements its server delivered; an expiry refused as a stale claim (Redis Cluster nodes
+  whose clocks differ) is logged once a minute. When every server lost Redis for a while, touches
+  come before expiry, so connected members are not announced as leaving. A restored session
+  (`X-ANYCABLE-RESTORE-SID`) keeps its presence on the server that restores it, presence set by
+  the application (0.5.9) holds on every server, also after a restore on another one, and an
+  unsubscribe from a stream without presence costs no round trip. Needs Redis 6 or later; the ACL
+  in [`docs/redis-broker.md`](docs/redis-broker.md#redis-acl) lists the extra commands. The memory
+  and SQLite brokers keep presence per server, and the NATS and Postgres brokers keep none.
 - Recovery metrics (D-145): `history_requests_total` (client requests for stream history over
   WebSocket, SSE and Durable Streams), `rejected_history_requests_total` (those answered with
   `reject_history` or `410 Gone`), `history_msg_total` (messages sent from history),

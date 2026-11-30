@@ -105,6 +105,7 @@ a leave is recorded for every listed member and the sessions still touched join 
 | `<prefix>:{s:<stream>}:psids` | hash: session ID -> presence ID | as `pinfo` |
 | `<prefix>:{s:<stream>}:pdl` | sorted set: session ID -> deadline (milliseconds, Redis clock) | as `pinfo` |
 | `<prefix>:{s:<stream>}:pout`, `<prefix>:{s:<stream>}:pdue` | hash: presence ID -> its latest announcement not yet acknowledged; sorted set: presence ID -> when it is delivered again | as `pinfo`, at most an hour after the last announcement; deleted once acknowledged |
+| `<prefix>:{s:<stream>}:pseq` | string: the number of the stream's latest announcement | an hour after the last announcement |
 | `<prefix>:{presence}:due` | sorted set: stream -> when its next session may expire | 2 x `presence_ttl` + 60 s after the last join or expiry pass |
 | `<prefix>:{presence}:ver`, `<prefix>:{presence}:seq` | hash: stream -> version; counter | as `due` |
 | `<prefix>:{presence}:pass` | hash: when a pass last claimed, until when passes hold off | as `due` |
@@ -236,7 +237,10 @@ How it works:
   failed also touches its sessions that still touch before its next pass. An expiry that
   reaches a stream more than `--redis_broker_timeout` + 1 s after its claim (a request held in
   the network) does nothing; on a Redis Cluster this compares the clocks of two nodes, which
-  should agree within a second;
+  should agree within a second. Such a refusal is logged at warning level, at most once a minute
+  (`presence expiry refused as a stale claim`, with the claim's age and the limit): if these
+  keep coming on a Cluster, the nodes' clocks differ by more than the limit and presence on the
+  streams of the node whose clock is ahead does not expire;
 - a touch does not wait for Redis: the node queues it, and a background thread sends the queued
   touches in pipelined batches (one round trip for up to 1024 scripts; on a Redis Cluster, the
   calls of a batch go out at once), with the acknowledgements. It also records again, once per
@@ -246,19 +250,38 @@ How it works:
 changes the member list, and is delivered at least once: by the node that made the change, right
 after it, or, when that node does not acknowledge it within the lease, by an expiry pass of any
 node; a later announcement of the same user replaces one not yet delivered, so a late delivery
-never brings back an outdated state. A delivery is made twice only when a node delivered it and
-then could not acknowledge it (its connection dropped, or it died, in between), or when a
-redelivering node takes longer than the lease. Pub/sub then carries it as any broadcast: Redis
-pub/sub delivers at most once to each node, and a node whose subscription is down while it is
-published misses it. A duplicate join reaches subscribers as a second join of a present member
-(Pusher: a second `member_added`; pusher-js keys its member list by user id, so the list is
-unchanged, but the `member_added` callback runs again); a duplicate leave as the leave of an
-absent member (pusher-js emits nothing for it). A redelivered join skips the joining Pusher
-socket, as the first delivery does (D-136).
+never brings back an outdated state. A node acknowledges what it delivered before it shuts down.
+A delivery is made twice only when a node delivered it and then could not acknowledge it (its
+connection dropped, or it died, in between), or when a redelivering node takes longer than the
+lease. Pub/sub then carries it as any broadcast: Redis pub/sub delivers at most once to each
+node, and a node whose subscription is down while it is published misses it. A redelivered join
+skips the joining Pusher socket, as the first delivery does (D-136).
+
+**Once and in order on each node.** Every announcement gets a number when Redis records it: the
+stream's latest number plus one (`pseq`), and at least the Redis clock in microseconds, so the
+numbers keep growing when `pseq` was lost. The number travels with the announcement through
+pub/sub, and each node delivers an announcement to its clients only when its number is above the
+last one it delivered for that user in that stream. A copy (the same announcement delivered
+twice) is dropped, and so is an announcement that arrives after a later one of the same user:
+pub/sub orders the messages of one node, not those of two nodes, so a leave made on one node and
+the join that follows it on another can reach a third node in the other order. What every node
+delivers last for a user is then what Redis recorded last. A node remembers the last 8,192 users
+it announced, each for 5 minutes, which covers a redelivery after the lease for any
+`--redis_broker_timeout` up to 2 minutes; beyond that memory, a copy reaches clients as before:
+a second join of a present member (Pusher: a second `member_added`; pusher-js keys its member
+list by user id, so the list is unchanged, but the `member_added` callback runs again), or the
+leave of an absent member (pusher-js emits nothing for it). The numbers come from the clock of
+the stream's Redis node only when `pseq` is gone (it lives an hour after the stream's last
+announcement): a failover to a replica that lost `pseq` and whose clock is behind could give
+numbers below ones a node remembers, and that node would drop the announcements until it forgets
+the user.
 
 Presence follows a restored session (`X-ANYCABLE-RESTORE-SID`) to the node that restores it: the
 session's presence moves to the restored session, without an announcement, and that node touches
-it from then on. A subscription whose presence the application set (one of its answers joined it)
+it from then on. When Redis fails during the restore, the node keeps the previous session, the
+new one and the streams, and moves the presence at the session's next touch (or before its next
+join or leave there), so the user is not announced as leaving; a leave whose move fails again
+leaves the presence to expire after the TTL, as after a failed leave. A subscription whose presence the application set (one of its answers joined it)
 keeps that rule on every node: the client's own `join` and `leave` change nothing on any node, also
 after its session is restored on another one, and the application's later joins and leaves reach
 every node once. A client that reconnects without restoring (a Pusher socket, `@cabby/web`'s
@@ -325,7 +348,13 @@ INF Redis broker is ready (Redis 7.4.12, epochs per stream, publishing to Redis 
 The line ends with `, publishing to Redis pub/sub` when the broadcast script publishes
 ([Delivery order](#delivery-order)).
 
-Failed operations are logged at error level with `context=broker provider=redis`.
+Failed operations are logged at error level with `context=broker provider=redis`. An expiry
+refused as a stale claim (see [Presence](#presence)) is logged at warning level, at most once a
+minute:
+
+```text
+WRN presence expiry refused as a stale claim: the stream's Redis node received it later than the claim allows (a delayed request, or Redis Cluster nodes whose clocks differ by more than that) context=broker provider=redis stream=chat/1 claim_age_ms=7300 limit_ms=6000
+```
 
 | Metric | Type | Meaning |
 |---|---|---|
@@ -350,7 +379,10 @@ alone. A stream's presence lives on the same node; the presence index lives on t
 holds the `{presence}` slot, and every join and leave writes it, so that node takes a share of the
 presence traffic. Deadlines are read on the clock of the stream's node and the index on the
 clock of its own node; clocks that differ between nodes delay an expiry by the difference, and
-never make a session that is still touched expire.
+never make a session that is still touched expire. A stream's node whose clock is ahead of the
+index node's by more than `--redis_broker_timeout` + 1 s refuses every expiry as a stale claim
+(logged once a minute, see [Logs and metrics](#logs-and-metrics)), so keep the nodes' clocks in
+sync (NTP).
 
 ### Sentinel and TLS
 
