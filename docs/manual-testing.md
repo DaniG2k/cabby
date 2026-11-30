@@ -32,7 +32,7 @@ You should see, among others (times are in your local time zone):
 
 ```text
 INF Starting Cabby 0.5.11 (AnyCable 1.6.22 compatible) (pid: …, open file limit: …, gomaxprocs: …)
-WRN Server is running in the public mode
+WRN Server is running in the public mode; allowed_origins allows every origin, so pages on any site can open WebSocket connections too (set allowed_origins to limit them)
 INF Accept broadcast requests at http://localhost:8080/_broadcast (no authorization)
 INF Handle WebSocket connections at http://localhost:8080/cable
 INF Handle health requests at http://localhost:8080/health

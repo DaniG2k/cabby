@@ -151,7 +151,22 @@ treated as not set too, with a similar warning. AnyCable 1.6.22 treats the appli
 comma-separated list of the origins whose pages may open WebSocket connections and get CORS
 headers from SSE, Durable Streams, the HTTP broadcast endpoint (`--http_broadcast_cors`) and the
 Pusher REST API. Empty, the default, allows every origin. `cors_hosts` under `[api]` takes the
-same entries for the API's CORS headers. An entry takes one of two forms, compared
+same entries for the API's CORS headers.
+
+A browser sends the user's cookies with a WebSocket connection whatever page opens it. If your
+application authenticates connections with cookies, as Rails applications usually do, a page on any
+site the user visits can then open a connection as that user, unless `allowed_origins` turns it
+away. Rails' own Action Cable server turns other sites' pages away by default; Cabby accepts every
+origin until you set the list. When the WebSocket endpoint accepts every origin (the setting
+empty, or an entry `*` or `https://*`), Cabby logs at startup:
+
+```text
+WRN allowed_origins allows every origin: pages on any site can open WebSocket connections in a user's browser, with the user's cookies. Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your application's origins to silence this warning context=config
+```
+
+With `--public`, the public mode warning says it instead:
+`WRN Server is running in the public mode; allowed_origins allows every origin, so pages on any
+site can open WebSocket connections too (set allowed_origins to limit them)`. An entry takes one of two forms, compared
 case-insensitively:
 
 | Entry | Matches | Doesn't match |

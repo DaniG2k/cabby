@@ -79,7 +79,9 @@ panic message; a Go process ends at the panic), and D-151's
 that fails, and D-152's
 `JetStream consumer failed, creating it again`, `JetStream stream is gone, creating it again`,
 `JetStream stream was made again, copying it from its start`, the warning about messages NATS
-no longer has, and `failed to add message to JetStream stream` (error).
+no longer has, and `failed to add message to JetStream stream` (error), and the startup warning
+`allowed_origins allows every origin: ...` (`context=config`) when the WebSocket endpoint accepts
+every origin outside the public mode.
 
 ## Coverage
 
@@ -175,7 +177,7 @@ call sites are found by the message text (`grep -rn '"<message>"' crates`).
 | `cli/cli.go:170` | INF | `Starting %s %s%s (pid: %d, open file limit: %s, gomaxprocs: %d)` | `crates/cabby-server/src/cli/runner.rs:304` | matched (D-035) | the start line names Cabby |
 | `cli/cli.go:173` | INF | `Using configuration from file: %s` | `crates/cabby-server/src/cli/runner.rs:313` | matched |  |
 | `cli/cli.go:176` | WRN | `Unknown keys in configuration file (ignored): %s` | `crates/cabby-server/src/cli/runner.rs:318` | matched |  |
-| `cli/cli.go:181` | WRN | `Server is running in the public mode` | `crates/cabby-server/src/cli/runner.rs:339` | matched |  |
+| `cli/cli.go:181` | WRN | `Server is running in the public mode` | `crates/cabby-server/src/cli/runner.rs` (`PUBLIC_MODE_WARNING`) | matched (text differs) | when every origin is allowed, the line adds `; allowed_origins allows every origin, so pages on any site can open WebSocket connections too (set allowed_origins to limit them)` |
 | `cli/cli.go:185` | WRN | `Redis server TLS certificate is not verified; set --redis_tls_verify=true to enable ver...` | `crates/cabby-server/src/cli/runner.rs:961` | matched (D-081, D-138) | only with `--redis_tls_verify=false`: Cabby verifies by default |
 | `cli/cli.go:206` | INF | `Handle WebSocket connections at %s%s` | `crates/cabby-server/src/cli/runner.rs:360` | matched |  |
 | `cli/cli.go:227` | INF | `Handle Pusher WebSocket connections at %s%s` | `crates/cabby-server/src/cli/runner.rs:823` | matched |  |

@@ -156,6 +156,13 @@ Differences from the AnyCable Go server are listed by ID in
   masks other secrets (`client="actioncable-v1-json, cabby-token.ey***Iz"`); before, the whole
   header was written, token included. The protocol names and the other entries are logged as
   sent. With `CABBY_FILTER_LOGS=false` the header is logged unmasked.
+- When the WebSocket endpoint accepts every origin (`allowed_origins` empty, the default, or with a
+  `*` entry), startup logs a warning that pages on any site can open WebSocket connections in a
+  user's browser, with the user's cookies, naming the setting: `WRN allowed_origins allows every
+  origin: ... Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your application's
+  origins to silence this warning context=config`. With `--public`, the public mode warning says
+  it instead of a second line. No default changes
+  ([`docs/configuration.md`](docs/configuration.md#allowed-origins)).
 
 ### Fixed
 
