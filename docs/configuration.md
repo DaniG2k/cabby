@@ -99,8 +99,10 @@ see [Sentinel and TLS](redis-broker.md#sentinel-and-tls)), and for `--metrics_na
 (`CABBY_METRICS_NAMESPACE`, `namespace` in `[metrics]`, deviation D-133; see
 [Metrics names](#metrics-names)), and for `--request_id_as_session_id`
 (`CABBY_REQUEST_ID_AS_SESSION_ID`, `request_id_as_session_id` in `[server]`, deviation D-137; see
-[Session ids](#session-ids)), and for `--idle_timeout` (`CABBY_IDLE_TIMEOUT`, `idle_timeout` in
-`[server]`; see [Idle keep-alive connections](#idle-keep-alive-connections)).
+[Session ids](#session-ids)), for `--idle_timeout` (`CABBY_IDLE_TIMEOUT`, `idle_timeout` in
+`[server]`; see [Idle keep-alive connections](#idle-keep-alive-connections)), and for
+`--whisper_to_all_subscribers` (`CABBY_WHISPER_TO_ALL_SUBSCRIBERS`, `whisper_to_all_subscribers`
+in `[app]`; see [Whispers](#whispers)).
 So do the `--postgres_*` settings of the PostgreSQL adapters (`CABBY_POSTGRES_URL` and
 the others, the `[postgres]` section, deviations D-070 and D-071; see
 [`postgres.md`](postgres.md)). In a configuration file, their keys work under any of the four file names.
@@ -262,6 +264,39 @@ that reconnects with its previous session id gets that session back without the 
 
 A rolling restart restores sessions as before: each server disconnects its sessions on
 shutdown, which releases their entries, before the clients come back.
+
+## Whispers
+
+A whisper reaches the subscriptions that take whispers on its stream, and never the client that
+sent it. A subscription takes whispers on the stream that its channel state names as its whisper
+stream, which is also what lets it whisper there:
+
+- a `$pubsub` subscription to a signed stream with `--streams_whisper`, and every public stream
+  (`--public_streams`);
+- an application channel that enables whispers on a stream (`stream_from name, whisper: true` in
+  cabby-rails and anycable-rails);
+- a Pusher `private-` or `presence-` channel (client events).
+
+Other subscribers of the same stream do not receive whispers: a Turbo Streams or CableReady
+subscription of that name, an application channel that streams from it without enabling whispers,
+or a Pusher public channel. SSE and Durable Streams readers subscribe through `$pubsub` and follow
+the same rule.
+
+With several servers, a whisper travels between them as the remote command `whisper`, whose
+payload is the whisper's stream message, on the stream's pub/sub channel (so it keeps its order
+with the stream's other messages from the same server), and each server delivers it by the same
+rule. A Cabby
+0.5 server ignores the command. While 0.5 servers share the pub/sub with newer ones, whispers sent
+through a newer server do not reach the clients of 0.5 servers, and whispers sent through a 0.5
+server reach every subscriber of the stream on every server, because a 0.5 server publishes a
+whisper as a transient broadcast that skips the sender's socket, which no server can tell from
+such a broadcast by the application.
+
+`--whisper_to_all_subscribers` (`CABBY_WHISPER_TO_ALL_SUBSCRIBERS=true`, or
+`whisper_to_all_subscribers = true` under `[app]`) makes a server publish whispers as Cabby 0.5
+did: as a broadcast to the stream, which every subscriber of the stream receives, on every server,
+the sender aside. Set it on every server, or on the newer servers while 0.5 servers are still
+running. It is a Cabby-only setting, off by default, and has no `ANYCABLE_*` name.
 
 ## Redis TLS
 

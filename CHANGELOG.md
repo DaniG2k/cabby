@@ -136,6 +136,28 @@ Differences from the AnyCable Go server are listed by ID in
   with it. With a prefix, a Redis ACL user needs the channels `&<prefix>:*` instead of `&*`. It
   is a Cabby-only setting with no `ANYCABLE_*` name
   ([`docs/redis-broker.md`](docs/redis-broker.md#two-applications-on-one-redis)).
+- **Breaking:** a whisper reaches only the subscriptions that take whispers on its stream: those
+  whose whisper stream is that stream (a `$pubsub` subscription with `--streams_whisper`, a public
+  stream, an application channel that enables whispers on the stream, a Pusher private or presence
+  channel), and never the sender. Before, a whisper went to every subscriber of the stream as an
+  ordinary message, whichever channel it subscribed through: a Turbo Streams or CableReady
+  subscription of the same name, or an application channel streaming from the stream without
+  whispers, received it as if the server had broadcast it. Between servers a whisper now travels
+  as the remote command `whisper` on the stream's channel, and every server delivers it by the
+  same rule
+  ([`docs/configuration.md`](docs/configuration.md#whispers)).
+
+  Who is affected: applications whose clients read whispers through a subscription that does not
+  take whispers itself, such as a channel that streams from a stream other clients whisper to
+  through `$pubsub`. Enable whispers on that subscription (`stream_from name, whisper: true`), or keep
+  the old delivery with `--whisper_to_all_subscribers` (`CABBY_WHISPER_TO_ALL_SUBSCRIBERS=true`,
+  or `whisper_to_all_subscribers = true` under `[app]`) on every server; it is a Cabby-only
+  setting with no `ANYCABLE_*` name. While 0.5 and upgraded servers share a pub/sub, a 0.5 server
+  ignores the new command, so whispers sent through upgraded servers do not reach the clients of
+  0.5 servers, and whispers sent through 0.5 servers still reach every subscriber on every server
+  (they look like a transient broadcast that skips one socket). Setting
+  `--whisper_to_all_subscribers` on the upgraded servers until the last 0.5 server is replaced
+  keeps whispers flowing between them; remove it afterwards.
 
 ### Changed
 
