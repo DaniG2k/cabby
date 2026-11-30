@@ -115,8 +115,55 @@ How:
   own pub/sub connection, so messages that went through different servers can arrive in either
   order.
 
-Not covered: transient broadcasts (they have no offset), and messages a server misses while its
-pub/sub connection is down (clients catch up from history).
+Not covered: transient broadcasts (they have no offset). Messages a server misses while its
+pub/sub connection is down are covered in the next section.
+
+## After a pub/sub outage
+
+With several servers, a broadcast reaches another server's clients through that server's pub/sub
+connection (Redis pub/sub, PostgreSQL `LISTEN`/`NOTIFY` or NATS). When that connection breaks,
+the broadcasts published until it is back never arrive through it, and the clients of that
+server stay connected without being told. What happens next depends on the broker (D-146):
+
+| Broker | Pub/sub | Messages broadcast while a server's pub/sub connection was down |
+|---|---|---|
+| Redis, NATS, Postgres | any | delivered to that server's clients once the connection is back: once, in offset order, before later messages |
+| memory, SQLite | Redis, NATS, Postgres | not delivered to that server's clients: each server keeps only its own history, so there is nothing to read them from |
+| memory, SQLite | none (one server) | nothing to miss: there is no pub/sub connection |
+
+How, with a broker whose history all servers share:
+
+- The server remembers, for each stream with subscribers on it, the epoch and the highest offset
+  it handed to its clients. A stream that gets its first subscriber on the server takes its
+  position from the broker, so a stream that has had no message yet is covered too.
+- When the connection breaks, those streams hold the messages that arrive live. Once the
+  connection is back and every stream is subscribed again, each stream is read from the broker
+  from its position, and what was read is delivered, followed by the held messages it did not
+  contain. Clients need nothing new: the missed messages arrive as ordinary messages.
+- Four streams are read at a time; a slow read holds back its own stream only. If the broker
+  can't be read (with both on one Redis, it often answers a moment after pub/sub is back), the
+  read is tried again for up to 10 seconds; after that the held messages are delivered without
+  the missed ones, and the server logs an error.
+- If the history no longer holds every missed message (`--history_limit`, `--history_ttl`), the
+  rest is delivered and the server logs one warning. If the stream got a new epoch meanwhile,
+  what the history keeps of it is delivered after what is left of the old one, and the server
+  logs one warning. The NATS and Postgres brokers report every kept message in the stream's
+  current epoch, so with them every kept message is delivered after an epoch change.
+
+Limits: messages that are not stored are not delivered after an outage either: transient
+broadcasts (presence join and leave events among them: the member list stays right, but the
+events published meanwhile don't reach that server's clients), and the legacy `redis` and `nats`
+broadcast adapters, which deliver without the broker. With the pairs that order messages per
+server only (the NATS and Postgres brokers, or Redis with another pub/sub), a message with a
+lower offset that had not arrived when the connection broke is not read back. A client that
+subscribes to a stream while the server is catching it up gets the missed messages too.
+
+A pub/sub connection that stalls without breaking delays messages instead of losing them: they
+arrive when it moves again. Redis pub/sub sends `PING` every 5 seconds and treats a connection
+that doesn't answer within 5 seconds as broken, then reconnects after 250 ms, then after about 2
+to 4, 4 to 8, ... seconds. PostgreSQL's `LISTEN` connection is checked every
+`--postgres_keepalive_interval`; a NATS connection notices a dead server through the client's
+pings.
 
 ## Presence across servers
 

@@ -44,6 +44,20 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Fixed
 
+- Messages missed while a server's pub/sub connection was down are delivered once it is back
+  (D-146). With several servers, a broadcast published while one server's Redis pub/sub,
+  `LISTEN` or NATS connection was down never reached that server's clients, and nothing told
+  them: in a local test with two servers, the clients of the cut-off server missed all 20
+  messages broadcast between the cut and its resubscription, with every pub/sub. Now, with the
+  Redis, NATS or Postgres broker, the server remembers the position of every stream it has
+  subscribers on, holds the live messages from the loss of the connection, and once every stream
+  is subscribed again reads what each stream missed from the broker and delivers it, then the
+  held messages: once, in offset order, as ordinary messages (clients need no change). Reads are
+  four at a time and retried for up to 10 seconds when the broker can't be reached; a history
+  that no longer holds every missed message, or a new epoch, is logged once per outage. With the
+  memory and SQLite brokers each server keeps only its own history, so nothing can be read back.
+  See [After a pub/sub outage](docs/compatibility.md#after-a-pubsub-outage).
+
 - Live order follows history order (D-144). Two broadcasts to one stream handled at the same
   moment could reach subscribers in the reverse order of their offsets (with the Redis broker,
   about a third of 2000 concurrent broadcasts in a local test). Each server now hands a stream's

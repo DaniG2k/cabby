@@ -342,6 +342,15 @@ answer in time:
 At startup, Cabby connects and loads the scripts. If that fails within the timeout, the server
 stops with `failed to start broker, cause: failed to start the Redis broker, cause: ...`.
 
+When a node's pub/sub connection breaks (Redis pub/sub, or NATS or Postgres pub/sub with this
+broker), the node reads what its streams missed from the broker once it has subscribed again,
+and delivers it to its clients, once and in offset order. Redis is often still unreachable for
+the broker for a moment after pub/sub is back, since both use the same Redis: the reads are tried
+again for up to 10 seconds ([After a pub/sub outage](compatibility.md#after-a-pubsub-outage),
+D-146). Presence announcements published meanwhile are not among them, since they are not
+stored: the member list stays right, but the node's clients don't get those join and leave
+events.
+
 ## Logs and metrics
 
 At startup:
