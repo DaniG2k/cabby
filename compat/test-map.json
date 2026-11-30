@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 312
+      "cases": 322
     },
     "translation": {
       "reviewed": 919,
@@ -29113,6 +29113,103 @@
       "relation": "external",
       "links": [
         "ef995afb:config/presets_test.go#TestFlyPresets"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pubsub_catch_up::deviation_d146_a_broker_unreachable_when_pubsub_returns_is_read_again",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisReconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pubsub_catch_up::deviation_d146_a_server_stops_during_a_catch_up",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisReconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pubsub_catch_up::deviation_d146_a_stream_quiet_until_the_outage_is_caught_up",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationHistory_Memory/Subscribe_+_History",
+        "ef995afb:pubsub/redis_test.go#TestRedisReconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pubsub_catch_up::deviation_d146_an_epoch_changed_meanwhile_is_followed",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_FromOffset/With_unknown_epoch",
+        "ef995afb:pubsub/redis_test.go#TestRedisReconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pubsub_catch_up::deviation_d146_many_streams_are_caught_up",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Broadcast",
+        "ef995afb:pubsub/redis_test.go#TestRedisReconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pubsub_catch_up::deviation_d146_missed_messages_no_longer_kept_are_reported_once",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_FromOffset/With_current_epoch",
+        "ef995afb:pubsub/redis_test.go#TestRedisReconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pubsub_catch_up::deviation_d146_nats_server_delivers_what_its_clients_missed_while_pubsub_was_down",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationHistory_NATS/Subscribe_+_History",
+        "ef995afb:pubsub/nats_test.go#TestNATSReconnect"
+      ],
+      "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pubsub_catch_up::deviation_d146_postgres_server_delivers_what_its_clients_missed_while_pubsub_was_down",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationHistory_Memory/Subscribe_+_History",
+        "ef995afb:pubsub/redis_test.go#TestRedisReconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pubsub_catch_up::deviation_d146_redis_server_delivers_what_its_clients_missed_while_pubsub_was_down",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationHistory_Memory/Subscribe_+_History",
+        "ef995afb:pubsub/redis_test.go#TestRedisReconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pubsub_catch_up::deviation_d146_with_the_memory_broker_missed_messages_are_not_delivered",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisReconnect"
       ],
       "reference_status": "pass",
       "rust_status": "pass"
