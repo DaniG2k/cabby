@@ -15,6 +15,7 @@
 //! * [`sut`]: the server under test as an external process.
 //! * [`sqlite_broker`]: the SQLite broker through the binary (Cabby only, D-065).
 //! * [`redis_broker`]: the Redis broker, in-process and through the binary (Cabby only, D-069).
+//! * [`delivery_order`]: concurrent broadcasts to one stream and the order subscribers get them in (D-144).
 //! * [`fake_rpc`]: scriptable fake AnyCable RPC application (gRPC and HTTP RPC).
 //! * [`fake_http`], [`udp`]: recording HTTP/UDP endpoints (telemetry, StatsD).
 //! * [`rpc_doubles`]: client/service/helper doubles for the Rust RPC controller.
@@ -24,6 +25,7 @@ pub mod backend;
 pub mod benchi_bridge;
 pub mod bridge;
 pub mod cable_client;
+pub mod delivery_order;
 pub mod fake_http;
 pub mod fake_redis_cluster;
 pub mod fake_rpc;

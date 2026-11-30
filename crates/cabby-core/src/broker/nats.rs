@@ -30,8 +30,8 @@ use tokio::task::AbortHandle;
 use tokio_stream::StreamExt;
 
 use super::{
-    Broadcaster, Broker, BrokerError, Cacheable, Config, Memory, NatsConfig, PresenceInfoOptions, StreamsTracker,
-    SystemClock, lock, nanoid, read, write,
+    Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, Memory, NatsConfig, PresenceInfoOptions,
+    StreamsTracker, SystemClock, lock, nanoid, read, write,
 };
 use crate::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use crate::logger::Logger;
@@ -396,6 +396,8 @@ pub struct Nats {
 
 struct Inner {
     broadcaster: Option<Arc<dyn Broadcaster>>,
+    /// Hands stored broadcasts to the broadcaster in offset order (D-144).
+    delivery: DeliveryOrder,
     conf: Config,
     nconf: NatsConfig,
     tracker: StreamsTracker,
@@ -424,6 +426,7 @@ impl Nats {
         let history_ttl = secs(config.history_ttl);
         Self {
             inner: Arc::new(Inner {
+                delivery: DeliveryOrder::new(broadcaster.clone()),
                 broadcaster,
                 conf: config.clone(),
                 nconf: nats.clone(),
@@ -708,12 +711,10 @@ impl Inner {
     /// Stores, publishes and broadcasts a message (JetStream must be ready).
     fn publish(self: &Arc<Self>, msg: &StreamMessage) -> Result<(), BrokerError> {
         let js = self.js().ok_or_else(|| err("NATS broker is shut down"))?;
+        let ticket = self.delivery.begin(&msg.stream);
         let offset = block_on(self.clone().add(js, msg.stream.clone(), msg.data.clone()))
             .map_err(|e| decorate(format!("failed to add message to JetStream Stream: stream={}", msg.stream), e))?;
-        let msg = StreamMessage { epoch: self.epoch(), offset, ..msg.clone() };
-        if let Some(b) = &self.broadcaster {
-            b.broadcast(&msg);
-        }
+        ticket.deliver(StreamMessage { epoch: self.epoch(), offset, ..msg.clone() });
         Ok(())
     }
 

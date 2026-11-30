@@ -15,6 +15,8 @@
 //!
 //! [`FaultProxy::sever_on`] severs one connection at the moment the server
 //! sends given bytes: they never arrive, and its socket stays half-open.
+//! [`FaultProxy::sever_every_on`] does that to every connection that sends
+//! them, until the proxy is dropped.
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -37,6 +39,8 @@ pub struct FaultProxy {
     frozen: Arc<AtomicBool>,
     /// See [`FaultProxy::sever_on`]; taken when it happens.
     sever_on: Arc<Mutex<Option<Vec<u8>>>>,
+    /// See [`FaultProxy::sever_every_on`]; kept.
+    sever_every_on: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 /// Waits while the proxy is frozen.
@@ -52,11 +56,12 @@ fn is_subscribe(chunk: &[u8]) -> bool {
     upper.windows(9).enumerate().any(|(i, w)| w == b"SUBSCRIBE" && !(i >= 2 && &upper[i - 2..i] == b"UN"))
 }
 
-/// Whether the chunk contains the awaited bytes, which are then awaited no more.
-fn take_match(sever_on: &Mutex<Option<Vec<u8>>>, chunk: &[u8]) -> bool {
+/// Whether the chunk contains the awaited bytes; `once`: they are then
+/// awaited no more.
+fn take_match(sever_on: &Mutex<Option<Vec<u8>>>, chunk: &[u8], once: bool) -> bool {
     let mut awaited = sever_on.lock().unwrap_or_else(|e| e.into_inner());
     let found = awaited.as_ref().is_some_and(|b| chunk.windows(b.len()).any(|w| w == b));
-    if found {
+    if found && once {
         *awaited = None;
     }
     found
@@ -81,8 +86,9 @@ impl FaultProxy {
         let stop = Arc::new(AtomicBool::new(false));
         let frozen = Arc::new(AtomicBool::new(false));
         let sever_on: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
+        let sever_every_on: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
         let (c, st, fz) = (Arc::clone(&conns), Arc::clone(&stop), Arc::clone(&frozen));
-        let sv = Arc::clone(&sever_on);
+        let (sv, se) = (Arc::clone(&sever_on), Arc::clone(&sever_every_on));
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 if st.load(Ordering::SeqCst) {
@@ -102,7 +108,7 @@ impl FaultProxy {
                 c.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&conn));
                 // client -> Redis
                 let (mut from_client, cn) = (client.try_clone().expect("clone client"), Arc::clone(&conn));
-                let (f, sv) = (Arc::clone(&fz), Arc::clone(&sv));
+                let (f, sv, se) = (Arc::clone(&fz), Arc::clone(&sv), Arc::clone(&se));
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 16 * 1024];
                     while let Ok(n @ 1..) = from_client.read(&mut buf) {
@@ -110,7 +116,7 @@ impl FaultProxy {
                         if cn.severed.load(Ordering::SeqCst) {
                             continue; // half-open: swallow everything
                         }
-                        if take_match(&sv, &buf[..n]) {
+                        if take_match(&sv, &buf[..n], true) || take_match(&se, &buf[..n], false) {
                             cn.sever();
                             continue;
                         }
@@ -148,7 +154,7 @@ impl FaultProxy {
                 });
             }
         });
-        Self { addr, conns, stop, frozen, sever_on }
+        Self { addr, conns, stop, frozen, sever_on, sever_every_on }
     }
 
     /// Stops forwarding on every connection, both ways, and holds new
@@ -167,6 +173,13 @@ impl FaultProxy {
     /// server's side stays open and silent.
     pub fn sever_on(&self, bytes: &[u8]) {
         *self.sever_on.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.to_vec());
+    }
+
+    /// Severs every connection on which the server sends `bytes` (in one
+    /// chunk), as [`FaultProxy::sever_on`] does once, until the proxy is
+    /// dropped.
+    pub fn sever_every_on(&self, bytes: &[u8]) {
+        *self.sever_every_on.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.to_vec());
     }
 
     /// Waits until [`FaultProxy::sever_on`] has happened.

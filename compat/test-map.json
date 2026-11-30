@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 264
+      "cases": 279
     },
     "translation": {
       "reviewed": 919,
@@ -27683,6 +27683,93 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::delivery_order_test::deviation_d144_a_publishing_redis_broker_needs_the_streams_channels",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::delivery_order_test::deviation_d144_memory_broker_hands_over_in_offset_order",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Store",
+        "ef995afb:node/broker_integration_test.go#TestIntegrationHistory_Memory/Subscribe_+_History"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::delivery_order_test::deviation_d144_memory_broker_streams_wait_only_for_their_own_hand_off",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationHistory_Memory/Subscribe_+_History"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::delivery_order_test::deviation_d144_nats_broker_hands_over_in_offset_order",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch",
+        "ef995afb:node/broker_integration_test.go#TestIntegrationHistory_NATS/Subscribe_+_History"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::delivery_order_test::deviation_d144_postgres_broker_hands_over_in_offset_order",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_FromOffset/With_current_epoch",
+        "ef995afb:broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::delivery_order_test::deviation_d144_redis_broker_hands_over_in_offset_order",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_FromOffset/With_current_epoch",
+        "ef995afb:broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::delivery_order_test::deviation_d144_redis_broker_publishes_from_its_script_in_offset_order",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch",
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Broadcast"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::delivery_order_test::deviation_d144_redis_broker_publishes_in_offset_order_on_a_redis_cluster",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch",
+        "ef995afb:redis/config_test.go#TestCluster"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::delivery_order_test::deviation_d144_sqlite_broker_hands_over_in_offset_order",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationHistory_Memory/Subscribe_+_History"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::memory_test::test_memory_peak_reports_latest_position",
       "relation": "regression",
       "links": [
@@ -28358,6 +28445,65 @@
         "ef995afb:encoders/json_test.go#TestJSONEncoder/.Decode"
       ],
       "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::delivery_order::deviation_d144_a_stored_broadcast_is_published_when_the_publishing_connection_fails",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch",
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Broadcast"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::delivery_order::deviation_d144_every_client_gets_a_stream_in_offset_order",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationHistory_Memory/Subscribe_+_History",
+        "ef995afb:pusher/http_test.go#TestHttpHandler/Handles_broadcasts",
+        "ef995afb:sse/handler_test.go#TestSSEHandler/GET_request_with_identifier"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::delivery_order::deviation_d144_two_servers_on_a_redis_cluster_deliver_in_offset_order",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationHistory_Memory/Subscribe_+_History",
+        "ef995afb:redis/config_test.go#TestCluster"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::delivery_order::deviation_d144_two_servers_on_one_redis_deliver_in_offset_order",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationHistory_Memory/Subscribe_+_History",
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Broadcast"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::delivery_order::deviation_d144_two_servers_with_nats_deliver_each_servers_messages_in_offset_order",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationHistory_NATS/Subscribe_+_History"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::delivery_order::deviation_d144_two_servers_with_postgres_deliver_each_servers_messages_in_offset_order",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationHistory_Memory/Subscribe_+_History"
+      ],
+      "reference_status": "not_observable",
       "rust_status": "pass"
     },
     {

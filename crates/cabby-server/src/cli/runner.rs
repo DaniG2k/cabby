@@ -87,6 +87,8 @@ type BrokerPair = (Arc<dyn Broker>, Arc<dyn core_broker::Broker>);
 struct RunnerSubscriber {
     runner: Arc<dyn Subscriber>,
     broadcaster: Arc<dyn core_broker::Broadcaster>,
+    /// The default Redis pub/sub subscriber, on these Redis settings.
+    redis: Option<crate::redis::RedisConfig>,
 }
 
 /// Assembles and runs a server node (upstream `cli.Runner`).
@@ -678,7 +680,11 @@ impl Runner {
         match self.subscriber_factory.take() {
             Some(SubscriberSource::Custom(factory)) => {
                 let runner = factory(handler, &self.config)?;
-                Ok(RunnerSubscriber { broadcaster: Arc::new(SubscriberBroadcaster(runner.clone())), runner })
+                Ok(RunnerSubscriber {
+                    broadcaster: Arc::new(SubscriberBroadcaster(runner.clone())),
+                    runner,
+                    redis: None,
+                })
             }
             Some(SubscriberSource::Default) | None => {
                 // Upstream `WithDefaultSubscriber`.
@@ -702,8 +708,10 @@ impl Runner {
                     ),
                     other => return Err(illegal_argument(&format!("Unsupported subscriber adapter: {other}"))),
                 };
+                let redis =
+                    (c.pubsub_adapter == "redis").then(|| crate::redis::or_defaults(c.redis_pubsub.redis.as_ref()));
                 let core = Arc::new(CoreSubscriber { inner, events: self.events.clone() });
-                Ok(RunnerSubscriber { runner: core.clone(), broadcaster: Arc::new(SubscriberBroadcaster(core)) })
+                Ok(RunnerSubscriber { runner: core.clone(), broadcaster: Arc::new(SubscriberBroadcaster(core)), redis })
             }
         }
     }
@@ -743,16 +751,19 @@ impl Runner {
                         Arc::new(nats)
                     }
                     // Cabby only (D-069).
-                    "redis" => Arc::new(
-                        crate::broker::RedisBroker::new(
+                    "redis" => {
+                        let broker = crate::broker::RedisBroker::new(
                             Some(br),
                             &c.broker,
                             &c.redis,
                             &c.redis_broker,
                             Some(self.metrics.clone() as Arc<dyn Instrumenter>),
                         )
-                        .map_err(|e| CliError(e.message))?,
-                    ),
+                        .map_err(|e| CliError(e.message))?;
+                        // Redis pub/sub on the same Redis: the broadcast script publishes (D-144).
+                        let same_redis = subscriber.redis.as_ref() == Some(&c.redis);
+                        Arc::new(if same_redis { broker.publishing() } else { broker })
+                    }
                     // Cabby only (D-071).
                     "postgres" => Arc::new(
                         crate::postgres::PostgresBroker::new(

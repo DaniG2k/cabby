@@ -41,7 +41,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use cabby_core::broker::{
-    Broadcaster, Broker, BrokerError, Cacheable, Config as BrokerConfig, PresenceInfoOptions, StreamsTracker,
+    Broadcaster, Broker, BrokerError, Cacheable, Config as BrokerConfig, DeliveryOrder, PresenceInfoOptions,
+    StreamsTracker,
 };
 use cabby_core::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use cabby_core::logger::Logger;
@@ -238,6 +239,8 @@ struct State {
 
 struct Inner {
     broadcaster: Option<Arc<dyn Broadcaster>>,
+    /// Hands stored broadcasts to the broadcaster in offset order (D-144).
+    delivery: DeliveryOrder,
     conf: BrokerConfig,
     names: Names,
     spec: Arc<ConnectSpec>,
@@ -283,6 +286,7 @@ impl PostgresBroker {
         let pool = Pool::new(spec.clone(), &format!("cabby broker {}", names.channel), POOL_SIZE, metrics.clone());
         Ok(Self {
             inner: Arc::new(Inner {
+                delivery: DeliveryOrder::new(broadcaster.clone()),
                 broadcaster,
                 conf: config.clone(),
                 sql: Sql::new(&names),
@@ -662,13 +666,12 @@ impl Broker for PostgresBroker {
             return Ok(());
         }
         let owned = msg.clone();
+        let ticket = self.inner.delivery.begin(&msg.stream);
         let stored = run(&self.inner, |inner| async move { inner.add(&owned).await }).map_err(|e| {
             log_error!(self.inner.log, "failed to add message to stream history", "stream" => &msg.stream, "error" => e.0.clone());
             decorate(&format!("failed to add message to Postgres history: stream={}", msg.stream), &e)
         })?;
-        if let Some(b) = &self.inner.broadcaster {
-            b.broadcast(&stored);
-        }
+        ticket.deliver(stored);
         Ok(())
     }
 

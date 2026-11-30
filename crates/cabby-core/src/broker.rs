@@ -321,6 +321,13 @@ pub struct Recorded {
 /// (deviation D-087). Locks are always taken map first, then stream, then the
 /// broker's wake-up queue ([`Wakes`]).
 ///
+/// A broadcast appends and hands the message to the fan-out under the
+/// stream's order lock (taken before the stream's lock, and held only by
+/// broadcasts), so the fan-out gets a stream's messages in offset order
+/// (deviation D-144). Reads and the expiry pass don't take it: a fan-out that
+/// is slow to take a message holds back the next broadcast to the stream
+/// only.
+///
 /// A stream of a broker's map is scheduled in the broker's [`Wakes`] for the
 /// second at which an expiry pass would first change it ([`Memstream::wake`]):
 /// its oldest entry expires, or its deadline passes. Every write through the
@@ -330,6 +337,8 @@ pub struct Recorded {
 /// the streams that are due. A stream is created for a write and queued by it.
 pub struct Memstream {
     state: RwLock<MemstreamState>,
+    /// Held by a broadcast from its append to its hand-off (D-144).
+    order: Mutex<()>,
     ttl: i64,
     limit: usize,
     clock: Arc<dyn Clock>,
@@ -371,6 +380,7 @@ impl Memstream {
                 removed: false,
                 scheduled: i64::MAX,
             }),
+            order: Mutex::new(()),
             ttl,
             limit,
             clock,
@@ -406,14 +416,21 @@ impl Memstream {
 
     /// [`Memstream::add`] for a stream of a broker's map, returning the
     /// assigned offset and timestamp; `None` when the stream was removed.
-    fn add_recorded(&self, data: &str, wakes: &Wakes) -> Option<Recorded> {
+    /// `hand_off` gets them before the next append to the stream (under the
+    /// stream's order lock, not its lock).
+    fn add_recorded(&self, data: &str, wakes: &Wakes, hand_off: &mut impl FnMut(Recorded)) -> Option<Recorded> {
+        let _order = lock(&self.order);
         let now = self.clock.now();
-        let mut st = write(&self.state);
-        if st.removed {
-            return None;
-        }
-        let recorded = self.add_locked(&mut st, data, now);
-        self.reschedule(&mut st, wakes);
+        let recorded = {
+            let mut st = write(&self.state);
+            if st.removed {
+                return None;
+            }
+            let recorded = self.add_locked(&mut st, data, now);
+            self.reschedule(&mut st, wakes);
+            recorded
+        };
+        hand_off(recorded);
         Some(recorded)
     }
 
@@ -748,7 +765,7 @@ impl Memory {
 
     /// Appends a message and returns its offset.
     pub fn add(&self, stream: &str, data: &str) -> u64 {
-        self.inner.on_stream(stream, |s| s.add_recorded(data, &self.inner.wakes)).offset
+        self.inner.on_stream(stream, |s| s.add_recorded(data, &self.inner.wakes, &mut drop)).offset
     }
 
     /// Stores a message at an explicit offset; `ts: None` means "now".
@@ -765,7 +782,8 @@ impl Memory {
     }
 
     /// [`Broker::handle_broadcast`], returning where a stored message landed
-    /// (`None` for a transient one, which is only fanned out).
+    /// (`None` for a transient one, which is only fanned out). The fan-out
+    /// gets a stream's stored messages in offset order (D-144).
     pub fn handle_broadcast_recorded(&self, msg: &StreamMessage) -> Result<Option<Recorded>, BrokerError> {
         if msg.meta.as_ref().is_some_and(|m| m.transient) {
             if let Some(b) = &self.inner.broadcaster {
@@ -773,11 +791,17 @@ impl Memory {
             }
             return Ok(None);
         }
-        let recorded = self.inner.on_stream(&msg.stream, |s| s.add_recorded(&msg.data, &self.inner.wakes));
-        let msg = StreamMessage { epoch: self.epoch(), offset: recorded.offset, ..msg.clone() };
-        if let Some(b) = &self.inner.broadcaster {
-            b.broadcast(&msg);
-        }
+        // Built before the stream's order lock is taken; only the offset is set under it.
+        let mut out =
+            self.inner.broadcaster.as_ref().map(|b| (b, StreamMessage { epoch: self.epoch(), ..msg.clone() }));
+        let mut hand_off = |recorded: Recorded| {
+            if let Some((b, out)) = &mut out {
+                out.offset = recorded.offset;
+                b.broadcast(out);
+            }
+        };
+        let recorded =
+            self.inner.on_stream(&msg.stream, |s| s.add_recorded(&msg.data, &self.inner.wakes, &mut hand_off));
         Ok(Some(recorded))
     }
 
@@ -1240,6 +1264,10 @@ pub use crate::nats::NatsConfig;
 mod nats;
 
 pub use nats::{JETSTREAM_READY_TIMEOUT, Nats};
+
+mod order;
+
+pub use order::{DeliveryOrder, Ticket};
 
 mod sqlite;
 

@@ -10,6 +10,7 @@
 
 mod broker_test;
 mod config_test;
+mod delivery_order_test;
 mod memory_test;
 mod nats_test;
 mod postgres_test;

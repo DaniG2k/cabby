@@ -564,7 +564,22 @@ fn a_resent_broadcast_is_stored_once() {
     let (meta, hist) = (meta_key(&scope, "test"), hist_key(&scope, "test"));
     let add = |token: &str| {
         let reply = scope
-            .command(&["EVAL", rb::ADD_LUA, "2", &meta, &hist, "data", "100", "300", "3000", "E1new", token, ""])
+            .command(&[
+                "EVAL",
+                rb::ADD_LUA,
+                "2",
+                &meta,
+                &hist,
+                "data",
+                "100",
+                "300",
+                "3000",
+                "E1new",
+                token,
+                "",
+                "",
+                "",
+            ])
             .expect("EVAL");
         reply
             .items()

@@ -5,6 +5,8 @@
 //! service panics with a message naming the variable to set:
 //!
 //! * `CABBY_TEST_REDIS_URL`, e.g. `redis://127.0.0.1:6379/`;
+//! * `CABBY_TEST_REDIS_CLUSTER_URL`, a Redis Cluster's nodes, e.g.
+//!   `redis://127.0.0.1:7000,redis://127.0.0.1:7001,redis://127.0.0.1:7002`;
 //! * `CABBY_TEST_NATS_URL`, e.g. `nats://127.0.0.1:4222`, and
 //!   `CABBY_TEST_NATS_MONITOR_URL` (the server's `-m` HTTP monitoring endpoint, e.g.
 //!   `http://127.0.0.1:8222`), which is how subscription readiness is observed.
@@ -141,6 +143,11 @@ impl RespConn {
             Resp::Error(e) => bail!("redis {args:?}: {e}"),
             r => Ok(r),
         }
+    }
+
+    /// Reads the next reply or push (a subscribed connection's messages).
+    pub fn read(&mut self) -> Result<Resp> {
+        self.read_reply()
     }
 
     fn read_line(&mut self) -> Result<String> {
@@ -332,6 +339,14 @@ impl RedisScope {
         r.items().iter().any(|c| c.as_text().as_deref() == Some(channel))
     }
 
+    /// A connection of its own subscribed to `channel` (as the admin user);
+    /// [`RespConn::read`] returns the messages published on it.
+    pub fn subscriber(&self, channel: &str) -> Result<RespConn> {
+        let mut conn = self.svc.admin()?;
+        conn.ok(&["SUBSCRIBE", channel])?;
+        Ok(conn)
+    }
+
     pub fn publish(&self, channel: &str, payload: &str) -> Result<i64> {
         Ok(self.command(&["PUBLISH", channel, payload])?.as_int().unwrap_or(0))
     }
@@ -413,6 +428,62 @@ impl Drop for RedisScope {
         if let Ok(r) = self.command(&["KEYS", &pattern]) {
             for k in r.items().iter().filter_map(Resp::as_text) {
                 let _ = self.command(&["DEL", &k]);
+            }
+        }
+    }
+}
+
+/// The Redis Cluster named by `CABBY_TEST_REDIS_CLUSTER_URL` (no ACL users:
+/// tests keep to keys and channels of their own prefix).
+pub struct RedisClusterService {
+    pub url: String,
+    nodes: Vec<SocketAddr>,
+}
+
+/// The shared Redis Cluster. Panics if `CABBY_TEST_REDIS_CLUSTER_URL` is
+/// unset or malformed, or a node does not report `cluster_state:ok`.
+pub fn redis_cluster() -> &'static RedisClusterService {
+    static R: OnceLock<RedisClusterService> = OnceLock::new();
+    R.get_or_init(|| {
+        let url = required_env("CABBY_TEST_REDIS_CLUSTER_URL", "Redis Cluster");
+        let nodes = url
+            .split(',')
+            .map(|node| Ok(RedisService::parse(node)?.addr))
+            .collect::<Result<Vec<_>>>()
+            .unwrap_or_else(|e| panic!("CABBY_TEST_REDIS_CLUSTER_URL={url:?}: {e:#}"));
+        let svc = RedisClusterService { url: url.clone(), nodes };
+        for node in &svc.nodes {
+            let info = RespConn::connect(*node, None, 0)
+                .and_then(|mut c| c.ok(&["CLUSTER", "INFO"]))
+                .unwrap_or_else(|e| panic!("Redis Cluster node {node} of {url:?} is unreachable: {e:#}"));
+            let ok = info.as_text().is_some_and(|t| t.contains("cluster_state:ok"));
+            assert!(ok, "Redis Cluster node {node} of {url:?} is not ready: {info:?}");
+        }
+        svc
+    })
+}
+
+impl RedisClusterService {
+    pub fn nodes(&self) -> &[SocketAddr] {
+        &self.nodes
+    }
+
+    /// A connection to `node` subscribed to `channel`; a channel's messages
+    /// reach every node of the cluster.
+    pub fn subscriber(&self, node: SocketAddr, channel: &str) -> Result<RespConn> {
+        let mut conn = RespConn::connect(node, None, 0)?;
+        conn.ok(&["SUBSCRIBE", channel])?;
+        Ok(conn)
+    }
+
+    /// Deletes every key starting with `prefix` (on the node that holds it).
+    pub fn delete_keys(&self, prefix: &str) {
+        let pattern = format!("{prefix}*");
+        for node in &self.nodes {
+            let Ok(mut conn) = RespConn::connect(*node, None, 0) else { continue };
+            let Ok(keys) = conn.ok(&["KEYS", &pattern]) else { continue };
+            for key in keys.items().iter().filter_map(Resp::as_text) {
+                let _ = conn.ok(&["DEL", &key]);
             }
         }
     }

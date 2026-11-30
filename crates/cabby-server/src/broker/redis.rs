@@ -14,6 +14,14 @@
 //! The hash tag keeps a stream's keys in one Redis Cluster slot, so one Lua
 //! script assigns the offset, appends and sets the expiries atomically.
 //!
+//! With Redis pub/sub on the same Redis ([`RedisBroker::publishing`]), the
+//! script also publishes the message it stored on the stream's channel:
+//! Redis runs a stream's scripts one at a time, so every node's subscribers
+//! get the stream's messages in offset order, and a stored message is
+//! published (deviation D-144). Otherwise the broker hands stored messages
+//! to its broadcaster through a [`DeliveryOrder`], in offset order among
+//! this node's broadcasts.
+//!
 //! Epochs are per stream. A stream gets a new one whenever its offsets could
 //! repeat: when it is created, when its state was lost (an eviction, a
 //! restart without persistence), and when the Redis instance that holds it
@@ -39,7 +47,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cabby_core::broker::{Broadcaster, Broker, BrokerError, Cacheable, Config, PresenceInfoOptions, StreamsTracker};
+use cabby_core::broker::{
+    Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, PresenceInfoOptions, StreamsTracker,
+};
 use cabby_core::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use cabby_core::logger::Logger;
 use cabby_core::toml_config;
@@ -56,10 +66,11 @@ pub const DEFAULT_KEY_PREFIX: &str = "__cabby__";
 pub const DEFAULT_TIMEOUT: i64 = 5;
 
 /// The Redis commands the broker uses, as ACL rules (`ACL SETUSER <user>
-/// ... <rules>`); with `~<prefix>:*` they are all a broker's user needs.
-/// `SELECT` is needed only for a database other than 0.
-pub const ACL_COMMANDS: &str =
-    "+eval +evalsha +script|load +info +time +hmget +hset +exists +xinfo|stream +xadd +xrevrange +expire +get +set";
+/// ... <rules>`); with `~<prefix>:*` they are all a broker's user needs,
+/// plus the streams' channels (`&*`) when the broker publishes
+/// ([`RedisBroker::publishing`]). `SELECT` is needed only for a database
+/// other than 0.
+pub const ACL_COMMANDS: &str = "+eval +evalsha +script|load +info +time +hmget +hset +exists +xinfo|stream +xadd +xrevrange +expire +get +set +publish";
 
 fn err(message: impl Into<String>) -> BrokerError {
     BrokerError { message: message.into() }
@@ -186,6 +197,14 @@ impl Snapshot {
         }
         Ok(self.entries)
     }
+}
+
+/// The Go JSON encoding of `msg` without its offset and epoch and without
+/// the closing brace: the broadcast script appends them (they come last).
+fn json_head(msg: &StreamMessage) -> Vec<u8> {
+    let mut head = cabby_core::gojson::to_vec(&StreamMessage { offset: 0, epoch: String::new(), ..msg.clone() });
+    head.pop();
+    head
 }
 
 fn unexpected(what: &str, v: &Value) -> BrokerError {
@@ -375,10 +394,14 @@ end
 }
 
 /// The broadcast script. KEYS: meta, hist. ARGV: data, history limit,
-/// history TTL, state TTL, a new epoch, the broadcast's token, the instance.
-/// Returns `{offset, epoch, change}` (see [`EpochChange`]). A resend of the
-/// last broadcast (same token) returns its offset and epoch and stores
-/// nothing. Public for tests.
+/// history TTL, state TTL, a new epoch, the broadcast's token, the channel
+/// to publish on (empty: none), the message's JSON without its offset,
+/// epoch and closing brace, the instance. Returns `{offset, epoch, change}`
+/// (see [`EpochChange`]). A resend of the last broadcast (same token)
+/// returns its offset and epoch and stores (and publishes) nothing. With a
+/// channel, the message is published once it is stored; Redis 7 and later
+/// check first that the user may publish on it, so a broadcast it may not
+/// publish is not stored either. Public for tests.
 pub const ADD_LUA: &str = concat!(
     instance_lua!(),
     r#"
@@ -386,7 +409,11 @@ local meta = redis.call('HMGET', KEYS[1], 'offset', 'epoch', 'instance', 'token'
 if meta[1] and meta[2] and meta[4] == ARGV[6] then
   return {tonumber(meta[1]), meta[2], 0}
 end
-local instance = ARGV[7]
+local channel = ARGV[7]
+if channel ~= '' and redis.acl_check_cmd and not redis.acl_check_cmd('publish', channel, '') then
+  return redis.error_reply('NOPERM this user has no permissions to publish on the channel ' .. channel)
+end
+local instance = ARGV[9]
 if instance == '' then
   instance = current_instance()
 end
@@ -415,6 +442,9 @@ redis.call('EXPIRE', KEYS[1], ARGV[4])
 if tonumber(ARGV[2]) > 0 then
   redis.call('XADD', KEYS[2], 'MAXLEN', '~', ARGV[2], string.format('%d-0', offset), 'd', ARGV[1], 't', now, 'e', epoch)
   redis.call('EXPIRE', KEYS[2], ARGV[3])
+end
+if channel ~= '' then
+  redis.call('PUBLISH', channel, ARGV[8] .. string.format(',"offset":%d,"epoch":"%s"}', offset, epoch))
 end
 return {offset, epoch, change}
 "#
@@ -849,6 +879,11 @@ impl Inner {
 pub struct RedisBroker {
     inner: Arc<Inner>,
     broadcaster: Option<Arc<dyn Broadcaster>>,
+    /// Hands stored broadcasts to the broadcaster in offset order, unless
+    /// the script publishes them (D-144).
+    delivery: DeliveryOrder,
+    /// The broadcast script publishes what it stores ([`RedisBroker::publishing`]).
+    publishing: bool,
     conf: Config,
     tracker: StreamsTracker,
     /// When the last rotation warning was logged (unix seconds, 0: never).
@@ -906,13 +941,26 @@ impl RedisBroker {
                 metrics,
                 closed: AtomicBool::new(false),
             }),
+            delivery: DeliveryOrder::new(broadcaster.clone()),
             broadcaster,
+            publishing: false,
             conf: config.clone(),
             tracker: StreamsTracker::new(),
             rotation_warned: AtomicU64::new(0),
             unavailable_logged: Mutex::new((None, 0)),
             announce,
         })
+    }
+
+    /// Makes the broadcast script publish each message it stores on the
+    /// stream's Redis pub/sub channel, for Redis pub/sub on the same Redis
+    /// (the subscriber's channels are the stream names): every node then
+    /// gets a stream's messages in offset order, and a stored message is
+    /// published. The broadcaster still gets transient messages and remote
+    /// commands. The broker's user needs `PUBLISH` on the streams' channels.
+    pub fn publishing(mut self) -> Self {
+        self.publishing = true;
+        self
     }
 
     /// Runs the calls within the operation timeout.
@@ -1090,7 +1138,8 @@ impl Broker for RedisBroker {
                 "Redis reports no run_id or master_replid: restart and failover detection is off, so offsets may repeat in an epoch after a restart from a snapshot or a failover"
             );
         }
-        log_info!(log(), &format!("Redis broker is ready (Redis {version}, epochs per stream)"));
+        let publishing = if self.publishing { ", publishing to Redis pub/sub" } else { "" };
+        log_info!(log(), &format!("Redis broker is ready (Redis {version}, epochs per stream{publishing})"));
         Ok(())
     }
 
@@ -1114,6 +1163,8 @@ impl Broker for RedisBroker {
         }
         let keys = &self.inner.keys;
         let ttl = ttl_secs(self.conf.history_ttl);
+        let (channel, head) =
+            if self.publishing { (msg.stream.as_bytes().to_vec(), json_head(msg)) } else { (Vec::new(), Vec::new()) };
         let call = Call::Eval {
             lua: Lua::Add,
             keys: vec![keys.meta(&msg.stream), keys.hist(&msg.stream)],
@@ -1124,9 +1175,12 @@ impl Broker for RedisBroker {
                 ttl.saturating_mul(10).to_string().into_bytes(),
                 connect::nanoid6().into_bytes(),
                 token().into_bytes(),
+                channel,
+                head,
             ],
         };
         let what = || format!("failed to add message to Redis stream: stream={}", msg.stream);
+        let ticket = (!self.publishing).then(|| self.delivery.begin(&msg.stream));
         // Not run again by the broker after a connection error (unless Redis
         // ran nothing): the broadcast may have been stored. A resend by the
         // Redis Cluster client carries the same token and is stored once.
@@ -1134,9 +1188,8 @@ impl Broker for RedisBroker {
         if change == EpochChange::Rotated {
             self.rotated(&msg.stream, &epoch);
         }
-        let msg = StreamMessage { epoch, offset, ..msg.clone() };
-        if let Some(b) = &self.broadcaster {
-            b.broadcast(&msg);
+        if let Some(ticket) = ticket {
+            ticket.deliver(StreamMessage { epoch, offset, ..msg.clone() });
         }
         Ok(())
     }
@@ -1317,7 +1370,8 @@ mod tests {
     }
 
     /// The scripts only touch the keys they are given (so Redis Cluster can
-    /// route them, one slot each): every call but `TIME` and `INFO` names a
+    /// route them, one slot each): every call but `TIME`, `INFO` and
+    /// `PUBLISH` (a channel, which has no slot in a script) names a
     /// `KEYS[n]`, and the commands they use are in [`ACL_COMMANDS`].
     #[test]
     fn scripts_touch_only_their_keys_with_the_documented_commands() {
@@ -1335,10 +1389,31 @@ mod tests {
                 };
                 assert!(ACL_COMMANDS.split(' ').any(|r| r == rule), "{lua:?} uses {rule}, not in ACL_COMMANDS");
                 assert!(
-                    matches!(rule.as_str(), "+time" | "+info") || args.contains("KEYS["),
+                    matches!(rule.as_str(), "+time" | "+info" | "+publish") || args.contains("KEYS["),
                     "{lua:?} calls {command} on a key it wasn't given: {call}"
                 );
             }
+        }
+    }
+
+    /// The script publishes the head and `,"offset":N,"epoch":"E"}`: that is
+    /// the Go JSON encoding of the stored message, metadata included.
+    #[test]
+    fn deviation_d144_the_published_message_is_the_go_encoding() {
+        let meta = cabby_core::common::StreamMessageMetadata {
+            exclude_socket: "42".into(),
+            broadcast_type: "whisper".into(),
+            transient: false,
+        };
+        for meta in [None, Some(meta)] {
+            let msg = StreamMessage { stream: "s<1>".into(), data: "{\"a\":\"&\"}".into(), meta, ..Default::default() };
+            let mut published = json_head(&msg);
+            published.extend_from_slice(br#","offset":12,"epoch":"Ab_-9z"}"#);
+            let stored = StreamMessage { offset: 12, epoch: "Ab_-9z".into(), ..msg };
+            assert_eq!(
+                String::from_utf8(cabby_core::gojson::to_vec(&stored)).unwrap(),
+                String::from_utf8(published).unwrap()
+            );
         }
     }
 

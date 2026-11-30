@@ -4,6 +4,9 @@
 #   eval "$(compat/scripts/services.sh start)"   /   compat/scripts/services.sh stop
 # Tests never skip when a service is missing; they fail with a clear message.
 # PostgreSQL is for Cabby's own Postgres adapters (D-070, D-071); upstream has none.
+# The Redis Cluster (three masters in one container, on host ports equal to the
+# container's, as cluster nodes announce their own ports) is for the Redis broker's
+# cluster cases (D-144).
 set -euo pipefail
 redis=redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
 nats=nats@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a
@@ -22,14 +25,37 @@ case "${1:-start}" in
     rp=$(docker port cabby-svc-redis 6379/tcp | head -1 | cut -d: -f2)
     np=$(docker port cabby-svc-nats 4222/tcp | head -1 | cut -d: -f2)
     mp=$(docker port cabby-svc-nats 8222/tcp | head -1 | cut -d: -f2)
+    running cabby-svc-redis-cluster || { docker rm -f cabby-svc-redis-cluster >/dev/null 2>&1 || true
+      cports=$(python3 -c 'import socket
+socks = [socket.socket() for _ in range(3)]
+for s in socks: s.bind(("127.0.0.1", 0))
+print(" ".join(str(s.getsockname()[1]) for s in socks))')
+      maps=""; for p in $cports; do maps="$maps -p 127.0.0.1:$p:$p"; done
+      # shellcheck disable=SC2086
+      docker run -d --rm --name cabby-svc-redis-cluster $maps --entrypoint sh "$redis" -c '
+        bus=17000
+        for p in '"$cports"'; do
+          bus=$((bus + 1))
+          redis-server --port "$p" --cluster-port "$bus" --cluster-enabled yes --cluster-config-file "nodes-$p.conf" \
+            --cluster-announce-ip 127.0.0.1 --protected-mode no --save "" --appendonly no --daemonize yes
+        done
+        nodes=""; for p in '"$cports"'; do nodes="$nodes 127.0.0.1:$p"; done
+        for _ in $(seq 1 50); do redis-cli -p '"${cports%% *}"' ping 2>/dev/null | grep -q PONG && break; sleep 0.1; done
+        redis-cli --cluster create $nodes --cluster-yes >/dev/null
+        exec tail -f /dev/null' >/dev/null; }
+    cports=$(docker port cabby-svc-redis-cluster | sed 's/.*://' | sort -u | tr '\n' ' ')
+    for _ in $(seq 1 100); do
+      docker exec cabby-svc-redis-cluster redis-cli -p "${cports%% *}" cluster info 2>/dev/null | grep -q 'cluster_state:ok' && break; sleep 0.1
+    done
+    cluster_url=$(for p in $cports; do printf 'redis://127.0.0.1:%s,' "$p"; done); cluster_url=${cluster_url%,}
     pp=$(docker port cabby-svc-postgres 5432/tcp | head -1 | cut -d: -f2)
     for _ in $(seq 1 100); do docker exec cabby-svc-redis redis-cli ping 2>/dev/null | grep -q PONG && break; sleep 0.1; done
     for _ in $(seq 1 100); do curl -sf "http://127.0.0.1:$mp/healthz" >/dev/null && break; sleep 0.1; done
     # Over TCP: the image's init phase runs a socket-only server first.
     for _ in $(seq 1 300); do docker exec cabby-svc-postgres pg_isready -q -h 127.0.0.1 -U cabby 2>/dev/null && break; sleep 0.1; done
-    echo "export CABBY_TEST_REDIS_URL=redis://127.0.0.1:$rp/ CABBY_TEST_NATS_URL=nats://127.0.0.1:$np CABBY_TEST_NATS_MONITOR_URL=http://127.0.0.1:$mp CABBY_TEST_POSTGRES_URL=postgres://cabby:cabby@127.0.0.1:$pp/cabby"
+    echo "export CABBY_TEST_REDIS_URL=redis://127.0.0.1:$rp/ CABBY_TEST_NATS_URL=nats://127.0.0.1:$np CABBY_TEST_NATS_MONITOR_URL=http://127.0.0.1:$mp CABBY_TEST_POSTGRES_URL=postgres://cabby:cabby@127.0.0.1:$pp/cabby CABBY_TEST_REDIS_CLUSTER_URL=$cluster_url"
     ;;
   restart) "$0" stop; exec "$0" start ;;
-  stop) docker rm -f cabby-svc-redis cabby-svc-nats cabby-svc-postgres >/dev/null 2>&1 || true ;;
+  stop) docker rm -f cabby-svc-redis cabby-svc-nats cabby-svc-postgres cabby-svc-redis-cluster >/dev/null 2>&1 || true ;;
   *) echo "usage: $0 start|stop|restart" >&2; exit 2 ;;
 esac

@@ -21,6 +21,7 @@ macro_rules! anyt_tests {
 mod api;
 mod brokers;
 mod client_messages;
+mod delivery_order;
 mod health;
 mod identity;
 mod issues;
