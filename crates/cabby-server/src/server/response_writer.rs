@@ -356,11 +356,15 @@ impl ChannelResponseWriter {
             && !self.headers.contains_key(http::header::CONTENT_TYPE)
             && !self.headers.contains_key(http::header::TRANSFER_ENCODING)
         {
-            let mut first = Vec::new();
-            for chunk in &self.shared.state().chunks {
-                first.extend_from_slice(chunk);
+            // The first bytes only, as many as sniffing reads.
+            let mut first = Vec::with_capacity(SNIFF_LEN);
+            for chunk in self.shared.state().chunks.iter().map(|c| &c[..]).chain([extra]) {
+                let take = chunk.len().min(SNIFF_LEN - first.len());
+                first.extend_from_slice(&chunk[..take]);
+                if first.len() == SNIFF_LEN {
+                    break;
+                }
             }
-            first.extend_from_slice(extra);
             if !first.is_empty() {
                 self.headers
                     .insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static(sniff_content_type(&first)));
@@ -390,10 +394,13 @@ impl ChannelResponseWriter {
     }
 }
 
+/// How many bytes of a body [`sniff_content_type`] reads (Go's `sniffLen`).
+const SNIFF_LEN: usize = 512;
+
 /// Go `http.DetectContentType` for the bodies Cabby writes: byte order marks,
 /// HTML and XML documents, PDF, other binary data, and plain text.
 pub fn sniff_content_type(data: &[u8]) -> &'static str {
-    let data = &data[..data.len().min(512)];
+    let data = &data[..data.len().min(SNIFF_LEN)];
     if data.starts_with(&[0xFE, 0xFF]) {
         return "text/plain; charset=utf-16be";
     }
@@ -1125,6 +1132,13 @@ mod tests {
             assert_eq!("text/plain; charset=utf-8", resp.headers()["content-type"]);
             drop(w);
             assert_eq!(2049, resp.into_body().collect().await.unwrap().to_bytes().len());
+
+            // Only the first 512 bytes are sniffed, across the queued bytes
+            // and the write that sends the head.
+            let (mut w, _gone, resp) = channel_response();
+            w.write(&[b'a'; 300]).unwrap();
+            w.write(&[[b'b'; 2000].as_slice(), b"\x00"].concat()).unwrap();
+            assert_eq!("text/plain; charset=utf-8", resp.await.headers()["content-type"]);
         });
     }
 
