@@ -34,11 +34,12 @@ impl MessageVerifier {
         MessageVerifier { key: key.as_bytes().to_vec() }
     }
 
-    /// Signs a JSON-encodable payload.
+    /// Signs a JSON-encodable payload. Fails for a number that no Go `float64`
+    /// holds.
     pub fn generate(&self, payload: &Value) -> Result<String, VerifierError> {
-        let mut json = String::new();
-        write_go_json(&mut json, payload);
-        let encoded = GO_STD_ENCODING.encode(json);
+        let mut payload = payload.clone();
+        go_numbers(&mut payload).map_err(VerifierError)?;
+        let encoded = GO_STD_ENCODING.encode(crate::gojson::to_vec(&payload));
         let signature = self.sign(encoded.as_bytes());
         Ok(encoded + "--" + &signature)
     }
@@ -110,89 +111,18 @@ fn decode_base64(data: &str) -> Result<Vec<u8>, VerifierError> {
     })
 }
 
-/// Appends `v` encoded like Go's `json.Marshal` of the equivalent `interface{}` value.
-fn write_go_json(out: &mut String, v: &Value) {
+/// Gives the numbers of `v` the text Go's `json.Marshal` writes for the
+/// equivalent Go value: integers as they are, other numbers as a `float64`
+/// ([`crate::gojson::to_go_interface`]). The rest of the encoding is
+/// [`crate::gojson`]'s: sorted object keys, HTML characters escaped.
+fn go_numbers(v: &mut Value) -> Result<(), String> {
     match v {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                let _ = write!(out, "{i}");
-            } else if let Some(u) = n.as_u64() {
-                let _ = write!(out, "{u}");
-            } else {
-                write_go_float(out, n.as_f64().unwrap_or_default());
-            }
-        }
-        Value::String(s) => write_go_string(out, s),
-        Value::Array(a) => {
-            out.push('[');
-            for (i, e) in a.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_go_json(out, e);
-            }
-            out.push(']');
-        }
-        Value::Object(m) => {
-            let mut entries: Vec<_> = m.iter().collect();
-            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            out.push('{');
-            for (i, (k, e)) in entries.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_go_string(out, k);
-                out.push(':');
-                write_go_json(out, e);
-            }
-            out.push('}');
-        }
+        Value::Number(n) if n.is_i64() || n.is_u64() => Ok(()),
+        Value::Number(_) => crate::gojson::to_go_interface(v),
+        Value::Array(items) => items.iter_mut().try_for_each(go_numbers),
+        Value::Object(map) => map.values_mut().try_for_each(go_numbers),
+        _ => Ok(()),
     }
-}
-
-/// `encoding/json` float64 formatting: shortest representation, exponent form outside
-/// `[1e-6, 1e21)`, exponents without zero padding.
-fn write_go_float(out: &mut String, f: f64) {
-    let abs = f.abs();
-    if abs != 0.0 && !(1e-6..1e21).contains(&abs) {
-        let e = format!("{f:e}");
-        let (mantissa, exp) = e.split_once('e').expect("exponent form");
-        if let Some(neg) = exp.strip_prefix('-') {
-            let _ = write!(out, "{mantissa}e-{neg}");
-        } else {
-            let _ = write!(out, "{mantissa}e+{exp}");
-        }
-    } else {
-        let _ = write!(out, "{f}");
-    }
-}
-
-/// `encoding/json` string escaping with HTML escaping enabled.
-fn write_go_string(out: &mut String, s: &str) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' | '\0'..='\u{1f}' => {
-                let n = c as u32;
-                out.push_str("\\u");
-                for shift in [12, 8, 4, 0] {
-                    out.push(HEX[((n >> shift) & 0xf) as usize] as char);
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }
 
 #[cfg(test)]
@@ -201,9 +131,9 @@ mod tests {
     use serde_json::json;
 
     fn go_json(v: &Value) -> String {
-        let mut s = String::new();
-        write_go_json(&mut s, v);
-        s
+        let mut v = v.clone();
+        go_numbers(&mut v).expect("numbers Go holds");
+        crate::gojson::to_string(&v)
     }
 
     #[test]
@@ -217,6 +147,21 @@ mod tests {
         assert_eq!("0.000001", go_json(&json!(0.000001)));
         assert_eq!("100000000000000000000", go_json(&json!(1e20)));
         assert_eq!(r#""\u0001\u2028""#, go_json(&json!("\u{1}\u{2028}")));
+        assert_eq!("[9007199254740993,1.1]", go_json(&serde_json::from_str("[9007199254740993, 1.10]").unwrap()));
+    }
+
+    /// A number no Go `float64` holds (`1e+999`, which the JSON decoder keeps
+    /// as text) cannot be signed. Before, it was signed as `0`.
+    #[test]
+    fn a_number_go_cannot_hold_is_not_signed() {
+        let payload: Value = serde_json::from_str(r#"{"n":[1e+999]}"#).expect("JSON");
+
+        let signed = MessageVerifier::new("k").generate(&payload);
+
+        assert_eq!(
+            Err(VerifierError("json: cannot unmarshal number 1e+999 into Go value of type float64".into())),
+            signed
+        );
     }
 
     #[test]
