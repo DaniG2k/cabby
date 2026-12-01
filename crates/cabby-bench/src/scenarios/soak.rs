@@ -47,7 +47,10 @@
 //! (`generator_*`, plus publisher ticks more than 5 ms late).
 //!
 //! Exit codes: 0 delivered as expected and drained, 1 server failure, a missing,
-//! duplicate or misrouted delivery, or no drain, 2 flag error, 130 interrupted (the
+//! duplicate or misrouted delivery, a connection that failed or was refused, an
+//! authentication that did not end as the client asked, a subscription or
+//! broadcast that failed, a session the server closed, no delivery to check while
+//! broadcasting (`-r` above 0), or no drain, 2 flag error, 130 interrupted (the
 //! summary is still printed, with `interrupted=true`).
 
 use std::collections::{HashSet, VecDeque};
@@ -322,6 +325,29 @@ impl Stats {
         if first.is_none() {
             *first = Some(e);
         }
+    }
+
+    /// The counters of what must not happen: a delivery missing, duplicated or
+    /// misrouted, a connection, authentication, subscription or broadcast that did
+    /// not go as expected, a session the server closed.
+    fn error_counters(&self) -> [&AtomicU64; 9] {
+        [
+            &self.messages_missing,
+            &self.messages_duplicate,
+            &self.messages_misrouted,
+            &self.connect_errors,
+            &self.auth_unexpected_accepts,
+            &self.auth_unexpected_failures,
+            &self.subscription_failures,
+            &self.publications_failed,
+            &self.unexpected_disconnects,
+        ]
+    }
+
+    /// Whether the counters fail the run: an error counter is above 0, or, with a
+    /// publisher (`publishing`), there was no delivery to check at all.
+    fn failed(&self, publishing: bool) -> bool {
+        self.error_counters().into_iter().any(|c| get(c) > 0) || (publishing && get(&self.deliveries_expected) == 0)
     }
 }
 
@@ -1139,11 +1165,7 @@ impl Summary {
         let ticks = get(&st.publish_ticks);
         let saturated = generator.starved() || get(&st.publish_late_ticks) * 100 > ticks;
         generator.write(&mut out, saturated);
-        let failed = m.server_died
-            || !m.drained
-            || get(&st.messages_missing) > 0
-            || get(&st.messages_duplicate) > 0
-            || get(&st.messages_misrouted) > 0;
+        let failed = m.server_died || !m.drained || st.failed(cfg.r > 0.0);
         Summary { text: out, failed }
     }
 }
@@ -1180,5 +1202,22 @@ mod tests {
         assert_eq!((100, 3, 20.0), (cfg.big_s, cfg.s, cfg.r));
         assert!(parse_flags(&args(&["--duration=1m", "--warmup=1m"]), &mut err).is_err());
         assert!(parse_flags(&args(&["-s", "5", "-S", "4"]), &mut err).is_err());
+    }
+
+    /// Every error counter fails the run, and so does a run that broadcast but
+    /// had no delivery to check.
+    #[test]
+    fn error_counters_fail_the_run() {
+        let st = Stats::default();
+        assert!(!st.failed(false));
+        assert!(st.failed(true), "broadcasting with nothing to check");
+        inc(&st.deliveries_expected);
+        assert!(!st.failed(true));
+        for i in 0..Stats::default().error_counters().len() {
+            let st = Stats::default();
+            inc(&st.deliveries_expected);
+            inc(st.error_counters()[i]);
+            assert!(st.failed(true), "error counter {i}");
+        }
     }
 }
