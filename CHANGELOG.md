@@ -240,6 +240,11 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Fixed
 
+- The server's listeners queue as many connections waiting to be accepted as the system allows
+  (on Linux `net.core.somaxconn`, 4096 on current kernels); before, the queue held 128, so when
+  more clients connected at once (a reconnect burst after a deploy or a network outage), the
+  connection attempts past the queue were dropped and those clients connected only after a
+  retry, a second or more later.
 - With the Redis broker and several servers, a client that restored its session on another server
   could appear twice in a stream's presence: the server it left touched the previous session's
   presence at the disconnect, and when that touch reached Redis after the restore it added the

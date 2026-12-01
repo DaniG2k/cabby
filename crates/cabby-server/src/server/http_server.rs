@@ -595,16 +595,42 @@ impl HttpServer {
 fn bind(host: &str, port: &str) -> io::Result<std::net::TcpListener> {
     let port: u16 = port.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid port"))?;
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    let listener = if host.is_empty() {
-        std::net::TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port))
-            .or_else(|_| std::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)))?
-    } else {
-        let mut addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
-        addrs.sort_by_key(|a| a.is_ipv6());
-        std::net::TcpListener::bind(&addrs[..])?
-    };
-    listener.set_nonblocking(true)?;
-    Ok(listener)
+    if host.is_empty() {
+        return listen(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port))
+            .or_else(|_| listen(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)));
+    }
+    let mut addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    addrs.sort_by_key(|a| a.is_ipv6());
+    // The first address that binds, as `std::net::TcpListener::bind` tries them.
+    let mut failed = io::Error::new(io::ErrorKind::InvalidInput, "could not resolve to any addresses");
+    for addr in addrs {
+        match listen(addr) {
+            Ok(listener) => return Ok(listener),
+            Err(e) => failed = e,
+        }
+    }
+    Err(failed)
+}
+
+/// The listen queue a listener asks for: the longest the system allows (the
+/// kernel lowers a larger value to its limit, `net.core.somaxconn` on Linux,
+/// `kern.ipc.somaxconn` on macOS), as Go's `net.Listen` asks for that limit,
+/// so a burst of clients reconnecting at once waits in the queue instead of
+/// having its connection attempts dropped. (`std::net::TcpListener::bind`
+/// asks for 128.)
+const LISTEN_BACKLOG: i32 = i32::MAX;
+
+/// A non-blocking listening socket on `addr`: `SO_REUSEADDR` where the
+/// standard library sets it (not on Windows) and the longest listen queue.
+fn listen(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(LISTEN_BACKLOG)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
 }
 
 fn load_tls(ssl: &SslConfig) -> Result<TlsAcceptor, ServerError> {
@@ -1251,6 +1277,39 @@ pub(crate) fn socket_options_handler() -> impl Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The listener's queue takes as many connections as the system allows
+    /// before the server accepts them, more than 128 where the system allows
+    /// that. Linux only: macOS allows 128 by default (`kern.ipc.somaxconn`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_listen_queue_is_the_systems_longest() {
+        // Above 128 (the kernel queues one more than the backlog), within the
+        // tests' connection budget.
+        const CLIENTS: usize = 140;
+        let somaxconn = std::fs::read_to_string("/proc/sys/net/core/somaxconn").unwrap_or_default();
+        if somaxconn.trim().parse::<usize>().unwrap_or(0) < CLIENTS {
+            return;
+        }
+        let listener = bind("127.0.0.1", "0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Nothing accepts: every connection waits in the queue. One that does
+        // not fit has its SYN dropped and does not connect in time.
+        let clients: Vec<_> = (0..CLIENTS)
+            .map_while(|_| std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok())
+            .collect();
+        assert_eq!(CLIENTS, clients.len());
+    }
+
+    /// Listeners set `SO_REUSEADDR` where the standard library's do (not on
+    /// Windows), so a restarted server binds a port with connections of the
+    /// previous one still in `TIME_WAIT`.
+    #[cfg(not(windows))]
+    #[test]
+    fn listeners_reuse_the_address() {
+        let listener = bind("127.0.0.1", "0").unwrap();
+        assert!(socket2::SockRef::from(&listener).reuse_address().unwrap());
+    }
 
     #[test]
     fn joins_host_and_port() {
