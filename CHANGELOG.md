@@ -250,6 +250,10 @@ Differences from the AnyCable Go server are listed by ID in
   `net.ipv6.bindv6only=1`); before, it took IPv6 connections only there.
 - A `--max-conn` (`[server]` `max_conn`) above 2^61 starts the server, without a practical
   connection cap; before, the server stopped at startup with a panic.
+- An SSE or Durable Streams SSE client that reads slowly keeps its connection while it reads: the
+  5-second write timeout starts again whenever the client takes some of the data waiting for it.
+  Before, a client that kept reading, but too slowly to make room for the next event within 5
+  seconds, was disconnected as if it had stopped reading (D-031, D-141).
 - With the Redis broker and several servers, a client that restored its session on another server
   could appear twice in a stream's presence: the server it left touched the previous session's
   presence at the disconnect, and when that touch reached Redis after the restore it added the

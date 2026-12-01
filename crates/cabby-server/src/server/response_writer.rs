@@ -211,11 +211,10 @@ struct ChannelState {
 }
 
 impl ChannelState {
-    /// Data waits for the client from now on, unless it already did.
-    fn stall(&mut self) {
-        if self.stalled_since.is_none() {
-            self.stalled_since = Some(Instant::now());
-        }
+    /// Data waits for the client from now on, unless it already did: since
+    /// when it waits.
+    fn stall(&mut self) -> Instant {
+        *self.stalled_since.get_or_insert_with(Instant::now)
     }
 
     /// The writable handler, taken off: the response is over.
@@ -557,7 +556,6 @@ impl ChannelResponseWriter {
     /// and the stall timer runs.
     fn push(&mut self, chunks: &[Bytes], wait: bool) -> std::io::Result<bool> {
         let shared = &self.shared;
-        let mut deadline = None;
         let mut s = shared.state();
         loop {
             if s.gone {
@@ -578,8 +576,8 @@ impl ChannelResponseWriter {
                 shared.watch(&mut s);
                 return Ok(false);
             }
-            let deadline = *deadline.get_or_insert_with(|| Instant::now() + shared.write_timeout);
-            let left = deadline.saturating_duration_since(Instant::now());
+            // The deadline moves on whenever the client takes some of the queue.
+            let left = (s.stall() + shared.write_timeout).saturating_duration_since(Instant::now());
             if left.is_zero() {
                 shared.fail(s, true);
                 return Err(timed_out());
@@ -630,6 +628,10 @@ impl hyper::body::Body for ChannelBody {
                 if std::mem::take(&mut s.want_writable) {
                     handler = s.writable.clone();
                 }
+            } else if s.stalled_since.is_some() {
+                // A refused or waiting write does not fit yet, but the client
+                // takes some: the write timeout starts again.
+                s.stalled_since = Some(Instant::now());
             }
             shared.notify_waiters(&s);
             drop(s);
@@ -925,6 +927,71 @@ mod tests {
             assert_eq!(timed_out, kind(w.try_write(&[Bytes::from_static(b"6")])));
             assert_eq!(timed_out, kind(w.write(b"6").map(|_| true)));
             assert!(resp.into_body().collect().await.is_err(), "the body ends with an error");
+        });
+    }
+
+    /// Fills a queue of 4 bytes to 7 in four chunks (`1`, `2`, `3`, `4567`),
+    /// so the client takes three of them before a write fits again.
+    fn fill_in_four_chunks(w: &mut ChannelResponseWriter) {
+        for chunk in [&b"1"[..], b"2", b"3", b"4567"] {
+            assert_eq!(Ok(true), kind(w.try_write(&[Bytes::copy_from_slice(chunk)])));
+        }
+    }
+
+    /// Takes the four chunks of [`fill_in_four_chunks`], one every `pause`.
+    async fn take_four_chunks(body: &mut Body, pause: Duration) {
+        for chunk in [&b"1"[..], b"2", b"3", b"4567"] {
+            tokio::time::sleep(pause).await;
+            let frame = body.frame().await.expect("a frame").expect("data").into_data().unwrap();
+            assert_eq!(chunk, &frame[..]);
+        }
+    }
+
+    /// D-141: the write timeout runs while the client takes nothing. A client
+    /// that takes some of a full queue, too little for a refused write to
+    /// fit, keeps the response going: here it takes a chunk every 150 ms for
+    /// 600 ms with a write timeout of 500 ms.
+    #[test]
+    fn a_client_that_takes_some_of_a_full_queue_keeps_a_refused_write() {
+        runtime().block_on(async {
+            let abort = CancellationToken::new();
+            let (mut w, _gone, resp) =
+                channel_response_with_limits(4, Duration::from_millis(500), false, None, Some(abort.clone()));
+            let (handler, writable) = writable_counter();
+            w.set_writable_handler(handler);
+            w.write_header(200);
+            w.flush();
+            let mut body = resp.await.into_body();
+            fill_in_four_chunks(&mut w);
+            assert_eq!(Ok(false), kind(w.try_write(&[Bytes::from_static(b"8")])));
+
+            take_four_chunks(&mut body, Duration::from_millis(150)).await;
+            assert!(!abort.is_cancelled(), "the response failed while the client took data");
+            writable.recv_timeout(Duration::from_secs(5)).expect("the writable handler runs");
+            assert_eq!(Ok(true), kind(w.try_write(&[Bytes::from_static(b"8")])));
+            w.finish();
+            assert_eq!(&b"8"[..], &body.collect().await.unwrap().to_bytes()[..]);
+        });
+    }
+
+    /// D-031: the same for a write that waits for room.
+    #[test]
+    fn a_client_that_takes_some_of_a_full_queue_keeps_a_waiting_write() {
+        runtime().block_on(async {
+            let (mut w, _gone, resp) = channel_response_with_limits(4, Duration::from_millis(500), false, None, None);
+            w.write_header(200);
+            w.flush();
+            let mut body = resp.await.into_body();
+            fill_in_four_chunks(&mut w);
+            let writer = std::thread::spawn(move || {
+                let res = w.write(b"8").map_err(|e| e.to_string());
+                w.finish();
+                res
+            });
+
+            take_four_chunks(&mut body, Duration::from_millis(150)).await;
+            assert_eq!(&b"8"[..], &body.collect().await.unwrap().to_bytes()[..]);
+            assert_eq!(Ok(1), writer.join().unwrap());
         });
     }
 
