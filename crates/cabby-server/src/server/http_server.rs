@@ -705,19 +705,28 @@ async fn accept_loop(
             let info = ConnInfo { remote_addr: Some(peer), tls: tls.is_some() };
             match tls {
                 None => serve_conn(Slotted { io: stream, _permit: permit }, info, inner, active, idle_timeout).await,
-                Some(acceptor) => match tokio::time::timeout(READ_HEADER_TIMEOUT, acceptor.accept(stream)).await {
-                    Ok(Ok(stream)) => {
-                        serve_conn(Slotted { io: stream, _permit: permit }, info, inner, active, idle_timeout).await;
-                    }
-                    Ok(Err(e)) => {
-                        log(
-                            Level::Debug,
-                            "TLS handshake failed",
-                            &[Attr::new("error", LogValue::String(e.to_string()))],
-                        );
-                    }
-                    Err(_) => log(Level::Debug, "TLS handshake timed out", &[]),
-                },
+                // Boxed: the TLS handshake and the TLS connection's state are
+                // several times the size of a plain connection's, and the
+                // task of every connection would otherwise be that large.
+                Some(acceptor) => {
+                    Box::pin(async move {
+                        match tokio::time::timeout(READ_HEADER_TIMEOUT, acceptor.accept(stream)).await {
+                            Ok(Ok(stream)) => {
+                                serve_conn(Slotted { io: stream, _permit: permit }, info, inner, active, idle_timeout)
+                                    .await;
+                            }
+                            Ok(Err(e)) => {
+                                log(
+                                    Level::Debug,
+                                    "TLS handshake failed",
+                                    &[Attr::new("error", LogValue::String(e.to_string()))],
+                                );
+                            }
+                            Err(_) => log(Level::Debug, "TLS handshake timed out", &[]),
+                        }
+                    })
+                    .await
+                }
             }
         });
     }
