@@ -254,6 +254,9 @@ Differences from the AnyCable Go server are listed by ID in
   5-second write timeout starts again whenever the client takes some of the data waiting for it.
   Before, a client that kept reading, but too slowly to make room for the next event within 5
   seconds, was disconnected as if it had stopped reading (D-031, D-141).
+- A Durable Streams long poll whose poll interval ran out while a message for it was being written
+  is answered with that message. Before, it could be answered `200` with an empty body and without
+  the `Stream-Next-Offset` header.
 - With the Redis broker and several servers, a client that restored its session on another server
   could appear twice in a stream's presence: the server it left touched the previous session's
   presence at the disconnect, and when that touch reached Redis after the restore it added the

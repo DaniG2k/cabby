@@ -1792,31 +1792,8 @@ impl Handler {
         let slog = &active.guard.log;
         match &active.live {
             Live::LongPoll(poll) => {
-                let flushed = poll.context();
-                let timeout = tokio::time::sleep(Duration::from_secs(self.config.poll_interval.max(0) as u64));
-                tokio::pin!(timeout);
-                let mut shutdown_received = false;
-                loop {
-                    tokio::select! {
-                        () = self.shutdown.cancelled(), if !shutdown_received => {
-                            shutdown_received = true;
-                            log_debug!(slog, "server shutdown");
-                            poll.close(410, "Server shutdown");
-                        }
-                        () = &mut timeout => {
-                            poll.close(204, "No content");
-                            return;
-                        }
-                        () = request_done.cancelled() => {
-                            log_debug!(slog, "polling request terminated");
-                            return;
-                        }
-                        () = flushed.cancelled() => {
-                            log_debug!(slog, "polling request fulfilled");
-                            return;
-                        }
-                    }
-                }
+                let interval = Duration::from_secs(self.config.poll_interval.max(0) as u64);
+                wait_long_poll(poll, interval, &self.shutdown, request_done, slog).await;
             }
             Live::Sse(conn) => {
                 let closed = conn.context();
@@ -1841,6 +1818,49 @@ impl Handler {
             }
         }
         let _ = &active.guard;
+    }
+}
+
+/// Waits for a long poll's response: the data the session writes, `204` once
+/// `interval` elapses, or `410` on server shutdown (the wait then goes on
+/// until the response is complete), unless the client goes away first.
+async fn wait_long_poll(
+    poll: &PollConnection,
+    interval: Duration,
+    shutdown: &CancellationToken,
+    request_done: &CancellationToken,
+    slog: &Logger,
+) {
+    let flushed = poll.context();
+    let timeout = tokio::time::sleep(interval);
+    tokio::pin!(timeout);
+    let (mut shutdown_received, mut elapsed) = (false, false);
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled(), if !shutdown_received => {
+                shutdown_received = true;
+                log_debug!(slog, "server shutdown");
+                poll.close(410, "Server shutdown");
+            }
+            () = &mut timeout, if !elapsed => {
+                elapsed = true;
+                poll.close(204, "No content");
+                // Unless a data response decided just before is still being
+                // written (the close then has no effect), the response is
+                // complete; otherwise the wait goes on until it is.
+                if flushed.is_cancelled() {
+                    return;
+                }
+            }
+            () = request_done.cancelled() => {
+                log_debug!(slog, "polling request terminated");
+                return;
+            }
+            () = flushed.cancelled() => {
+                log_debug!(slog, "polling request fulfilled");
+                return;
+            }
+        }
     }
 }
 
@@ -3412,5 +3432,40 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         assert!(poll.is_done());
 
         assert_poll(&rec.wait("the data response", |st| !st.body.is_empty()), &[3], "3::ep");
+    }
+
+    /// A long poll whose interval elapses while the data response decided
+    /// just before is being written answers with that data: the wait lasts
+    /// until it is written, so the handler does not finish the response
+    /// first (with an empty `200` and no offset headers).
+    #[test]
+    fn a_long_poll_interval_that_elapses_during_the_data_write_waits_for_it() {
+        let rec = Arc::new(Rec::default());
+        let w = shared_writer(Box::new(RecWriter { rec: rec.clone(), headers: Default::default() }));
+        let poll = Arc::new(PollConnection::with_writer(w.clone()));
+        // A message arrived as the interval elapsed: its response is decided,
+        // and not written yet.
+        let data = poll.respond(&mut lock(&poll.state), &reply_frame(PollEncoder, 3, "ep")).unwrap();
+        let data = data.expect("a data response");
+        let handler = {
+            let poll = poll.clone();
+            std::thread::spawn(move || {
+                let (shutdown, request_done, log) =
+                    (CancellationToken::new(), CancellationToken::new(), Logger::default());
+                server::runtime_handle().block_on(wait_long_poll(
+                    &poll,
+                    Duration::ZERO,
+                    &shutdown,
+                    &request_done,
+                    &log,
+                ));
+                // As the handler does once the wait returns.
+                lock_writer(&w).finish();
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        poll.send(data).unwrap();
+        handler.join().unwrap();
+        assert_poll(&rec.wait("the end of the response", |st| st.finished), &[3], "3::ep");
     }
 }
