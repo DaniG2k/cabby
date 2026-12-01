@@ -228,6 +228,56 @@ struct CopyState {
     lost: tokio::sync::Notify,
 }
 
+/// The subscribed streams whose consumer could not be made, and when a
+/// subscriber may start the next attempt: at most one per `interval` and
+/// stream, in the background, so that no subscriber waits for an attempt
+/// while NATS keeps refusing (or not answering) them.
+struct ConsumerRetries {
+    interval: Duration,
+    next: Mutex<HashMap<String, Instant>>,
+}
+
+/// What a later subscriber of a stream without a consumer does.
+#[derive(Debug, PartialEq, Eq)]
+enum Attempt {
+    /// No attempt failed: it makes the consumer, or waits for the attempt
+    /// under way, as the first subscriber does.
+    Wait,
+    /// The last attempt failed and the next one is due: it starts it in the
+    /// background.
+    Background,
+    /// The last attempt failed, or one started, within the interval.
+    NotYet,
+}
+
+impl ConsumerRetries {
+    fn new(interval: Duration) -> Self {
+        Self { interval, next: Mutex::new(HashMap::new()) }
+    }
+
+    fn failed(&self, stream: &str) {
+        lock(&self.next).insert(stream.to_owned(), Instant::now() + self.interval);
+    }
+
+    fn forget(&self, stream: &str) {
+        lock(&self.next).remove(stream);
+    }
+
+    /// What a later subscriber of `stream` does now; a due attempt puts the
+    /// next one an interval away.
+    fn next(&self, stream: &str) -> Attempt {
+        let now = Instant::now();
+        match lock(&self.next).get_mut(stream) {
+            None => Attempt::Wait,
+            Some(due) if *due <= now => {
+                *due = now + self.interval;
+                Attempt::Background
+            }
+            Some(_) => Attempt::NotYet,
+        }
+    }
+}
+
 /// Upstream `lru`: values created on first use and dropped (handed back to the
 /// caller for cleanup) once unused for the TTL. Creation runs without the map
 /// lock held; concurrent fetches of one key share a single creation.
@@ -458,6 +508,7 @@ struct Inner {
     /// nanoseconds), which tells a stream from one made again under its name.
     jstreams: Lru<i128>,
     jconsumers: Lru<ConsumerHandle>,
+    consumer_retries: ConsumerRetries,
     stream_sync: StreamsSynchronizer,
     /// Background tasks (initialization, epoch watcher), aborted on shutdown.
     tasks: Mutex<Vec<AbortHandle>>,
@@ -492,6 +543,7 @@ impl Nats {
                 backlog: Mutex::new(Vec::new()),
                 jstreams: Lru::new(history_ttl),
                 jconsumers: Lru::new(history_ttl),
+                consumer_retries: ConsumerRetries::new(CONSUMER_RETRY_MAX),
                 stream_sync: StreamsSynchronizer::default(),
                 tasks: Mutex::new(Vec::new()),
                 watcher: Mutex::new(None),
@@ -632,7 +684,9 @@ impl ConsumerError {
     }
 }
 
-/// The longest wait between two attempts to make a consumer again.
+/// The longest wait between two attempts to make a consumer again, and the
+/// shortest between two attempts subscribers start for a consumer that could
+/// not be made.
 const CONSUMER_RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// When NATS created a stream (unix nanoseconds).
@@ -702,7 +756,9 @@ impl Inner {
             task.abort();
             return;
         }
-        lock(&self.tasks).push(task);
+        let mut tasks = lock(&self.tasks);
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(task);
     }
 
     /// Waits for JetStream (upstream `Ready(jetstreamReadyTimeout)`) and returns its handles.
@@ -961,31 +1017,56 @@ impl Inner {
 
     /// Upstream `addStreamConsumer`: makes sure the stream exists and a
     /// consumer copies it into the local broker. The consumers of streams
-    /// subscribed here are kept.
+    /// subscribed here are kept. A failure is noted while the stream is
+    /// subscribed here ([`ConsumerRetries`]).
     async fn add_stream_consumer(self: Arc<Self>, js: Js, stream: String) {
-        if let Err(e) = self.ensure_stream_exists(&js.js, &stream).await {
-            log_error!(log(), "failed to create JetStream stream", "stream" => &stream, "error" => e.message);
-            return;
+        if self.make_stream_consumer(&js, &stream).await {
+            self.consumer_retries.forget(&stream);
+        } else if self.tracker.has(&stream) {
+            self.consumer_retries.failed(&stream);
+        }
+    }
+
+    /// [`Inner::add_stream_consumer`]'s work; true when the consumer is there.
+    async fn make_stream_consumer(self: &Arc<Self>, js: &Js, stream: &str) -> bool {
+        if let Err(e) = self.ensure_stream_exists(&js.js, stream).await {
+            log_error!(log(), "failed to create JetStream stream", "stream" => stream, "error" => e.message);
+            return false;
         }
         let mut attempts = 5;
         loop {
             let in_use = |s: &str| self.tracker.has(s);
-            let (res, evicted) = self.jconsumers.fetch(&stream, in_use, || self.create_consumer(&js, &stream)).await;
+            let (res, evicted) = self.jconsumers.fetch(stream, in_use, || self.create_consumer(js, stream)).await;
             for handle in evicted {
-                self.drop_consumer(&js, handle).await;
+                self.drop_consumer(js, handle).await;
             }
             match res {
                 Ok(_) => {
-                    self.jconsumers.touch(&stream);
-                    return;
+                    self.jconsumers.touch(stream);
+                    return true;
                 }
                 Err(e) if attempts > 0 && is_retryable(e.as_ref()) => {
                     attempts -= 1;
                     log_retry(Duration::from_millis(500), &e);
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
-                Err(_) => return,
+                Err(_) => return false,
             }
+        }
+    }
+
+    /// A later subscriber of `stream`, which has no consumer: as the first
+    /// subscriber, it makes the consumer or waits for the attempt under way,
+    /// unless an attempt failed; then it starts the next one in the
+    /// background if it is due ([`ConsumerRetries`]), and waits for none.
+    fn add_missing_consumer(self: &Arc<Self>, js: Js, stream: &str) {
+        match self.consumer_retries.next(stream) {
+            Attempt::Wait => block_on(self.clone().add_stream_consumer(js, stream.to_owned())),
+            Attempt::Background => {
+                let task = runtime().spawn(self.clone().add_stream_consumer(js, stream.to_owned()));
+                self.track(task.abort_handle());
+            }
+            Attempt::NotYet => {}
         }
     }
 
@@ -1386,21 +1467,26 @@ impl Broker for Nats {
                 b.subscribe(stream);
             }
         });
-        // A later subscriber makes the consumer that a failed first try left
-        // missing (a lookup in memory; no wait while JetStream is not ready).
-        let missing =
-            !is_new && self.inner.ready.state() == ReadyState::Ready && self.inner.jconsumers.peek(stream).is_none();
         // Without JetStream there is no history to copy (upstream requires it).
-        if (is_new || missing)
-            && let Ok(js) = self.inner.js_ready()
+        if is_new {
+            if let Ok(js) = self.inner.js_ready() {
+                block_on(self.inner.clone().add_stream_consumer(js, stream.to_owned()));
+            }
+        } else if self.inner.ready.state() == ReadyState::Ready
+            && self.inner.jconsumers.peek(stream).is_none()
+            && let Some(js) = self.inner.js()
         {
-            block_on(self.inner.clone().add_stream_consumer(js, stream.to_owned()));
+            // A later subscriber makes the consumer that a failed first try
+            // left missing (a lookup in memory; no wait while JetStream is not
+            // ready).
+            self.inner.add_missing_consumer(js, stream);
         }
         stream.to_owned()
     }
 
     fn unsubscribe(&self, stream: &str) -> String {
         self.inner.tracker.remove(stream, &mut || {
+            self.inner.consumer_retries.forget(stream);
             if let Some(b) = &self.inner.broadcaster {
                 b.unsubscribe(stream);
             }
@@ -2404,6 +2490,23 @@ mod tests {
         assert_eq!(0, within_second_interval, "no attempt until the interval has passed again");
         assert!(made.is_some(), "the consumer is made once NATS takes it");
         assert_eq!(1, left.len(), "{left:?}");
+    }
+
+    /// Without a failed attempt a subscriber waits for the consumer; after
+    /// one, a single subscriber per interval and stream starts the next
+    /// attempt; a consumer made (or the last subscriber gone) clears it.
+    #[test]
+    fn consumer_retries_start_one_attempt_per_interval_after_a_failure() {
+        let retries = ConsumerRetries::new(Duration::from_millis(40));
+        assert_eq!(Attempt::Wait, retries.next("s"));
+        retries.failed("s");
+        assert_eq!(Attempt::NotYet, retries.next("s"));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(Attempt::Background, retries.next("s"));
+        assert_eq!(Attempt::NotYet, retries.next("s"), "one attempt per interval");
+        assert_eq!(Attempt::Wait, retries.next("t"), "per stream");
+        retries.forget("s");
+        assert_eq!(Attempt::Wait, retries.next("s"));
     }
 
     /// A fetch is not a use: only a value touched after a use that worked

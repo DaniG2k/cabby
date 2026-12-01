@@ -286,6 +286,10 @@ Differences from the AnyCable Go server are listed by ID in
   says `max_reconnect_attempts`, as `[nats]` does; before, such a section without the setting
   allowed a single reconnect attempt. A section without `servers` connects to
   `nats://127.0.0.1:4222`, the default (D-151).
+- While the NATS broker cannot make the JetStream consumer of a stream (NATS refuses it or does not
+  answer), a client that subscribes to the stream gets its confirmation without waiting for another
+  attempt: a subscriber starts one at most every 5 seconds, in the background, until the consumer
+  is made (D-152).
 
 ### Fixed (new defaults)
 
