@@ -1294,6 +1294,16 @@ mod tests {
         assert!(parse_url("postgres://db/app?sslmode=bogus").is_err());
     }
 
+    /// In the parameters Cabby reads from a URI, a `%` that two hex digits do
+    /// not follow stays as written, as tokio-postgres keeps it in the others.
+    #[test]
+    fn uri_parameters_keep_a_percent_without_two_hex_digits() {
+        let root = |url: &str| parse_url(url).unwrap().sslrootcert.unwrap();
+        assert_eq!("/c a.pem", root("postgres://db/app?sslrootcert=/c%20a.pem"));
+        assert_eq!("/ca%+1.pem", root("postgres://db/app?sslrootcert=/ca%+1.pem"));
+        assert_eq!("/ca%zz%4", root("postgres://db/app?sslrootcert=/ca%zz%4"));
+    }
+
     #[test]
     fn sslmode_is_taken_out_of_key_value_strings() {
         let p = parse_url("host=db user=u password=p dbname=app sslmode=verify-full sslrootcert=/ca.pem").unwrap();
