@@ -877,7 +877,13 @@ impl Node {
     /// session authenticated before a remote disconnect of its identifiers
     /// leaves its entry as it is (D-084).
     pub(super) fn write_session_cache(&self, s: &Session, write: impl FnOnce()) {
-        let Some(cache) = self.cache_write(s) else { return };
+        self.write_cache_as(self.cache_write(s), write);
+    }
+
+    /// Runs `write` for an entry of `cache`'s identifiers, when it may be
+    /// written ([`Node::writable`]).
+    fn write_cache_as(&self, cache: Option<CacheWrite>, write: impl FnOnce()) {
+        let Some(cache) = cache else { return };
         write();
         self.cache_written(&cache);
     }
@@ -888,7 +894,12 @@ impl Node {
         if !s.is_resumeable() || !s.is_authenticated() {
             return None;
         }
-        let cache = CacheWrite { identifiers: s.get_identifiers(), authenticated_at: s.authenticated_at() };
+        self.writable(CacheWrite { identifiers: s.get_identifiers(), authenticated_at: s.authenticated_at() })
+    }
+
+    /// `cache`, unless its identifiers were disconnected remotely since it
+    /// was authenticated (D-084).
+    fn writable(&self, cache: CacheWrite) -> Option<CacheWrite> {
         (!self.revocations.refuses(&cache.identifiers, cache.authenticated_at, self.clock.now())).then_some(cache)
     }
 
@@ -1058,9 +1069,10 @@ impl Node {
     }
 
     /// Takes the entry of `prev_sid` from the cache when it can be restored
-    /// ([`Node::restorable`]); one that cannot stays as it is (for its
-    /// session, while that is still connected).
-    fn take_restorable(&self, broker: &dyn Broker, prev_sid: &str) -> Result<CacheEntryIn, Unrestored> {
+    /// ([`Node::restorable`]), and returns it with what was stored; one that
+    /// cannot stays as it is (for its session, while that is still
+    /// connected).
+    fn take_restorable(&self, broker: &dyn Broker, prev_sid: &str) -> Result<(CacheEntryIn, Vec<u8>), Unrestored> {
         let mut verdict = None;
         let taken = broker
             .take_session(prev_sid, &mut |data| {
@@ -1073,18 +1085,31 @@ impl Node {
             })
             .map_err(|e| Unrestored::FetchFailed(e.message))?;
         match (taken, verdict) {
-            (Some(_), Some(checked)) => checked,
+            (Some(data), Some(checked)) => checked.map(|entry| (entry, data)),
             (None, Some(Err(refusal))) => Err(refusal),
             // Nothing cached, or taken by another restore meanwhile.
             _ => Err(Unrestored::NotFound),
         }
     }
 
+    /// Writes an entry a restore took back under its session id `prev_sid`,
+    /// for a client that left before it was welcomed under its new id: it
+    /// comes back with the same id. An entry of identifiers disconnected
+    /// remotely meanwhile stays taken (D-084).
+    fn put_back(&self, s: &Session, broker: &dyn Broker, prev_sid: &str, entry: &CacheEntryIn, data: Vec<u8>) {
+        let cache = CacheWrite { identifiers: entry.ids.clone(), authenticated_at: entry.authenticated_at };
+        self.write_cache_as(self.writable(cache), || {
+            if let Err(e) = broker.commit_session(prev_sid, &data) {
+                log_error!(s.logger(), "failed to put session back in cache", "old_sid" => prev_sid, "error" => e.message);
+            }
+        });
+    }
+
     fn restore_from_cache(&self, s: &Arc<Session>, prev_sid: String) -> bool {
         let sid = s.get_id();
         let broker = self.broker();
         let mut waits = RELEASE_WAITS.iter();
-        let entry = loop {
+        let (entry, data) = loop {
             let why = match self.take_restorable(broker.as_ref(), &prev_sid) {
                 Ok(entry) => break entry,
                 Err(why) => why,
@@ -1101,41 +1126,44 @@ impl Node {
             }
         };
 
-        if s.is_closed() {
-            log_debug!(s.logger(), "skip restore result: closed");
-            return false;
-        }
-
-        {
+        // The entry, when the session closed meanwhile.
+        let unclaimed = {
             let _reg = s.registration();
             if s.is_closed() {
-                return false;
-            }
-            // Registered before the remote disconnects are checked: one recorded
-            // after the check finds the session in the hub.
-            s.set_identifiers(&entry.ids);
-            self.hub.add_session(s.clone());
-            if self.revocations.refuses(&entry.ids, entry.authenticated_at, self.clock.now()) {
-                // Disconnected remotely after this snapshot (D-084): the
-                // application authenticates the session instead.
-                self.hub.remove_session(s);
-                s.set_identifiers("");
-                log_debug!(s.logger(), "session not restored: disconnected remotely", "old_sid" => &prev_sid);
-                return false;
-            }
-            let authenticated_at = entry.authenticated_at;
-            s.apply_cache_entry(entry);
-            log_debug!(s.logger(), "session restored", "old_sid" => &prev_sid);
-            s.set_connected(true);
-            s.mark_authenticated(authenticated_at);
-
-            // Resubscribe to streams
-            for (identifier, streams) in s.subscriptions().to_map() {
-                for stream in streams {
-                    let stream_id = broker.subscribe(&stream);
-                    self.hub.subscribe_session(s, &stream_id, &identifier);
+                Some(entry)
+            } else {
+                // Registered before the remote disconnects are checked: one
+                // recorded after the check finds the session in the hub.
+                s.set_identifiers(&entry.ids);
+                self.hub.add_session(s.clone());
+                if self.revocations.refuses(&entry.ids, entry.authenticated_at, self.clock.now()) {
+                    // Disconnected remotely after this snapshot (D-084): the
+                    // application authenticates the session instead.
+                    self.hub.remove_session(s);
+                    s.set_identifiers("");
+                    log_debug!(s.logger(), "session not restored: disconnected remotely", "old_sid" => &prev_sid);
+                    return false;
                 }
+                let authenticated_at = entry.authenticated_at;
+                s.apply_cache_entry(entry);
+                log_debug!(s.logger(), "session restored", "old_sid" => &prev_sid);
+                s.set_connected(true);
+                s.mark_authenticated(authenticated_at);
+
+                // Resubscribe to streams
+                for (identifier, streams) in s.subscriptions().to_map() {
+                    for stream in streams {
+                        let stream_id = broker.subscribe(&stream);
+                        self.hub.subscribe_session(s, &stream_id, &identifier);
+                    }
+                }
+                None
             }
+        };
+        if let Some(entry) = unclaimed {
+            log_debug!(s.logger(), "skip restore result: closed");
+            self.put_back(s, broker.as_ref(), &prev_sid, &entry, data);
+            return false;
         }
 
         // Presence the previous session held follows it (D-143).

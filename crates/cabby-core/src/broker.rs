@@ -143,6 +143,14 @@ pub trait Cacheable {
     fn to_cache_entry(&self) -> Result<Vec<u8>, BrokerError>;
 }
 
+/// State serialized already: an entry read from the cache, written back as
+/// it was.
+impl Cacheable for Vec<u8> {
+    fn to_cache_entry(&self) -> Result<Vec<u8>, BrokerError> {
+        Ok(self.clone())
+    }
+}
+
 /// Handles presence join/leave events (upstream `Presenter`).
 pub trait Presenter: Send + Sync {
     fn handle_join(&self, stream: &str, msg: &PresenceEvent);
