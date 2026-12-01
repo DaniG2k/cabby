@@ -347,6 +347,11 @@ Differences from the AnyCable Go server are listed by ID in
   embedded server's start fails after pub/sub started, now closes its connection to Redis. Before,
   the connection stayed open, was made again whenever it was lost, and kept the node in memory for
   the life of the process.
+- Redis pub/sub sends the broadcasts and remote commands still queued for Redis when the server
+  shuts down, waiting at most 2 seconds, and logs how many it had to drop then (`Redis publications
+  dropped at shutdown`). Before, the queue was dropped without a word, so broadcasts made in the
+  last moments before a shutdown, including those of the broadcasters the shutdown drains first,
+  could reach no other server (D-040).
 
 ### Fixed (new defaults)
 

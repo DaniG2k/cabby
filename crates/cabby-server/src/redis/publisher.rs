@@ -18,8 +18,13 @@
 //! While Redis can't be reached, the dropped batches are logged once, when
 //! publishing starts failing, and publishing again is logged with the number
 //! of messages dropped meanwhile ([`Outage`]).
+//!
+//! A shutdown sends the publications queued until then, waiting for that at
+//! most [`DRAIN_TIMEOUT`]; the ones still unsent then are dropped and counted
+//! in a warning.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use cabby_core::logger::Level;
@@ -28,27 +33,39 @@ use redis::cluster_routing::Slot;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio_util::sync::CancellationToken;
 
-use super::connect::{self, Commands, ConnectSpec};
+use super::connect::{self, Commands, ConnectSpec, Signal};
 
 /// Publications that may wait for Redis before callers are held back (the
 /// size of rueidis' per-connection command ring).
 pub(crate) const QUEUE_CAPACITY: usize = 1024;
 /// Most messages sent in one pipeline.
 const MAX_BATCH: usize = 512;
+/// How long a shutdown waits for the queued publications to be sent.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 type Publication = (String, Vec<u8>);
 
 pub(crate) struct Publisher {
     tx: Sender<Publication>,
+    /// Asks the task to send what is queued, then stop.
+    drain: CancellationToken,
+    /// Stops the task at once.
     stop: CancellationToken,
+    /// Set when the task has stopped.
+    finished: Arc<Signal>,
 }
 
 impl Publisher {
     pub(crate) fn start(spec: ConnectSpec, context: &'static str) -> Self {
         let (tx, rx) = channel(QUEUE_CAPACITY);
-        let stop = CancellationToken::new();
-        connect::runtime().spawn(run(spec, context, rx, stop.clone()));
-        Self { tx, stop }
+        let (drain, stop, finished) = (CancellationToken::new(), CancellationToken::new(), Arc::new(Signal::default()));
+        let task = run(spec, context, rx, drain.clone(), stop.clone());
+        let done = Arc::clone(&finished);
+        connect::runtime().spawn(async move {
+            task.await;
+            done.set();
+        });
+        Self { tx, drain, stop, finished }
     }
 
     /// Queues a `PUBLISH`, waiting while the queue is full (Redis is slower
@@ -57,8 +74,13 @@ impl Publisher {
         let _ = backpressure::send_blocking(&self.tx, (channel.to_owned(), payload), connect::runtime(), None);
     }
 
+    /// Sends the publications queued so far and stops, waiting for that at
+    /// most [`DRAIN_TIMEOUT`]; then what is left is dropped.
     pub(crate) fn shutdown(&self) {
-        self.stop.cancel();
+        self.drain.cancel();
+        if !self.finished.wait(DRAIN_TIMEOUT) {
+            self.stop.cancel();
+        }
     }
 }
 
@@ -141,7 +163,37 @@ impl Batch {
     }
 }
 
-async fn run(spec: ConnectSpec, context: &'static str, mut rx: Receiver<Publication>, stop: CancellationToken) {
+/// Publishes until the queue is closed, or is empty once `drain` is
+/// cancelled; `stop` ends it at once, and the publications it leaves unsent
+/// are counted in a warning.
+async fn run(
+    spec: ConnectSpec,
+    context: &'static str,
+    mut rx: Receiver<Publication>,
+    drain: CancellationToken,
+    stop: CancellationToken,
+) {
+    let mut unsent = 0;
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => {}
+        () = publish(&spec, context, &mut rx, &drain, &mut unsent) => return,
+    }
+    let dropped = unsent + rx.len();
+    if dropped > 0 {
+        super::log(Level::Warn, context, "Redis publications dropped at shutdown", &[("count", dropped.to_string())]);
+    }
+}
+
+/// [`run`]'s loop; `unsent` counts the publications taken from the queue and
+/// not sent yet.
+async fn publish(
+    spec: &ConnectSpec,
+    context: &'static str,
+    rx: &mut Receiver<Publication>,
+    drain: &CancellationToken,
+    unsent: &mut usize,
+) {
     let mut conn: Option<Commands> = None;
     let mut outage = Outage::default();
     loop {
@@ -152,16 +204,16 @@ async fn run(spec: ConnectSpec, context: &'static str, mut rx: Receiver<Publicat
             }
         };
         let first = tokio::select! {
-            () = stop.cancelled() => return,
+            biased;
             m = rx.recv() => match m { Some(m) => m, None => return },
+            // Reached only while nothing is queued.
+            () = drain.cancelled() => return,
             () = idle_check, if conn.is_some() => {
                 if let Some(c) = conn.as_mut() {
                     let cmd = redis::cmd("PING");
-                    let ping = tokio::time::timeout(spec.write_timeout, cmd.query_async(c));
-                    let pong: redis::RedisResult<redis::Value> = tokio::select! {
-                        () = stop.cancelled() => return,
-                        r = ping => r.unwrap_or_else(|_| Err(timeout_error())),
-                    };
+                    let pong: redis::RedisResult<redis::Value> = tokio::time::timeout(spec.write_timeout, cmd.query_async(c))
+                        .await
+                        .unwrap_or_else(|_| Err(timeout_error()));
                     if pong.is_err() {
                         conn = None;
                     }
@@ -177,6 +229,7 @@ async fn run(spec: ConnectSpec, context: &'static str, mut rx: Receiver<Publicat
                 Err(_) => break,
             }
         }
+        *unsent = messages.len();
 
         // One retry on a fresh connection, then the batch is dropped (upstream
         // ignores publish failures).
@@ -184,11 +237,7 @@ async fn run(spec: ConnectSpec, context: &'static str, mut rx: Receiver<Publicat
         let mut failure = None;
         for _ in 0..2 {
             if conn.is_none() {
-                let opened = tokio::select! {
-                    () = stop.cancelled() => return,
-                    c = spec.commands(Some(spec.write_timeout)) => c,
-                };
-                match opened {
+                match spec.commands(Some(spec.write_timeout)).await {
                     Ok(c) => conn = Some(c),
                     Err(e) => {
                         failure = Some(("failed to connect to Redis", e));
@@ -201,10 +250,7 @@ async fn run(spec: ConnectSpec, context: &'static str, mut rx: Receiver<Publicat
                 Some(b) => b,
                 None => Batch::new(std::mem::take(&mut messages), matches!(c, Commands::Cluster(_))),
             };
-            let (failed, error) = tokio::select! {
-                () = stop.cancelled() => return,
-                f = send(c, batch, spec.write_timeout, context) => f,
-            };
+            let (failed, error) = send(c, batch, spec.write_timeout, context).await;
             let Some(error) = error else {
                 failure = None;
                 outage.published(context);
@@ -218,6 +264,7 @@ async fn run(spec: ConnectSpec, context: &'static str, mut rx: Receiver<Publicat
             let count = pending.as_ref().map_or(messages.len(), Batch::len);
             outage.dropped(context, msg, &e, count);
         }
+        *unsent = 0;
     }
 }
 
