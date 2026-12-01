@@ -113,7 +113,8 @@ impl NatsConfig {
 ///
 /// Streams map to Redis channels of the same name, under the channel prefix
 /// when one is set; the internal channel (prefixed too) carries remote
-/// commands. Subscriptions are kept alive by
+/// commands, and stays subscribed when a stream of its name loses its last
+/// subscriber. Subscriptions are kept alive by
 /// [`crate::redis::subscription`] (heartbeat, resubscription after unsolicited
 /// unsubscribes and reconnects: deviation D-003); publishing uses a separate
 /// connection. Messages reach the node through a [`CatchUp`], which delivers
@@ -264,6 +265,12 @@ impl Subscriber for RedisSubscriber {
 
     fn unsubscribe(&self, stream: &str) {
         let channel = self.prefix.channel(stream);
+        // A stream named like the internal channel shares it: the channel
+        // stays subscribed for the remote commands it carries.
+        if channel == self.channel {
+            self.catch_up.unsubscribed(stream);
+            return;
+        }
         if self.subscriptions.unsubscribe(&channel) {
             log_debug!(self.log, "unsubscribing", "channel" => channel.as_ref());
             self.catch_up.unsubscribed(stream);
@@ -296,7 +303,8 @@ impl cabby_core::broker::Broadcaster for RedisSubscriber {
 }
 
 /// NATS subscriber (upstream `pubsub.NATSSubscriber`): streams are NATS
-/// subjects, remote commands go to the internal channel subject.
+/// subjects, remote commands go to the internal channel subject, which stays
+/// subscribed when a stream of its name loses its last subscriber.
 ///
 /// Calls before `start` (and after `shutdown`) are ignored; upstream requires
 /// `Start` first.
@@ -380,7 +388,11 @@ impl Subscriber for NatsSubscriber {
 
     fn unsubscribe(&self, stream: &str) {
         if let Some(c) = self.conn() {
-            c.unsubscribe(stream);
+            // A stream named like the internal channel shares its subject: the
+            // subject stays subscribed for the remote commands it carries.
+            if stream != self.config.channel {
+                c.unsubscribe(stream);
+            }
             self.catch_up.unsubscribed(stream);
         }
     }
