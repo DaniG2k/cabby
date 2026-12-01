@@ -867,6 +867,33 @@ fn deviation_d071_postgres_a_failing_pruning_step_does_not_stop_the_others() {
 }
 
 /// regression-for: broker/nats_test.go#TestNATSBroker_Sessions
+/// note: Deviation D-071: tables made by hand (--postgres_auto_migrate=false) whose columns have other types than the documented DDL's (here INTEGER for the BIGINT offsets, TEXT for the BYTEA session data) make the calls that read those columns fail with an error naming the types, as other statement errors do; the calls do not panic.
+#[test]
+fn deviation_d071_postgres_columns_of_another_type_fail_the_calls_that_read_them() {
+    let scope = scope();
+    scope.migrate();
+    let (streams, history, sessions) = (scope.table("streams"), scope.table("history"), scope.table("sessions"));
+    scope.execute(&format!(
+        "ALTER TABLE {streams} ALTER COLUMN max_seq TYPE INTEGER; \
+         ALTER TABLE {history} ALTER COLUMN seq TYPE INTEGER; \
+         ALTER TABLE {sessions} ALTER COLUMN data TYPE TEXT; \
+         INSERT INTO {sessions} (sid, data, expires_at_ms) VALUES ('sid', 'state', {});",
+        unix_from_now(600) * 1000
+    ));
+    let mut pg = scope.config();
+    pg.auto_migrate = false;
+    let broker = PostgresBroker::new(None, &new_config(), &pg, Metrics::none()).expect("new");
+    broker.start().expect("start");
+
+    let err = broker.handle_broadcast(&msg("s", "1")).unwrap_err().message;
+    assert!(err.contains("`i64`") && err.contains("`int4`"), "{err}");
+    let err = broker.history_since("s", 0).unwrap_err().message;
+    assert!(err.contains("`int4`"), "{err}");
+    let err = broker.restore_session("sid").unwrap_err().message;
+    assert!(err.contains("`text`"), "{err}");
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_Sessions
 /// note: Deviation D-071: a broker statement that a limit of the server's configuration ended names the setting and where it is set: with lock_timeout = 200ms for Cabby's role and another session holding the stream's row, a broadcast fails with "... canceling statement due to lock timeout (lock_timeout, set for Cabby's role or database, or in the options of --postgres_url)"; with statement_timeout = 200ms instead, with "(statement_timeout, ...)".
 #[test]
 fn deviation_d071_postgres_errors_name_the_server_limit_that_ended_a_statement() {

@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 403
+      "cases": 404
     },
     "translation": {
       "reviewed": 919,
@@ -27885,6 +27885,15 @@
     },
     {
       "rust_case": "broker::postgres_test::deviation_d071_postgres_calls_to_an_unresponsive_database_are_bounded",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/nats_test.go#TestNATSBroker_Sessions"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::postgres_test::deviation_d071_postgres_columns_of_another_type_fail_the_calls_that_read_them",
       "relation": "regression",
       "links": [
         "ef995afb:broker/nats_test.go#TestNATSBroker_Sessions"
