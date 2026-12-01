@@ -934,7 +934,7 @@ fn a_queued_touch_of_a_session_that_disconnected_is_not_sent() {
     rig.broker.wait_stalled(1);
     rig.clock.advance(Duration::from_secs(10));
 
-    // Bob's disconnect touches his entry itself, which waits for the broker.
+    // Bob's disconnect writes his entry itself, which waits for the broker.
     let session = bob.session.clone();
     let leaving = std::thread::spawn(move || session.disconnect("", CLOSE_ABNORMAL_CLOSURE));
     let deadline = Instant::now() + WAIT;
@@ -949,7 +949,9 @@ fn a_queued_touch_of_a_session_that_disconnected_is_not_sent() {
     rig.broker.wait_for_write("touch alice-1");
     assert!(rig.broker.batch_touched("alice-1"));
     assert!(!rig.broker.batch_touched("bob-1"), "bob's queued touch was sent: {:?}", lock(&rig.broker.batches));
-    assert!(rig.broker.writes_for("bob-1").contains(&"touch bob-1".to_owned()), "the disconnect's own touch");
+    // The disconnect writes bob's entry again (released for a later restore) rather than touching it.
+    assert!(!rig.broker.writes_for("bob-1").iter().any(|w| w.starts_with("touch ")), "no touch of bob's entry");
+    assert!(rig.broker.writes_for("bob-1").contains(&"commit bob-1".to_owned()), "the disconnect's own write");
 }
 
 /// Deviation D-084: a keepalive touch queued before a remote disconnect of
