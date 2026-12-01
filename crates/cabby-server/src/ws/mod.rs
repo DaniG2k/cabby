@@ -74,6 +74,16 @@ impl OriginCheck {
     }
 }
 
+/// The default `max_pending_size`: bytes a session may have waiting for its
+/// client before it is disconnected as too slow (1 MB, upstream).
+pub const DEFAULT_MAX_PENDING_SIZE: u64 = 1024 * 1024;
+
+/// [`DEFAULT_MAX_PENDING_SIZE`], for the settings that hold it outside their
+/// TOML section (SSE, Durable Streams).
+pub(crate) fn default_max_pending_size() -> u64 {
+    DEFAULT_MAX_PENDING_SIZE
+}
+
 /// WebSocket connection settings (upstream `ws.Config`, TOML table `[ws]`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Config {
@@ -109,11 +119,22 @@ impl Config {
             read_buffer_size: 1024,
             write_buffer_size: 1024,
             max_message_size: 65536,
-            // 1 MB
-            max_pending_size: 1024 * 1024,
+            max_pending_size: DEFAULT_MAX_PENDING_SIZE,
             write_timeout: 2,
             ..Default::default()
         }
+    }
+
+    /// The options of the sessions served over these connections: the write
+    /// timeout and the pending size limit (upstream
+    /// `Runner.sessionOptionsFromWSConfig`).
+    pub fn session_options(&self) -> [crate::node::SessionOption; 2] {
+        [
+            crate::node::SessionOption::WriteTimeout(std::time::Duration::from_secs(
+                u64::try_from(self.write_timeout).unwrap_or(0),
+            )),
+            crate::node::SessionOption::MaxPendingSize(self.max_pending_size),
+        ]
     }
 
     /// Renders the annotated TOML section (upstream `Config.ToToml`).

@@ -118,6 +118,11 @@ pub struct Config {
     /// `request_id_as_session_id`, not part of the TOML section).
     #[serde(skip)]
     pub request_id_as_session_id: bool,
+    /// Bytes a session may have waiting for its client before it is
+    /// disconnected as too slow (the WebSocket `max_pending_size`, not part of
+    /// the TOML section; 0: unlimited).
+    #[serde(skip, default = "crate::ws::default_max_pending_size")]
+    pub max_pending_size: u64,
 }
 
 cabby_core::toml_section!(Config, "ds.Config" {
@@ -132,7 +137,14 @@ cabby_core::toml_section!(Config, "ds.Config" {
 impl Config {
     /// Upstream `NewConfig()`.
     pub fn new() -> Self {
-        Self { enabled: false, path: "/ds".to_owned(), poll_interval: 10, sse_ttl: 60, ..Default::default() }
+        Self {
+            enabled: false,
+            path: "/ds".to_owned(),
+            poll_interval: 10,
+            sse_ttl: 60,
+            max_pending_size: crate::ws::DEFAULT_MAX_PENDING_SIZE,
+            ..Default::default()
+        }
     }
 
     /// Renders the settings as an annotated TOML section body (upstream `ToToml`).
@@ -1374,6 +1386,7 @@ impl Handler {
             other => return (poll, Err(DsError(format!("unsupported live mode: {other}")))),
         };
 
+        opts.push(SessionOption::MaxPendingSize(self.config.max_pending_size));
         opts.extend(info.request_id_option());
         let session = Session::new(&self.node, conn.clone(), &info.url, info.headers.clone(), &info.uid, opts);
 
@@ -1995,6 +2008,14 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             controller: Option<Arc<dyn cabby_core::common::Controller>>,
             request_id_as_session_id: bool,
         ) -> Self {
+            Self::with_config(controller, |conf| conf.request_id_as_session_id = request_id_as_session_id)
+        }
+
+        /// [`Served::new`] with the endpoint's settings changed by `configure`.
+        fn with_config(
+            controller: Option<Arc<dyn cabby_core::common::Controller>>,
+            configure: impl FnOnce(&mut Config),
+        ) -> Self {
             let mut nconf = node::Config::new();
             nconf.disconnect_mode = node::DISCONNECT_MODE_NEVER.into();
             let mut sconf = cabby_core::streams::Config::new();
@@ -2003,7 +2024,7 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             let mut conf = Config::new();
             conf.skip_auth = controller.is_none();
             conf.poll_interval = 5;
-            conf.request_id_as_session_id = request_id_as_session_id;
+            configure(&mut conf);
             let controller = controller.unwrap_or_else(|| streams.clone());
             let metrics = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
             let node = Node::new(
@@ -2152,6 +2173,49 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             assert!(get.starts_with(&format!("http/1.1 {want}")), "{status:?}: {get}");
             assert_eq!(want == "200", get.contains(r#"[{"n":1}]"#), "{status:?}: {get}");
         }
+    }
+
+    /// An SSE read's messages waiting for a client that reads nothing are
+    /// limited by `max_pending_size` (the WebSocket setting): past it the
+    /// session is disconnected as too slow and counted, as a WebSocket client
+    /// is, before the response's write timeout.
+    #[test]
+    fn an_sse_client_that_falls_max_pending_size_behind_is_disconnected() {
+        use std::io::Write;
+        let endpoint = Served::with_config(None, |conf| conf.max_pending_size = 64 * 1024);
+        let (node, memory) = (&endpoint.node, &endpoint.memory);
+        // A small receive buffer: what the client does not read stays on the server.
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
+        let mut client = runtime.block_on(async {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(16 * 1024).unwrap();
+            socket.connect(endpoint.addr).await.unwrap().into_std().unwrap()
+        });
+        client.set_nonblocking(false).unwrap();
+        write!(client, "GET /ds/s?offset=now&live=sse HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let deadline = Instant::now() + WAIT;
+        while node.size() != 1 {
+            assert!(Instant::now() < deadline, "SSE session not subscribed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // At most 400 messages of 32 KiB (12.5 MiB); the client reads nothing.
+        let data = format!(r#"{{"x":"{}"}}"#, "x".repeat(32 * 1024));
+        for _ in 0..400 {
+            memory.handle_broadcast(&message(&data)).unwrap();
+            if node.size() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while node.size() != 0 {
+            assert!(Instant::now() < deadline, "the session stays");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let slow = endpoint.metrics.counter(node::METRICS_DISCONNECTED_SLOW_CLIENTS).expect("the counter");
+        assert_eq!(1, slow.value(), "disconnected as too slow");
+        drop(client);
     }
 
     /// The session id the application signs in for a catch-up read, a

@@ -77,8 +77,8 @@ impl From<GoConfig> for rs::Config {
             sse_ttl: g.sse_ttl,
             sse_ping_interval: g.sse_ping_interval,
             allowed_origins: g.allowed_origins,
-            // Cabby only (D-137): Go has no such setting.
-            request_id_as_session_id: false,
+            // Cabby-only settings (D-137 and others): Go has none of them.
+            ..Default::default()
         }
     }
 }

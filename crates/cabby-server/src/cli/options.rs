@@ -487,6 +487,10 @@ fn finalize(state: State, emit: &mut dyn FnMut(&str)) -> Config {
     c.sse.request_id_as_session_id = c.server.request_id_as_session_id;
     c.ds.request_id_as_session_id = c.server.request_id_as_session_id;
 
+    // A session's pending size limit, for every endpoint that opens sessions.
+    c.sse.max_pending_size = c.ws.max_pending_size;
+    c.ds.max_pending_size = c.ws.max_pending_size;
+
     c.pusher.add_cors_headers = c.http_broadcast.add_cors_headers;
     c.pusher.cors_hosts = c.http_broadcast.cors_hosts.clone();
 
@@ -2434,6 +2438,18 @@ mod tests {
                 )),
             "{out}"
         );
+    }
+
+    /// `--ws_max_pending_size` (and `[ws] max_pending_size`) limits the
+    /// sessions of the SSE and Durable Streams endpoints too.
+    #[test]
+    fn ws_max_pending_size_reaches_sse_and_durable_streams() {
+        let limits = |c: Config| [c.ws.max_pending_size, c.sse.max_pending_size, c.ds.max_pending_size];
+        assert_eq!([1024 * 1024; 3], limits(run(&[], &[]).0.unwrap().0));
+        assert_eq!([4096; 3], limits(run(&["--ws_max_pending_size=4096"], &[]).0.unwrap().0));
+        let file = config_file("pending", "[ws]\nmax_pending_size = 0\n");
+        assert_eq!([0; 3], limits(run_file(&file, &[], &[]).unwrap().0));
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// Pins D-137: `--request_id_as_session_id` is Cabby-only

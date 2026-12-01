@@ -100,12 +100,22 @@ pub struct Config {
     /// `request_id_as_session_id`, not part of the TOML section).
     #[serde(skip)]
     pub request_id_as_session_id: bool,
+    /// Bytes a session may have waiting for its client before it is
+    /// disconnected as too slow (the WebSocket `max_pending_size`, not part of
+    /// the TOML section; 0: unlimited).
+    #[serde(skip, default = "crate::ws::default_max_pending_size")]
+    pub max_pending_size: u64,
 }
 
 impl Config {
     /// Upstream `NewConfig()`.
     pub fn new() -> Self {
-        Self { enabled: false, path: "/events".to_owned(), ..Default::default() }
+        Self {
+            enabled: false,
+            path: "/events".to_owned(),
+            max_pending_size: crate::ws::DEFAULT_MAX_PENDING_SIZE,
+            ..Default::default()
+        }
     }
 
     /// Renders the settings as an annotated TOML section body (upstream `ToToml`).
@@ -782,7 +792,7 @@ fn new_sse_session(
 
     let enc = Encoder { unwrap_data, raw_data, comment_pings: c.comment_pings };
 
-    let mut opts = vec![SessionOption::Encoder(Arc::new(enc))];
+    let mut opts = vec![SessionOption::Encoder(Arc::new(enc)), SessionOption::MaxPendingSize(c.max_pending_size)];
 
     if comment_pings && c.ping_interval > 0 {
         opts.push(SessionOption::PingInterval(crate::node::ping_interval_from_seconds(c.ping_interval)));
@@ -1905,6 +1915,52 @@ mod tests {
 
     fn text(s: &str) -> Arc<SentFrame> {
         Arc::new(SentFrame::text(s.as_bytes().to_vec()))
+    }
+
+    /// A session's events waiting for a client that reads nothing are limited
+    /// by `max_pending_size` (the WebSocket setting): past it the session is
+    /// disconnected as too slow and counted, as a WebSocket client is.
+    #[test]
+    fn a_client_that_falls_max_pending_size_behind_is_disconnected() {
+        let metrics = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
+        let node = Node::new(
+            node::Config::new(),
+            vec![
+                node::NodeOption::Controller(Arc::new(App::new(true))),
+                node::NodeOption::Instrumenter(metrics.clone()),
+            ],
+        );
+        let subscriber = Arc::new(node::LegacySubscriber::new(node.clone()));
+        node.set_broker(Arc::new(cabby_core::broker::Legacy::new(subscriber)));
+        node.start().unwrap();
+
+        // The client never reads: the response takes 16 bytes.
+        let (w, _gone, _resp) =
+            crate::server::channel_response_with_limits(16, Duration::from_secs(60), false, None, None);
+        let writer = shared_writer(Box::new(w));
+        {
+            let mut w = lock_writer(&writer);
+            w.write_header(200);
+            w.flush();
+        }
+        let req = get("/events?stream=s1", &[]);
+        let info = RequestInfo::new(&http_request(&req), None).unwrap();
+        let config = Config { max_pending_size: 300, ..Config::new() };
+        let (session, conn) = new_sse_session(&node, &config, &writer, &req, &info).unwrap().expect("signed in");
+        conn.established();
+
+        // About 60 bytes each: the first is refused and kept, the others wait.
+        let message = format!(r#"{{"message":"{}"}}"#, "x".repeat(40));
+        for _ in 0..3 {
+            session.send_json_transmission(&message);
+        }
+        assert!(!session.is_closed(), "fewer than max_pending_size bytes wait");
+        for _ in 0..20 {
+            session.send_json_transmission(&message);
+        }
+        assert!(session.is_closed(), "disconnected as too slow");
+        let slow = metrics.counter(node::METRICS_DISCONNECTED_SLOW_CLIENTS).expect("the counter");
+        assert_eq!(1, slow.value());
     }
 
     /// D-141: over the server's response writer, an SSE connection takes

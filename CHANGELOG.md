@@ -121,6 +121,20 @@ Differences from the AnyCable Go server are listed by ID in
   (seconds, 620 by default) and `server::ServerDefaults` an `idle_timeout` field (`None`: no
   limit), with `ServerDefaults::from(&server::Config)` and `ServerDefaults::new_server`, which
   apply it; `HttpServer::new` still makes a server without an idle timeout.
+- SSE, Durable Streams and Pusher sessions are limited by `--ws_max_pending_size` (1 MiB by
+  default), as Action Cable sessions are: a client with more than that many bytes waiting for it,
+  beyond what its response or connection already holds, is disconnected as too slow and counted
+  in `disconnected_slow_clients_total`. Before, these sessions kept every message a client had not
+  taken, without a limit, so a client that read slowly made the server's memory grow for as long
+  as it stayed connected. Pusher sessions also take `--ws_write_timeout` now; before, they always
+  used 2 s, its default (D-NEW).
+
+  Who is affected: SSE, Durable Streams and Pusher clients that fall more than 1 MiB behind the
+  messages sent to them and catch up later; they are now disconnected and reconnect. To keep the
+  old behavior, raise `--ws_max_pending_size` (`max_pending_size` under `[ws]`), or set it to 0,
+  which lifts the limit for Action Cable clients too. In the Rust embedding API, `sse::Config`
+  and `ds::Config` have a `max_pending_size` field (`ws::DEFAULT_MAX_PENDING_SIZE` by default),
+  and `pusher::session_handler` takes the `ws::Config` its sessions get their settings from.
 
 ### Added
 

@@ -54,8 +54,8 @@ pub fn new_config() -> rs::Config {
                 comment_pings: g.comment_pings,
                 ping_interval: g.ping_interval,
                 allowed_origins: g.allowed_origins,
-                // Cabby only (D-137): Go has no such setting.
-                request_id_as_session_id: false,
+                // Cabby-only settings (D-137 and others): Go has none of them.
+                ..Default::default()
             }
         }
     }
@@ -85,8 +85,8 @@ pub fn decode_config_toml(s: &str) -> Result<rs::Config, String> {
                 comment_pings: g.comment_pings,
                 ping_interval: g.ping_interval,
                 allowed_origins: g.allowed_origins,
-                // Cabby only (D-137): Go has no such setting.
-                request_id_as_session_id: false,
+                // Cabby-only settings (D-137 and others): Go has none of them.
+                ..Default::default()
             })
         }
     }

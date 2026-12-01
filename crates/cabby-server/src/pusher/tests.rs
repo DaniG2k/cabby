@@ -277,7 +277,9 @@ struct App {
     conf: Config,
     addr: SocketAddr,
     _server: Arc<HttpServer>,
-    _node: Arc<Node>,
+    node: Arc<Node>,
+    /// The node's metrics.
+    metrics: Arc<crate::metrics::Metrics>,
 }
 
 /// What `cli.Runner` mounts when Pusher is enabled, on a fresh server. Clients
@@ -309,7 +311,8 @@ fn build_app(ws_config: &ws::Config, pubsub: Option<&cabby_core::streams::Config
     conf.app_key = "278d425bdf160c739803".into();
     conf.secret = "7ad3773142a6692b25b8".into();
 
-    let node = Node::new(crate::node::Config::new(), Vec::new());
+    let metrics = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
+    let node = Node::new(crate::node::Config::new(), vec![crate::node::NodeOption::Instrumenter(metrics.clone())]);
     let loopback = Arc::new(Loopback::default());
     loopback.0.set(Arc::downgrade(&node)).ok();
     let broker: Arc<dyn Broker> = Arc::new(core_broker::Memory::new(
@@ -336,7 +339,7 @@ fn build_app(ws_config: &ws::Config, pubsub: Option<&cabby_core::streams::Config
     server.setup_handler(&conf.api_path(), api.into_handler());
     let addr = start(&server);
 
-    App { conf, addr, _server: server, _node: node }
+    App { conf, addr, _server: server, node, metrics }
 }
 
 /// A node session (not a Pusher one) that drops what it is sent.
@@ -431,6 +434,87 @@ impl App {
         let target = signed_target(&self.conf, "POST", "/apps/my-test-id/events", Some(body.as_bytes()));
         assert_eq!((200, "{}".to_owned()), self.api("POST", &target, body.as_bytes()));
     }
+}
+
+impl App {
+    /// A client subscribed to the public channel `all-chat` whose socket
+    /// keeps little of what it does not read.
+    fn reader_of_all_chat(&self) -> Client {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
+        let stream = runtime.block_on(async {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(16 * 1024).unwrap();
+            socket.connect(self.addr).await.unwrap().into_std().unwrap()
+        });
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(IO_DEADLINE)).unwrap();
+        let uri: tungstenite::http::Uri = format!("ws://{}{}", self.addr, self.conf.websocket_path()).parse().unwrap();
+        let req = ClientRequestBuilder::new(uri).with_header("X-Request-ID", "1234.1234");
+        let (mut ws, _resp) = tungstenite::client(req, stream).expect("handshake");
+        recv(&mut ws);
+        let confirmed = self.subscribe(&mut ws, "1234.1234", "all-chat", None);
+        assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
+        ws
+    }
+
+    /// Broadcasts `n` events of 32 KiB to `all-chat`, or fewer once no
+    /// session is left.
+    fn flood_all_chat(&self, n: usize) {
+        let data = json!({"event": "big", "data": "x".repeat(32 * 1024)}).to_string();
+        for _ in 0..n {
+            self.node.broadcast(&StreamMessage { stream: "all-chat".into(), data: data.clone(), ..Default::default() });
+            if self.node.size() == 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    fn counter(&self, name: &str) -> u64 {
+        self.metrics.counter(name).map_or(0, |c| c.value())
+    }
+}
+
+/// A Pusher session takes the pending size limit of the WebSocket settings
+/// (`max_pending_size`), as an Action Cable session does: a client that reads
+/// nothing while more than that waits for it is disconnected as too slow.
+#[test]
+fn a_pusher_client_that_falls_max_pending_size_behind_is_disconnected() {
+    let ws_config = ws::Config {
+        max_pending_size: 64 * 1024,
+        write_timeout: 60,
+        request_id_as_session_id: true,
+        ..ws::Config::new()
+    };
+    let app = app_with(&ws_config);
+    let client = app.reader_of_all_chat();
+    // At most 12.5 MiB.
+    app.flood_all_chat(400);
+    let deadline = std::time::Instant::now() + IO_DEADLINE;
+    while app.node.size() != 0 {
+        assert!(std::time::Instant::now() < deadline, "the session stays");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(1, app.counter(crate::node::METRICS_DISCONNECTED_SLOW_CLIENTS), "disconnected as too slow");
+    drop(client);
+}
+
+/// A Pusher session takes the write timeout of the WebSocket settings
+/// (`write_timeout`), as an Action Cable session does: with 60 s, a client
+/// that reads nothing for 3 s keeps its connection (the session's own
+/// default is 2 s).
+#[test]
+fn a_pusher_session_takes_the_websocket_write_timeout() {
+    let ws_config =
+        ws::Config { max_pending_size: 0, write_timeout: 60, request_id_as_session_id: true, ..ws::Config::new() };
+    let app = app_with(&ws_config);
+    let client = app.reader_of_all_chat();
+    // 2 MiB: more than the sockets take.
+    app.flood_all_chat(64);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(1, app.node.size(), "the session stays");
+    assert_eq!(0, app.counter(crate::node::METRICS_WRITE_TIMEOUT));
+    drop(client);
 }
 
 fn recv(ws: &mut Client) -> String {
@@ -806,7 +890,7 @@ fn a_public_stream_whisper_does_not_reach_pusher_subscribers() {
         app.subscribe(&mut pusher, "1234.1234", "orders", None)
     );
 
-    let node = &app._node;
+    let node = &app.node;
     let session = crate::node::Session::new(node, Arc::new(Discard), "/cable", None, "cable-1", Vec::new());
     node.authenticated(&session, "cable-1");
     let identifier = json!({"channel": "$pubsub", "stream_name": "orders"}).to_string();

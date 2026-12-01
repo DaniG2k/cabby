@@ -40,8 +40,7 @@ fn secs(v: i64) -> Duration {
 /// not hold the whole configuration).
 #[derive(Debug, Clone)]
 pub(super) struct SessionSettings {
-    write_timeout: i64,
-    max_pending_size: u64,
+    ws: ws::Config,
     sessions_ttl: i64,
     presence_ttl: i64,
     pong_timeout: i64,
@@ -51,21 +50,12 @@ pub(super) struct SessionSettings {
 impl SessionSettings {
     pub(super) fn new(c: &Config) -> Self {
         Self {
-            write_timeout: c.ws.write_timeout,
-            max_pending_size: c.ws.max_pending_size,
+            ws: c.ws.clone(),
             sessions_ttl: c.broker.sessions_ttl,
             presence_ttl: c.broker.presence_ttl,
             pong_timeout: c.app.pong_timeout,
             enable_native_ping: c.app.enable_native_ping,
         }
-    }
-
-    /// Upstream `sessionOptionsFromWSConfig`.
-    fn ws_config_options(&self) -> Vec<SessionOption> {
-        vec![
-            SessionOption::WriteTimeout(secs(self.write_timeout)),
-            SessionOption::MaxPendingSize(self.max_pending_size),
-        ]
     }
 
     /// Upstream `sessionOptionsFromProtocol`.
@@ -148,7 +138,7 @@ pub(super) fn default_websocket_handler(node: Arc<Node>, c: &Config) -> ws::Webs
             return Ok(());
         }
 
-        let mut opts = settings.ws_config_options();
+        let mut opts = Vec::from(settings.ws.session_options());
         opts.extend(settings.protocol_options(conn.subprotocol()));
         opts.extend(SessionSettings::params_options(&info));
         opts.extend(info.request_id_option());
