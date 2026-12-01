@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use cabby_core::logger::Logger;
-use cabby_core::utils::{Item, Queue};
+use cabby_core::utils::{Item, Queue, go_duration};
 use cabby_core::{log_debug, log_info};
 
 use super::{DisconnectQueueConfig, MAX_DISCONNECT_RATE, METRICS_DISCONNECT_DISCARDED, Node, NodeError, Session};
@@ -66,26 +66,6 @@ impl Disconnector for InlineDisconnector {
     fn size(&self) -> usize {
         0
     }
-}
-
-/// Go's `time.Duration.String()` for the periods the node logs, all under a
-/// minute (`1s`, `3.333333ms`, `200µs`, `1ns`): the queue's period runs from
-/// one second down to one nanosecond.
-pub(super) fn go_duration(d: Duration) -> String {
-    let nanos = d.as_nanos();
-    let (unit, suffix): (u128, &str) = match nanos {
-        0 => return "0s".to_owned(),
-        1..1_000 => (1, "ns"),
-        1_000..1_000_000 => (1_000, "\u{b5}s"),
-        1_000_000..1_000_000_000 => (1_000_000, "ms"),
-        _ => (1_000_000_000, "s"),
-    };
-    let (whole, rest) = (nanos / unit, nanos % unit);
-    if rest == 0 {
-        return format!("{whole}{suffix}");
-    }
-    let digits = format!("{rest:0width$}", width = unit.ilog10() as usize);
-    format!("{whole}.{}{suffix}", digits.trim_end_matches('0'))
 }
 
 /// Whether `ctx` is cancelled or past its deadline (Go `ctx.Err() != nil`).
@@ -334,10 +314,7 @@ mod tests {
         assert_eq!("10ms", printed(100));
         assert_eq!("3.333333ms", printed(300));
         assert_eq!("200\u{b5}s", printed(5000));
-        assert_eq!("1.5\u{b5}s", go_duration(Duration::from_nanos(1500)));
         assert_eq!("1ns", printed(MAX_DISCONNECT_RATE));
-        assert_eq!("1.5s", go_duration(Duration::from_millis(1500)));
-        assert_eq!("0s", go_duration(Duration::ZERO));
     }
 
     /// The runner refuses rates outside 1 to `MAX_DISCONNECT_RATE`

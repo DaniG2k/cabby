@@ -63,6 +63,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use cabby_core::utils::go_duration;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
@@ -960,13 +961,7 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
     }
     ui.log(
         stderr,
-        &format!(
-            "load: {} clients, {} streams, {} msg/s for {}",
-            cfg.c,
-            cfg.big_s,
-            cfg.r,
-            super::go_duration_string(cfg.duration)
-        ),
+        &format!("load: {} clients, {} streams, {} msg/s for {}", cfg.c, cfg.big_s, cfg.r, go_duration(cfg.duration)),
     );
 
     // The load window, with a progress line every sample interval.
@@ -999,7 +994,7 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
     let drain_seconds = stopped.elapsed().as_secs_f64();
     ui.log(stderr, &format!("drain {} after {drain_seconds:.1}s", if drained { "complete" } else { "incomplete" }));
     if !interrupted && !server_died {
-        ui.log(stderr, &format!("settling {}...", super::go_duration_string(cfg.settle)));
+        ui.log(stderr, &format!("settling {}...", go_duration(cfg.settle)));
         interrupt.sleep(cfg.settle);
     }
     let residual = sampler.take("residual");

@@ -1462,7 +1462,6 @@ mod delivered;
 mod nats;
 
 pub use delivered::DeliveredPresence;
-pub(crate) use nats::go_duration;
 pub use nats::{JETSTREAM_READY_TIMEOUT, Nats};
 
 mod order;

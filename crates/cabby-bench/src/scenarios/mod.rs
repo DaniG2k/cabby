@@ -98,42 +98,6 @@ pub fn parse_go_duration_ns(s: &str) -> Result<i64, String> {
     Ok(if neg { -ns } else { ns })
 }
 
-/// Formats a duration like Go's `time.Duration.String` (`1m30s`, `500ms`, `0s`).
-pub(crate) fn go_duration_string(d: Duration) -> String {
-    let ns = d.as_nanos();
-    if ns == 0 {
-        return "0s".into();
-    }
-    if ns < 1_000 {
-        return format!("{ns}ns");
-    }
-    if ns < 1_000_000 {
-        return format!("{}µs", trim_float(ns as f64 / 1e3));
-    }
-    if ns < 1_000_000_000 {
-        return format!("{}ms", trim_float(ns as f64 / 1e6));
-    }
-    let total_s = ns as f64 / 1e9;
-    let h = (ns / 3_600_000_000_000) as u64;
-    let m = ((ns / 60_000_000_000) % 60) as u64;
-    let s = total_s - (h * 3600 + m * 60) as f64;
-    let mut out = String::new();
-    if h > 0 {
-        out.push_str(&format!("{h}h"));
-    }
-    if h > 0 || m > 0 {
-        out.push_str(&format!("{m}m"));
-    }
-    out.push_str(&format!("{}s", trim_float(s)));
-    out
-}
-
-fn trim_float(v: f64) -> String {
-    let s = format!("{v:.9}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    s.to_owned()
-}
-
 /// Exit code for an interrupted run (SIGINT/SIGTERM).
 pub const EXIT_INTERRUPTED: i32 = 130;
 /// Exit code for flag errors.
@@ -583,9 +547,6 @@ mod tests {
         assert!(parse_go_duration("1").is_err());
         assert!(parse_go_duration("1x").is_err());
         assert!(parse_go_duration("").is_err());
-        assert_eq!("2m0s", go_duration_string(Duration::from_secs(120)));
-        assert_eq!("500ms", go_duration_string(Duration::from_millis(500)));
-        assert_eq!("1h0m0s", go_duration_string(Duration::from_secs(3600)));
     }
 
     #[test]

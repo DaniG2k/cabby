@@ -421,6 +421,9 @@ Differences from the AnyCable Go server are listed by ID in
   isolates U+2066 to U+2069, private use characters and noncharacters are written as `\u2066` and
   the like. Before, they were written unquoted, as they are, so a terminal could display the line
   out of order.
+- The Redis `next Redis reconnect attempt in ...` log record writes a delay of a minute or more
+  in minutes and seconds (`1m4s`), as it writes every other duration; before, it wrote seconds
+  only (`64s`). Such delays come with a `max_reconnect_attempts` above 5.
 
 ### Fixed (new defaults)
 

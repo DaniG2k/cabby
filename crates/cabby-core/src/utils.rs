@@ -3,6 +3,7 @@
 
 pub mod backpressure;
 pub mod blocking;
+mod duration;
 mod gopool;
 pub mod localtime;
 mod message_verifier;
@@ -10,6 +11,7 @@ mod priority_queue;
 mod queue;
 mod redact;
 
+pub use duration::go_duration;
 pub use gopool::{
     GoPool, PoolInfo, ScheduleTimeoutError, Task, WORKER_IDLE_TIMEOUT, WORKER_RESPAWN_THRESHOLD, WorkerId, all_pools,
 };

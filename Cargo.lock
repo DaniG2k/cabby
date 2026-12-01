@@ -240,6 +240,7 @@ name = "cabby-bench"
 version = "0.5.11"
 dependencies = [
  "bytes",
+ "cabby-core",
  "futures-util",
  "hmac",
  "http",

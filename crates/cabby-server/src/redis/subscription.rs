@@ -43,6 +43,7 @@ use std::time::Duration;
 use cabby_core::log_at;
 use cabby_core::logger::{Attr, Level, Logger};
 use cabby_core::pubsub::{Activations, CatchUp};
+use cabby_core::utils::go_duration;
 use redis::aio::MultiplexedConnection;
 use redis::{PushInfo, PushKind, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -51,7 +52,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::ChannelPrefix;
 use super::connect::{self, ConnectSpec, Signal};
-use super::streamer::go_duration;
 
 /// How often the subscriber connection is checked with `PING`.
 pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);

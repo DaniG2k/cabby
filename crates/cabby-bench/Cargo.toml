@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 bytes.workspace = true
+cabby-core.workspace = true
 futures-util.workspace = true
 hmac.workspace = true
 http.workspace = true

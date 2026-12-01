@@ -45,10 +45,9 @@ use async_nats::{Client, ConnectOptions, ServerAddr};
 use tokio::runtime::Runtime;
 
 use super::{DEFAULT_URL, NatsConfig, NatsError};
-use crate::broker::go_duration;
 use crate::logger::Logger;
 use crate::pubsub::CatchUp;
-use crate::utils::{backpressure, blocking, redact_refused_url, url_list};
+use crate::utils::{backpressure, blocking, go_duration, redact_refused_url, url_list};
 use crate::{log_debug, log_error, log_info, log_warn};
 
 /// The process-wide runtime that runs NATS I/O.

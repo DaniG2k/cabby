@@ -54,6 +54,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use cabby_core::utils::go_duration;
+
 use super::{FlagDef, FlagError, GeneratorMonitor, GeneratorReport, Kind, SUT_FLAGS, SignalScope, Ui, mib, ms};
 use crate::cancel::CancelToken;
 use crate::histogram::HistogramSnapshot;
@@ -611,7 +613,7 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
                 "setup failed: {}/{} clients healthy after {}",
                 stats.state(ClientState::Healthy),
                 cfg.c,
-                super::go_duration_string(cfg.setup_timeout)
+                go_duration(cfg.setup_timeout)
             ),
         );
     } else {
@@ -707,12 +709,7 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
             } else if w.recovery.is_none() {
                 ui.log(
                     stderr,
-                    &format!(
-                        "wave {}/{}: not recovered after {}",
-                        i + 1,
-                        cfg.waves.len(),
-                        super::go_duration_string(wait)
-                    ),
+                    &format!("wave {}/{}: not recovered after {}", i + 1, cfg.waves.len(), go_duration(wait)),
                 );
             }
             waves.push(w);

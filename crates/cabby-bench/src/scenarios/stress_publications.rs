@@ -41,6 +41,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
 
+use cabby_core::utils::go_duration;
+
 use super::{FlagDef, FlagError, GeneratorMonitor, GeneratorReport, Kind, SUT_FLAGS, Ui, mib, ms};
 use crate::counter::Accumulator;
 use crate::histogram::HistogramSnapshot;
@@ -396,11 +398,7 @@ pub fn run_with_config(cfg: RunConfig, opts: RunOpts, stdout: &mut dyn Write, st
     );
     ui.log(
         stderr,
-        &format!(
-            "publish window: {}Hz for {} ({total_schedule} scheduled publishes)...",
-            cfg.r,
-            super::go_duration_string(cfg.d)
-        ),
+        &format!("publish window: {}Hz for {} ({total_schedule} scheduled publishes)...", cfg.r, go_duration(cfg.d)),
     );
 
     let acc_src = Arc::clone(&acc);

@@ -39,7 +39,7 @@ use super::{
 use crate::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use crate::logger::{Level, Logger};
 use crate::nats::client::{self, block_on, runtime};
-use crate::utils::blocking;
+use crate::utils::{blocking, go_duration};
 use crate::{log_at, log_debug, log_error, log_info, log_warn};
 
 const KV_BUCKET: &str = "_anycable_";
@@ -117,41 +117,6 @@ fn stream_name_in_use(e: &(dyn std::error::Error + 'static)) -> bool {
 fn log() -> &'static Logger {
     static LOG: OnceLock<Logger> = OnceLock::new();
     LOG.get_or_init(|| Logger::default().with("context", "broker").with("provider", "nats"))
-}
-
-/// Go's `time.Duration.String()` (`1h0m0s`, `5m0s`, `1.5s`, `500ms`, `0s`).
-pub(crate) fn go_duration(d: Duration) -> String {
-    let nanos = d.as_nanos();
-    if nanos == 0 {
-        return "0s".to_owned();
-    }
-    let fraction = |value: u128, unit: u128, suffix: &str| {
-        let whole = value / unit;
-        let rest = value % unit;
-        if rest == 0 {
-            return format!("{whole}{suffix}");
-        }
-        let width = unit.ilog10() as usize;
-        let digits = format!("{rest:0width$}");
-        format!("{whole}.{}{suffix}", digits.trim_end_matches('0'))
-    };
-    if nanos < 1_000 {
-        return format!("{nanos}ns");
-    }
-    if nanos < 1_000_000 {
-        return fraction(nanos, 1_000, "\u{b5}s");
-    }
-    if nanos < 1_000_000_000 {
-        return fraction(nanos, 1_000_000, "ms");
-    }
-    let secs = d.as_secs();
-    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
-    let seconds = fraction(u128::from(s) * 1_000_000_000 + u128::from(d.subsec_nanos()), 1_000_000_000, "s");
-    match (h, m) {
-        (0, 0) => seconds,
-        (0, m) => format!("{m}m{seconds}"),
-        (h, m) => format!("{h}h{m}m{seconds}"),
-    }
 }
 
 /// Upstream `shouldRetryOnError`'s warning before a retry.
@@ -2122,18 +2087,6 @@ mod tests {
         assert_eq!(1, published.len(), "{published:?}");
         assert_eq!(("a", 1), (published[0].data.as_str(), published[0].offset));
         assert_eq!(broker.epoch(), published[0].epoch);
-    }
-
-    /// Go's `time.Duration.String()`, as logged in TTL and retry records.
-    #[test]
-    fn durations_print_like_go() {
-        assert_eq!("0s", go_duration(Duration::ZERO));
-        assert_eq!("500ms", go_duration(Duration::from_millis(500)));
-        assert_eq!("1.5s", go_duration(Duration::from_millis(1500)));
-        assert_eq!("5m0s", go_duration(Duration::from_secs(300)));
-        assert_eq!("1h0m0s", go_duration(Duration::from_secs(3600)));
-        assert_eq!("50h0m0s", go_duration(Duration::from_secs(180_000)));
-        assert_eq!("1.5\u{b5}s", go_duration(Duration::from_nanos(1500)));
     }
 
     /// A key-value bucket in memory with revisions as JetStream counts them

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cabby_core::logger::Logger;
+use cabby_core::utils::go_duration;
 use cabby_core::{log_debug, log_error, log_info};
 use redis::aio::ConnectionLike;
 use redis::{Cmd, RedisResult, Value};
@@ -505,11 +506,6 @@ impl Retries {
     }
 }
 
-/// Go's `time.Duration.String()` for the delays `next_retry` returns.
-pub(crate) fn go_duration(d: Duration) -> String {
-    if d < Duration::from_secs(1) { format!("{}ms", d.as_millis()) } else { format!("{}s", d.as_secs()) }
-}
-
 type Entry = (String, HashMap<String, String>);
 
 fn text(v: &Value) -> Option<String> {
@@ -725,11 +721,5 @@ mod tests {
         // Connections fail after commands failed on one that opened.
         assert_eq!(3, step(2, 6));
         assert_eq!(4, step(5, 9));
-    }
-
-    #[test]
-    fn formats_delays_like_go() {
-        assert_eq!("250ms", go_duration(Duration::from_millis(250)));
-        assert_eq!("3s", go_duration(Duration::from_secs(3)));
     }
 }

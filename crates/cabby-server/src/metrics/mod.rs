@@ -14,6 +14,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use cabby_core::common::StringMap;
 use cabby_core::logger::{Attr, Level, LogValue};
+use cabby_core::utils::go_duration;
 use tokio_util::sync::CancellationToken;
 
 mod config;
@@ -337,7 +338,7 @@ impl Metrics {
                             "rotate metrics",
                             &[
                                 Attr::new("context", LogValue::String("metrics".into())),
-                                Attr::new("interval", LogValue::String(go_duration_secs(interval.as_secs()))),
+                                Attr::new("interval", LogValue::String(go_duration(interval))),
                             ],
                         );
                     }
@@ -502,18 +503,6 @@ async fn start_writer(writer: Arc<dyn IntervalWriter>, interval: u64) -> Result<
     rx.await.unwrap_or_else(|_| Err(MetricsError("a metrics writer stopped while starting".into())))
 }
 
-/// Go's `time.Duration.String()` for a whole number of seconds (`15s`, `1m0s`, `1h0m0s`).
-fn go_duration_secs(secs: u64) -> String {
-    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-    if h > 0 {
-        format!("{h}h{m}m{s}s")
-    } else if m > 0 {
-        format!("{m}m{s}s")
-    } else {
-        format!("{s}s")
-    }
-}
-
 /// A runtime like the server's with one worker, and a heartbeat on it: tests
 /// that a metrics writer never blocks a runtime worker.
 #[cfg(test)]
@@ -557,17 +546,6 @@ pub(crate) mod worker_tests {
             assert!(beat.duration_since(last) < MAX_GAP, "heartbeat {i} came {:?} late", beat.duration_since(last));
             last = beat;
         }
-    }
-}
-
-#[cfg(test)]
-mod duration_tests {
-    #[test]
-    fn formats_like_go_durations() {
-        assert_eq!("15s", super::go_duration_secs(15));
-        assert_eq!("1m0s", super::go_duration_secs(60));
-        assert_eq!("1h1m5s", super::go_duration_secs(3665));
-        assert_eq!("0s", super::go_duration_secs(0));
     }
 }
 

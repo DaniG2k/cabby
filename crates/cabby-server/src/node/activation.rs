@@ -37,7 +37,7 @@ fn wait_with(activations: &Activations, s: &Session, streams: &[String], timeout
     }
     for stream in blocking(|| activations.wait(streams, timeout)) {
         log_warn!(s.logger(), "pub/sub subscription is not active yet", "stream" => stream,
-            "waited" => super::disconnect_queue::go_duration(timeout));
+            "waited" => cabby_core::utils::go_duration(timeout));
     }
 }
 
