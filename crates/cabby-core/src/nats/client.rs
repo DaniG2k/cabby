@@ -39,7 +39,7 @@ use std::time::Duration;
 use async_nats::{Client, ConnectOptions, ServerAddr};
 use tokio::runtime::Runtime;
 
-use super::{NatsConfig, NatsError};
+use super::{DEFAULT_URL, NatsConfig, NatsError};
 use crate::broker::go_duration;
 use crate::logger::Logger;
 use crate::pubsub::CatchUp;
@@ -94,14 +94,21 @@ fn reconnect_delay(attempt: usize) -> Duration {
 /// (as Redis pub/sub words it).
 pub const ATTEMPTS_EXCEEDED: &str = "failed to reconnect to NATS: attempts exceeded";
 
+/// The URLs of the comma-separated server list, trimmed, each with how
+/// errors and logs show it ([`url_list`]); [`DEFAULT_URL`] when the list has
+/// none (nats.go connects to its `DefaultURL` then).
+fn configured_servers(servers: &str) -> Vec<(&str, Option<String>)> {
+    let configured: Vec<_> =
+        url_list(servers).into_iter().map(|(s, shown)| (s.trim(), shown)).filter(|(s, _)| !s.is_empty()).collect();
+    if configured.is_empty() { vec![(DEFAULT_URL, None)] } else { configured }
+}
+
 /// Parses the comma-separated server list (`nats.Connect(servers)`). Errors leave
 /// out credentials (D-080), and all of a URL that may hold part of a password
 /// but its scheme (D-093).
 pub fn server_addrs(servers: &str) -> Result<Vec<ServerAddr>, NatsError> {
-    url_list(servers)
+    configured_servers(servers)
         .into_iter()
-        .map(|(s, shown)| (s.trim(), shown))
-        .filter(|(s, _)| !s.is_empty())
         .map(|(s, shown)| {
             with_local_host(s).parse::<ServerAddr>().map_err(|e| {
                 let shown = shown.map_or_else(|| redact_refused_url(s), |t| t.trim().to_owned());
@@ -272,11 +279,7 @@ impl ConnectionEvents {
     /// URL of the server connected to. A configured URL that may hold part of a
     /// password is redacted as in error texts first (D-093).
     fn connected_url(&self) -> String {
-        let configured: Vec<(&str, Option<String>)> = url_list(&self.servers)
-            .into_iter()
-            .map(|(s, shown)| (s.trim(), shown))
-            .filter(|(s, _)| !s.is_empty())
-            .collect();
+        let configured = configured_servers(&self.servers);
         let normalize = |(s, shown): &(&str, Option<String>)| match shown {
             Some(shown) => super::logged_server_url(shown.trim()),
             None if s.contains("://") => super::logged_server_url(s),
@@ -612,6 +615,19 @@ mod tests {
         let addrs = server_addrs("nats://a:4222, nats://b:4223").unwrap();
         assert_eq!(2, addrs.len());
         assert!(server_addrs("nats://a:4222,::bad::").is_err());
+    }
+
+    /// A server list without a URL (empty, or blanks and commas only)
+    /// connects to the default server, as nats.go does. Before, the client
+    /// got no server to try and its connection attempts spun on a runtime
+    /// thread without end.
+    #[test]
+    fn a_list_without_a_url_connects_to_the_default_server() {
+        for servers in ["", " ", " , ", ",,"] {
+            let addrs = server_addrs(servers).unwrap_or_else(|e| panic!("{servers:?}: {e}"));
+            let [addr] = &addrs[..] else { panic!("{servers:?}: {addrs:?}") };
+            assert_eq!(("127.0.0.1", 4222), (addr.host(), addr.port()), "{servers:?}");
+        }
     }
 
     /// A URL without a host names this machine, as an empty host does for a

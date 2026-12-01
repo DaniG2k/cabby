@@ -4,7 +4,7 @@ Cabby talks to NATS for the NATS broker (`--broker=nats`, JetStream), NATS pub/s
 (`--pubsub=nats`) and the legacy NATS broadcast adapter (`--broadcast_adapter=nats`), and starts a
 NATS server itself with embedded NATS (`--embed_nats`, [`docs/enats.md`](enats.md)). Each of these
 holds its own connection, set by `--nats_servers` and the `[nats]` section of the configuration
-file.
+file. A list without a URL (empty, or only blanks and commas) connects to `nats://127.0.0.1:4222`.
 
 ## Losing the connection
 

@@ -315,6 +315,9 @@ Differences from the AnyCable Go server are listed by ID in
   every message of the subscription until the history was sent, however long the broker took to
   answer. A message that finds the hold at the limit now disconnects the session as too slow
   (`too_slow`), as an overflowing queue does.
+- A NATS server list without a URL (`--nats_servers=""`, or only blanks and commas) connects to
+  `nats://127.0.0.1:4222`, the default. Before, the NATS broker, NATS pub/sub or the NATS
+  broadcaster never connected and kept a CPU core busy.
 
 ### Fixed (new defaults)
 
