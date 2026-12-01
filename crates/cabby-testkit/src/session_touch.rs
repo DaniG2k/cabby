@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use cabby_core::broker::Broker;
+use cabby_core::broker::{Broker, TouchFailures};
 
 use crate::reference::broker::TestCacheable;
 
@@ -18,7 +18,8 @@ const EXPIRY_LAG: Duration = Duration::from_secs(10);
 /// control are committed; halfway through the TTL one batch touches a
 /// session that has no entry, then the three. Once the control has expired,
 /// the three are still there, and the missing session was not created.
-pub fn a_batch_touches_every_entry(broker: &dyn Broker, ttl: Duration, prefix: &str) {
+/// Returns what the batch answered.
+pub fn a_batch_touches_every_entry(broker: &dyn Broker, ttl: Duration, prefix: &str) -> Result<(), TouchFailures> {
     let sid = |name: &str| format!("{prefix}-{name}");
     let touched = ["a", "b", "c"].map(sid);
     let (control, missing) = (sid("control"), sid("missing"));
@@ -28,7 +29,7 @@ pub fn a_batch_touches_every_entry(broker: &dyn Broker, ttl: Duration, prefix: &
 
     std::thread::sleep(ttl / 2);
     let batch: Vec<String> = std::iter::once(missing.clone()).chain(touched.iter().cloned()).collect();
-    let _ = broker.touch_sessions(&batch);
+    let answer = broker.touch_sessions(&batch);
 
     let deadline = Instant::now() + ttl / 2 + EXPIRY_LAG;
     while broker.restore_session(&control).expect("restore").is_some() {
@@ -40,4 +41,5 @@ pub fn a_batch_touches_every_entry(broker: &dyn Broker, ttl: Duration, prefix: &
         assert_eq!(Some(format!("state of {s}").into_bytes()), restored, "{s} was touched by the batch");
     }
     assert_eq!(None, broker.restore_session(&missing).expect("restore"), "the missing session is not created");
+    answer
 }

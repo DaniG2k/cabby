@@ -50,7 +50,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cabby_core::broker::{
     Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, PresenceInfoOptions, Presenter, StreamPosition,
-    StreamsTracker, take_by_compare,
+    StreamsTracker, TouchFailures, take_by_compare,
 };
 use cabby_core::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use cabby_core::logger::Logger;
@@ -1539,13 +1539,17 @@ impl Broker for RedisBroker {
     }
 
     /// One operation: the `EXPIRE`s pipelined (on a cluster, sent at once).
-    fn touch_sessions(&self, sids: &[String]) -> Result<(), BrokerError> {
+    /// Redis runs each of them (one without a key does nothing); a failed
+    /// operation counts every session as not touched.
+    fn touch_sessions(&self, sids: &[String]) -> Result<(), TouchFailures> {
         if sids.is_empty() {
             return Ok(());
         }
         let calls = sids.iter().map(|sid| self.touch_call(sid)).collect();
         let mode = Mode { idempotent: true, parallel: true };
-        self.inner.op(|| format!("failed to touch {} sessions in Redis", sids.len()), calls, mode, |_| Ok(()))
+        self.inner
+            .op(|| format!("failed to touch {} sessions in Redis", sids.len()), calls, mode, |_| Ok(()))
+            .map_err(|e| TouchFailures::all(sids.len(), e))
     }
 
     fn delete_session(&self, sid: &str) -> Result<(), BrokerError> {

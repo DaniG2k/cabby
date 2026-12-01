@@ -255,7 +255,7 @@ fn a_session_state_is_taken_once() {
 }
 
 /// regression-for: broker/nats_test.go#TestNATSBroker_Sessions
-/// note: A batch of session touches (a server's keepalive touches) touches every session it names: a session without an entry, first in the batch, does not stop the touches of the others, and is not created. not_observable on Go: Cabby only (`Broker::touch_sessions`).
+/// note: A batch of session touches (a server's keepalive touches) touches every session it names: a session without an entry, first in the batch, does not stop the touches of the others, is not created, and is reported as the one failure. not_observable on Go: Cabby only (`Broker::touch_sessions`).
 #[test]
 fn a_batch_of_touches_touches_every_session() {
     if cabby_testkit::backend() == cabby_testkit::Backend::Go {
@@ -269,8 +269,13 @@ fn a_batch_of_touches_touches_every_session() {
     broker.start().expect("start");
     broker.ready(JETSTREAM_READY_TIMEOUT).expect("ready");
 
-    session_touch::a_batch_touches_every_entry(&broker, Duration::from_secs(4), "touch");
+    let answer = session_touch::a_batch_touches_every_entry(&broker, Duration::from_secs(4), "touch");
     broker.shutdown().expect("shutdown");
+
+    // The missing session's touch fails, as a touch of it alone does.
+    let failures = answer.expect_err("the missing session is not touched");
+    assert_eq!(1, failures.failed, "{failures:?}");
+    assert_eq!("failed to restore session from NATS, cause: nats: key not found", failures.first.message);
 }
 
 /// upstream: broker/nats_test.go#TestNATSBroker_Sessions

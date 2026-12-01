@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use cabby_core::broker::{
     Broker, BrokerError, Cacheable, Config as BrokerConfig, Memory, PresenceInfoOptions, SystemClock as BrokerClock,
+    TouchFailures,
 };
 use cabby_core::common::{
     CommandResult, ConnectResult, ControllerError, Message, Outcome, PRESENCE_STREAM_STATE, PresenceEvent,
@@ -286,11 +287,11 @@ impl Broker for RecordingBroker {
         lock(&self.writes).push(format!("touch {sid}"));
         self.memory.touch_session(sid)
     }
-    fn touch_sessions(&self, sids: &[String]) -> Result<(), BrokerError> {
+    fn touch_sessions(&self, sids: &[String]) -> Result<(), TouchFailures> {
         self.call();
         lock(&self.batches).push(sids.to_vec());
         lock(&self.writes).extend(sids.iter().map(|sid| format!("touch {sid}")));
-        sids.iter().try_for_each(|sid| self.memory.touch_session(sid))
+        self.memory.touch_sessions(sids)
     }
     fn delete_session(&self, sid: &str) -> Result<(), BrokerError> {
         lock(&self.writes).push(format!("delete {sid}"));

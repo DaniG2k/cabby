@@ -24,6 +24,32 @@ pub struct BrokerError {
     pub message: String,
 }
 
+/// The sessions of a batch of touches ([`Broker::touch_sessions`]) that were
+/// not touched.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{failed} session touches failed, the first: {first}")]
+pub struct TouchFailures {
+    /// How many sessions of the batch were not touched.
+    pub failed: usize,
+    /// The first failure.
+    pub first: BrokerError,
+}
+
+impl TouchFailures {
+    /// Every one of `sessions` failed with `e` (a batch sent in one request).
+    pub fn all(sessions: usize, e: BrokerError) -> Self {
+        Self { failed: sessions, first: e }
+    }
+
+    /// The failures among `results`, one per session, every one of which is
+    /// read; `Ok` when none failed.
+    pub fn of(results: impl IntoIterator<Item = Result<(), BrokerError>>) -> Result<(), Self> {
+        let mut errors = results.into_iter().filter_map(Result::err);
+        let Some(first) = errors.next() else { return Ok(()) };
+        Err(Self { failed: 1 + errors.count(), first })
+    }
+}
+
 /// Invalid TOML or a type mismatch while decoding a config.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
@@ -208,11 +234,13 @@ pub trait Broker: Send + Sync {
     fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError>;
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError>;
     /// [`Broker::touch_session`] for several sessions, in one request where
-    /// the broker can. The default touches them one by one and stops at the
-    /// first failure (a broker that does not answer would fail the others
-    /// after the same wait).
-    fn touch_sessions(&self, sids: &[String]) -> Result<(), BrokerError> {
-        sids.iter().try_for_each(|sid| self.touch_session(sid))
+    /// the broker can. Every session is touched whatever the others answer (a
+    /// session without an entry fails alone); the error counts the sessions
+    /// that were not touched and gives the first failure. The default touches
+    /// them one by one, for brokers that answer without waiting on the
+    /// network.
+    fn touch_sessions(&self, sids: &[String]) -> Result<(), TouchFailures> {
+        TouchFailures::of(sids.iter().map(|sid| self.touch_session(sid)))
     }
     /// Removes the session's state from the cache (upstream `DeleteSession`);
     /// an unknown session is not an error.
@@ -2576,5 +2604,21 @@ mod tests {
         assert_eq!(vec![entry(2), entry(3)], entries, "the entries stay with the caller");
         let st = read(&stream.state);
         assert_eq!((0, 0, 0), (st.offset, st.deadline, st.data.len()), "nothing is installed");
+    }
+
+    /// A batch's failures read every session's result: the count of those
+    /// that failed and the first failure; none failed, `Ok`.
+    #[test]
+    fn touch_failures_count_every_failed_session_and_keep_the_first() {
+        let failure = |m: &str| Err(BrokerError { message: m.to_owned() });
+        let mut read = 0;
+        let results = [Ok(()), failure("first"), Ok(()), failure("second"), Ok(())].into_iter().inspect(|_| read += 1);
+
+        let failures = TouchFailures::of(results).unwrap_err();
+
+        assert_eq!((2, "first"), (failures.failed, failures.first.message.as_str()));
+        assert_eq!(5, read, "every result is read");
+        assert_eq!(Ok(()), TouchFailures::of([Ok(()), Ok(())]));
+        assert_eq!(Ok(()), TouchFailures::of([]));
     }
 }
