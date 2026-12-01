@@ -522,6 +522,10 @@ struct Inner {
     done: Mutex<Option<std::sync::mpsc::Sender<BrokerError>>>,
     /// Delay before JetStream initialization attempt `n + 1` (upstream `utils.NextRetry`).
     retry_delay: fn(u32) -> Duration,
+    /// How many of the next attempts to make a consumer fail once NATS has
+    /// made it, as if their first fetch failed (tests).
+    #[cfg(test)]
+    failing_attempts: std::sync::atomic::AtomicU32,
 }
 
 impl Nats {
@@ -551,6 +555,8 @@ impl Nats {
                 closed: AtomicBool::new(false),
                 done: Mutex::new(None),
                 retry_delay: client::next_retry,
+                #[cfg(test)]
+                failing_attempts: std::sync::atomic::AtomicU32::new(0),
             }),
         }
     }
@@ -1139,6 +1145,10 @@ impl Inner {
         *lock(&state.name) = cons.cached_info().name.clone();
         self.stream_sync.touch(stream);
 
+        #[cfg(test)]
+        if self.failing_attempts.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            return Err(ConsumerError::FirstMessages("a first fetch made to fail".into()));
+        }
         let batch_size = if self.conf.history_limit == 0 { 100 } else { self.conf.history_limit };
         let mut batch = cons
             .fetch()
@@ -2390,6 +2400,42 @@ mod tests {
         assert_eq!(Some(("after".to_owned(), 1, epoch.clone())), delivered);
         assert_ne!(old_epoch, epoch, "a new epoch");
         assert_eq!(made.map(|(created, _)| (created, 1)), later, "the stream is made again once, with the broadcast");
+    }
+
+    /// An attempt to make a consumer again that fails once NATS has made the
+    /// consumer (its first fetch, here) deletes that consumer before the next
+    /// attempt: when the copy goes on, NATS has one consumer for the stream,
+    /// the one the broker names. The consumers of failed attempts used to
+    /// stay until NATS dropped them as inactive.
+    #[test]
+    fn a_failed_attempt_to_make_a_consumer_again_leaves_none_behind() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "failed-attempt");
+        let url = server.url();
+        let broker = ready_broker(&url);
+        broker.subscribe("s");
+        broker.handle_broadcast(&message("s", "1")).unwrap();
+        let copied = eventually(Duration::from_secs(10), || (history(&broker, "s").len() == 1).then_some(()));
+
+        broker.inner.failing_attempts.store(2, Ordering::SeqCst);
+        let handle = broker.inner.jconsumers.peek("s").unwrap();
+        handle.state.lost.notify_one();
+        broker.handle_broadcast(&message("s", "2")).unwrap();
+        let expected: Vec<(String, u64)> = (1..=2).map(|n| (n.to_string(), n)).collect();
+        let goes_on = eventually(Duration::from_secs(10), || {
+            (history(&broker, "s") == expected && !handle.state.stale.load(Ordering::SeqCst)).then_some(())
+        });
+        let (failed, left, named) = (
+            broker.inner.failing_attempts.load(Ordering::SeqCst),
+            consumers(&url, "s"),
+            lock(&handle.state.name).clone(),
+        );
+        broker.shutdown().unwrap();
+        drop(server);
+
+        assert!(copied.is_some() && goes_on.is_some(), "copied: {copied:?}, goes on: {goes_on:?}");
+        assert_eq!(0, failed, "both failing attempts were made");
+        assert_eq!(vec![named], left, "the consumer the broker names, alone");
     }
 
     /// The consumer of a stream without subscribers here is dropped after a
