@@ -270,6 +270,11 @@ pub trait Broker: Send + Sync {
     }
     fn presence_remove(&self, stream: &str, sid: &str) -> Result<Option<PresenceEvent>, BrokerError>;
     fn presence_info(&self, stream: &str, opts: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError>;
+    /// Keeps the presence of session `sid` from expiring in the streams it
+    /// joined; called by the session's presence timer. It runs on a thread
+    /// that serves every session's timers and writes, so it must not wait: a
+    /// broker that touches presence over the network queues the touch (the
+    /// Redis broker sends it from a thread of its own).
     fn touch_presence(&self, sid: &str) -> Result<(), BrokerError>;
     /// The session `sid` restored the state of `prev_sid` (session recovery),
     /// which held presence in `streams`. A broker that shares presence between
