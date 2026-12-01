@@ -614,7 +614,8 @@ impl Client {
     ) -> Result<Subscription, BenchError> {
         let sub = self.subscribe(identifier)?;
         let id = sub.identifier.clone();
-        match block_on(tokio::time::timeout(timeout, sub.flags.wait_done())) {
+        // The timer is created on the runtime: outside it, `timeout` has no clock.
+        match block_on(async { tokio::time::timeout(timeout, sub.flags.wait_done()).await }) {
             Err(_) => {
                 if let Ok(conn) = self.conn() {
                     conn.unregister(&id);
@@ -710,6 +711,27 @@ mod tests {
         assert!(sub.subscribed());
         assert_eq!(Some(serde_json::json!("yours")), ev.message);
         assert_eq!(1, client.conn().expect("connected").unrouted());
+        client.close().expect("close");
+        block_on(server).expect("server task");
+    }
+
+    /// The blocking API waits for the confirmation from any thread, and gives up
+    /// after its timeout when none comes.
+    #[test]
+    fn subscribe_and_wait_from_a_plain_thread() {
+        let (url, server) = serve_one(|id| vec![format!(r#"{{"type":"confirm_subscription","identifier":{id}}}"#)]);
+        let client = Client::new(&url);
+        client.connect().expect("connect");
+        let id = crate::client::stream_identifier("mine");
+        assert!(client.subscribe_and_wait(&id, Duration::from_secs(5)).expect("confirmed").subscribed());
+        client.close().expect("close");
+        block_on(server).expect("server task");
+
+        let (url, server) = serve_one(|_| Vec::new());
+        let client = Client::new(&url);
+        client.connect().expect("connect");
+        let err = client.subscribe_and_wait(&id, Duration::from_millis(100)).err().expect("no confirmation");
+        assert!(err.0.starts_with("subscription confirmation timed out"), "{err:?}");
         client.close().expect("close");
         block_on(server).expect("server task");
     }
