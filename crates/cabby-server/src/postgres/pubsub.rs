@@ -36,7 +36,9 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use cabby_core::common::{PubSubMessage, RemoteCommandMessage, StreamMessage, pub_sub_message_from_json};
+use cabby_core::common::{
+    PubSubMessage, RemoteCommandMessage, StreamMessage, WHISPER_COMMAND, pub_sub_message_from_json,
+};
 use cabby_core::logger::{LogValuer, Logger, compact_value_bytes};
 use cabby_core::pubsub::{Activations, CatchUp, Handler, PubSubError, Published, Subscriber};
 use cabby_core::utils::backpressure;
@@ -333,7 +335,11 @@ impl Dispatcher {
     }
 
     /// Upstream `handleMessage`: stream messages for local streams and
-    /// remote commands go to the node.
+    /// remote commands go to the node. A whisper travels as the
+    /// [`WHISPER_COMMAND`] on its stream's shard channel (D-155): as a
+    /// stream message, it goes to the node, as the whisper it carries, only
+    /// for a local stream; one that does not decode goes to the node, which
+    /// reports it.
     fn deliver(&self, channel: &str, json: &[u8]) {
         match pub_sub_message_from_json(json) {
             Ok(PubSubMessage::Stream(msg)) => {
@@ -343,8 +349,15 @@ impl Dispatcher {
                 }
             }
             Ok(PubSubMessage::RemoteCommand(cmd)) => {
+                let whisper = (cmd.command == WHISPER_COMMAND).then(|| cmd.to_whisper_message().ok()).flatten();
+                if whisper.as_ref().is_some_and(|w| !self.subscribed(&w.stream)) {
+                    return;
+                }
                 log_debug!(self.log, "received remote command", "channel" => channel);
-                self.node.execute_remote_command(&cmd);
+                match whisper {
+                    Some(whisper) => self.node.broadcast(&whisper),
+                    None => self.node.execute_remote_command(&cmd),
+                }
             }
             Ok(PubSubMessage::Batch(_)) => {
                 log_warn!(self.log, "received unknown message", "channel" => channel, "data" => compact_value_bytes(json).log_value());
@@ -802,7 +815,7 @@ mod tests {
 
         fn execute_remote_command(&self, cmd: &RemoteCommandMessage) {
             match cmd.to_whisper_message() {
-                Ok(whisper) if cmd.command == cabby_core::common::WHISPER_COMMAND => self.broadcast(&whisper),
+                Ok(whisper) if cmd.command == WHISPER_COMMAND => self.broadcast(&whisper),
                 _ => self.0.lock().unwrap().push(format!("command {}", cmd.command)),
             }
         }
