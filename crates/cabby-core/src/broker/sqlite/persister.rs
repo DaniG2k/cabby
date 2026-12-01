@@ -248,15 +248,6 @@ impl Persister {
         }
         let mut clean = written && complete;
         let path = self.db.path.display().to_string();
-        if clean && self.queue.history_dropped() {
-            // A history op arrived (and was dropped) after the final write was
-            // decided: take the clean mark back.
-            clean = false;
-            if let Err(e) = store::meta_set(&self.db.conn, "clean_shutdown", "0") {
-                log_warn!(log(), "failed to take back the clean SQLite shutdown mark", "path" => path.clone(),
-                    "error" => e.to_string());
-            }
-        }
         if !written {
             log_warn!(log(), "the final SQLite write did not finish in time; the next start uses a new epoch",
                 "path" => path.clone(), "ops" => ops.len());
@@ -272,6 +263,16 @@ impl Persister {
         if let Err(e) = store::incremental_vacuum(&conn, Some(SHUTDOWN_VACUUM_PAGES), Some(vacuum_until)) {
             log_warn!(log(), "failed to return free SQLite pages to the file system", "path" => path.clone(),
                 "error" => e.to_string());
+        }
+        // Checked as late as possible, after the vacuum: a history op that
+        // arrived (and was dropped) since the final write was decided takes
+        // the clean mark back.
+        if clean && self.queue.history_dropped() {
+            clean = false;
+            if let Err(e) = store::meta_set(&conn, "clean_shutdown", "0") {
+                log_warn!(log(), "failed to take back the clean SQLite shutdown mark", "path" => path.clone(),
+                    "error" => e.to_string());
+            }
         }
         if let Err(e) = store::checkpoint(&conn) {
             log_warn!(log(), "failed to checkpoint the SQLite WAL", "path" => path.clone(), "error" => e.to_string());
@@ -601,6 +602,35 @@ mod tests {
 
         assert!(writer.join().unwrap(), "marked clean");
         assert_eq!(1, history_count(&dir));
+    }
+
+    /// A history op that arrives while the shutdown returns free pages to
+    /// the file system (after the final write marked the shutdown clean) is
+    /// dropped, and takes the clean mark back: the next start uses a new
+    /// epoch. Before, the mark was checked before that step and stayed.
+    #[test]
+    fn a_history_op_during_the_shutdown_vacuum_leaves_the_shutdown_unclean() {
+        let dir = TempDir::new();
+        let queue = Arc::new(WriteQueue::new(100, 1000));
+        let observer = Arc::new(Recording::default());
+        let mut conn = store::open(&dir.file("cabby.db")).unwrap();
+        let late = Arc::clone(&queue);
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Pragma { pragma_name: "incremental_vacuum", .. } = ctx.action {
+                late.push(history("s", 2));
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+        let p = persister(&dir, conn, &queue, &observer, &Config::new(), timing(Duration::from_millis(10)));
+        queue.push(history("s", 1));
+        queue.close(Instant::now() + Duration::from_secs(5));
+
+        assert!(!p.finish(Instant::now() + Duration::from_secs(5)));
+
+        assert_eq!(1, history_count(&dir));
+        let conn = store::open(&dir.file("cabby.db")).unwrap();
+        assert_eq!(Some("0".to_owned()), store::meta_get(&conn, "clean_shutdown").unwrap());
     }
 
     #[test]
