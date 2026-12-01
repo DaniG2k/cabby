@@ -225,6 +225,27 @@ fn a_proc_without_environment_is_not_a_block() {
     vm.close();
 }
 
+/// The same proc returned by a Rust method: Ruby code used it as a block, and
+/// `Proc#call` read its missing environment.
+#[test]
+fn a_method_cannot_return_a_proc_without_environment() {
+    let vm = Vm::open();
+    let obj = vm.object_class();
+    let proc_ = compile(&vm, "42");
+    proc_.gc_protect();
+    let returned = proc_.clone();
+    let f: Method = Rc::new(move |_, _| Ok(Some(returned.clone())));
+    vm.define_method(&obj, "compiled", 0, false, f).expect("define");
+    for code in ["[1].each(&compiled)", "compiled.call", "p = compiled; 1"] {
+        let e = vm.load_string(code).expect_err("refused");
+        assert!(e.message.contains("without an environment"), "{code}: {}", e.message);
+    }
+    assert_eq!(vm.load_string("2").expect("usable").fixnum(), 2);
+    // It can still be run.
+    assert_eq!(vm.run(&proc_, &vm.top_self()).expect("run").fixnum(), 42);
+    vm.close();
+}
+
 /// A call that raised from C (NoMethodError) inside a Rust method left its
 /// call frame behind; the method's own return then used it.
 #[test]
