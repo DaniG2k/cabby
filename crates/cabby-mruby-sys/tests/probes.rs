@@ -323,6 +323,52 @@ fn backtraces_of_old_frames_are_safe() {
     vm.close();
 }
 
+/// A popped frame whose proc and class nothing else references: an
+/// allocation while its backtrace line was built (the class path the line
+/// names, then the line itself) could collect both, and the line was finished
+/// from the freed class: the class path written into it (computed and stored
+/// on first use; the class is named) or read from it (stored earlier).
+#[test]
+fn backtrace_lines_of_unreferenced_classes_are_safe() {
+    let vm = Vm::open();
+    let top = vm.top_self();
+    let mut ctx = Context::new(&vm);
+    ctx.set_filename("probe.rb");
+    let mut p = Parser::new(&vm);
+    let script = "class ProbeWithAClassNameLongerThanAnEmbeddedString\n  def boom\n    raise 'x'\n  end\nend\n\
+                  Object.send(:remove_const, :ProbeWithAClassNameLongerThanAnEmbeddedString)";
+    let (errs, _) = p.parse(script, Some(&ctx));
+    assert!(errs.is_empty(), "{errs:?}");
+    let code = p.generate_code();
+    code.gc_protect();
+    for round in 0..20_000 {
+        let ai = vm.arena_save();
+        let cls = vm.run(&code, &top).expect("class");
+        if round % 2 == 1 {
+            // The path is stored on the class: the line reads it from there.
+            assert_eq!(cls.to_s().expect("to_s"), "ProbeWithAClassNameLongerThanAnEmbeddedString");
+        }
+        let obj = cls.call("new", &[], None).expect("instance");
+        for j in 0..(round % 23) {
+            let _ = vm.string(&format!("f{j}"));
+        }
+        // Neither the arena nor a VM stack slot references them any more.
+        vm.arena_restore(ai);
+        let _ = vm.load_string("nil");
+        vm.arena_restore(ai);
+        if obj.is_dead() {
+            continue;
+        }
+        let e = obj.call("boom", &[], None).expect_err("raises");
+        assert_eq!(e.message, "x");
+        for line in &e.backtrace {
+            assert_eq!(line, "probe.rb:3:in ProbeWithAClassNameLongerThanAnEmbeddedString.boom", "round {round}");
+        }
+        vm.arena_restore(ai);
+    }
+    vm.close();
+}
+
 /// `Fiber.yield` from a proc that a Rust method runs inside a fiber switched
 /// contexts across the Rust frames; it is refused like any C boundary.
 #[test]
