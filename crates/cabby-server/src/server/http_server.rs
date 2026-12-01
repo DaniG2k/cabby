@@ -690,11 +690,15 @@ async fn accept_loop(
             }
             Err(e) => {
                 // Out of file descriptors and similar: retry with a backoff (as Go's
-                // `Serve` does for temporary errors).
+                // `Serve` does for temporary errors), without the connection slot,
+                // and stop at once on shutdown.
+                drop(permit);
                 backoff = (backoff * 2).clamp(Duration::from_millis(5), Duration::from_secs(1));
                 log(Level::Debug, "accept failed", &[Attr::new("error", LogValue::String(e.to_string()))]);
-                tokio::time::sleep(backoff).await;
-                continue;
+                tokio::select! {
+                    () = inner.shutdown.cancelled() => return,
+                    () = tokio::time::sleep(backoff) => continue,
+                }
             }
         };
         // Go enables TCP_NODELAY and TCP keep-alive on accepted connections;
