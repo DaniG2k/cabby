@@ -434,6 +434,11 @@ Differences from the AnyCable Go server are listed by ID in
   an SSE response written through an embedder's own `ResponseWriter`, which does not end the
   request when a write fails, stayed open after a failed `server_restart` message until the
   request ended.
+- Rust embedding API: a node the runner built (`Runner::embed`, `Runner::run_node`) is freed once
+  it is shut down and the runner is dropped. Before, its broker (which reports presence to it),
+  its pub/sub subscriber and its disconnect queue kept it, and with it the hub and the broker
+  (with the memory broker, its history), for the life of the process. `DisconnectQueue` and
+  `InlineDisconnector` now hold their node weakly: they call its Disconnect while it lives.
 
 ### Fixed (new defaults)
 

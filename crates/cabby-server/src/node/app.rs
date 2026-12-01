@@ -2173,6 +2173,60 @@ impl SubscriberHandler for Node {
     }
 }
 
+/// The node as its broker (the presence announcements) and its pub/sub
+/// subscriber hold it: weakly, since the node holds its broker, and through
+/// it the subscriber. A node shut down and let go of by its owners is then
+/// dropped; until then every call reaches it ([`Node::weak`]).
+pub(crate) struct WeakNode(Weak<Node>);
+
+impl Node {
+    /// The node held weakly, as its broker and its pub/sub subscriber take it
+    /// ([`WeakNode`]).
+    pub(crate) fn weak(self: &Arc<Self>) -> Arc<WeakNode> {
+        Arc::new(WeakNode(Arc::downgrade(self)))
+    }
+}
+
+impl WeakNode {
+    fn with(&self, f: impl FnOnce(&Node)) {
+        if let Some(node) = self.0.upgrade() {
+            f(&node);
+        }
+    }
+}
+
+impl Presenter for WeakNode {
+    fn handle_join(&self, stream: &str, msg: &PresenceEvent) {
+        self.with(|node| node.handle_join(stream, msg));
+    }
+
+    fn handle_leave(&self, stream: &str, msg: &PresenceEvent) {
+        self.with(|node| node.handle_leave(stream, msg));
+    }
+
+    fn handle_announcement(&self, stream: &str, msg: &PresenceEvent, seq: u64) {
+        self.with(|node| node.handle_announcement(stream, msg, seq));
+    }
+}
+
+impl SubscriberHandler for WeakNode {
+    fn broadcast(&self, msg: &StreamMessage) {
+        self.with(|node| node.broadcast(msg));
+    }
+
+    fn execute_remote_command(&self, msg: &RemoteCommandMessage) {
+        self.with(|node| node.execute_remote_command(msg));
+    }
+
+    fn activations(&self) -> Option<Arc<Activations>> {
+        self.0.upgrade().and_then(|node| SubscriberHandler::activations(node.as_ref()))
+    }
+
+    fn shared_history(&self) -> Option<Arc<dyn Broker>> {
+        self.0.upgrade().and_then(|node| SubscriberHandler::shared_history(node.as_ref()))
+    }
+}
+
 /// Rejects every connection and subscription (upstream `NullController`, used
 /// when no RPC is configured).
 #[derive(Debug, Default, Clone, Copy)]

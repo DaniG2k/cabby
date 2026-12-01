@@ -679,7 +679,7 @@ impl Runner {
     }
 
     fn new_subscriber(&mut self, node: &Arc<Node>) -> Result<RunnerSubscriber, CliError> {
-        let handler: Arc<dyn SubscriberHandler> = node.clone();
+        let handler: Arc<dyn SubscriberHandler> = node.weak();
         match self.subscriber_factory.take() {
             Some(SubscriberSource::Custom(factory)) => {
                 let runner = factory(handler, &self.config)?;
@@ -740,7 +740,7 @@ impl Runner {
                     "" | "none" => Arc::new(core_broker::Legacy::new(br)),
                     "memory" => Arc::new(core_broker::Memory::new(
                         Some(br),
-                        Some(node.clone() as Arc<dyn core_broker::Presenter>),
+                        Some(node.weak() as Arc<dyn core_broker::Presenter>),
                         &c.broker,
                         Arc::new(core_broker::SystemClock),
                     )),
@@ -757,7 +757,7 @@ impl Runner {
                     "redis" => {
                         let broker = crate::broker::RedisBroker::new(
                             Some(br),
-                            Some(node.clone() as Arc<dyn core_broker::Presenter>),
+                            Some(node.weak() as Arc<dyn core_broker::Presenter>),
                             &c.broker,
                             &c.redis,
                             &c.redis_broker,
@@ -801,7 +801,7 @@ impl Runner {
         let broker = Arc::new(
             core_broker::SqliteBroker::open(
                 Some(broadcaster),
-                Some(node.clone() as Arc<dyn core_broker::Presenter>),
+                Some(node.weak() as Arc<dyn core_broker::Presenter>),
                 &self.config.broker,
                 &options,
                 Arc::new(core_broker::SystemClock),
@@ -1450,6 +1450,34 @@ mod tests {
             "failed to initialize disconnector, cause: disconnect rate must be between 1 and 1000000000, got 0",
             err.0
         );
+    }
+
+    /// A node the runner built is dropped once it is shut down and the runner
+    /// is let go of: neither its broker (which reports presence to it), nor its
+    /// pub/sub subscriber, nor its disconnect queue keeps it.
+    #[test]
+    fn a_shut_down_node_is_dropped() {
+        for broker in ["--broker=memory", "--broker=none"] {
+            let options = vec![
+                RunnerOption::Name("Cabby".into()),
+                RunnerOption::Controller(Box::new(|_, _| Ok(Arc::new(NullController)))),
+                RunnerOption::DefaultBroker,
+                RunnerOption::DefaultSubscriber,
+            ];
+            let mut runner = Runner::new(cli_config(&["cabby", broker]), options).expect("a runner");
+            runner.run_node().expect("the node starts");
+            let node = Arc::downgrade(&runner.node().expect("the node"));
+            for step in runner.shutdownables() {
+                step.shutdown().expect("a shutdown step");
+            }
+            drop(runner);
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while node.upgrade().is_some() {
+                assert!(Instant::now() < deadline, "the node is still alive ({broker})");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 
     /// Pins D-066: with `--secret` alone, Pusher is mounted with that secret.

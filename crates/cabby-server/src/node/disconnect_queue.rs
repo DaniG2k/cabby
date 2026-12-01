@@ -1,14 +1,17 @@
 //! Deferred Disconnect callbacks (upstream `node/disconnect_queue.go` and
 //! `node/disconnector.go`).
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use cabby_core::logger::Logger;
 use cabby_core::utils::{Item, Queue, go_duration};
 use cabby_core::{log_debug, log_info};
 
-use super::{DisconnectQueueConfig, MAX_DISCONNECT_RATE, METRICS_DISCONNECT_DISCARDED, Node, NodeError, Session};
+use super::{
+    Clock, DisconnectQueueConfig, MAX_DISCONNECT_RATE, METRICS_DISCONNECT_DISCARDED, Node, NodeError, Session,
+};
+use crate::metrics::Instrumenter;
 use crate::rpc::Context;
 
 /// Where the node sends sessions whose Disconnect callback must run (upstream
@@ -43,13 +46,15 @@ impl Disconnector for NoopDisconnectQueue {
 }
 
 /// Calls Disconnect synchronously on enqueue (upstream `InlineDisconnector`).
+/// It holds its node weakly, as the node holds it: a node shut down and let
+/// go of is dropped.
 pub struct InlineDisconnector {
-    node: Arc<Node>,
+    node: Weak<Node>,
 }
 
 impl InlineDisconnector {
     pub fn new(node: Arc<Node>) -> Self {
-        Self { node }
+        Self { node: Arc::downgrade(&node) }
     }
 }
 
@@ -61,7 +66,7 @@ impl Disconnector for InlineDisconnector {
         Ok(())
     }
     fn enqueue(&self, session: Arc<Session>) -> Result<(), NodeError> {
-        self.node.disconnect_now(&session)
+        self.node.upgrade().map_or(Ok(()), |node| node.disconnect_now(&session))
     }
     fn size(&self) -> usize {
         0
@@ -78,9 +83,13 @@ pub(super) fn context_done(ctx: &Context) -> bool {
 ///
 /// The ticker comes from the node's [`super::Clock`], so tests drive the rate
 /// with a controlled clock. Enqueueing never blocks: the queue is a growable
-/// ring buffer, and over `max_backlog` new sessions are discarded.
+/// ring buffer, and over `max_backlog` new sessions are discarded. The queue
+/// holds its node weakly, as the node holds it: a node shut down and let go
+/// of is dropped.
 pub struct DisconnectQueue {
-    node: Arc<Node>,
+    node: Weak<Node>,
+    clock: Arc<dyn Clock>,
+    metrics: Arc<dyn Instrumenter>,
     rate: Duration,
     workers: usize,
     queue: Queue<Arc<Session>>,
@@ -110,13 +119,22 @@ impl DisconnectQueue {
         log_debug!(log, "calls rate", "rate" => go_duration(rate), "workers" => workers);
 
         Self {
-            node,
+            node: Arc::downgrade(&node),
+            clock: node.clock(),
+            metrics: node.instrumenter(),
             rate,
             workers,
             queue: Queue::lazy(capacity),
             limit: config.max_backlog.max(0) as usize,
             stopped: Mutex::new(false),
             log,
+        }
+    }
+
+    /// Calls the session's Disconnect, while the node lives.
+    fn disconnect_now(&self, session: &Arc<Session>) {
+        if let Some(node) = self.node.upgrade() {
+            let _ = node.disconnect_now(session);
         }
     }
 
@@ -135,7 +153,7 @@ impl Disconnector for DisconnectQueue {
     /// Starts the workers; they share the throttle ticker, so the total rate of
     /// calls stays within the limit.
     fn run(&self) -> Result<(), NodeError> {
-        let throttle = self.node.clock().ticker(self.rate);
+        let throttle = self.clock.ticker(self.rate);
 
         std::thread::scope(|scope| {
             for _ in 0..self.workers {
@@ -148,7 +166,7 @@ impl Disconnector for DisconnectQueue {
                         // Another worker took the item, or the queue closed (`wait` reports it next).
                         let Some(item) = self.queue.remove() else { continue };
                         throttle.recv();
-                        let _ = self.node.disconnect_now(&item.data);
+                        self.disconnect_now(&item.data);
                     }
                 });
             }
@@ -196,7 +214,7 @@ impl Disconnector for DisconnectQueue {
             if context_done(ctx) {
                 break Err(NodeError(format!("had no time to invoke Disconnect calls: ~{}", left - actual)));
             }
-            let _ = self.node.disconnect_now(session);
+            self.disconnect_now(session);
             actual += 1;
         };
 
@@ -220,7 +238,7 @@ impl Disconnector for DisconnectQueue {
 
         if self.limit > 0 && self.size() >= self.limit {
             drop(stopped);
-            self.node.instrumenter().counter_increment(METRICS_DISCONNECT_DISCARDED);
+            self.metrics.counter_increment(METRICS_DISCONNECT_DISCARDED);
             return Err(NodeError("disconnect queue is full, discarding Disconnect".into()));
         }
         #[cfg(test)]
@@ -295,6 +313,17 @@ mod tests {
         let mut config = DisconnectQueueConfig::new();
         config.rate = rate;
         DisconnectQueue::new(node, &config)
+    }
+
+    /// A node set up with a disconnector that calls its Disconnect is dropped
+    /// once let go of: the disconnector holds it weakly.
+    #[test]
+    fn a_node_with_its_disconnector_is_dropped() {
+        let node = Node::new(Config::new(), Vec::new());
+        node.set_disconnector(Arc::new(InlineDisconnector::new(node.clone())));
+        let weak = Arc::downgrade(&node);
+        drop(node);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
