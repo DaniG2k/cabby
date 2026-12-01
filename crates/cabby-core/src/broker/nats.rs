@@ -1086,8 +1086,11 @@ impl Inner {
     /// message after the last one the copy holds, or from the stream's start
     /// when the copy holds none or comes from a stream NATS has made again
     /// since (`copied_from`: when NATS created the stream the copy comes from,
-    /// if known). Copies the messages there are, and returns the consumer's
-    /// later messages and when NATS created the stream.
+    /// as the consumer being made again knows). A copy without that (its
+    /// consumer was dropped unused, or failed after copying) may come from a
+    /// stream made again too, so it is copied again from the start. Copies
+    /// the messages there are, and returns the consumer's later messages and
+    /// when NATS created the stream.
     async fn open_consumer(
         self: &Arc<Self>,
         js: &Js,
@@ -1100,8 +1103,9 @@ impl Inner {
         let created = if last == 0 && copied_from.is_none() {
             self.ensure_stream_exists(&js.js, stream).await.map_err(ConsumerError::create)?
         } else {
-            // The copy goes on: check that it continues the stream NATS has
-            // (one request, made only when the copy holds messages already).
+            // Check that the copy continues the stream NATS has (one request,
+            // made only when the copy holds messages already or is being made
+            // again).
             let (created, last_sequence) = match js.js.get_stream(&prefixed).await {
                 Ok(found) => (created(found.cached_info()), found.cached_info().state.last_sequence),
                 Err(e) if matches!(e.kind(), GetStreamErrorKind::JetStream(js) if js.error_code() == ErrorCode::STREAM_NOT_FOUND) =>
@@ -1111,9 +1115,15 @@ impl Inner {
                 }
                 Err(e) => return Err(ConsumerError::create(e)),
             };
-            if last_sequence < last || copied_from.is_some_and(|c| c != created) {
+            let made_again = last_sequence < last || copied_from.is_some_and(|c| c != created);
+            if made_again {
                 log_warn!(log(), "JetStream stream was made again, copying it from its start", "stream" => stream);
                 self.after_stream_loss(js).await;
+            } else if copied_from.is_none() {
+                log_debug!(log(), "copying JetStream stream from its start: nothing shows the copy comes from it",
+                    "stream" => stream);
+            }
+            if made_again || copied_from.is_none() {
                 self.restart_copy(stream, 0);
                 last = 0;
             }

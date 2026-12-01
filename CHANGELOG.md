@@ -290,6 +290,10 @@ Differences from the AnyCable Go server are listed by ID in
   answer), a client that subscribes to the stream gets its confirmation without waiting for another
   attempt: a subscriber starts one at most every 5 seconds, in the background, until the consumer
   is made (D-152).
+- With the NATS broker, the history of a stream that no client on the server had subscribed to for
+  `--history_ttl` could mix two streams when a client subscribed again: if NATS had deleted the
+  stream and made it again meanwhile, the server's copy went on after its last offset with the
+  new stream's messages. The copy is now made again from the stream's start (D-152).
 
 ### Fixed (new defaults)
 
