@@ -1423,11 +1423,13 @@ impl Broker for RedisBroker {
         }
         let keys = &self.inner.keys;
         let ttl = ttl_secs(self.conf.history_ttl);
-        let (channel, head) = if self.publishing {
-            (self.channels.channel(&msg.stream).as_bytes().to_vec(), json_head(msg))
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        // The script publishes on the channel it is given. A stream whose
+        // channel name is empty (an empty stream without a channel prefix)
+        // goes to the broadcaster instead, as without publishing: an empty
+        // channel tells the script not to publish.
+        let channel = if self.publishing { self.channels.channel(&msg.stream) } else { "".into() };
+        let publishing = !channel.is_empty();
+        let head = if publishing { json_head(msg) } else { Vec::new() };
         let call = Call::Eval {
             lua: Lua::Add,
             keys: vec![keys.meta(&msg.stream), keys.hist(&msg.stream)],
@@ -1438,12 +1440,12 @@ impl Broker for RedisBroker {
                 ttl.saturating_mul(10).to_string().into_bytes(),
                 cabby_core::utils::nanoid(6).into_bytes(),
                 token().into_bytes(),
-                channel,
+                channel.as_bytes().to_vec(),
                 head,
             ],
         };
         let what = || format!("failed to add message to Redis stream: stream={}", msg.stream);
-        let ticket = (!self.publishing).then(|| self.delivery.begin(&msg.stream));
+        let ticket = (!publishing).then(|| self.delivery.begin(&msg.stream));
         // Not run again by the broker after a connection error (unless Redis
         // ran nothing): the broadcast may have been stored. A resend by the
         // Redis Cluster client carries the same token and is stored once.

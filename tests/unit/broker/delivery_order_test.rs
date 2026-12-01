@@ -273,6 +273,23 @@ fn deviation_d144_redis_broker_publishes_in_offset_order_on_a_redis_cluster() {
     cluster.delete_keys(&prefix);
 }
 
+/// regression-for: pubsub/redis_test.go#TestRedisCommon/Broadcast
+/// note: Without a channel prefix, a message for the empty stream (the second message of a broadcast batch may have one) has an empty channel name, on which the publishing Redis broker's script does not publish: the broker hands the message to its broadcaster, with its offset, as without publishing. Before, the message was stored and reached no server. not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn a_publishing_redis_broker_hands_a_message_without_a_channel_name_to_its_broadcaster() {
+    rb::rust_only();
+    let scope = services::redis().scope("emptychan");
+    let recorder = rb::Recorder::new();
+    let broker = rb::new_broker(&scope, &Config::new(), Some(recorder.clone())).publishing();
+    broker.start().expect("start");
+
+    let empty = StreamMessage { stream: String::new(), data: "\"x\"".into(), ..Default::default() };
+    broker.handle_broadcast(&empty).expect("broadcast");
+
+    let handed: Vec<(String, u64)> = recorder.messages().into_iter().map(|m| (m.stream, m.offset)).collect();
+    assert_eq!(vec![(String::new(), 1)], handed);
+}
+
 /// regression-for: broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch
 /// regression-for: pubsub/redis_test.go#TestRedisCommon/Broadcast
 /// note: With a channel prefix (`[redis_pubsub] channel_prefix`), the publishing Redis broker's script publishes each message it stores on `<prefix>:<stream>`, the Go encoding with offset and epoch, and nothing on the stream's bare name (a marker published there afterwards is the first message there). not_observable on Go: AnyCable rejects --broker=redis.
