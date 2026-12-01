@@ -103,6 +103,9 @@ struct RecordingBroker {
     writes: Mutex<Vec<String>>,
     /// Runs once when the next entry is taken, before it is returned.
     on_restore: Mutex<Option<Callback>>,
+    /// Runs once when the next commit has been serialized, before it is
+    /// stored: a commit on its way to the broker.
+    on_commit: Mutex<Option<Callback>>,
     /// The sessions of each batch of touches (the node's sender thread).
     batches: Mutex<Vec<Vec<String>>>,
     /// Whether calls wait, and how many are waiting.
@@ -123,6 +126,7 @@ impl RecordingBroker {
             memory: Memory::new(None, None, &BrokerConfig::new(), Arc::new(BrokerClock)),
             writes: Mutex::new(Vec::new()),
             on_restore: Mutex::new(None),
+            on_commit: Mutex::new(None),
             batches: Mutex::new(Vec::new()),
             stall: Mutex::new((false, 0)),
             stall_changed: Condvar::new(),
@@ -218,8 +222,13 @@ impl Broker for RecordingBroker {
     }
     fn commit_session(&self, sid: &str, session: &dyn Cacheable) -> Result<(), BrokerError> {
         self.call();
+        let data = session.to_cache_entry()?;
+        let on_commit = lock(&self.on_commit).take();
+        if let Some(f) = on_commit {
+            f();
+        }
         lock(&self.writes).push(format!("commit {sid}"));
-        self.memory.commit_session(sid, session)
+        self.memory.commit_session(sid, &data)
     }
     fn restore_session(&self, sid: &str) -> Result<Option<Vec<u8>>, BrokerError> {
         self.call();
@@ -1138,6 +1147,52 @@ fn a_session_disconnecting_meanwhile_is_restored() {
     assert_eq!(r#"{"type":"welcome","sid":"alice-2","restored":true,"restored_ids":["chat"]}"#, first);
     assert_eq!(ALICE, restored.session.get_identifiers());
     assert_eq!([1, 0], rig.restore_counters());
+}
+
+/// Whether the cache entry of `sid` says that its session is connected.
+fn marked_connected(rig: &Rig, sid: &str) -> bool {
+    let data = rig.broker.restore_session(sid).expect("a read").expect("an entry");
+    super::session::decode_cache_entry(&data).expect("an entry").live.is_some()
+}
+
+/// A command's commit made while its session was connected, still on its
+/// way to the broker when the session goes, does not leave the entry marked
+/// connected: the write of the disconnect waits for it, and comes last.
+#[test]
+fn a_commit_on_its_way_when_the_session_goes_does_not_leave_it_marked_connected() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+    let (held, holding) = channel();
+    let (release, released) = channel::<()>();
+    *lock(&rig.broker.on_commit) = Some(Box::new(move || {
+        held.send(()).expect("the test waits");
+        released.recv_timeout(WAIT).expect("the test releases the commit");
+    }));
+    let commits = rig.broker.commits_for("alice-1");
+
+    let (node, session) = (rig.node.clone(), alice.session.clone());
+    let news = Message { command: "subscribe".into(), identifier: "news".into(), ..Default::default() };
+    let subscribing = std::thread::spawn(move || node.subscribe(&session, &news).map(|_| ()));
+    holding.recv_timeout(WAIT).expect("the subscription's commit is on its way");
+    let session = alice.session.clone();
+    let leaving = std::thread::spawn(move || session.disconnect("", CLOSE_ABNORMAL_CLOSURE));
+    let deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < deadline {
+        assert_eq!(commits, rig.broker.commits_for("alice-1"), "the disconnect wrote before the command's commit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    release.send(()).expect("the commit waits");
+    subscribing.join().expect("subscribed").expect("subscribe");
+    leaving.join().expect("disconnected");
+    rig.await_teardown(&alice);
+
+    assert_eq!(commits + 2, rig.broker.commits_for("alice-1"));
+    assert!(!marked_connected(&rig, "alice-1"), "the entry says alice is connected");
+    let (restored, first) = rig.connect("alice-2", None, Some("alice-1"));
+    assert!(is_restored(&first), "{first}");
+    let mut channels = restored.session.subscriptions().channels();
+    channels.sort();
+    assert_eq!(vec!["chat", "news"], channels);
 }
 
 /// A client whose connection drops while its session is being restored,
