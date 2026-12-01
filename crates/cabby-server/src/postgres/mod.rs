@@ -353,6 +353,43 @@ impl Names {
     pub fn ingest_channel(&self) -> String {
         format!("{}_in", self.channel)
     }
+
+    /// The key of `lock` on this schema and prefix: FNV-1a (64 bits) of
+    /// `<purpose>:<schema>.<prefix>`, the same on every node.
+    pub(crate) fn lock_key(&self, lock: Lock) -> i64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in format!("{}:{}.{}", lock.purpose(), self.schema, self.prefix).bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        i64::from_ne_bytes(hash.to_ne_bytes())
+    }
+}
+
+/// The advisory locks Cabby takes ([`Names::lock_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lock {
+    /// Creating the tables (`auto_migrate`).
+    Migration,
+    /// Building an added index in the background.
+    Index,
+    /// Pruning the broker's expired rows.
+    Prune,
+    /// Claiming broadcasts from the outbox.
+    Claim,
+}
+
+impl Lock {
+    /// Part of the key: nodes of other versions take the same lock only
+    /// while it stays the same.
+    fn purpose(self) -> &'static str {
+        match self {
+            Lock::Migration => "cabby",
+            Lock::Index => "cabby-index",
+            Lock::Prune => "cabby-prune",
+            Lock::Claim => "cabby-claim",
+        }
+    }
 }
 
 /// Double-quotes a validated identifier (validation rules out `"`), so names
@@ -488,6 +525,28 @@ pub(crate) fn logger(context: &str) -> cabby_core::logger::Logger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nodes of every version take the same locks: the keys of the default
+    /// names do not change, and they differ per lock, schema and prefix.
+    #[test]
+    fn lock_keys_stay_the_same_and_differ_per_lock_schema_and_prefix() {
+        let names = Names::from_config(&PostgresConfig::new()).unwrap();
+        assert_eq!(
+            [
+                -2_092_696_122_321_436_389,
+                -4_988_622_016_944_962_070,
+                7_857_318_057_714_155_082,
+                -887_090_853_994_564_138
+            ],
+            [Lock::Migration, Lock::Index, Lock::Prune, Lock::Claim].map(|l| names.lock_key(l))
+        );
+        let other_prefix = PostgresConfig { table_prefix: "other_".into(), ..PostgresConfig::new() };
+        let other_schema = PostgresConfig { schema: "other".into(), ..PostgresConfig::new() };
+        for other in [other_prefix, other_schema] {
+            let other = Names::from_config(&other).unwrap();
+            assert_ne!(names.lock_key(Lock::Migration), other.lock_key(Lock::Migration));
+        }
+    }
 
     #[test]
     fn identifiers_are_validated() {

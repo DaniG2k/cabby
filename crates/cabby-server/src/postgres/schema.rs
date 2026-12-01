@@ -42,7 +42,8 @@ use tokio_postgres::error::SqlState;
 
 use super::connect::ConnectSpec;
 use super::{
-    BROADCASTS, HISTORY, META, Names, OVERFLOW, PgError, SESSIONS, STREAMS, error_text, limit_text, quote, seconds,
+    BROADCASTS, HISTORY, Lock, META, Names, OVERFLOW, PgError, SESSIONS, STREAMS, error_text, limit_text, quote,
+    seconds,
 };
 
 /// The schema version this Cabby creates and reads.
@@ -143,16 +144,6 @@ pub(crate) fn version_sql(n: &Names) -> String {
 /// The statement that adds an [`ADDED_COLUMNS`] column to its table.
 fn add_column_sql(n: &Names, table: &str, column: &str, kind: &str) -> String {
     format!("ALTER TABLE {} ADD COLUMN {column} {kind}", n.table(table))
-}
-
-/// The advisory lock key of a schema and prefix (FNV-1a 64 bits).
-fn lock_key(n: &Names) -> i64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in format!("cabby:{}.{}", n.schema, n.prefix).bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    i64::from_ne_bytes(hash.to_ne_bytes())
 }
 
 /// How long preparing the schema may take. The lock limits are well below
@@ -295,7 +286,7 @@ async fn try_build_added_indexes(client: &tokio_postgres::Client, n: &Names, lat
         .await
         .map_err(db)?;
     let locked: bool =
-        client.query_one("SELECT pg_try_advisory_lock($1)", &[&index_lock_key(n)]).await.map_err(db)?.get(0);
+        client.query_one("SELECT pg_try_advisory_lock($1)", &[&n.lock_key(Lock::Index)]).await.map_err(db)?.get(0);
     if !locked {
         // Another node builds them.
         return Ok(());
@@ -321,19 +312,8 @@ async fn try_build_added_indexes(client: &tokio_postgres::Client, n: &Names, lat
         let sql = statement.replacen("CREATE INDEX IF NOT EXISTS", "CREATE INDEX CONCURRENTLY IF NOT EXISTS", 1);
         client.batch_execute(&sql).await.map_err(step(&format!("run {}", summary(&sql)), LIMITS.lock))?;
     }
-    client.query_one("SELECT pg_advisory_unlock($1)", &[&index_lock_key(n)]).await.map_err(db)?;
+    client.query_one("SELECT pg_advisory_unlock($1)", &[&n.lock_key(Lock::Index)]).await.map_err(db)?;
     Ok(())
-}
-
-/// The advisory lock key of the background index builds of a schema and
-/// prefix (distinct from the migration lock's).
-fn index_lock_key(n: &Names) -> i64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in format!("cabby-index:{}.{}", n.schema, n.prefix).bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    i64::from_ne_bytes(hash.to_ne_bytes())
 }
 
 /// Begins a transaction in which `lock` bounds lock waits.
@@ -379,7 +359,7 @@ fn newer(n: &Names, version: i64) -> PgError {
 /// background build because their table existed.
 async fn migrate(client: &mut tokio_postgres::Client, n: &Names, limits: &Limits) -> Result<Vec<String>, PgError> {
     let tx = begin(client, limits, limits.migration).await?;
-    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&lock_key(n)])
+    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&n.lock_key(Lock::Migration)])
         .await
         .map_err(step("run the migration (one node at a time)", limits.migration))?;
     tx.batch_execute(&set_lock_timeout(limits.lock)).await.map_err(db)?;
@@ -642,23 +622,5 @@ mod tests {
         c.unlogged = false;
         let all = ddl(&Names::from_config(&c).unwrap()).join("\n");
         assert!(!all.contains("UNLOGGED"), "{all}");
-    }
-
-    #[test]
-    fn lock_keys_differ_per_schema_and_prefix() {
-        let mut c = PostgresConfig::new();
-        let a = lock_key(&Names::from_config(&c).unwrap());
-        c.table_prefix = "other_".into();
-        assert_ne!(a, lock_key(&Names::from_config(&c).unwrap()));
-        assert_ne!(a, index_lock_key(&Names::from_config(&PostgresConfig::new()).unwrap()));
-    }
-
-    /// Nodes of every version take the same locks: the keys of the default
-    /// names do not change.
-    #[test]
-    fn the_migration_and_index_lock_keys_stay_the_same() {
-        let names = Names::from_config(&PostgresConfig::new()).unwrap();
-        assert_eq!(-2_092_696_122_321_436_389, lock_key(&names));
-        assert_eq!(-4_988_622_016_944_962_070, index_lock_key(&names));
     }
 }

@@ -61,7 +61,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::connect::{self, ConnectSpec, Params, Pool};
 use super::{
-    HISTORY, META, Metrics, Names, PgError, PostgresConfig, SESSIONS, STREAMS, UNSTORABLE, limit_text, no_answer,
+    HISTORY, Lock, META, Metrics, Names, PgError, PostgresConfig, SESSIONS, STREAMS, UNSTORABLE, limit_text, no_answer,
     schema, seconds, unstorable,
 };
 
@@ -611,7 +611,7 @@ impl Inner {
         ))
         .await?;
         let locked: bool =
-            tx.query_one("SELECT pg_try_advisory_xact_lock($1)", &[&prune_lock_key(&self.names)]).await?.get(0);
+            tx.query_one("SELECT pg_try_advisory_xact_lock($1)", &[&self.names.lock_key(Lock::Prune)]).await?.get(0);
         if !locked {
             return Ok(None);
         }
@@ -662,16 +662,6 @@ impl Inner {
             }
         }
     }
-}
-
-/// The pruning lock's key (distinct from the migration lock's).
-fn prune_lock_key(n: &Names) -> i64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in format!("cabby-prune:{}.{}", n.schema, n.prefix).bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    i64::from_ne_bytes(hash.to_ne_bytes())
 }
 
 impl Drop for PostgresBroker {
@@ -927,14 +917,6 @@ impl Broker for PostgresBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Nodes of every version take the same pruning lock: its key for the
-    /// default names does not change.
-    #[test]
-    fn the_prune_lock_key_stays_the_same() {
-        let names = Names::from_config(&PostgresConfig::new()).unwrap();
-        assert_eq!(7_857_318_057_714_155_082, prune_lock_key(&names));
-    }
 
     #[test]
     fn epochs_are_short_random_ids() {

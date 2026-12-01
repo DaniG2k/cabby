@@ -43,7 +43,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::connect::{self, ConnectSpec, ListenSink, Listener};
-use super::{BROADCASTS, Metrics, Names, PgError, PostgresConfig, UNSTORABLE, limit_text, no_answer, schema};
+use super::{BROADCASTS, Lock, Metrics, Names, PgError, PostgresConfig, UNSTORABLE, limit_text, no_answer, schema};
 
 /// How often the outbox is polled without a notification.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -473,15 +473,10 @@ impl Claimer {
     }
 }
 
-/// The claim lock's key (FNV-1a 64 bits of the outbox name), taken with
+/// The claim lock's key (of the outbox's schema and prefix), taken with
 /// `pg_try_advisory_xact_lock`.
 pub fn claim_lock_key(n: &Names) -> i64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in format!("cabby-claim:{}.{}", n.schema, n.prefix).bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    i64::from_ne_bytes(hash.to_ne_bytes())
+    n.lock_key(Lock::Claim)
 }
 
 async fn direct_loop(node: Arc<dyn Handler>, mut rx: mpsc::Receiver<String>, stop: CancellationToken) {
@@ -589,14 +584,6 @@ impl Drop for PostgresBroadcaster {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Nodes of every version take the same claim lock: its key for the
-    /// default names does not change.
-    #[test]
-    fn the_claim_lock_key_stays_the_same() {
-        let names = Names::from_config(&PostgresConfig::new()).unwrap();
-        assert_eq!(-887_090_853_994_564_138, claim_lock_key(&names));
-    }
 
     /// The production waits and limits; the tests that shorten them pass their
     /// own [`ClaimTiming`].
