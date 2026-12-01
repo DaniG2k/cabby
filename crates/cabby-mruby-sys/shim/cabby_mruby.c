@@ -863,12 +863,13 @@ int64_t cabby_ary_len(const mrb_value *ary) {
   return mrb_type(*ary) == MRB_TT_ARRAY ? (int64_t)RARRAY_LEN(*ary) : 0;
 }
 
+/* An index mrb_int cannot hold is out of range (nil), not cut to its low bits. */
 int cabby_ary_entry(mrb_state *mrb, const mrb_value *ary, int64_t idx, mrb_value *out) {
   PROTECTED(mrb, VALUE_ARG(ary), {
     if (mrb_type(*ary) != MRB_TT_ARRAY) {
       mrb_raise(mrb, E_TYPE_ERROR, "not an array");
     }
-    *out = mrb_ary_entry(*ary, (mrb_int)idx);
+    *out = (idx < MRB_INT_MIN || idx > MRB_INT_MAX) ? mrb_nil_value() : mrb_ary_entry(*ary, (mrb_int)idx);
   });
 }
 

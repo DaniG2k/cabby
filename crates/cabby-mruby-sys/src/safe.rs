@@ -791,7 +791,8 @@ impl Val {
         (ok, vm.wrap(out))
     }
 
-    /// `mrb_ary_entry` (nil out of range).
+    /// `mrb_ary_entry` (nil out of range, which includes an index beyond
+    /// mruby's 32-bit `mrb_int`).
     pub fn ary_entry(&self, idx: i64) -> Result<Val, Raised> {
         let (ok, v) = self.ary_entry_raw(idx);
         self.vm.finish(ok).map(|()| v)
@@ -1087,6 +1088,20 @@ mod tests {
         let payload = r.expect_err("panic propagates");
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"from Rust"));
         assert_eq!(vm.load_string("2").expect("VM still usable").fixnum(), 2);
+        vm.close();
+    }
+
+    /// mruby's index is 32 bits: a larger index is out of range, not cut to
+    /// the low 32 bits (`1 << 32` read element 0).
+    #[test]
+    fn array_indexes_beyond_mrb_int_are_out_of_range() {
+        let vm = Vm::open();
+        let a = vm.load_string("[10, 20]").expect("array");
+        assert_eq!(a.ary_entry(1).expect("entry").fixnum(), 20);
+        assert_eq!(a.ary_entry(-2).expect("entry").fixnum(), 10);
+        for idx in [1 << 32, (1 << 32) + 1, -(1 << 32), i64::MAX, i64::MIN, 2] {
+            assert!(a.ary_entry(idx).expect("entry").is_nil(), "{idx}");
+        }
         vm.close();
     }
 
