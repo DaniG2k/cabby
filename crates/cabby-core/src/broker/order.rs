@@ -28,7 +28,8 @@
 //! epoch change are handed over in the order of their offsets regardless.
 //! Broadcasts stored through other servers are not seen here.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 
@@ -55,8 +56,8 @@ struct Lane {
 struct LaneState {
     /// Every ticket below has finished.
     low: u64,
-    /// Finished tickets above `low`.
-    finished: Vec<u64>,
+    /// Finished tickets above `low`, lowest first.
+    finished: BinaryHeap<Reverse<u64>>,
     /// Stored messages by (offset, ticket), with the number of tickets taken
     /// when their reply came back.
     waiting: BTreeMap<(u64, u64), (u64, StreamMessage)>,
@@ -65,24 +66,26 @@ struct LaneState {
 impl LaneState {
     fn finish(&mut self, ticket: u64) {
         if ticket != self.low {
-            self.finished.push(ticket);
+            self.finished.push(Reverse(ticket));
             return;
         }
         self.low += 1;
-        while let Some(i) = self.finished.iter().position(|&t| t == self.low) {
-            self.finished.swap_remove(i);
+        while self.finished.peek() == Some(&Reverse(self.low)) {
+            self.finished.pop();
             self.low += 1;
         }
     }
 
     /// Removes the messages that can be handed over now, in offset order:
-    /// those up to the highest offset whose earlier tickets have all finished.
+    /// those up to the highest (offset, ticket) whose earlier tickets have all
+    /// finished.
     fn ready(&mut self) -> Vec<StreamMessage> {
-        let Some(&(last, _)) = self.waiting.iter().rev().find(|(_, (taken, _))| *taken <= self.low).map(|(k, _)| k)
+        let Some(&(last, ticket)) =
+            self.waiting.iter().rev().find(|(_, (taken, _))| *taken <= self.low).map(|(k, _)| k)
         else {
             return Vec::new();
         };
-        let later = self.waiting.split_off(&(last, u64::MAX));
+        let later = self.waiting.split_off(&(last, ticket.saturating_add(1)));
         std::mem::replace(&mut self.waiting, later).into_values().map(|(_, msg)| msg).collect()
     }
 
@@ -212,6 +215,33 @@ mod tests {
 
     fn stored(stream: &str, offset: u64) -> StreamMessage {
         StreamMessage { stream: stream.into(), offset, ..Default::default() }
+    }
+
+    /// Of two waiting messages with one offset (offsets start again at 1 in
+    /// a new epoch), only the one whose earlier tickets have all finished is
+    /// handed over; the other waits for its own.
+    #[test]
+    fn a_message_with_the_offset_of_a_ready_one_waits_for_its_own_tickets() {
+        let mut st = LaneState { low: 2, ..Default::default() };
+        st.waiting.insert((5, 0), (1, stored("s", 5)));
+        st.waiting.insert((5, 3), (4, stored("s", 5)));
+        assert_eq!(1, st.ready().len());
+        assert_eq!(vec![(5, 3)], st.waiting.keys().copied().collect::<Vec<_>>());
+    }
+
+    /// Tickets that finish in any order move the low mark past every
+    /// finished one, and only those.
+    #[test]
+    fn tickets_finished_out_of_order_move_the_low_mark() {
+        let mut st = LaneState::default();
+        for ticket in (1..1000).rev().filter(|t| *t != 500) {
+            st.finish(ticket);
+        }
+        assert_eq!(0, st.low);
+        st.finish(0);
+        assert_eq!(500, st.low);
+        st.finish(500);
+        assert_eq!(1000, st.low);
     }
 
     #[test]
