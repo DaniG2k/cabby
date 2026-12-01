@@ -183,7 +183,9 @@ broadcasting caller waits for room, so memory stays bounded. They are sent in ba
 that fails (no connection, a timeout, an error from the server) is logged as `failed to publish
 messages` with its `count` and is not sent again, and each of its messages is counted in
 `postgres_unpublished_total`. A retry could publish a message twice: a `pg_notify` whose reply
-was lost has been committed.
+was lost has been committed. A shutdown sends the publications still queued first, waiting at
+most 2 seconds; the ones left then are logged as `publications dropped at shutdown` with their
+`count`, and counted in `postgres_unpublished_total`.
 
 ## Broadcasting from SQL (`--broadcast_adapter=postgres`)
 
@@ -486,7 +488,7 @@ connects as needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` on them and `USAGE` 
 | `postgres_claimed_broadcasts_total` | counter | Rows from `cabby_broadcasts` handed to the broker |
 | `postgres_broadcast_retries_total` | counter | Outbox rows retried after the broker failed to take them |
 | `postgres_dropped_total` | counter | Received messages dropped because the node was not keeping up |
-| `postgres_unpublished_total` | counter | Pub/sub messages not published because sending them failed (each message of a failed batch) |
+| `postgres_unpublished_total` | counter | Pub/sub messages not published because sending them failed (each message of a failed batch), or left queued when a shutdown stopped waiting for them |
 
 With Prometheus they have the usual `anycable_go_` prefix (`cabby_` with
 `--metrics_namespace=cabby`).

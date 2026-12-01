@@ -438,7 +438,7 @@ impl Metrics {
         );
         metrics.register_counter(
             UNPUBLISHED,
-            "The total number of pub/sub messages not published because sending them to Postgres failed",
+            "The total number of pub/sub messages not published because sending them to Postgres failed or a shutdown stopped waiting for them",
         );
         metrics.register_counter(
             DROPPED,

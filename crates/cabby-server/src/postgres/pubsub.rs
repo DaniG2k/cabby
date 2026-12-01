@@ -20,7 +20,9 @@
 //! pub/sub: the broker publishes, and every node, this one included, delivers
 //! the message to its clients when it comes back. Publications wait in a
 //! bounded queue ([`QUEUE_CAPACITY`]); a caller that finds it full blocks
-//! until there is room.
+//! until there is room. A shutdown sends the queued publications first,
+//! waiting at most [`DRAIN_TIMEOUT`]; what is left then is dropped, counted
+//! as unpublished and logged.
 //!
 //! A stream subscribed while its shard is not listened to yet on the live
 //! connection is reported to the node's activations until the `LISTEN` is
@@ -76,6 +78,8 @@ const SWEEP_LIMITS: &[(&str, &str)] = &[
 ];
 /// How long `start` waits for the `LISTEN` connection.
 const START_WAIT: Duration = Duration::from_secs(10);
+/// How long a shutdown waits for the queued publications to be sent.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Command connections for publishing and reading spilled payloads.
 const POOL_SIZE: usize = 2;
 
@@ -137,6 +141,9 @@ struct Running {
     listener: Listener,
     tx: mpsc::Sender<(String, String)>,
     stop: CancellationToken,
+    /// Asks the publisher to send what is queued, then stop.
+    drain: CancellationToken,
+    publisher: tokio::task::JoinHandle<()>,
 }
 
 #[derive(Default)]
@@ -373,7 +380,8 @@ impl Dispatcher {
 /// insert plus notification for large envelopes, in queue order.
 ///
 /// A batch that fails is logged with its size and dropped, and each of its
-/// messages is counted as unpublished; it is not sent again. The pool has
+/// messages is counted as unpublished; it is not sent again. Once `drain` is
+/// cancelled, the loop ends when the queue is empty. The pool has
 /// already replaced a connection found closed before the batch is sent, so a
 /// retry would only help after a failure mid-batch, where it may publish
 /// twice: a `pg_notify` whose reply was lost has been committed.
@@ -384,13 +392,14 @@ async fn publish_loop(
     mut rx: mpsc::Receiver<(String, String)>,
     metrics: Metrics,
     log: Logger,
-    stop: CancellationToken,
+    drain: CancellationToken,
 ) {
     loop {
         let first = tokio::select! {
             biased;
-            () = stop.cancelled() => return,
             m = rx.recv() => match m { Some(m) => m, None => return },
+            // Reached only while nothing is queued.
+            () = drain.cancelled() => return,
         };
         let mut batch = vec![first];
         while batch.len() < MAX_BATCH {
@@ -596,14 +605,15 @@ impl Subscriber for PostgresSubscriber {
         };
 
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
-        connect::runtime().spawn(publish_loop(
+        let drain = CancellationToken::new();
+        let publisher = connect::runtime().spawn(publish_loop(
             pool.clone(),
             notify_sql,
             spill_sql,
             rx,
             self.metrics.clone(),
             self.log.clone(),
-            stop.clone(),
+            drain.clone(),
         ));
         connect::runtime().spawn(sweep_loop(
             self.spec.clone(),
@@ -644,7 +654,7 @@ impl Subscriber for PostgresSubscriber {
             self.log.clone(),
         );
         let waiter = listener.waiter();
-        *running = Some(Running { listener, tx, stop });
+        *running = Some(Running { listener, tx, stop, drain, publisher });
         drop(running);
         drop(subs);
         if !waiter.wait_ready(START_WAIT) {
@@ -665,6 +675,22 @@ impl Subscriber for PostgresSubscriber {
             return Ok(());
         };
         log_debug!(self.log, "shutting down Postgres pub/sub");
+        // The publications queued so far go out first; a publisher still busy
+        // after DRAIN_TIMEOUT is aborted, and what it leaves queued is counted.
+        running.drain.cancel();
+        let (mut publisher, tx) = (running.publisher, running.tx.clone());
+        let left = connect::block_on(async move {
+            if tokio::time::timeout(DRAIN_TIMEOUT, &mut publisher).await.is_ok() {
+                return 0;
+            }
+            let left = tx.max_capacity() - tx.capacity();
+            publisher.abort();
+            left
+        });
+        if left > 0 {
+            self.metrics.unpublished(left);
+            log_warn!(self.log, "publications dropped at shutdown", "count" => left);
+        }
         running.listener.shutdown();
         running.stop.cancel();
         self.catch_up.shutdown();
@@ -780,7 +806,7 @@ mod tests {
         for i in 0..5 {
             tx.try_send(("c".to_owned(), format!("m{i}"))).unwrap();
         }
-        let stop = CancellationToken::new();
+        let drain = CancellationToken::new();
         let log = super::super::logger("pubsub");
         connect::runtime().spawn(publish_loop(
             pool,
@@ -789,14 +815,14 @@ mod tests {
             rx,
             metrics,
             log,
-            stop.clone(),
+            drain.clone(),
         ));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let unpublished = || registry.counter(super::super::UNPUBLISHED).map_or(0, |c| c.value());
         while unpublished() < 5 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        stop.cancel();
+        drain.cancel();
         assert_eq!(5, unpublished());
         assert!(registry.counter(super::super::ERRORS).unwrap().value() >= 1);
     }

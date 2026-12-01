@@ -366,6 +366,10 @@ Differences from the AnyCable Go server are listed by ID in
   other order than the server made them, so the next start brought back a session that was taken
   or deleted, until it expired. The file now gets a session's changes in the order the server
   made them (D-065).
+- Postgres pub/sub sends the broadcasts and remote commands still queued when the server shuts
+  down, waiting at most 2 seconds; the ones left then are logged (`publications dropped at
+  shutdown`) and counted in `postgres_unpublished_total`. Before, the queue was dropped without
+  a word (D-070).
 
 ### Fixed (new defaults)
 
