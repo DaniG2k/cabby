@@ -688,10 +688,13 @@ mod tests {
 
     /// Pins D-151: a client that loses NATS keeps trying to
     /// reconnect unless `max_reconnect_attempts` sets a limit (it gave up after
-    /// 5 attempts, about 10 s, and stayed closed).
+    /// 5 attempts, about 10 s, and stayed closed). An adapter's own NATS
+    /// section in a configuration file is decoded over `NatsConfig::default`,
+    /// which has the same values.
     #[test]
     fn by_default_a_lost_connection_is_retried_without_limit() {
         assert_eq!(None, max_reconnects(NatsConfig::new().max_reconnect_attempts));
+        assert_eq!(NatsConfig::new(), NatsConfig::default());
     }
 
     /// The first attempt after a disconnect is immediate; then the wait backs

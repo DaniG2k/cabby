@@ -981,6 +981,27 @@ mod tests {
             );
         }
 
+        /// An adapter's own NATS section (`[nats_pubsub.NATS]`,
+        /// `[nats_broadcast.nats]`) sets no limit on reconnect attempts unless
+        /// it says `max_reconnect_attempts`, as `[nats]` does (D-151). Such a
+        /// section without the setting used to allow one attempt, so the
+        /// server exited after a single failed reconnect.
+        #[test]
+        fn an_adapters_own_nats_section_has_no_reconnect_limit_unless_it_sets_one() {
+            let mut c = Config::new();
+            c.load_from_str(
+                "[nats_pubsub.NATS]\nservers = \"nats://a:4222\"\n\
+                 [nats_broadcast.nats]\nservers = \"nats://b:4222\"\nmax_reconnect_attempts = 3\n",
+            )
+            .unwrap();
+            assert!(c.unknown_config_keys.is_empty(), "{:?}", c.unknown_config_keys);
+            let adapters = [&c.nats_pubsub.nats, &c.nats_broadcast.nats];
+            assert_eq!(
+                [-1, 3],
+                adapters.map(|n| n.as_ref().expect("an adapter's NATS section").max_reconnect_attempts)
+            );
+        }
+
         /// Pins D-133: `[metrics]` `namespace` prints commented out at its default
         /// and as set otherwise, and loads back over a default configuration.
         #[test]
