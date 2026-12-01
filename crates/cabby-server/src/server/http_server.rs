@@ -580,6 +580,9 @@ impl HttpServer {
         self.shutdown();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            // Created before the count is read: `notify_waiters` wakes every
+            // `Notified` created before it, polled yet or not, so a last
+            // connection that ends between the read and the wait wakes it.
             let idle = self.inner.active.idle.notified();
             if self.inner.active.count.load(Ordering::Acquire) == 0 {
                 return Ok(());
@@ -1314,6 +1317,19 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// `shutdown_graceful`'s wait: the last connection ending after the count
+    /// was read and before the wait starts still wakes it.
+    #[test]
+    fn the_last_connection_ending_before_the_wait_still_wakes_shutdown() {
+        let active = Arc::new(Active::default());
+        let guard = ActiveGuard::new(&active);
+        let idle = active.idle.notified();
+        assert_eq!(1, active.count.load(Ordering::Acquire));
+        drop(guard);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), idle).await }).expect("woken");
     }
 
     /// An upgraded connection keeps its `ConnState` for the life of the
