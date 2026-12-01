@@ -1118,7 +1118,8 @@ impl Node {
             // session's disconnect wrote its entry again.
             let wait = matches!(why, Unrestored::Connected).then(|| waits.next()).flatten();
             match wait.filter(|_| !s.is_closed()) {
-                Some(wait) => std::thread::sleep(*wait),
+                // Its seat is given up meanwhile, as for a broker wait (D-036).
+                Some(wait) => cabby_core::utils::blocking::wait(|| std::thread::sleep(*wait)),
                 None => {
                     why.log(s, &prev_sid);
                     return false;
