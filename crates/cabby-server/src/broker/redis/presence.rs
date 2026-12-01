@@ -62,8 +62,11 @@
 //! at its touch (Redis lost it, or it expired while Redis was unreachable) is
 //! added again; one that a restore moved to another session (its touch,
 //! queued at its disconnect, can reach Redis after the restore on another
-//! node) is not, and the node forgets that stream for it. After a failed
-//! call, a node touches all its sessions before its next expiry pass.
+//! node) is not, and the node forgets that stream for it. A replace whose
+//! call failed (Redis may have run it, its answer lost, or not) is kept
+//! under the new ID and run again at the session's next touch or join; the
+//! script changes nothing once it has run. After a failed call, a node
+//! touches all its sessions before its next expiry pass.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -491,6 +494,11 @@ struct Joined {
     info: String,
     /// The socket a join of it is reported without (D-136).
     exclude: Option<String>,
+    /// A replace whose outcome is unknown (its call failed): Redis may
+    /// still hold the session's previous ID in the stream. The session's
+    /// next join of it, or its next touch, runs it as a replace again,
+    /// which changes nothing once it is done.
+    replace: bool,
 }
 
 /// A restore of a session not done in Redis yet (its call failed), done
@@ -516,6 +524,13 @@ struct LocalState {
 impl LocalState {
     fn restores(&self, stream: &str) -> bool {
         self.restore.as_ref().is_some_and(|r| r.streams.iter().any(|s| s == stream))
+    }
+
+    /// The replace of `stream` to `pid` is done in Redis.
+    fn replaced(&mut self, stream: &str, pid: &str) {
+        if let Some(j) = self.streams.get_mut(stream).filter(|j| j.pid == pid) {
+            j.replace = false;
+        }
     }
 
     /// Gives up the pending restore of `stream`.
@@ -646,6 +661,26 @@ impl Refused {
         }
     }
 }
+
+/// A reply of [`JOIN_LUA`] for a join of `pid` in `stream`: the
+/// announcements of the leave of the ID it replaced and of the join, if
+/// any; [`Refused::Mismatch`] when Redis refused it.
+fn parse_join(stream: &str, pid: &str, reply: &Value) -> Result<JoinAnnouncements, Refused> {
+    let announcement = |pid: &str, stored: String| {
+        (!stored.is_empty()).then(|| Announcement { stream: stream.to_owned(), pid: pid.to_owned(), stored })
+    };
+    match items(reply).and_then(|i| match i {
+        [code, stored, gone, left] => Some((int(code)?, text(stored)?, text(gone)?, text(left)?)),
+        _ => None,
+    }) {
+        Some((-1, ..)) => Err(Refused::Mismatch),
+        Some((0 | 1, stored, gone, left)) => Ok((announcement(&gone, left), announcement(pid, stored))),
+        _ => Err(Refused::Failed(unexpected("presence join", reply))),
+    }
+}
+
+/// The leave and the join a join call recorded (see [`parse_join`]).
+type JoinAnnouncements = (Option<Announcement>, Option<Announcement>);
 
 /// What an expiry call returned (see [`EXPIRE_LUA`]).
 #[derive(Debug, PartialEq, Eq)]
@@ -780,10 +815,11 @@ impl Presence {
         info: serde_json::Value,
         replace: bool,
     ) -> Result<Option<PresenceEvent>, BrokerError> {
-        let joined = Joined {
+        let mut joined = Joined {
             pid: pid.to_owned(),
             info: serde_json::to_string(&info).unwrap_or_else(|_| "null".to_owned()),
             exclude: crate::node::joining_pusher_socket(),
+            replace,
         };
         let local = self.local(sid);
         let (left, announcement) = {
@@ -797,22 +833,22 @@ impl Presence {
                 let mut state = lock(&local.state);
                 match state.streams.get(stream) {
                     Some(j) if j.pid != pid && !replace => return Err(err("presence ID mismatch")),
-                    // Kept when the call fails: the next touch adds it if Redis has not.
-                    _ => state.streams.insert(stream.to_owned(), joined.clone()),
+                    Some(j) => joined.replace |= j.replace,
+                    None => {}
                 }
+                // Kept when the call fails, whether Redis ran it or not: the
+                // next touch adds it if Redis has not, and runs a replace
+                // again.
+                state.streams.insert(stream.to_owned(), joined.clone())
             };
-            let joins = self.join(inner, stream, sid, &joined, replace);
-            if joins.is_err() {
-                // A join that Redis refused is not kept; nor is a replace that
-                // failed, since a touch finds the session there still.
-                let undo = previous.as_ref().map_or_else(|| matches!(joins, Err(Refused::Mismatch)), |p| p.pid != pid);
-                if undo {
-                    let mut state = lock(&local.state);
-                    match previous {
-                        Some(p) => state.streams.insert(stream.to_owned(), p),
-                        None => state.streams.remove(stream),
-                    };
+            let joins = self.join(inner, stream, sid, &joined, joined.replace);
+            match &joins {
+                // Redis refused the join (it holds another ID): not kept.
+                Err(Refused::Mismatch) if previous.is_none() => {
+                    lock(&local.state).streams.remove(stream);
                 }
+                Ok(_) if joined.replace => lock(&local.state).replaced(stream, pid),
+                _ => {}
             }
             joins.map_err(Refused::into_error)?
         };
@@ -834,7 +870,7 @@ impl Presence {
         sid: &str,
         joined: &Joined,
         replace: bool,
-    ) -> Result<(Option<Announcement>, Option<Announcement>), Refused> {
+    ) -> Result<JoinAnnouncements, Refused> {
         let keys = &inner.keys;
         let streams = [stream.to_owned()];
         let calls = vec![
@@ -849,17 +885,7 @@ impl Presence {
             self.indexed(&streams);
         }
         let reply = replies.next().unwrap_or_else(|| Err(err("no reply"))).map_err(Refused::Failed)?;
-        let announcement = |pid: &str, stored: String| {
-            (!stored.is_empty()).then(|| Announcement { stream: stream.to_owned(), pid: pid.to_owned(), stored })
-        };
-        match items(&reply).and_then(|i| match i {
-            [code, stored, gone, left] => Some((int(code)?, text(stored)?, text(gone)?, text(left)?)),
-            _ => None,
-        }) {
-            Some((-1, ..)) => Err(Refused::Mismatch),
-            Some((0 | 1, stored, gone, left)) => Ok((announcement(&gone, left), announcement(&joined.pid, stored))),
-            _ => Err(Refused::Failed(unexpected("presence join", &reply))),
-        }
+        parse_join(stream, &joined.pid, &reply)
     }
 
     /// [`cabby_core::broker::Broker::presence_remove`]. A session that holds
@@ -1026,7 +1052,12 @@ impl Presence {
                 match parsed {
                     Ok((1, pid, info)) => {
                         // A join the session made since is kept.
-                        state.streams.entry(stream).or_insert(Joined { pid, info, exclude: restore.exclude.clone() });
+                        state.streams.entry(stream).or_insert(Joined {
+                            pid,
+                            info,
+                            exclude: restore.exclude.clone(),
+                            replace: false,
+                        });
                     }
                     Ok(_) => {
                         log_debug!(log(), "no presence to restore", "old_sid" => &restore.prev, "stream" => &stream)
@@ -1169,11 +1200,15 @@ impl Presence {
     fn touch_batch(&self, inner: &Arc<Inner>, sids: &[String]) -> bool {
         self.settle_idle(inner, sids);
         let mut touches: Vec<(String, String)> = Vec::new();
+        let mut unsettled: HashSet<(String, String)> = HashSet::new();
         {
             let sessions = lock(&self.sessions);
             for sid in sids {
                 if let Some(local) = sessions.get(sid) {
-                    touches.extend(lock(&local.state).streams.keys().map(|s| (sid.clone(), s.clone())));
+                    let state = lock(&local.state);
+                    touches.extend(state.streams.keys().map(|s| (sid.clone(), s.clone())));
+                    let replaces = state.streams.iter().filter(|(_, j)| j.replace);
+                    unsettled.extend(replaces.map(|(s, _)| (sid.clone(), s.clone())));
                 }
             }
         }
@@ -1222,6 +1257,8 @@ impl Presence {
             match reply.as_ref().map(int) {
                 Ok(Some(0 | 2)) => missing.push(touch),
                 Ok(Some(3)) => moved.push(touch),
+                // A replace whose outcome is unknown runs again.
+                Ok(Some(1)) if unsettled.contains(&touch) => missing.push(touch),
                 _ => {}
             }
         }
@@ -1264,8 +1301,9 @@ impl Presence {
     }
 
     /// Adds back the sessions' presence Redis does not have, as joins (each
-    /// new member announced, without the joining Pusher socket). A session
-    /// busy with its own presence call is left to its next touch.
+    /// new member announced, without the joining Pusher socket), and runs
+    /// again the replaces whose outcome is unknown. A session busy with its
+    /// own presence call is left to its next touch.
     fn add_back(&self, inner: &Arc<Inner>, missing: Vec<(String, String)>) {
         let mut by_session: HashMap<String, Vec<String>> = HashMap::new();
         for (sid, stream) in missing {
@@ -1279,11 +1317,13 @@ impl Presence {
                 .collect()
         };
         let mut guards = Vec::new();
-        let mut joins: Vec<(String, String, Joined)> = Vec::new();
+        let mut joins: Vec<(&str, String, Joined, &Local)> = Vec::new();
         for (sid, streams, local) in &locals {
             let Some(guard) = try_op(local) else { continue };
             let state = lock(&local.state);
-            joins.extend(streams.iter().filter_map(|s| Some((sid.clone(), s.clone(), state.streams.get(s)?.clone()))));
+            joins.extend(
+                streams.iter().filter_map(|s| Some((sid.as_str(), s.clone(), state.streams.get(s)?.clone(), &**local))),
+            );
             guards.push(guard);
         }
         if joins.is_empty() {
@@ -1291,23 +1331,32 @@ impl Presence {
         }
         let keys = &inner.keys;
         let streams: Vec<String> =
-            joins.iter().map(|(_, s, _)| s.clone()).collect::<HashSet<_>>().into_iter().collect();
+            joins.iter().map(|(_, s, ..)| s.clone()).collect::<HashSet<_>>().into_iter().collect();
         let mut calls: Vec<Call> =
             streams.chunks(INDEX_STREAMS).map(|c| self.index_call(keys, self.join_within(), c)).collect();
         let indexes = calls.len();
-        calls.extend(joins.iter().map(|(sid, stream, joined)| self.join_call(keys, stream, sid, joined, false)));
+        calls.extend(
+            joins.iter().map(|(sid, stream, joined, _)| self.join_call(keys, stream, sid, joined, joined.replace)),
+        );
         let what = || "failed to add presence back in Redis".to_owned();
         let Ok(replies) = self.batch(inner, what, calls, Mode::ONCE) else { return };
-        drop(guards);
-        for ((sid, stream, joined), reply) in joins.into_iter().zip(replies.into_iter().skip(indexes)) {
-            let stored = reply.ok().and_then(|r| match items(&r)? {
-                [code, stored, ..] if int(code) == Some(1) => text(stored),
-                _ => None,
-            });
-            if let Some(stored) = stored {
-                log_debug!(log(), "presence lost in Redis is added again", "sid" => &sid, "stream" => &stream);
-                self.deliver(Announcement { stream, pid: joined.pid, stored });
+        let mut announcements = Vec::new();
+        for ((sid, stream, joined, local), reply) in joins.into_iter().zip(replies.into_iter().skip(indexes)) {
+            let Ok((left, join)) = reply.map_err(Refused::Failed).and_then(|r| parse_join(&stream, &joined.pid, &r))
+            else {
+                continue;
+            };
+            if joined.replace {
+                lock(&local.state).replaced(&stream, &joined.pid);
             }
+            if join.is_some() {
+                log_debug!(log(), "presence lost in Redis is added again", "sid" => sid, "stream" => &stream);
+            }
+            announcements.extend(left.into_iter().chain(join));
+        }
+        drop(guards);
+        for a in announcements {
+            self.deliver(a);
         }
     }
 

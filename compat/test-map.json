@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 396
+      "cases": 398
     },
     "translation": {
       "reviewed": 919,
@@ -28553,6 +28553,24 @@
       "relation": "regression",
       "links": [
         "ef995afb:broker/memory_test.go#TestMemory_expirePresence"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::presence_edges::a_replace_that_never_reached_redis_is_made_by_a_later_touch",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Presence"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::presence_edges::a_replace_whose_answer_is_lost_keeps_the_applications_id",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Presence"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
