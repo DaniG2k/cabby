@@ -412,6 +412,15 @@ pub(crate) fn parse_int(s: &str) -> Result<i64, NumError> {
     Ok(if neg { (un as i64).wrapping_neg() } else { un as i64 })
 }
 
+/// Go `strconv.Atoi`: decimal digits with an optional sign, fitting an `int`.
+pub(crate) fn atoi(s: &str) -> Result<i64, NumError> {
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(NumError::Syntax);
+    }
+    s.parse().map_err(|_| NumError::Range)
+}
+
 // --- Parsing --------------------------------------------------------------------
 
 /// The parsed state of every flag (urfave's `flag.FlagSet` plus `HasBeenSet`).
@@ -683,6 +692,19 @@ mod tests {
         assert_eq!(parse_uint("-1"), Err(NumError::Syntax));
         assert_eq!(parse_uint("18446744073709551615"), Ok(u64::MAX));
         assert_eq!(parse_uint("18446744073709551616"), Err(NumError::Range));
+    }
+
+    #[test]
+    fn atoi_matches_go() {
+        assert_eq!(atoi("42"), Ok(42));
+        assert_eq!(atoi("+3"), Ok(3));
+        assert_eq!(atoi("-1"), Ok(-1));
+        assert_eq!(atoi("-9223372036854775808"), Ok(i64::MIN));
+        assert_eq!(atoi("9223372036854775808"), Err(NumError::Range));
+        for s in ["1.5", "", "+", "-", "0x1F", "1_000", " 1", "1 "] {
+            assert_eq!(atoi(s), Err(NumError::Syntax), "{s:?}");
+        }
+        assert_eq!(NumError::Syntax.strconv_error("Atoi", "4x"), "strconv.Atoi: parsing \"4x\": invalid syntax");
     }
 
     /// Pins D-061: `CABBY_<NAME>` first, then upstream's `ANYCABLE_<NAME>`.

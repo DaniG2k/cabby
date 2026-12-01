@@ -6,8 +6,8 @@ use std::path::Path;
 use super::{CompileContext, Exception, Mrb, MrbValue, Parser, ParserError};
 
 /// Whether mruby scripting is compiled in (upstream: the `mrb` build tag on
-/// Linux/macOS; Cabby: the `mruby` cargo feature, on by default, on Linux and
-/// macOS).
+/// Linux/macOS; Cabby: the `mruby` cargo feature on Linux and macOS, off by
+/// default and in release builds, D-062).
 pub fn supported() -> bool {
     cabby_mruby_sys::available()
 }
@@ -69,25 +69,6 @@ impl Default for Engine {
     }
 }
 
-/// The text of Go's `*fs.PathError` (`open <path>: no such file or directory`):
-/// the OS message without Rust's ` (os error N)` suffix, lower-cased as Go's
-/// errno texts are.
-fn go_path_error(op: &str, path: &Path, e: &std::io::Error) -> std::io::Error {
-    let text = e.to_string();
-    let text = text.split(" (os error").next().unwrap_or(&text);
-    let mut chars = text.chars();
-    let text: String = chars.next().map(|c| c.to_lowercase().chain(chars).collect()).unwrap_or_default();
-    std::io::Error::new(e.kind(), format!("{op} {}: {text}", path.display()))
-}
-
-/// go-nanoid's default `Nanoid()`: 21 characters of `_-0-9a-zA-Z`.
-fn nanoid() -> Result<String, String> {
-    const ALPHABET: &[u8; 64] = b"_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    let mut bytes = [0u8; 21];
-    getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
-    Ok(bytes.iter().map(|b| char::from(ALPHABET[usize::from(b & 63)])).collect())
-}
-
 impl Engine {
     /// `NewEngine`.
     pub fn new() -> Engine {
@@ -101,7 +82,9 @@ impl Engine {
 
     /// Reads and loads a Ruby file (`LoadFile`).
     pub fn load_file(&self, path: &Path) -> Result<(), MrbError> {
-        let contents = std::fs::read(path).map_err(|e| MrbError::Io(go_path_error("open", path, &e)))?;
+        let contents = std::fs::read(path).map_err(|e| {
+            MrbError::Io(std::io::Error::new(e.kind(), crate::config::read_error(&path.display().to_string(), &e)))
+        })?;
         self.load_string(&String::from_utf8_lossy(&contents))
     }
 
@@ -109,7 +92,7 @@ impl Engine {
     /// (`LoadString`).
     pub fn load_string(&self, code: &str) -> Result<(), MrbError> {
         let mut ctx = CompileContext::new(&self.vm);
-        let filename = nanoid().map_err(MrbError::FileName)?;
+        let filename = crate::config::try_nanoid(21).map_err(|e| MrbError::FileName(e.to_string()))?;
         ctx.set_filename(&format!("{filename}.rb"));
 
         let mut parser = Parser::new(&self.vm);
@@ -122,5 +105,26 @@ impl Engine {
     /// Evaluates `code` and returns its value (`Eval`).
     pub fn eval(&self, code: &str) -> Result<MrbValue, Exception> {
         self.vm.load_string(code)
+    }
+}
+
+#[cfg(all(test, feature = "mruby"))]
+mod tests {
+    use super::*;
+
+    /// A script that cannot be read fails with Go's `os.ReadFile` texts, as a
+    /// configuration file does: `open` when the file cannot be opened, `read`
+    /// for a directory (which opens). Before, a directory said `open` too.
+    #[test]
+    fn load_file_errors_name_the_step_that_failed() {
+        let engine = Engine::new();
+        let dir = std::env::temp_dir();
+        let missing = dir.join(format!("cabby-missing-{}.rb", std::process::id()));
+
+        let read = engine.load_file(&dir).expect_err("a directory");
+        let open = engine.load_file(&missing).expect_err("a missing file");
+
+        assert_eq!(format!("read {}: is a directory", dir.display()), read.to_string());
+        assert_eq!(format!("open {}: no such file or directory", missing.display()), open.to_string());
     }
 }

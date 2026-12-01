@@ -93,7 +93,7 @@ impl SessionSettings {
         let mut opts = Vec::new();
         let raw = info.param(PING_INTERVAL_PARAMETER);
         if !raw.is_empty() {
-            match go_atoi(&raw).filter(|val| *val > 0) {
+            match super::flags::atoi(&raw).ok().filter(|val| *val > 0) {
                 // Values over a day are a day.
                 Some(val) => opts.push(SessionOption::PingInterval(ping_interval_from_seconds(val))),
                 None => crate::metrics::log(
@@ -124,15 +124,6 @@ impl SessionSettings {
 /// connection request asks for (`?pi=`, `?ptp=`, the previous session id).
 pub fn session_options_from_params(info: &RequestInfo) -> Vec<SessionOption> {
     SessionSettings::params_options(info)
-}
-
-/// Go `strconv.Atoi` (decimal, optional sign, fits an `int`).
-fn go_atoi(s: &str) -> Option<i64> {
-    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
 }
 
 /// The headers extractor of the client endpoints (upstream
@@ -192,14 +183,6 @@ pub(super) fn default_websocket_handler(node: Arc<Node>, c: &Config) -> ws::Webs
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_ping_intervals_like_go_atoi() {
-        assert_eq!(Some(3), go_atoi("3"));
-        assert_eq!(Some(-1), go_atoi("-1"));
-        assert_eq!(None, go_atoi("1.5"));
-        assert_eq!(None, go_atoi(""));
-    }
 
     fn ping_interval_from(query: &str) -> Vec<Duration> {
         let req = crate::server::HttpRequest { target: format!("/cable?{query}"), ..Default::default() };

@@ -278,20 +278,24 @@ cabby_core::toml_section!(Config, "config.Config" {
 #[error("{0}")]
 pub struct ConfigError(pub String);
 
-/// A random URL-friendly ID (go-nanoid `Nanoid(size)`).
+/// A random URL-friendly ID (go-nanoid `Nanoid(size)`). Upstream ignores
+/// generator errors here too (the ID is then empty); the OS generator does not
+/// fail in practice.
 pub(crate) fn nanoid(size: usize) -> String {
-    const ALPHABET: &[u8; 64] = b"_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    let mut bytes = vec![0u8; size];
-    // Upstream ignores generator errors too (the ID is then empty); the OS
-    // generator does not fail in practice.
-    if getrandom::fill(&mut bytes).is_err() {
-        return String::new();
-    }
-    bytes.iter().map(|b| ALPHABET[usize::from(b & 63)] as char).collect()
+    try_nanoid(size).unwrap_or_default()
 }
 
-/// A Go `os.ReadFile` error text (`open <path>: no such file or directory`).
-fn read_error(path: &str, e: &std::io::Error) -> String {
+/// [`nanoid`], or the generator's error for callers that return it.
+pub(crate) fn try_nanoid(size: usize) -> Result<String, getrandom::Error> {
+    const ALPHABET: &[u8; 64] = b"_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut bytes = vec![0u8; size];
+    getrandom::fill(&mut bytes)?;
+    Ok(bytes.iter().map(|b| char::from(ALPHABET[usize::from(b & 63)])).collect())
+}
+
+/// A Go `os.ReadFile` error text: `open <path>: no such file or directory`,
+/// or `read <path>: is a directory` (a directory opens, its read fails).
+pub(crate) fn read_error(path: &str, e: &std::io::Error) -> String {
     let op = if e.kind() == std::io::ErrorKind::IsADirectory { "read" } else { "open" };
     let text = e.to_string();
     let text = text.split(" (os error").next().unwrap_or(&text);
@@ -610,7 +614,8 @@ impl Config {
         if self.http_broadcast.port == defaults.http_broadcast.port
             && let Some(port) = env.get("PORT").filter(|p| !p.is_empty())
         {
-            self.http_broadcast.port = go_atoi(port)?;
+            self.http_broadcast.port =
+                crate::cli::go_atoi(port).map_err(|e| ConfigError(e.strconv_error("Atoi", port)))?;
         }
 
         Ok(())
@@ -642,16 +647,6 @@ impl Config {
             }
         }
     }
-}
-
-/// Go `strconv.Atoi`, with its error text.
-fn go_atoi(s: &str) -> Result<i64, ConfigError> {
-    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(ConfigError(format!("strconv.Atoi: parsing {}: invalid syntax", toml_config::go_quote(s))));
-    }
-    s.parse()
-        .map_err(|_| ConfigError(format!("strconv.Atoi: parsing {}: value out of range", toml_config::go_quote(s))))
 }
 
 #[cfg(test)]
@@ -751,10 +746,20 @@ mod tests {
         assert_eq!(Config { id: no_fly.id.clone(), ..Config::new() }, no_fly);
     }
 
+    /// The Heroku preset parses `PORT` with Go's `strconv.Atoi` and fails with
+    /// its error text.
     #[test]
-    fn atoi_errors_match_go() {
-        assert_eq!(go_atoi("42"), Ok(42));
-        assert_eq!(go_atoi("4x").unwrap_err().0, "strconv.Atoi: parsing \"4x\": invalid syntax");
+    fn heroku_port_parses_like_go_atoi() {
+        let heroku = |port: &str| {
+            let env: EnvMap = [("HEROKU_APP_ID", "a"), ("HEROKU_DYNO_ID", "d"), ("PORT", port)]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            let mut c = Config::new();
+            c.load_presets_with(&env, false).map(|_| c.http_broadcast.port)
+        };
+        assert_eq!(Ok(42), heroku("42"));
+        assert_eq!(Err(ConfigError("strconv.Atoi: parsing \"4x\": invalid syntax".into())), heroku("4x"));
     }
 
     #[test]

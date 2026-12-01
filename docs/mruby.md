@@ -91,10 +91,10 @@ compat/scripts/vendor-mruby.sh refreshes the vendored tree from the reference bu
   `etc/build_config.rb`) after checking that its `libmruby.a` matches the sha256 in
   `compat/upstream.lock`, and writes `SHA256SUMS`. Normal builds never run it. The object
   list matches the reference `libmruby.a` (75 members).
-- Cargo feature `mruby` on `cabby-server` (default) enables `cabby-mruby-sys/vendored`,
+- Cargo feature `mruby` on `cabby-server` (off by default, D-062) enables `cabby-mruby-sys/vendored`,
   replacing the `mrb` build tag; the C is built on Linux and macOS only, 64-bit
   little-endian. `mrb::supported()` reports it, and without it `mrb::version()` returns
-  `unknown` and `--metrics_log_formatter` fails with `unsupported`, as upstream.
+  `unknown` and `--metrics_log_formatter` fails with an error that names the feature.
 - License: mruby is MIT ("Copyright (c) 2015 mruby developers", `compat/licenses/mruby-MITL`).
   mruby-env is MIT (© 2012 Internet Initiative Japan Inc., `compat/licenses/mruby-env-LICENSE`).
   go-mruby is MIT (© 2017 Mitchell Hashimoto, `compat/licenses/go-mruby-LICENSE`): Cabby
