@@ -80,6 +80,14 @@ fn is_subscribe(chunk: &[u8]) -> bool {
     upper.windows(9).enumerate().any(|(i, w)| w == b"SUBSCRIBE" && !(i >= 2 && &upper[i - 2..i] == b"UN"))
 }
 
+/// Awaits `bytes` (see [`take_match`]). They must not be empty: a chunk
+/// cannot be searched for nothing, so the caller is told at once instead of
+/// the forwarding thread failing on the next chunk.
+fn await_bytes(slot: &Mutex<Option<Vec<u8>>>, bytes: &[u8]) {
+    assert!(!bytes.is_empty(), "the fault proxy needs bytes to look for");
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.to_vec());
+}
+
 /// Whether the chunk contains the awaited bytes; `once`: they are then
 /// awaited no more.
 fn take_match(sever_on: &Mutex<Option<Vec<u8>>>, chunk: &[u8], once: bool) -> bool {
@@ -245,21 +253,21 @@ impl FaultProxy {
     /// chunk), then severs that connection, once: Redis runs the request, and
     /// its reply never reaches the server, whose side stays open and silent.
     pub fn cut_after(&self, bytes: &[u8]) {
-        *self.cut_after.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.to_vec());
+        await_bytes(&self.cut_after, bytes);
     }
 
     /// Severs the connection on which the server next sends `bytes` (in one
     /// chunk), once: the upstream side closes without getting them, the
     /// server's side stays open and silent.
     pub fn sever_on(&self, bytes: &[u8]) {
-        *self.sever_on.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.to_vec());
+        await_bytes(&self.sever_on, bytes);
     }
 
     /// Severs every connection on which the server sends `bytes` (in one
     /// chunk), as [`FaultProxy::sever_on`] does once, until the proxy is
     /// dropped.
     pub fn sever_every_on(&self, bytes: &[u8]) {
-        *self.sever_every_on.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.to_vec());
+        await_bytes(&self.sever_every_on, bytes);
     }
 
     /// Waits until [`FaultProxy::sever_on`] has happened.
@@ -362,6 +370,21 @@ impl Drop for FaultProxy {
 
 #[cfg(test)]
 mod tests {
+    /// Empty bytes are refused when they are set, in the caller's thread
+    /// (they used to make the forwarding thread panic on the next chunk).
+    #[test]
+    fn awaited_bytes_must_not_be_empty() {
+        let proxy = super::FaultProxy::start(std::net::SocketAddr::from(([127, 0, 0, 1], 9)));
+        type Setter = fn(&super::FaultProxy, &[u8]);
+        let setters: [Setter; 3] =
+            [super::FaultProxy::sever_on, super::FaultProxy::sever_every_on, super::FaultProxy::cut_after];
+        for set in setters {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| set(&proxy, b"")));
+            assert!(r.is_err(), "empty bytes were accepted");
+            set(&proxy, b"PUBLISH");
+        }
+    }
+
     #[test]
     fn classifies_subscribe_commands() {
         assert!(super::is_subscribe(b"*2\r\n$9\r\nSUBSCRIBE\r\n$1\r\na\r\n"));
