@@ -41,11 +41,14 @@ pub struct PoolConfig {
 }
 
 struct Entry {
+    /// The client's index in the configuration: its id is this number in decimal.
+    id: usize,
     client: Arc<Client>,
     streams: Vec<String>,
 }
 
-/// Connected clients. Client ids are the decimal indexes `"0"..` in pool order.
+/// Connected clients. A client's id is the decimal index of its configuration
+/// (`"0"..`); a client whose setup failed (within the tolerance) leaves its id out.
 ///
 /// Upstream runs a drain goroutine per client that reads its merged queue and
 /// bumps the accumulator. Here each client's connection reader records its
@@ -136,7 +139,7 @@ impl ClientPool {
                 if let Some(h) = on_subscribe {
                     h();
                 }
-                Ok(Entry { client: Arc::new(client), streams })
+                Ok(Entry { id: idx, client: Arc::new(client), streams })
             }));
         }
         let mut entries = Vec::with_capacity(cfg.c);
@@ -176,6 +179,12 @@ impl ClientPool {
     /// Each client's stream subset, in pool order.
     pub fn streams(&self) -> Vec<Vec<String>> {
         self.entries.iter().map(|e| e.streams.clone()).collect()
+    }
+
+    /// Each client's id (the one its messages are counted and recorded under) and
+    /// stream subset, in pool order.
+    pub fn client_streams(&self) -> Vec<(String, Vec<String>)> {
+        self.entries.iter().map(|e| (e.id.to_string(), e.streams.clone())).collect()
     }
 
     /// Closes every client (waiting for their readers). Idempotent.
@@ -219,4 +228,43 @@ pub fn build_stream_subsets(seed: u64, c: usize, s: usize, big_s: usize) -> Vec<
             universe[..s].iter().map(usize::to_string).collect()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn streams(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// Client 1 of three failed its setup within the tolerance: the others keep
+    /// their ids, so what client 2 received is compared with client 2's streams.
+    #[test]
+    fn clients_keep_their_ids_after_a_tolerated_setup_failure() {
+        let entry = |id: usize, names: &[&str]| Entry {
+            id,
+            client: Arc::new(Client::build("ws://127.0.0.1:9/cable").expect("client")),
+            streams: streams(names),
+        };
+        let pool =
+            ClientPool { entries: vec![entry(0, &["1"]), entry(2, &["2", "3"])], closed: AtomicBool::new(false) };
+        let subsets = pool.client_streams();
+        assert_eq!(vec![("0".to_owned(), streams(&["1"])), ("2".to_owned(), streams(&["2", "3"]))], subsets);
+
+        let targets: HashMap<String, i64> = [("1".to_owned(), 1), ("2".to_owned(), 2), ("3".to_owned(), 1)].into();
+        let expected = crate::ledger::expected_per_client(&subsets, &targets);
+        assert_eq!(HashMap::from([("0".to_owned(), 1), ("2".to_owned(), 3)]), expected);
+
+        // Each client's messages are recorded under its id ([`Recorder`]).
+        let ledger = DeliveryLedger::new();
+        ledger.record("0", "1", "1:1");
+        for (stream, data) in [("2", "2:1"), ("2", "2:2"), ("3", "3:1")] {
+            ledger.record("2", stream, data);
+        }
+        let issued: HashMap<String, u64> = targets.iter().map(|(k, v)| (k.clone(), *v as u64)).collect();
+        assert_eq!(0, ledger.report(&subsets, &issued).missing);
+    }
 }

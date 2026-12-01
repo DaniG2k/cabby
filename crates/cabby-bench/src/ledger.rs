@@ -47,12 +47,12 @@ fn distinct(streams: &[String]) -> impl Iterator<Item = &String> {
 }
 
 /// Expected messages per client: the sum of issued broadcasts over the client's
-/// distinct streams (upstream `computeExpected`; client ids are pool indexes).
-pub fn expected_per_client(subsets: &[Vec<String>], targets: &HashMap<String, i64>) -> HashMap<String, i64> {
+/// distinct streams (upstream `computeExpected`). `subsets` holds each client's id
+/// and streams ([`crate::pool::ClientPool::client_streams`]).
+pub fn expected_per_client(subsets: &[(String, Vec<String>)], targets: &HashMap<String, i64>) -> HashMap<String, i64> {
     subsets
         .iter()
-        .enumerate()
-        .map(|(i, streams)| (i.to_string(), distinct(streams).map(|s| targets.get(s).copied().unwrap_or(0)).sum()))
+        .map(|(id, streams)| (id.clone(), distinct(streams).map(|s| targets.get(s).copied().unwrap_or(0)).sum()))
         .collect()
 }
 
@@ -239,16 +239,16 @@ impl DeliveryLedger {
     }
 
     /// Compares what was recorded with `issued` (last sequence per stream) for each
-    /// client's streams.
-    pub fn report(&self, subsets: &[Vec<String>], issued: &HashMap<String, u64>) -> SequenceReport {
+    /// client's streams (`subsets`: each client's id and streams).
+    pub fn report(&self, subsets: &[(String, Vec<String>)], issued: &HashMap<String, u64>) -> SequenceReport {
         let mut r = SequenceReport {
             misrouted: self.misrouted.load(Ordering::Relaxed),
             unparsable: self.unparsable.load(Ordering::Relaxed),
             ..Default::default()
         };
         let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        for (i, subset) in subsets.iter().enumerate() {
-            let client = clients.get(&i.to_string());
+        for (id, subset) in subsets {
+            let client = clients.get(id);
             let streams = client.map(|c| c.streams.lock().unwrap_or_else(|e| e.into_inner()));
             for stream in distinct(subset) {
                 let expected = issued.get(stream).copied().unwrap_or(0);
@@ -319,7 +319,7 @@ mod tests {
             l.record("1", "1", d);
         }
         l.record("1", "2", "1:1|0|0");
-        let subsets = vec![vec!["1".to_owned()], vec!["1".to_owned()]];
+        let subsets = vec![("0".to_owned(), vec!["1".to_owned()]), ("1".to_owned(), vec!["1".to_owned()])];
         let issued: HashMap<String, u64> = [("1".to_owned(), 4)].into();
         let r = l.report(&subsets, &issued);
         assert_eq!(1, r.duplicates);

@@ -400,7 +400,7 @@ pub fn run_with_config(cfg: RunConfig, opts: RunOpts, stdout: &mut dyn Write, st
     pub_sampler.stop();
 
     let targets = pub_counters.target_counts();
-    let subsets = pool.streams();
+    let subsets = pool.client_streams();
     let expected = ledger::expected_per_client(&subsets, &targets);
     let drain_start = Instant::now();
     poll_drain(&acc, &expected, cfg.drain_timeout);
