@@ -496,6 +496,15 @@ mod stream_name_tests {
         (Arc::new(Recorder(Mutex::new(tx))), rx)
     }
 
+    fn message(stream: &str, data: &str) -> StreamMessage {
+        StreamMessage { stream: stream.into(), data: data.into(), ..Default::default() }
+    }
+
+    fn whisper(stream: &str, data: &str) -> StreamMessage {
+        let meta = cabby_core::common::StreamMessageMetadata { whisper: true, ..Default::default() };
+        StreamMessage { meta: Some(meta), ..message(stream, data) }
+    }
+
     /// A Redis subscriber that wants its internal channel, as `start` makes
     /// it (no connection is made).
     fn redis_subscriber(prefix: &str) -> RedisSubscriber {
@@ -549,17 +558,18 @@ mod stream_name_tests {
             Some(server)
         }
 
-        /// The subjects of the subscriptions the server holds.
+        /// The subjects of the subscriptions the server's clients hold.
         fn subjects(&self) -> std::io::Result<Vec<String>> {
             use std::io::{Read, Write};
             let mut conn = std::net::TcpStream::connect(self.monitor)?;
-            conn.write_all(b"GET /subsz?subs=1 HTTP/1.0\r\n\r\n")?;
+            conn.write_all(b"GET /connz?subs=1 HTTP/1.0\r\n\r\n")?;
             let mut response = String::new();
             conn.read_to_string(&mut response)?;
             let body = response.split_once("\r\n\r\n").map_or("", |(_, body)| body);
-            let subsz: serde_json::Value = serde_json::from_str(body).map_err(std::io::Error::other)?;
-            let list = subsz["subscriptions_list"].as_array().into_iter().flatten();
-            Ok(list.filter_map(|sub| sub["subject"].as_str().map(str::to_owned)).collect())
+            let connz: serde_json::Value = serde_json::from_str(body).map_err(std::io::Error::other)?;
+            let connections = connz["connections"].as_array().into_iter().flatten();
+            let subjects = connections.flat_map(|c| c["subscriptions_list"].as_array().into_iter().flatten());
+            Ok(subjects.filter_map(|subject| subject.as_str().map(str::to_owned)).collect())
         }
 
         /// The subjects once the server holds a subscription on `subject`: a
@@ -615,6 +625,83 @@ mod stream_name_tests {
             server.subjects_with("probe").iter().any(|s| s == INTERNAL_CHANNEL),
             "the internal channel is subscribed"
         );
+        s.shutdown().unwrap();
+    }
+
+    /// Stream names with a `*` or `>` token, which NATS takes as wildcards.
+    const WILDCARD_NAMES: [&str; 5] = [">", "*", "chat.>", "*.*", "a.*.b"];
+
+    /// Stream names in the subjects NATS reserves (starting with `$`) and in
+    /// the NATS broker's history subjects.
+    const RESERVED_NAMES: [&str; 4] = ["$KV.bucket.key", "$JS.API.INFO", "$SYS.REQ.SERVER.PING", "_ac_chat"];
+
+    /// A stream name that NATS takes as a pattern, or that names a subject
+    /// NATS or the NATS broker uses, is not subscribed to.
+    #[test]
+    fn nats_does_not_subscribe_to_wildcard_or_reserved_subjects() {
+        let Some(server) = NatsServer::start() else { return };
+        let (s, _) = nats_subscriber(&server.url);
+        for name in WILDCARD_NAMES.into_iter().chain(RESERVED_NAMES) {
+            s.subscribe(name);
+        }
+        s.subscribe("probe");
+        let subjects = server.subjects_with("probe");
+        for name in WILDCARD_NAMES.into_iter().chain(RESERVED_NAMES) {
+            assert!(!subjects.iter().any(|s| s == name), "{name} is subscribed: {subjects:?}");
+        }
+        s.shutdown().unwrap();
+    }
+
+    /// Nor is anything published on such a subject, a whisper included.
+    #[test]
+    fn nats_does_not_publish_on_wildcard_or_reserved_subjects() {
+        let Some(server) = NatsServer::start() else { return };
+        let (seen_tx, seen) = mpsc::channel();
+        let observe = move |msg: cabby_core::nats::client::Incoming| {
+            let _ = seen_tx.send(msg.subject);
+        };
+        let observer = cabby_core::nats::client::Connection::open(
+            &nats_client_config(&server.url),
+            "cabby-test-observer",
+            cabby_core::logger::Logger::root(),
+            observe,
+            |_| {},
+        )
+        .unwrap();
+        observer.subscribe_sync(">").unwrap();
+        server.subjects_with(">");
+
+        let (s, _) = nats_subscriber(&server.url);
+        for name in WILDCARD_NAMES.into_iter().chain(RESERVED_NAMES) {
+            s.broadcast(&message(name, "1"));
+            s.broadcast(&whisper(name, "2"));
+        }
+        s.broadcast(&message("chat", "after"));
+        assert_eq!(Ok("chat".to_owned()), seen.recv_timeout(Duration::from_secs(10)));
+        s.shutdown().unwrap();
+        observer.close();
+    }
+
+    /// Stream names with dots, and with `*` or `>` inside a token (not a
+    /// wildcard to NATS), are subscribed to and published on as before.
+    #[test]
+    fn nats_keeps_stream_names_with_dots_and_literal_stars() {
+        let Some(server) = NatsServer::start() else { return };
+        let (s, rx) = nats_subscriber(&server.url);
+        let names = ["chat.1", "a.b.c", "a*", "b>", "c.*d", "e>.f", "x$", "ac_chat"];
+        for name in names {
+            s.subscribe(name);
+        }
+        for name in names {
+            s.broadcast(&message(name, name));
+        }
+        let mut got: Vec<Got> = (0..names.len())
+            .map(|_| rx.recv_timeout(Duration::from_secs(10)).expect("the node gets a message"))
+            .collect();
+        got.sort_by_key(|g| format!("{g:?}"));
+        let mut expected: Vec<Got> = names.iter().map(|n| Got::Message((*n).into(), (*n).into())).collect();
+        expected.sort_by_key(|g| format!("{g:?}"));
+        assert_eq!(expected, got);
         s.shutdown().unwrap();
     }
 }
