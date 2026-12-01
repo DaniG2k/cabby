@@ -2421,6 +2421,23 @@ mod tests {
         f.wait_handed("s", &["missed", "later"]);
     }
 
+    /// A stream queued again by a restore while its request was out is not
+    /// queued a second time when that request fails.
+    #[test]
+    fn a_stream_queued_again_while_its_request_failed_waits_once() {
+        let f = Fixture::new();
+        f.broker.block("s");
+        f.broker.failures.store(1, Ordering::SeqCst);
+        f.catch_up.subscribed("s");
+        wait_until("the position is asked for", || f.broker.position_requests().len() == 1);
+        f.catch_up.lost();
+        f.restore();
+        f.broker.unblock("s");
+        let lane = f.catch_up.shared.lane("s").expect("a lane");
+        wait_until("the position is known", || lock(&lane.0).position != StreamPosition::Unknown);
+        assert_eq!(vec![1, 1], f.broker.position_requests());
+    }
+
     #[test]
     fn deviation_d146_streams_asked_for_again_after_a_failure_go_in_full_requests() {
         let f = Fixture::new();
