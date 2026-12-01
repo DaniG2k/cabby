@@ -1424,7 +1424,11 @@ impl Session {
             Err(e) if cabby_core::gojson::deep::hit_default_limit(&e.0) => {
                 // Nested deeper than serde_json's default limit, perhaps within
                 // Go's: decoded, handled and dropped on a thread whose stack fits it.
-                return match cabby_core::gojson::deep::with_deep_nesting(|| self.read_deep_message(message)) {
+                // The command may wait there for the application: the command pool
+                // seat is given up meanwhile (D-036; deep threads have their own
+                // bound, D-056).
+                let deep = || cabby_core::gojson::deep::with_deep_nesting(|| self.read_deep_message(message));
+                return match super::tasks::blocking(deep) {
                     Ok(res) => res,
                     Err(DeepNestingError::Busy) => {
                         // Deviation D-056: too many deep messages at once; this
@@ -2937,6 +2941,46 @@ mod tests {
         assert_eq!("after", next(&commands));
         done.recv_timeout(Duration::from_secs(5)).expect("the callback runs when reading ends");
         assert!(s.is_closed());
+    }
+
+    /// Executes each command once the test lets it go (an RPC call that waits
+    /// for the application).
+    struct Waiting(Mutex<Receiver<()>>);
+
+    impl Executor for Waiting {
+        fn handle_command(&self, _session: &Arc<Session>, _msg: &Message) -> Result<(), NodeError> {
+            let _ = lock(&self.0).recv_timeout(Duration::from_secs(10));
+            Ok(())
+        }
+        fn disconnect(&self, _session: &Arc<Session>) -> Result<(), NodeError> {
+            Ok(())
+        }
+    }
+
+    /// A message nested deeper than the default decoder takes runs on a
+    /// deep-nesting thread; the command pool worker that waits for it gives
+    /// its seat up meanwhile (D-036), so a command that waits for the
+    /// application there does not hold other sessions' commands back.
+    #[test]
+    fn deviation_d036_a_deeply_nested_message_gives_its_seat_up() {
+        let clock = TestClock::new();
+        let (s, _frames) = session(&clock, vec![]);
+        let (release, waiting) = channel();
+        s.set_executor(Arc::new(Waiting(Mutex::new(waiting))));
+        let deep = format!(r#"{{"command":"message","identifier":"x","data":{}{}}}"#, "[".repeat(200), "]".repeat(200));
+
+        let pool = super::super::tasks::TestPool::new("test-deep-seat", 1);
+        let (done_tx, done) = channel();
+        let other = done_tx.clone();
+        pool.execute(Box::new(move || {
+            s.read_message(deep.as_bytes()).expect("a command");
+            done_tx.send("deep").unwrap();
+        }));
+        pool.execute(Box::new(move || other.send("other").unwrap()));
+        let first = done.recv_timeout(Duration::from_secs(2));
+        release.send(()).unwrap();
+        assert_eq!(Ok("other"), first, "another command waited for the deep one");
+        assert_eq!(Ok("deep"), done.recv_timeout(Duration::from_secs(5)));
     }
 
     /// Deviation D-074: after an undecodable message later ones are read and
