@@ -712,13 +712,15 @@ impl Memstream {
         let Some(latest) = st.data.back() else {
             return Err(BrokerError { message: "stream is empty".into() });
         };
-        let start = offset - low + 1;
-        if start > st.data.len() as u64 {
+        // The index of the entry at `offset` (not below `low`); the entries
+        // after it are served. Nothing overflows, whatever the offset.
+        let at = offset - low;
+        if at >= st.data.len() as u64 {
             return Err(BrokerError {
                 message: format!("requested offset couldn't be found: {offset}, latest: {}", latest.offset),
             });
         }
-        st.data.range(start as usize..).for_each(callback);
+        st.data.range(at as usize + 1..).for_each(callback);
         Ok(())
     }
 
@@ -1716,6 +1718,23 @@ mod tests {
         assert_eq!(vec![8], after);
         assert_eq!(Some(8), broker.peak("s").unwrap().map(|m| m.offset));
         assert_eq!(9, broker.add("s", "i"), "the next broadcast continues after the restored offset");
+    }
+
+    /// A history request from a position past every offset is refused, also
+    /// for a stream restored with an entry at offset 0. Before, the offset
+    /// arithmetic overflowed there (a panic in debug builds).
+    #[test]
+    fn a_position_past_every_offset_is_refused() {
+        let broker = Memory::new(None, None, &Config::new(), TestClock::new());
+        let epoch = broker.epoch();
+        let entries = vec![
+            Entry { offset: 0, timestamp: 1_700_000_000, data: "a".into() },
+            Entry { offset: 1, timestamp: 1_700_000_000, data: "b".into() },
+        ];
+        broker.restore_stream("s", 1, 1_700_003_000, entries).unwrap();
+        let past = broker.history_from("s", &epoch, u64::MAX).map(|m| m.len()).map_err(|e| e.message);
+        assert_eq!(Err("requested offset couldn't be found: 18446744073709551615, latest: 1".to_owned()), past);
+        assert_eq!(Ok(1), broker.history_from("s", &epoch, 0).map(|m| m.len()).map_err(|e| e.message));
     }
 
     #[test]
