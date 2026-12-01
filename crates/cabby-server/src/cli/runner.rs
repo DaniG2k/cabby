@@ -1499,6 +1499,41 @@ mod tests {
         }
     }
 
+    /// An embedded start that fails after the SQLite broker opened its file
+    /// shuts the broker down, as a failed `run` or `run_node` does: the file
+    /// is released and marked clean, so the next start keeps the epoch.
+    #[test]
+    fn a_failed_embedded_start_shuts_the_sqlite_broker_down() {
+        let dir = std::env::temp_dir().join(format!("cabby-runner-embed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("cabby.db");
+        let sqlite_path = format!("--sqlite_path={}", db.display());
+        // The disconnector's settings are checked after the broker is open.
+        let c = cli_config(&["cabby", "--broker=sqlite", &sqlite_path, "--disconnect_rate=0"]);
+        let runner = Runner::new(c, super::super::default_runner_options()).expect("a runner");
+
+        let err = runner.embed().expect_err("the node must not start");
+
+        assert!(err.0.starts_with("failed to initialize disconnector"), "{}", err.0);
+        let options = core_broker::SqliteOptions {
+            lock_timeout: Duration::from_millis(200),
+            ..core_broker::SqliteOptions::new(&db)
+        };
+        let reopened = core_broker::SqliteBroker::open(
+            None,
+            None,
+            &core_broker::Config::new(),
+            &options,
+            Arc::new(core_broker::SystemClock),
+            Arc::new(core_broker::NoopObserver),
+        )
+        .expect("the file is released");
+        let report = reopened.report();
+        assert!(matches!(report.previous, core_broker::Previous::Clean), "{}", report.summary());
+        assert!(reopened.shutdown_within(Duration::from_secs(5)));
+        std::fs::remove_dir_all(&dir).expect("removing the database directory");
+    }
+
     /// Pins D-066: with `--secret` alone, Pusher is mounted with that secret.
     #[test]
     fn deviation_d066_the_secret_fallback_mounts_pusher() {
