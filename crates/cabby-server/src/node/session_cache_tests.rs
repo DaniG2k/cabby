@@ -127,6 +127,8 @@ struct RecordingBroker {
     on_presence_restore: Mutex<Option<Callback>>,
     /// The sessions of each batch of touches (the node's sender thread).
     batches: Mutex<Vec<Vec<String>>>,
+    /// The next batch of touches panics (before it is recorded).
+    panic_next_batch: AtomicBool,
     /// Whether calls wait, and how many are waiting.
     stall: Mutex<(bool, usize)>,
     stall_changed: Condvar,
@@ -151,6 +153,7 @@ impl RecordingBroker {
             presence_moves: Mutex::new(Vec::new()),
             on_presence_restore: Mutex::new(None),
             batches: Mutex::new(Vec::new()),
+            panic_next_batch: AtomicBool::new(false),
             stall: Mutex::new((false, 0)),
             stall_changed: Condvar::new(),
             shared,
@@ -289,6 +292,7 @@ impl Broker for RecordingBroker {
     }
     fn touch_sessions(&self, sids: &[String]) -> Result<(), TouchFailures> {
         self.call();
+        assert!(!self.panic_next_batch.swap(false, Ordering::SeqCst), "a broker call panicked");
         lock(&self.batches).push(sids.to_vec());
         lock(&self.writes).extend(sids.iter().map(|sid| format!("touch {sid}")));
         self.memory.touch_sessions(sids)
@@ -994,6 +998,25 @@ fn a_touch_waiting_for_the_broker_delays_no_ping() {
     assert!(ping.as_deref().is_ok_and(|p| p.contains(r#""type":"ping""#)), "bob's ping: {ping:?}");
     assert!(timers_ran, "the timers waited for the touch");
     rig.broker.wait_for_write("touch alice-1");
+}
+
+/// A batch of touches whose broker call panics stops no later touch: the
+/// session's next keepalive touch is sent.
+#[test]
+fn touches_go_on_after_a_broker_call_panics() {
+    let rig = rig();
+    let _alice = rig.connect("alice-1", Some("alice"), None);
+    rig.broker.panic_next_batch.store(true, Ordering::SeqCst);
+    rig.clock.advance(SESSIONS_TTL / 2);
+    let deadline = Instant::now() + WAIT;
+    while rig.broker.panic_next_batch.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the first touch was not sent");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    rig.clock.advance(SESSIONS_TTL / 2);
+    rig.broker.wait_for_write("touch alice-1");
+    assert_eq!(vec![vec!["alice-1".to_owned()]], *lock(&rig.broker.batches));
 }
 
 /// Two cached sessions: alice, whose keepalive touch comes first, and bob,
