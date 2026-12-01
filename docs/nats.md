@@ -94,8 +94,12 @@ clients are subscribed to; others go after `--history_ttl` without a new subscri
 clients subscribe to such a stream again its copy is made again from the stream's start (NATS may
 have made the stream again meanwhile); until a consumer copies it again, its history requests are
 rejected. When a consumer cannot be made (NATS refuses it or does not
-answer), the first subscriber's confirmation waits for the attempt; later subscribers start another
-one at most every 5 s, in the background, and are confirmed without waiting for it.
+answer), the first subscriber's confirmation waits for the attempt; later subscribers and history
+requests start another one at most every 5 s, in the background, and are confirmed without waiting
+for it. A stream subscribed while JetStream was not ready yet gets its consumer at its first history
+request (or next subscriber); until a stream subscribed on the server has a consumer, its history
+requests are rejected. Consumers dropped after `--history_ttl` are deleted in the background:
+no subscriber waits for it.
 
 None of this costs a healthy broadcast a request: the checks follow a failure.
 

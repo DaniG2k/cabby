@@ -566,6 +566,19 @@ Differences from the AnyCable Go server are listed by ID in
 - Redis and NATS pub/sub keep their internal channel, which carries remote commands, subscribed
   while the server runs, also when a stream of the same name loses its last client on the server
   (D-NEW).
+- With the NATS broker, a stream position request for the pub/sub catch-up that NATS did not
+  answer (or refused) is made again after 1, 2, 4 and 8 seconds, as with the other brokers (D-146).
+  Before, the position was taken as unknown, so the stream was not caught up after an outage, and
+  the other streams of the request (up to 100) each waited for their own request first, up to 10
+  seconds each.
+- With the NATS broker, a stream subscribed while JetStream was not ready yet (just after a start)
+  gets its JetStream consumer at its first history request, which is then served with the stream's
+  messages; until a subscribed stream has a consumer, its history requests are rejected. Before,
+  such a stream had no consumer until another client subscribed to it, and its history was served
+  empty.
+- With the NATS broker, a subscription no longer waits for NATS to delete the consumers of streams
+  no client on the server has subscribed to for `--history_ttl`, one request after the other; they
+  are deleted in the background.
 
 ### Fixed (new defaults)
 
