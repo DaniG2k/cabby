@@ -2038,6 +2038,32 @@ mod tests {
         assert_eq!(vec!["1", "2", "3"], f.handed("s"));
     }
 
+    /// Reads still queued when the connection is lost and comes back end at
+    /// that restore, as superseded: the queue keeps one read per stream
+    /// however often the connection comes back while the readers are busy.
+    #[test]
+    fn a_restore_ends_the_reads_still_queued_for_an_earlier_one() {
+        let f = Fixture::manual();
+        f.follow("s");
+        f.follow("t");
+        f.catch_up.lost();
+        f.restore();
+        let first = Arc::clone(&lock(&f.catch_up.shared.queue).reads.front().expect("a read").round);
+        for n in 2..=4 {
+            f.catch_up.lost();
+            f.broker.store("s", &n.to_string());
+            f.restore();
+        }
+        assert_eq!(2, f.queued_reads(), "one read per stream");
+        {
+            let report = lock(&first.report);
+            assert_eq!((0, 2, 0), (report.streams, report.superseded.count, first.left.load(Ordering::SeqCst)));
+        }
+        f.read_all();
+        f.live("s", "5");
+        assert_eq!(vec!["1", "2", "3", "4", "5"], f.handed("s"));
+    }
+
     #[test]
     fn deviation_d146_three_losses_in_a_row_are_caught_up() {
         let f = Fixture::manual();
