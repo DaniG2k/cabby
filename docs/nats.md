@@ -77,7 +77,8 @@ A stream deleted by hand while servers use it is made again the same way, but th
 its offsets start again at 1 in the same epoch. A server keeps the consumer of every stream its
 clients are subscribed to; others go after `--history_ttl` without a new subscriber, and when
 clients subscribe to such a stream again its copy is made again from the stream's start (NATS may
-have made the stream again meanwhile). When a consumer cannot be made (NATS refuses it or does not
+have made the stream again meanwhile); until a consumer copies it again, its history requests are
+rejected. When a consumer cannot be made (NATS refuses it or does not
 answer), the first subscriber's confirmation waits for the attempt; later subscribers start another
 one at most every 5 s, in the background, and are confirmed without waiting for it.
 

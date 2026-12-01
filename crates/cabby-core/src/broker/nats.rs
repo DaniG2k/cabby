@@ -1299,12 +1299,17 @@ impl Inner {
         let _ = self.local.restore_stream(stream, offset, deadline, Vec::new());
     }
 
-    /// Fails while the consumer of `stream` is made again: the copy may lack
-    /// the latest messages.
+    /// Fails while the consumer of `stream` is made again, and while a copy
+    /// of `stream` has no consumer (dropped unused, or not made): the copy
+    /// may lack the latest messages. A copy goes on only with a consumer
+    /// ([`Inner::open_consumer`]).
     fn copy_is_current(&self, stream: &str) -> Result<(), BrokerError> {
         match self.jconsumers.peek(stream) {
             Some(handle) if handle.state.stale.load(Ordering::SeqCst) => {
                 Err(err(format!("the history of {stream} is being copied from JetStream again")))
+            }
+            None if self.local.last_offset(stream) > 0 => {
+                Err(err(format!("the history of {stream} is not being copied from JetStream")))
             }
             _ => Ok(()),
         }
@@ -2627,7 +2632,10 @@ mod tests {
     /// messages than the copy held. The new consumer copies the stream from
     /// its start, so the history holds the new stream's messages only. It
     /// used to go on after the copy's last offset and serve the old messages
-    /// and the new ones as one history.
+    /// and the new ones as one history. Until a consumer copies the stream
+    /// again (here: before the subscription; also when making the consumer
+    /// fails), the copy serves no history: it used to serve the old messages
+    /// as the stream's history.
     #[test]
     fn a_copy_whose_consumer_was_dropped_is_copied_again_from_the_start() {
         let Some(bin) = nats_server_binary() else { return };
@@ -2657,6 +2665,10 @@ mod tests {
         for data in ["a", "b", "c", "d", "e"] {
             broker.handle_broadcast(&message("s", data)).unwrap();
         }
+        let uncopied = (
+            broker.history_since("s", 0).map(|_| ()).map_err(|e| e.message),
+            broker.history_from("s", &broker.epoch(), 1).map(|_| ()).map_err(|e| e.message),
+        );
         broker.subscribe("s");
         let expected: Vec<(String, u64)> =
             ["a", "b", "c", "d", "e"].iter().zip(1..).map(|(d, n)| (d.to_string(), n)).collect();
@@ -2666,6 +2678,8 @@ mod tests {
         drop(server);
 
         assert!(copied.is_some() && dropped, "copied: {copied:?}, dropped: {dropped}");
+        let reason = "the history of s is not being copied from JetStream".to_owned();
+        assert_eq!((Err(reason.clone()), Err(reason)), uncopied, "history while no consumer copies the stream");
         assert!(complete.is_some(), "the new stream's messages only: {got:?}");
     }
 

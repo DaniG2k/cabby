@@ -293,7 +293,10 @@ Differences from the AnyCable Go server are listed by ID in
 - With the NATS broker, the history of a stream that no client on the server had subscribed to for
   `--history_ttl` could mix two streams when a client subscribed again: if NATS had deleted the
   stream and made it again meanwhile, the server's copy went on after its last offset with the
-  new stream's messages. The copy is now made again from the stream's start (D-152).
+  new stream's messages. The copy is now made again from the stream's start (D-152). Until a
+  consumer copies the stream again (making it can fail while NATS does not answer), history
+  requests for the stream are rejected; before, the old copy answered them, without the messages
+  broadcast since its consumer was dropped.
 - With the NATS and Postgres brokers, a session cache touch that failed left no trace in the logs.
   Failed touches are now logged as `session cache touches failed`, at most once every 10 seconds,
   with how many failed since the last line and the first error.
