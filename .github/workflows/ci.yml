@@ -41,6 +41,8 @@ jobs:
       - run: cargo xtask check-inputs
       - run: cargo xtask reference-checkout
       - name: Start Redis, NATS and PostgreSQL (pinned images)
+        # bash: with pipefail, a service that is not ready fails this step.
+        shell: bash
         run: compat/scripts/services.sh start | sed 's/^export //; s/ /\n/g' >> "$GITHUB_ENV"
       # Green while cases are pending; fails on any regression, crash or
       # abnormal exit of a test binary, missing or unmapped test, ignore, or
@@ -77,6 +79,8 @@ jobs:
       - run: cargo xtask reference-mruby
       - run: cargo xtask reference-build
       - name: Start Redis, NATS and PostgreSQL (pinned images)
+        # bash: with pipefail, a service that is not ready fails this step.
+        shell: bash
         run: compat/scripts/services.sh start | sed 's/^export //; s/ /\n/g' >> "$GITHUB_ENV"
       # Every case must keep the reference status recorded in the manifest
       # (pass, not_observable, upstream_failure): any change fails the step.

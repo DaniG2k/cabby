@@ -15,6 +15,18 @@ case "${1:-start}" in
   start)
     # Idempotent: reuse running containers so concurrent callers share them.
     running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
+    # Runs the check `$3` every 0.1 s, at most `$2` times; a service that is
+    # still not ready stops the script with its name (`$1`).
+    ready() {
+      for _ in $(seq 1 "$2"); do "$3" && return; sleep 0.1; done
+      echo "services.sh: $1 is not ready after $(($2 / 10)) s" >&2
+      exit 1
+    }
+    cluster_ok() { docker exec cabby-svc-redis-cluster redis-cli -p "${cports%% *}" cluster info 2>/dev/null | grep -q 'cluster_state:ok'; }
+    redis_ok() { docker exec cabby-svc-redis redis-cli ping 2>/dev/null | grep -q PONG; }
+    nats_ok() { curl -sf "http://127.0.0.1:$mp/healthz" >/dev/null; }
+    # Over TCP: the image's init phase runs a socket-only server first.
+    postgres_ok() { docker exec cabby-svc-postgres pg_isready -q -h 127.0.0.1 -U cabby 2>/dev/null; }
     running cabby-svc-redis || { docker rm -f cabby-svc-redis >/dev/null 2>&1 || true
       docker run -d --rm --name cabby-svc-redis -p 127.0.0.1:0:6379 "$redis" >/dev/null; }
     running cabby-svc-nats || { docker rm -f cabby-svc-nats >/dev/null 2>&1 || true
@@ -46,15 +58,12 @@ print(" ".join(str(s.getsockname()[1]) for s in socks))')
         for _ in 1 2 3; do redis-cli --cluster create $nodes --cluster-yes >/dev/null 2>&1 && break; sleep 1; done
         exec tail -f /dev/null' >/dev/null; }
     cports=$(docker port cabby-svc-redis-cluster | sed 's/.*://' | sort -u | tr '\n' ' ')
-    for _ in $(seq 1 100); do
-      docker exec cabby-svc-redis-cluster redis-cli -p "${cports%% *}" cluster info 2>/dev/null | grep -q 'cluster_state:ok' && break; sleep 0.1
-    done
+    ready "the Redis Cluster" 100 cluster_ok
     cluster_url=$(for p in $cports; do printf 'redis://127.0.0.1:%s,' "$p"; done); cluster_url=${cluster_url%,}
     pp=$(docker port cabby-svc-postgres 5432/tcp | head -1 | cut -d: -f2)
-    for _ in $(seq 1 100); do docker exec cabby-svc-redis redis-cli ping 2>/dev/null | grep -q PONG && break; sleep 0.1; done
-    for _ in $(seq 1 100); do curl -sf "http://127.0.0.1:$mp/healthz" >/dev/null && break; sleep 0.1; done
-    # Over TCP: the image's init phase runs a socket-only server first.
-    for _ in $(seq 1 300); do docker exec cabby-svc-postgres pg_isready -q -h 127.0.0.1 -U cabby 2>/dev/null && break; sleep 0.1; done
+    ready Redis 100 redis_ok
+    ready NATS 100 nats_ok
+    ready PostgreSQL 300 postgres_ok
     echo "export CABBY_TEST_REDIS_URL=redis://127.0.0.1:$rp/ CABBY_TEST_NATS_URL=nats://127.0.0.1:$np CABBY_TEST_NATS_MONITOR_URL=http://127.0.0.1:$mp CABBY_TEST_POSTGRES_URL=postgres://cabby:cabby@127.0.0.1:$pp/cabby CABBY_TEST_REDIS_CLUSTER_URL=$cluster_url"
     ;;
   restart) "$0" stop; exec "$0" start ;;
