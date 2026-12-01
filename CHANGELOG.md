@@ -127,7 +127,7 @@ Differences from the AnyCable Go server are listed by ID in
   in `disconnected_slow_clients_total`. Before, these sessions kept every message a client had not
   taken, without a limit, so a client that read slowly made the server's memory grow for as long
   as it stayed connected. Pusher sessions also take `--ws_write_timeout` now; before, they always
-  used 2 s, its default (D-NEW).
+  used 2 s, its default (D-174).
 
   Who is affected: SSE, Durable Streams and Pusher clients that fall more than 1 MiB behind the
   messages sent to them and catch up later; they are now disconnected and reconnect. To keep the
@@ -295,7 +295,7 @@ Differences from the AnyCable Go server are listed by ID in
   pattern (`*` or `>` as a whole dot-separated token, as in `chat.>`) or that starts with `$` (the
   subjects NATS reserves) or `_ac_` (the NATS broker's stream history). A subscription to such a
   stream is logged as `ERR failed to subscribe` with the reason, and its clients get no broadcasts
-  (D-NEW, [`docs/nats.md`](docs/nats.md#stream-names-and-nats-subjects)). Names with dots, and with
+  (D-178, [`docs/nats.md`](docs/nats.md#stream-names-and-nats-subjects)). Names with dots, and with
   `*` or `>` inside a token, work as before; names with a blank or an empty token, which NATS
   refuses, are refused the same way.
 
@@ -479,11 +479,11 @@ Differences from the AnyCable Go server are listed by ID in
   first ping, which comes within one and a half ping intervals, plus the pong timeout) got no more
   pings once connected, and its session cache and presence entries were no longer kept alive,
   until it sent a message. A pong deadline that passes before the session is connected now only
-  makes way for the next one, and its other timers go on (D-NEW).
+  makes way for the next one, and its other timers go on (D-169).
 - The warning for a presence join or leave on a subscription without a presence stream
   (`presence stream not found for identifier: ...`) masks the signed stream digests in the
   identifier, as the other log records that name an identifier do; before, it showed them as
-  they are (D-NEW).
+  they are (D-171).
 - Rust embedding API: a session whose write fails after it was disconnected (such as its
   `server_restart` message at shutdown) or before it is connected closes its connection. Before,
   an SSE response written through an embedder's own `ResponseWriter`, which does not end the
@@ -510,20 +510,20 @@ Differences from the AnyCable Go server are listed by ID in
   is in the `Cookie` header and whatever its value. Before, only the first cookie of a header as
   browsers send it (`theme=dark; _session_id=abc`) could be passed, so the application's session
   cookie was dropped whenever another cookie came first, and a cookie whose value holds `=` was
-  always dropped (D-NEW).
+  always dropped (D-173).
 - With `pubsub_channel` set under `[streams]`, SSE requests for a stream (`?stream=`,
   `?signed_stream=`) and Durable Streams reads subscribe through that channel. Before, they
   subscribed through `$pubsub`, which only the default setting routes to the streams: the
   application was asked for a channel named `$pubsub` and, without one, rejected the
   subscription, so these clients got no live messages. A Durable Streams live read whose
   subscription is rejected is now answered `500` (long-poll) or ends after the history (SSE),
-  instead of waiting for messages until `poll_interval` or `sse_ttl` (D-NEW). In the Rust
+  instead of waiting for messages until `poll_interval` or `sse_ttl` (D-175). In the Rust
   embedding API, `sse::Config` and `ds::Config` have a `pubsub_channel` field, and
   `ds::StreamParams::to_subscribe_command` takes the channel.
 - A Durable Streams read whose authentication fails because the RPC call fails is answered
   `500`, every time. Before, the same failure was answered `401` or `500` depending on timing
   (an SSE read always `401`), so clients could take a server-side failure for rejected
-  credentials (D-NEW).
+  credentials (D-176).
 - With a host given in brackets (`--host=[::]`), the startup log names the server's address with
   one pair of brackets (`http://[::]:8080`); before, it wrote `http://[[::]]:8080`.
 - With embedded NATS and JetStream on without `--enats_store_dir`, the default store directory
@@ -566,7 +566,7 @@ Differences from the AnyCable Go server are listed by ID in
   marking, such a string was taken for collected.
 - Redis and NATS pub/sub keep their internal channel, which carries remote commands, subscribed
   while the server runs, also when a stream of the same name loses its last client on the server
-  (D-NEW).
+  (D-177).
 - NATS pub/sub logs a publication that the NATS client refuses, such as a broadcast larger than the
   NATS server's `max_payload` (1 MB by default): `ERR failed to publish message` with the error.
   Before, it was dropped without a word.

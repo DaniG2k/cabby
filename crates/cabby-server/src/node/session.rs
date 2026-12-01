@@ -1140,7 +1140,7 @@ impl Session {
             // Not connected yet (its authentication still runs): it owes no
             // pong. The timer that fired is armed again for the next
             // deadline, so its pings, its handshake deadline and its
-            // keepalives go on (D-NEW).
+            // keepalives go on (D-169).
             lock(&self.timers).pong = None;
             self.schedule();
             return;
