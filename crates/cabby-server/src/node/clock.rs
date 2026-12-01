@@ -173,8 +173,10 @@ pub(super) fn ticker(period: Duration) -> Arc<dyn Ticker> {
                 }
                 let now = Instant::now();
                 if now >= next {
+                    // One tick is buffered: one receiver takes it (the
+                    // others would wake to find nothing).
                     state.buffered = true;
-                    ticking.changed.notify_all();
+                    ticking.changed.notify_one();
                     // Ticks missed while nobody received are dropped (Go adjusts too),
                     // skipped in one step: a period of a few nanoseconds (a disconnect
                     // rate near its maximum) misses millions of ticks per millisecond.
