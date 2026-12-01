@@ -536,6 +536,10 @@ Differences from the AnyCable Go server are listed by ID in
   connection open. Its connection attempts that got no answer did not mark it failed, so the calls
   sent to it waited for their timeout and it was not retried in the background. Now such a
   backend gets no calls while the others are up, and is retried until it answers.
+- Postgres pub/sub: a stream subscribed on a server while its `LISTEN` connection was coming back
+  could miss the messages published before its channel was listened to: the catch-up after the
+  outage (D-146) ran as soon as the channels known when the connection came back were listened
+  to. The connection now counts as back once the channels added meanwhile are listened to too.
 
 ### Fixed (new defaults)
 

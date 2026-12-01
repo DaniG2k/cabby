@@ -1146,6 +1146,16 @@ fn begin_sync(st: &mut ListenState) -> (String, BTreeSet<String>) {
     (sql, desired)
 }
 
+/// Records a sync round's channels (`desired` as [`begin_sync`] took it) as
+/// listened to on a connection that is up; true when they are every channel
+/// desired now, false when the desired set changed while the round was in
+/// flight.
+fn end_sync(st: &mut ListenState, desired: &BTreeSet<String>) -> bool {
+    st.confirmed.clone_from(desired);
+    st.connected = true;
+    st.desired == *desired
+}
+
 async fn listen_loop(
     spec: Arc<ConnectSpec>,
     app: String,
@@ -1240,14 +1250,16 @@ async fn serve(
                 Err(_) => return Some(format!("LISTEN timed out after {}", seconds(QUERY_TIMEOUT))),
             }
         }
-        {
-            let mut st = shared.lock();
-            st.confirmed.clone_from(&desired);
-            st.connected = true;
-        }
+        let complete = end_sync(&mut shared.lock(), &desired);
         shared.changed.notify_all();
         sink.listening(&desired);
         if !announced {
+            // The connection is announced (pub/sub catches up from then on)
+            // once every channel desired is listened to: one added while the
+            // first round was in flight gets its round first.
+            if !complete {
+                continue;
+            }
             announced = true;
             sink.connected(reconnected);
         }
@@ -1549,6 +1561,27 @@ mod tests {
         let only_a: BTreeSet<String> = ["a".to_owned()].into();
         assert_eq!(only_a, st.confirmed, "b is no longer reported as listened to");
         assert_eq!(only_a, desired);
+    }
+
+    /// A channel desired while a sync round is in flight (a stream subscribed
+    /// as the connection comes back) makes the round incomplete: the
+    /// connection is announced as up, and pub/sub catches up, once a further
+    /// round has listened to it as well.
+    #[test]
+    fn a_channel_added_during_a_sync_round_needs_a_further_round() {
+        let mut st = ListenState { desired: ["a".to_owned()].into(), ..Default::default() };
+        let (sql, desired) = begin_sync(&mut st);
+        assert_eq!("LISTEN \"a\";", sql);
+        st.desired.insert("b".to_owned());
+
+        assert!(!end_sync(&mut st, &desired), "b is not listened to yet");
+        assert!(st.connected);
+        assert_eq!(desired, st.confirmed);
+
+        let (sql, desired) = begin_sync(&mut st);
+        assert_eq!("LISTEN \"b\";", sql);
+        assert!(end_sync(&mut st, &desired));
+        assert_eq!(st.desired, st.confirmed);
     }
 
     /// Unlistening a channel wakes whoever waits for it to be listened to:
