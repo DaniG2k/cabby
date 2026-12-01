@@ -711,7 +711,6 @@ impl<S: ?Sized + HubSession> Hub<S> {
 
     /// Removes every stream subscribed under the channel `identifier`.
     pub fn unsubscribe_session_from_channel(&self, session: &Arc<S>, identifier: &str) {
-        let sid = session.get_id();
         if let Some(info) = self.inner.info(session) {
             let mut streams = lock(&info.streams);
             streams.list.retain(|(stream, id)| {
@@ -723,7 +722,8 @@ impl<S: ?Sized + HubSession> Hub<S> {
             });
         }
 
-        log_debug!(self.inner.log, "unsubscribed", "sid" => sid, "identifier" => filtered_identifier(identifier).log_value());
+        log_debug!(self.inner.log, "unsubscribed",
+            "sid" => session.get_id(), "identifier" => filtered_identifier(identifier).log_value());
     }
 
     /// Subscribes a registered session to `stream` under the channel `identifier`.
@@ -749,19 +749,24 @@ impl<S: ?Sized + HubSession> Hub<S> {
             "sid" => sid, "identifier" => filtered_identifier(identifier).log_value(), "stream" => stream);
     }
 
+    /// Removes the session's subscription to `stream` under the channel
+    /// `identifier`, from its gate and from the session's list together (under
+    /// the list's lock, as a subscription adds it), so a subscription made
+    /// meanwhile is kept or removed in full.
     pub fn unsubscribe_session(&self, session: &Arc<S>, stream: &str, identifier: &str) {
-        self.inner.gate(stream).unsubscribe(session, stream, identifier);
-
-        let sid = session.get_id();
-        if let Some(info) = self.inner.info(session) {
-            let mut streams = lock(&info.streams);
-            if let Some(pos) = streams.list.iter().position(|(s, id)| s == stream && id == identifier) {
-                streams.list.remove(pos);
+        match self.inner.info(session) {
+            Some(info) => {
+                let mut streams = lock(&info.streams);
+                self.inner.gate(stream).unsubscribe(session, stream, identifier);
+                if let Some(pos) = streams.list.iter().position(|(s, id)| s == stream && id == identifier) {
+                    streams.list.remove(pos);
+                }
             }
+            None => self.inner.gate(stream).unsubscribe(session, stream, identifier),
         }
 
         log_debug!(self.inner.log, "unsubscribed",
-            "sid" => sid, "identifier" => filtered_identifier(identifier).log_value(), "stream" => stream);
+            "sid" => session.get_id(), "identifier" => filtered_identifier(identifier).log_value(), "stream" => stream);
     }
 
     /// A session registered with the connection `identifier`, if any.
