@@ -120,6 +120,21 @@ struct Shared {
     work: Condvar,
     /// Blocked schedulers wait here.
     space: Condvar,
+    /// Thread starts that fail, as the system's do when it has no thread to
+    /// give (tests set it).
+    #[cfg(test)]
+    failing_spawns: std::sync::atomic::AtomicUsize,
+}
+
+impl Shared {
+    /// Starts a thread running `f`.
+    fn spawn(&self, name: String, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.failing_spawns.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        std::thread::Builder::new().name(name).spawn(f).map(drop)
+    }
 }
 
 /// A bounded pool of reusable workers (upstream `utils.GoPool`). See the module docs.
@@ -162,6 +177,8 @@ impl GoPool {
             }),
             work: Condvar::new(),
             space: Condvar::new(),
+            #[cfg(test)]
+            failing_spawns: std::sync::atomic::AtomicUsize::new(0),
         });
 
         lock(&POOLS).push(Arc::downgrade(&shared));
@@ -291,10 +308,9 @@ impl std::fmt::Debug for GoPool {
 /// Starts a worker thread. The caller has already counted it in `State::workers`.
 fn spawn_worker(shared: &Arc<Shared>, first: Option<Task>, counter: usize) {
     let id = WorkerId(NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed));
-    let shared = Arc::clone(shared);
-    std::thread::Builder::new()
-        .name(format!("pool-{}", id.0))
-        .spawn(move || worker(shared, id, first, counter))
+    let worker_shared = Arc::clone(shared);
+    shared
+        .spawn(format!("pool-{}", id.0), move || worker(worker_shared, id, first, counter))
         .expect("failed to spawn a pool worker thread");
 }
 
@@ -514,6 +530,39 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         pool.schedule(Box::new(move || tx.send(GoPool::current_worker_id()).unwrap()));
         assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap().is_some());
+    }
+
+    /// A worker thread that cannot be started gives its slot back, and its
+    /// task waits for the worker a later task starts.
+    #[test]
+    fn a_worker_that_cannot_start_gives_its_slot_back() {
+        let pool = GoPool::new("t", 1);
+        pool.shared.failing_spawns.store(1, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        let first = tx.clone();
+        pool.schedule(Box::new(move || first.send(1).unwrap()));
+        assert_eq!(0, lock(&pool.shared.state).workers, "the slot is given back");
+        pool.schedule(Box::new(move || tx.send(2).unwrap()));
+        let ran: Vec<i32> = (0..2).map(|_| rx.recv_timeout(Duration::from_secs(5)).expect("a task runs")).collect();
+        assert_eq!(vec![1, 2], ran);
+    }
+
+    /// A worker due for replacement keeps working when its replacement
+    /// cannot be started.
+    #[test]
+    fn a_worker_whose_replacement_cannot_start_keeps_working() {
+        let pool = GoPool::new("t", 1);
+        let (tx, rx) = mpsc::channel();
+        let first = tx.clone();
+        pool.schedule(Box::new(move || first.send(GoPool::current_worker_id()).unwrap()));
+        let worker = rx.recv_timeout(Duration::from_secs(5)).expect("the first task runs");
+        pool.shared.failing_spawns.store(1, Ordering::SeqCst);
+        for _ in 1..WORKER_RESPAWN_THRESHOLD {
+            pool.schedule(Box::new(|| {}));
+        }
+        pool.schedule(Box::new(move || tx.send(GoPool::current_worker_id()).unwrap()));
+        assert_eq!(worker, rx.recv_timeout(Duration::from_secs(5)).expect("a task runs after the replacement failed"));
+        assert_eq!(0, pool.shared.failing_spawns.load(Ordering::SeqCst), "the replacement was tried");
     }
 
     #[test]
