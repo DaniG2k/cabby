@@ -1579,7 +1579,7 @@ impl Node {
     /// `Whisper`). It is marked as a whisper, so every server delivers it only
     /// to the subscriptions that take whispers on the stream (between servers
     /// it is a [`WHISPER_COMMAND`] on the stream's channel); with
-    /// `whisper_to_all_subscribers`, it is a broadcast to the stream, which
+    /// `whisper_compat_0_5`, it is a broadcast to the stream, which
     /// reaches every subscriber.
     pub fn whisper(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
         let stream = s.channel_state_field(&msg.identifier, WHISPER_STREAM_STATE);
@@ -1595,7 +1595,7 @@ impl Node {
             meta: Some(StreamMessageMetadata {
                 exclude_socket: s.get_id(),
                 transient: true,
-                whisper: !self.config.whisper_to_all_subscribers,
+                whisper: !self.config.whisper_compat_0_5,
                 ..Default::default()
             }),
             ..Default::default()

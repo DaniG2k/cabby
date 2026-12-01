@@ -102,7 +102,7 @@ see [Sentinel and TLS](redis-broker.md#sentinel-and-tls)), and for `--metrics_na
 (`CABBY_REQUEST_ID_AS_SESSION_ID`, `request_id_as_session_id` in `[server]`, deviation D-137; see
 [Session ids](#session-ids)), for `--idle_timeout` (`CABBY_IDLE_TIMEOUT`, `idle_timeout` in
 `[server]`; see [Idle keep-alive connections](#idle-keep-alive-connections)), and for
-`--whisper_to_all_subscribers` (`CABBY_WHISPER_TO_ALL_SUBSCRIBERS`, `whisper_to_all_subscribers`
+`--whisper_compat_0_5` (`CABBY_WHISPER_COMPAT_0_5`, `whisper_compat_0_5`
 in `[app]`; see [Whispers](#whispers)), and for `--pusher_public_channel_prefix`
 (`CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX`, `public_channel_prefix` in `[pusher]`; see
 [Pusher public channels](#pusher-public-channels)).
@@ -360,8 +360,8 @@ server reach every subscriber of the stream on every server, because a 0.5 serve
 whisper as a transient broadcast that skips the sender's socket, which no server can tell from
 such a broadcast by the application.
 
-`--whisper_to_all_subscribers` (`CABBY_WHISPER_TO_ALL_SUBSCRIBERS=true`, or
-`whisper_to_all_subscribers = true` under `[app]`) makes a server publish whispers as Cabby 0.5
+`--whisper_compat_0_5` (`CABBY_WHISPER_COMPAT_0_5=true`, or
+`whisper_compat_0_5 = true` under `[app]`) makes a server publish whispers as Cabby 0.5
 did: as a broadcast to the stream, which every subscriber of the stream receives, on every server,
 the sender aside. Set it on every server, or on the newer servers while 0.5 servers are still
 running. It is a Cabby-only setting, off by default, and has no `ANYCABLE_*` name.

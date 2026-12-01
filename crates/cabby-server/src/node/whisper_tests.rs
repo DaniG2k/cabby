@@ -336,7 +336,7 @@ fn a_whisper_travels_between_servers_as_a_command_older_servers_ignore() {
 }
 
 /// A server that publishes a whisper as a broadcast to its stream (Cabby
-/// 0.5, or a server with `whisper_to_all_subscribers`) sends what a broadcast
+/// 0.5, or a server with `whisper_compat_0_5`) sends what a broadcast
 /// with `exclude_socket` and `transient` is: every subscriber of the stream
 /// gets it, the excluded session aside. While such a server is in the
 /// cluster its whispers reach every subscriber, on every server.
@@ -357,12 +357,12 @@ fn a_whisper_published_as_a_broadcast_reaches_every_subscriber() {
     );
 }
 
-/// With `whisper_to_all_subscribers` a server publishes a whisper as a
+/// With `whisper_compat_0_5` a server publishes a whisper as a
 /// broadcast to its stream: every subscriber of the stream receives it, on
 /// every server, the sender aside.
 #[test]
-fn with_whisper_to_all_subscribers_a_whisper_reaches_every_subscriber() {
-    let config = Config { whisper_to_all_subscribers: true, ..Config::new() };
+fn with_whisper_compat_0_5_a_whisper_reaches_every_subscriber() {
+    let config = Config { whisper_compat_0_5: true, ..Config::new() };
     let cluster = Cluster::with_config(2, config);
     let sender = cluster.client(0, "sender", &pubsub());
     let turbo = cluster.client(1, "turbo", &turbo());

@@ -65,7 +65,7 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 
 /// The last line of `--help` (D-061). Cabby-only settings (D-065) have no
 /// `ANYCABLE_*` name; a test checks that each one is named here.
-const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_WHISPER_TO_ALL_SUBSCRIBERS, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX and CABBY_POSTGRES_*.";
+const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_WHISPER_COMPAT_0_5, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX and CABBY_POSTGRES_*.";
 
 const SERVER: &str = "SERVER:";
 const SSL: &str = "SSL:";
@@ -1518,12 +1518,12 @@ fn signed_streams_flags(c: &Config) -> Vec<Flag> {
             // Cabby only: no `ANYCABLE_*` alias.
             with_env(
                 bool_flag(
-                    "whisper_to_all_subscribers",
-                    c.app.whisper_to_all_subscribers,
-                    "Deliver whispers to every subscriber of the stream, not only to subscriptions that take whispers (Cabby only)",
-                    |s, v| s.c.app.whisper_to_all_subscribers = v,
+                    "whisper_compat_0_5",
+                    c.app.whisper_compat_0_5,
+                    "While upgrading from Cabby 0.5: also send whispers in the form Cabby 0.5 servers deliver (Cabby only)",
+                    |s, v| s.c.app.whisper_compat_0_5 = v,
                 ),
-                &["CABBY_WHISPER_TO_ALL_SUBSCRIBERS"],
+                &["CABBY_WHISPER_COMPAT_0_5"],
             ),
             bool_flag("streams_presence", st.presence, "Enable presence for signed pub/sub streams", |s, v| {
                 s.c.streams.presence = v
@@ -2508,31 +2508,31 @@ mod tests {
         );
     }
 
-    /// `--whisper_to_all_subscribers` is Cabby-only
-    /// (`CABBY_WHISPER_TO_ALL_SUBSCRIBERS`, no `ANYCABLE_*` alias, `[app]`
-    /// `whisper_to_all_subscribers` in a configuration file) and off by default.
+    /// `--whisper_compat_0_5` is Cabby-only
+    /// (`CABBY_WHISPER_COMPAT_0_5`, no `ANYCABLE_*` alias, `[app]`
+    /// `whisper_compat_0_5` in a configuration file) and off by default.
     #[test]
-    fn whisper_to_all_subscribers_flag_and_cabby_env() {
-        let set = |res: Result<(Config, bool), CliError>| res.unwrap().0.app.whisper_to_all_subscribers;
+    fn whisper_compat_0_5_flag_and_cabby_env() {
+        let set = |res: Result<(Config, bool), CliError>| res.unwrap().0.app.whisper_compat_0_5;
         assert!(!set(run(&[], &[]).0));
-        assert!(set(run(&["--whisper_to_all_subscribers"], &[]).0));
-        assert!(set(run(&[], &[("CABBY_WHISPER_TO_ALL_SUBSCRIBERS", "true")]).0));
+        assert!(set(run(&["--whisper_compat_0_5"], &[]).0));
+        assert!(set(run(&[], &[("CABBY_WHISPER_COMPAT_0_5", "true")]).0));
         assert!(
-            !set(run(&["--whisper_to_all_subscribers=false"], &[("CABBY_WHISPER_TO_ALL_SUBSCRIBERS", "true")]).0),
+            !set(run(&["--whisper_compat_0_5=false"], &[("CABBY_WHISPER_COMPAT_0_5", "true")]).0),
             "the command line wins"
         );
-        assert!(!set(run(&[], &[("ANYCABLE_WHISPER_TO_ALL_SUBSCRIBERS", "true")]).0), "no ANYCABLE_* alias");
+        assert!(!set(run(&[], &[("ANYCABLE_WHISPER_COMPAT_0_5", "true")]).0), "no ANYCABLE_* alias");
 
-        let file = config_file("whisper", "[app]\nwhisper_to_all_subscribers = true\n");
+        let file = config_file("whisper", "[app]\nwhisper_compat_0_5 = true\n");
         assert!(set(run_file(&file, &[], &[])));
-        assert!(!set(run_file(&file, &["--whisper_to_all_subscribers=false"], &[])));
+        assert!(!set(run_file(&file, &["--whisper_compat_0_5=false"], &[])));
         std::fs::remove_file(&file).unwrap();
 
         let (_, out) = run(&["--help"], &[]);
         assert!(
-            out.lines().any(|l| l.trim_start().starts_with("--whisper_to_all_subscribers ")
+            out.lines().any(|l| l.trim_start().starts_with("--whisper_compat_0_5 ")
                 && l.ends_with(
-                    "Deliver whispers to every subscriber of the stream, not only to subscriptions that take whispers (Cabby only) (default: false) [$CABBY_WHISPER_TO_ALL_SUBSCRIBERS]"
+                    "While upgrading from Cabby 0.5: also send whispers in the form Cabby 0.5 servers deliver (Cabby only) (default: false) [$CABBY_WHISPER_COMPAT_0_5]"
                 )),
             "{out}"
         );
@@ -2644,7 +2644,7 @@ mod tests {
             "CABBY_REDIS_PUBSUB_CHANNEL_PREFIX",
             "CABBY_REDIS_SENTINEL_TLS",
             "CABBY_METRICS_NAMESPACE",
-            "CABBY_WHISPER_TO_ALL_SUBSCRIBERS",
+            "CABBY_WHISPER_COMPAT_0_5",
             "CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX",
         ])
         .collect();

@@ -160,13 +160,13 @@ Differences from the AnyCable Go server are listed by ID in
   Who is affected: applications whose clients read whispers through a subscription that does not
   take whispers itself, such as a channel that streams from a stream other clients whisper to
   through `$pubsub`. Enable whispers on that subscription (`stream_from name, whisper: true`), or keep
-  the old delivery with `--whisper_to_all_subscribers` (`CABBY_WHISPER_TO_ALL_SUBSCRIBERS=true`,
-  or `whisper_to_all_subscribers = true` under `[app]`) on every server; it is a Cabby-only
+  the old delivery with `--whisper_compat_0_5` (`CABBY_WHISPER_COMPAT_0_5=true`,
+  or `whisper_compat_0_5 = true` under `[app]`) on every server; it is a Cabby-only
   setting with no `ANYCABLE_*` name. While 0.5 and upgraded servers share a pub/sub, a 0.5 server
   ignores the new command, so whispers sent through upgraded servers do not reach the clients of
   0.5 servers, and whispers sent through 0.5 servers still reach every subscriber on every server
   (they look like a transient broadcast that skips one socket). Setting
-  `--whisper_to_all_subscribers` on the upgraded servers until the last 0.5 server is replaced
+  `--whisper_compat_0_5` on the upgraded servers until the last 0.5 server is replaced
   keeps whispers flowing between them; remove it afterwards.
 
 ### Changed

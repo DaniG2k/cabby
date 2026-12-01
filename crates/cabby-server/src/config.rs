@@ -830,7 +830,7 @@ mod tests {
         /// `[redis]` `sentinel_tls` setting (D-115), the `[metrics]`
         /// `namespace` setting (D-133), the `[server]`
         /// `request_id_as_session_id` (D-137) and `idle_timeout` settings, the
-        /// `[app]` `whisper_to_all_subscribers` setting, the `[redis_pubsub]`
+        /// `[app]` `whisper_compat_0_5` setting, the `[redis_pubsub]`
         /// `channel_prefix` setting and the `[pusher]` `public_channel_prefix`
         /// setting (commented out), under Cabby's header
         /// (D-135), with `[redis]` `tls_verify` on (D-138) and no limit on NATS
@@ -844,7 +844,7 @@ mod tests {
         /// Cabby 0.4.1 printed, plus the `[redis]` `sentinel_tls` setting
         /// (D-115), the `[metrics]` `namespace` setting (D-133), the
         /// `[server]` `request_id_as_session_id` (D-137) and `idle_timeout`
-        /// settings, the `[app]` `whisper_to_all_subscribers` setting, the
+        /// settings, the `[app]` `whisper_compat_0_5` setting, the
         /// `[redis_pubsub]` `channel_prefix` setting and the `[pusher]`
         /// `public_channel_prefix` setting (commented out), under
         /// Cabby's header (D-135), with `[redis]` `tls_verify` on (D-138) and no
@@ -914,16 +914,14 @@ mod tests {
             }
         }
 
-        /// `[app]` `whisper_to_all_subscribers` prints commented out when off
+        /// `[app]` `whisper_compat_0_5` prints commented out when off
         /// and as set when on, and loads back over a default configuration.
         #[test]
-        fn whisper_to_all_subscribers_loads_back() {
-            let comment = "\n# Deliver whispers to every subscriber of the stream, not only to subscriptions that take whispers (Cabby only)\n";
-            for (value, line) in
-                [(false, "# whisper_to_all_subscribers = true\n"), (true, "whisper_to_all_subscribers = true\n")]
-            {
+        fn whisper_compat_0_5_loads_back() {
+            let comment = "\n# While upgrading from Cabby 0.5: also send whispers in the form Cabby 0.5 servers deliver (Cabby only)\n";
+            for (value, line) in [(false, "# whisper_compat_0_5 = true\n"), (true, "whisper_compat_0_5 = true\n")] {
                 let mut c = Config::new();
-                c.app.whisper_to_all_subscribers = value;
+                c.app.whisper_compat_0_5 = value;
                 let printed = c.to_toml();
                 assert!(printed.contains(&format!("{comment}{line}")), "{printed}");
                 let mut back = Config::new();
