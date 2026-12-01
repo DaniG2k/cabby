@@ -682,7 +682,12 @@ impl Service {
             );
         }
         *lock(&self.running) = Some(Running { child, watchdog, output, conf_path, host, port });
-        self.wait_ready()?;
+        if let Err(e) = self.wait_ready() {
+            // Nothing is left of a start that failed: the server (if it still
+            // runs), its watchdog and its config file go.
+            let _ = self.shutdown();
+            return Err(e);
+        }
         self.watch();
         // Upstream waits for JetStream in the background (`go WaitJetStreamReady`),
         // only logging the outcome.
@@ -1592,5 +1597,31 @@ mod tests {
         assert_eq!(parent.join("nats-1"), store);
         assert_eq!((0o700, 0o700), (mode(&parent), mode(&store)));
         let _ = std::fs::remove_dir_all(&base);
+    }
+    /// A server that does not start leaves nothing behind: the service is
+    /// not running and its config file is gone. Before, both stayed until
+    /// the service was dropped.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_does_not_start_leaves_nothing_behind() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let config = Config { service_addr: format!("nats://127.0.0.1:{port}"), ..Config::new() };
+        let service = Service::new(&config);
+        let prefix = format!("cabby-enats-{}-{port}-", std::process::id());
+        let ours = |p: &PathBuf| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix));
+        let configs = || {
+            std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(ours)
+                .count()
+        };
+
+        // `sh -c <config file>` exits at once: the file is not executable.
+        let err = service.start_with(Path::new("/bin/sh")).expect_err("not a NATS server");
+
+        assert!(err.0.starts_with("failed to start NATS server: exited with "), "{err}");
+        assert!(lock(&service.running).is_none(), "nothing runs");
+        assert_eq!(0, configs(), "the config file is removed");
     }
 }
