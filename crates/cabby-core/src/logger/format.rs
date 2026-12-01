@@ -59,10 +59,18 @@ fn text_attr(out: &mut String, prefix: &str, a: &Attr) {
         return;
     }
     out.push(' ');
-    text_string(out, &format!("{prefix}{}", a.key));
+    if prefix.is_empty() {
+        text_string(out, &a.key);
+    } else {
+        text_string(out, &format!("{prefix}{}", a.key));
+    }
     out.push('=');
     match &a.value {
         LogValue::String(s) => text_string(out, s),
+        // Never quoted.
+        LogValue::Bool(_) | LogValue::Int(_) | LogValue::Uint(_) => {
+            let _ = write!(out, "{}", a.value);
+        }
         other => text_string(out, &other.to_string()),
     }
 }
@@ -136,14 +144,16 @@ fn json_value(out: &mut String, v: &LogValue, html: bool) {
             out.push('}');
         }
         LogValue::Group(attrs) => {
-            out.push('{');
             let start = out.len();
             for a in attrs {
                 json_attr(out, a);
             }
-            // json_attr writes a leading comma per attribute; drop the first one.
+            // json_attr writes a comma before each attribute: the first one
+            // becomes the opening brace.
             if out.len() > start {
-                out.remove(start);
+                out.replace_range(start..=start, "{");
+            } else {
+                out.push('{');
             }
             out.push('}');
         }

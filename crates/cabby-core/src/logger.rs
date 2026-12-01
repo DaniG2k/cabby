@@ -299,14 +299,15 @@ pub fn log(level: Level, msg: &str, attrs: &[Attr]) {
 /// `With(...)`). Cloning is cheap; [`Logger::with`] allocates the new context.
 #[derive(Debug, Clone)]
 pub struct Logger {
-    context: Arc<[Attr]>,
+    /// `None`: no context (a logger without one allocates nothing).
+    context: Option<Arc<[Attr]>>,
     with_base: bool,
 }
 
 impl Default for Logger {
     /// The runner's logger (upstream `slog.With("nodeid", id)`).
     fn default() -> Self {
-        Logger { context: Arc::from(Vec::new()), with_base: true }
+        Logger { context: None, with_base: true }
     }
 }
 
@@ -319,15 +320,15 @@ impl Logger {
 
     /// A logger with one more context attribute (upstream `With(key, value)`).
     pub fn with(&self, key: &str, value: impl Into<LogValue>) -> Logger {
-        let mut context = Vec::with_capacity(self.context.len() + 1);
-        context.extend_from_slice(&self.context);
+        let mut context = Vec::with_capacity(self.context().len() + 1);
+        context.extend_from_slice(self.context());
         context.push(Attr::new(key, value.into()));
-        Logger { context: Arc::from(context), with_base: self.with_base }
+        Logger { context: Some(Arc::from(context)), with_base: self.with_base }
     }
 
     /// The context attributes.
     pub fn context(&self) -> &[Attr] {
-        &self.context
+        self.context.as_deref().unwrap_or_default()
     }
 
     /// See [`enabled`].
@@ -343,7 +344,7 @@ impl Logger {
             return;
         }
         if let Some(sink) = SINK.get() {
-            sink(&Record { level, msg, context: &self.context, attrs, with_base: self.with_base });
+            sink(&Record { level, msg, context: self.context(), attrs, with_base: self.with_base });
         }
     }
 }
