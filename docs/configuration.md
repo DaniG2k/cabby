@@ -261,10 +261,12 @@ that reconnects with its previous session id gets that session back without the 
 - A restore takes the session's state from the cache, so the id restores one connection. A later
   connection with the same id, or a second one at the same moment, gets an ordinary new session:
   the application's `connect` is called, and the client subscribes again and asks for history.
-  The restored session has an id of its own, which the next reconnect uses.
+  The restored session has an id of its own, which the next reconnect uses. A client that leaves
+  during the restore, before it is welcomed under the new id, restores with the old id again.
 - A session that is still connected is not restored: a connection that presents its id gets a
   new session too. While a session is connected, its cache entry names the server run it is
-  connected to; its disconnect writes the entry again without that name. A restore that finds
+  connected to; its disconnect writes the entry again without that name (when the broker does not
+  answer, again after 1 s, 2 s, 4 s, ... until the entry would have expired). A restore that finds
   the session still connected tries again for up to 100 ms, for a client that closed and came
   back at once.
 - With a broker every server shares (Redis, NATS, Postgres), this holds across servers. A server

@@ -297,6 +297,25 @@ Differences from the AnyCable Go server are listed by ID in
 - A whisper another server sends while this server catches a stream up after a pub/sub outage
   (D-146) is held with the stream's messages and reaches clients after the messages sent before
   it, as a broadcast does (D-155).
+- A client whose connection dropped while its session was being restored, before the welcome with
+  its new session id reached it, could not restore the session again: the restore had taken the
+  session from the cache, and the client's next connection with the same id got a new session.
+  The restore now puts the session back under that id (D-156).
+- When a session's disconnect could not write its cache entry (the broker did not answer), the
+  entry kept saying that the session was connected, and its restores were refused until
+  `--sessions_ttl` passed. The server now writes the entry again after 1 s, then 2 s, 4 s, ...
+  while it fails, within `--sessions_ttl` of the disconnect (D-156).
+- A session that disconnected while one of its commands was still writing its cache entry (a pong
+  timeout, a failed write or a slow client during a long subscribe or perform) could leave the
+  entry saying that the session was connected, and its restores were refused until
+  `--sessions_ttl` passed. The disconnect's write of the entry now comes after any write still on
+  its way, and is the last (D-156).
+- With the Redis broker, when the application's first presence join on a subscription failed (a
+  lost reply or a cut connection), the server could keep the client's presence id for the session
+  while Redis held the application's: the application's later joins were refused with `presence
+  ID mismatch`, and the client's id could be added back after Redis lost the session. The server
+  now keeps the application's id and makes the replace again at the session's next touch or join
+  (D-157).
 
 ### Fixed (new defaults)
 
