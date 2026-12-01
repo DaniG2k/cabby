@@ -3,8 +3,16 @@
 //! waves that drop N random connections without a close frame, recovery, then the
 //! disconnect-queue drain. Probe clients measure ping → pong latency.
 //!
-//! Exit codes: 0 all clients healthy after the last wave, 1 setup or recovery failed,
-//! 2 flag error, 130 interrupted (summary printed with `interrupted=true`).
+//! Exit codes: 0 all clients healthy after the last wave, 1 setup or recovery failed
+//! or the server exited, 2 flag error, 130 interrupted (summary printed with
+//! `interrupted=true`).
+//!
+//! After the last wave recovers, the run waits for the disconnect queue to drain,
+//! as upstream. Upstream's embedded queue always drains; an external server may
+//! not, so the wait also ends when the server exits (no further wave fires), when
+//! its metrics endpoint fails every read for 30 s, or when the queue makes no
+//! progress (no Disconnect call starts, the gauge does not fall) for
+//! `--recovery-timeout`; the wave's `wave_<n>_drained_seconds` is then `-1`.
 //!
 //! Server gauges and counters (`rpc_pending_num`, `clients_num`,
 //! `rpc_canceled_total`, `rpc_wait_timeout_total`, `disconnect_queue_discarded_total`,
@@ -628,10 +636,17 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
             );
 
             // After the last wave recovers, the run keeps going until the disconnect
-            // queue is empty (or it is interrupted).
+            // queue is empty, it is interrupted, or the drain cannot end
+            // ([`DrainTracker::gave_up`]). A server that exits ends the run.
             let wait = if last { cfg.recovery_timeout } else { cfg.wave_interval };
             let deadline = fired + wait;
+            let mut server_exited = false;
             while !interrupt.is_cancelled() && (Instant::now() < deadline || (last && w.recovery.is_some())) {
+                if server.has_exited() {
+                    server_exited = true;
+                    ui.log(stderr, &format!("wave {}/{}: the server exited", i + 1, cfg.waves.len()));
+                    break;
+                }
                 if w.recovery.is_none()
                     && stats.reason(CloseReason::Dropped) - dropped_before >= dropped as i64
                     && stats.state(ClientState::Healthy) == cfg.c as i64
@@ -651,19 +666,37 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
                     // Without the queue gauge the drain is not observable.
                     break;
                 }
-                drain.track_rpc(rpc.stats(RpcMethod::Disconnect).started);
+                drain.track_rpc(rpc.stats(RpcMethod::Disconnect).started, Instant::now());
                 if let Some(recovered_at) = w.recovery.map(|r| fired + r)
                     && w.drained.is_none()
-                    && let Ok(m) = server.metrics()
-                    && let Some(at) = drain.observe(start, recovered_at, &m)
                 {
-                    w.drained = Some(at - fired);
-                    let secs = (at - fired).as_secs_f64();
-                    ui.log(
-                        stderr,
-                        &format!("wave {}/{}: disconnect queue empty after {secs:.1}s", i + 1, cfg.waves.len()),
-                    );
-                    if last {
+                    let drained = match server.metrics() {
+                        Ok(m) => drain.observe(start, recovered_at, &m, Instant::now()),
+                        Err(_) => {
+                            drain.metrics_failed(Instant::now());
+                            None
+                        }
+                    };
+                    if let Some(at) = drained {
+                        w.drained = Some(at - fired);
+                        let secs = (at - fired).as_secs_f64();
+                        ui.log(
+                            stderr,
+                            &format!("wave {}/{}: disconnect queue empty after {secs:.1}s", i + 1, cfg.waves.len()),
+                        );
+                        if last {
+                            break;
+                        }
+                    } else if last && let Some(why) = drain.gave_up(Instant::now(), cfg.recovery_timeout) {
+                        ui.log(
+                            stderr,
+                            &format!(
+                                "wave {}/{}: stopped waiting for the disconnect queue: {}",
+                                i + 1,
+                                cfg.waves.len(),
+                                why.describe()
+                            ),
+                        );
                         break;
                     }
                 }
@@ -683,8 +716,11 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
                 );
             }
             waves.push(w);
+            if server_exited {
+                break;
+            }
         }
-        // Waves left out by an interrupt do not count as recovered.
+        // Waves left out by an interrupt or a server exit do not count as recovered.
         recovered = waves.len() == cfg.waves.len() && waves.last().is_some_and(|w| w.recovery.is_some());
     }
     let interrupted = interrupt.is_cancelled();
@@ -742,6 +778,29 @@ pub fn app_latency_env(cfg: &RunConfig) -> Vec<(String, String)> {
 /// for (a session closed before its Connect call finished gets no Disconnect).
 const DRAIN_QUIET: Duration = Duration::from_secs(5);
 
+/// How long the metrics endpoint may fail every read before the wait for a
+/// drain stops ([`DrainTracker::gave_up`]).
+const METRICS_GIVE_UP: Duration = Duration::from_secs(30);
+
+/// Why the wait for the last wave's drain stopped without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainGiveUp {
+    /// Every metrics read failed for [`METRICS_GIVE_UP`].
+    MetricsUnreadable,
+    /// No Disconnect call started and the queue gauge did not fall for
+    /// `--recovery-timeout`.
+    Stalled,
+}
+
+impl DrainGiveUp {
+    fn describe(self) -> &'static str {
+        match self {
+            DrainGiveUp::MetricsUnreadable => "the metrics endpoint does not answer",
+            DrainGiveUp::Stalled => "the queue made no progress for the recovery timeout",
+        }
+    }
+}
+
 /// Follows one wave's disconnect-queue drain across 100 ms polls.
 ///
 /// The reported drain time is the latest of: recovery (as upstream, the drain is
@@ -762,6 +821,11 @@ struct DrainTracker {
     accounted_at: Option<Instant>,
     last_nonzero: Instant,
     zero_since: Option<Instant>,
+    /// The last Disconnect call start or fall of the queue gauge.
+    moved_at: Instant,
+    last_queue: Option<u64>,
+    /// Since when every metrics read failed.
+    metrics_failing_since: Option<Instant>,
 }
 
 impl DrainTracker {
@@ -776,20 +840,46 @@ impl DrainTracker {
             accounted_at: None,
             last_nonzero: fired,
             zero_since: None,
+            moved_at: fired,
+            last_queue: None,
+            metrics_failing_since: None,
         }
     }
 
     /// Records the Disconnect calls started so far (every poll).
-    fn track_rpc(&mut self, started: i64) {
+    fn track_rpc(&mut self, started: i64, now: Instant) {
         if started > self.disconnects {
             self.disconnects = started;
-            self.last_progress = Instant::now();
+            self.last_progress = now;
+            self.moved_at = now;
         }
     }
 
-    /// Evaluates a metrics read taken after recovery; the drain time once drained.
-    fn observe(&mut self, start: Instant, recovered_at: Instant, m: &crate::server::Metrics) -> Option<Instant> {
-        let now = Instant::now();
+    /// Records a failed metrics read.
+    fn metrics_failed(&mut self, now: Instant) {
+        self.metrics_failing_since.get_or_insert(now);
+    }
+
+    /// Whether the wait for the drain should stop: the metrics endpoint failed
+    /// every read for [`METRICS_GIVE_UP`], or the queue made no progress (no
+    /// Disconnect call started, no fall of the gauge) for `stall`.
+    fn gave_up(&self, now: Instant, stall: Duration) -> Option<DrainGiveUp> {
+        if self.metrics_failing_since.is_some_and(|since| now.saturating_duration_since(since) >= METRICS_GIVE_UP) {
+            return Some(DrainGiveUp::MetricsUnreadable);
+        }
+        (now.saturating_duration_since(self.moved_at) >= stall).then_some(DrainGiveUp::Stalled)
+    }
+
+    /// Evaluates a metrics read taken after recovery at `now`; the drain time once
+    /// drained.
+    fn observe(
+        &mut self,
+        start: Instant,
+        recovered_at: Instant,
+        m: &crate::server::Metrics,
+        now: Instant,
+    ) -> Option<Instant> {
+        self.metrics_failing_since = None;
         let obs = DrainObservation {
             fired_at: self.fired - start,
             gauge_refreshed_at: now.saturating_duration_since(start).saturating_sub(STATS_REFRESH + STATS_SLACK),
@@ -798,6 +888,10 @@ impl DrainTracker {
             discarded_since_wave: m.get("disconnect_queue_discarded_total").saturating_sub(self.discarded_before),
             dropped: self.dropped,
         };
+        if self.last_queue.is_some_and(|q| obs.queue_size < q) {
+            self.moved_at = now;
+        }
+        self.last_queue = Some(obs.queue_size);
         let accounted = u64::try_from(obs.disconnects_since_wave.max(0)).unwrap_or(0) + obs.discarded_since_wave;
         if self.accounted_at.is_none() && accounted >= self.dropped as u64 {
             self.accounted_at = Some(now);
@@ -1210,5 +1304,39 @@ mod tests {
         assert!(!wave_drained(&DrainObservation { gauge_refreshed_at: Duration::from_secs(9), ..fresh }));
         assert!(!wave_drained(&DrainObservation { disconnects_since_wave: 3, ..fresh }));
         assert!(!wave_drained(&DrainObservation { queue_size: 1, ..fresh }));
+    }
+
+    /// The wait for the last wave's drain stops when the metrics endpoint fails
+    /// every read for 30 s, or when the queue makes no progress for the recovery
+    /// timeout; a successful read, a Disconnect call or a fall of the gauge starts
+    /// the count again.
+    #[test]
+    fn the_drain_wait_ends_when_it_cannot_drain() {
+        let fired = Instant::now();
+        let at = |s: u64| fired + Duration::from_secs(s);
+        let queue = |n: u64| crate::server::Metrics::parse(&format!("anycable_go_disconnect_queue_size {n}\n"));
+        let stall = Duration::from_secs(300);
+        let mut d = DrainTracker::new(fired, 0, 0);
+        d.dropped = 10;
+
+        d.metrics_failed(at(10));
+        d.metrics_failed(at(20));
+        assert_eq!(None, d.gave_up(at(39), stall));
+        assert_eq!(None, d.observe(fired, at(1), &queue(5), at(39)));
+        d.metrics_failed(at(40));
+        assert_eq!(None, d.gave_up(at(69), stall), "the successful read started the count again");
+        assert_eq!(Some(DrainGiveUp::MetricsUnreadable), d.gave_up(at(70), stall));
+
+        let mut d = DrainTracker::new(fired, 0, 0);
+        d.dropped = 10;
+        assert_eq!(None, d.observe(fired, at(1), &queue(5), at(2)));
+        assert_eq!(None, d.observe(fired, at(1), &queue(5), at(100)));
+        assert_eq!(None, d.gave_up(at(299), stall));
+        assert_eq!(Some(DrainGiveUp::Stalled), d.gave_up(at(300), stall));
+        d.track_rpc(1, at(310));
+        assert_eq!(None, d.gave_up(at(609), stall), "a Disconnect call is progress");
+        assert_eq!(None, d.observe(fired, at(1), &queue(4), at(600)));
+        assert_eq!(None, d.gave_up(at(899), stall), "a fall of the gauge is progress");
+        assert_eq!(Some(DrainGiveUp::Stalled), d.gave_up(at(900), stall));
     }
 }
