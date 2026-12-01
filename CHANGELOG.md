@@ -177,6 +177,27 @@ Differences from the AnyCable Go server are listed by ID in
   publishes whispers in the form 0.5 servers deliver, with `"whisper": true` in the metadata, which
   0.5 servers ignore and upgraded servers read, so upgraded servers still deliver those whispers
   only to the subscriptions that take whispers.
+- **Breaking:** a whisper reaches only the subscriptions that take whispers on its stream: those
+  whose whisper stream is that stream (a `$pubsub` subscription with `--streams_whisper`, a public
+  stream, an application channel that enables whispers on the stream, a Pusher private or presence
+  channel), and never the sender. Before, a whisper went to every subscriber of the stream as an
+  ordinary message, whichever channel it subscribed through: a Turbo Streams or CableReady
+  subscription of the same name, or an application channel streaming from the stream without
+  whispers, received it as if the server had broadcast it. Between servers a whisper now travels
+  as the remote command `whisper` on the stream's channel, and every server delivers it by the
+  same rule (D-155, [`docs/configuration.md`](docs/configuration.md#whispers)).
+
+  Who is affected: applications whose clients read whispers through a subscription that does not
+  take whispers itself, such as a channel that streams from a stream other clients whisper to
+  through `$pubsub`. Enable whispers on that subscription (`stream_from name, whisper: true`), or keep
+  the old delivery with `--whisper_to_all_subscribers` (`CABBY_WHISPER_TO_ALL_SUBSCRIBERS=true`,
+  or `whisper_to_all_subscribers = true` under `[app]`) on every server; it is a Cabby-only
+  setting with no `ANYCABLE_*` name. While 0.5 and upgraded servers share a pub/sub, a 0.5 server
+  ignores the new command, so whispers sent through upgraded servers do not reach the clients of
+  0.5 servers, and whispers sent through 0.5 servers still reach every subscriber on every server
+  (they look like a transient broadcast that skips one socket). Setting
+  `--whisper_to_all_subscribers` on the upgraded servers until the last 0.5 server is replaced
+  keeps whispers flowing between them; remove it afterwards.
 
 ### Changed
 
@@ -464,6 +485,11 @@ Differences from the AnyCable Go server are listed by ID in
   they start. Before, the remote disconnect or session disconnect was dropped with a panic, and the
   pool went on counting a worker it did not have: after enough such failures it ran fewer tasks at
   once, or none.
+- With `--rpc_proxy_cookies`, every cookie named there is passed to the application, wherever it
+  is in the `Cookie` header and whatever its value. Before, only the first cookie of a header as
+  browsers send it (`theme=dark; _session_id=abc`) could be passed, so the application's session
+  cookie was dropped whenever another cookie came first, and a cookie whose value holds `=` was
+  always dropped (D-NEW).
 
 ### Fixed (new defaults)
 

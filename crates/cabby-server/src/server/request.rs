@@ -166,15 +166,17 @@ impl HeadersExtractor for DefaultHeadersExtractor {
     }
 }
 
-/// Keeps only the cookies named in `filter` (upstream unexported `parseCookies`).
+/// Keeps only the cookies named in `filter` (upstream unexported `parseCookies`),
+/// as `<name>=<value>;` each. A pair is read without the spaces around it
+/// (browsers separate pairs with `; `), and its value may hold `=`.
 fn parse_cookies(value: &str, filter: &[String]) -> String {
     if filter.is_empty() {
         return value.to_owned();
     }
     let mut result = String::new();
     for cookie in value.split(';') {
-        let mut parts = cookie.split('=');
-        let (Some(name), Some(_), None) = (parts.next(), parts.next(), parts.next()) else {
+        let cookie = cookie.trim_matches([' ', '\t']);
+        let Some((name, _)) = cookie.split_once('=') else {
             continue;
         };
         if filter.iter().any(|f| f == name) {
@@ -562,6 +564,20 @@ mod tests {
         }
         let header = format!("actioncable-v1-json, cabby-token.{jwt}");
         assert_eq!(header, logged_protocols(&header, LogFilter { enabled: false }));
+    }
+
+    /// The cookie filter (`--rpc_proxy_cookies`) reads a `Cookie` header as
+    /// browsers send it: pairs separated by `; `, values that hold `=`. A
+    /// kept cookie is passed as `<name>=<value>;`, without the space.
+    #[test]
+    fn the_cookie_filter_reads_browser_cookie_headers() {
+        let filter = vec!["_session_id".to_owned(), "token".to_owned()];
+        assert_eq!("_session_id=abc;", parse_cookies("theme=dark; _session_id=abc; lang=en", &filter));
+        assert_eq!("token=YWJjZA==;", parse_cookies("token=YWJjZA==", &filter));
+        assert_eq!("token=a=b;_session_id=x;", parse_cookies("token=a=b;\t_session_id=x ;other=1", &filter));
+        // A pair without `=` and an empty name are skipped, as before.
+        assert_eq!("", parse_cookies("_session_id; =token; token", &filter));
+        assert_eq!("theme=dark; lang=en", parse_cookies("theme=dark; lang=en", &[]), "no filter: the header as sent");
     }
 
     #[test]
