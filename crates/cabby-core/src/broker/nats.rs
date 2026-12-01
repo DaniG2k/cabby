@@ -531,6 +531,9 @@ struct Inner {
     /// made it, as if their first fetch failed (tests).
     #[cfg(test)]
     failing_attempts: std::sync::atomic::AtomicU32,
+    /// How long NATS takes to delete a consumer, in milliseconds (tests).
+    #[cfg(test)]
+    deletion_delay: std::sync::atomic::AtomicU64,
 }
 
 impl Nats {
@@ -562,6 +565,8 @@ impl Nats {
                 retry_delay: client::next_retry,
                 #[cfg(test)]
                 failing_attempts: std::sync::atomic::AtomicU32::new(0),
+                #[cfg(test)]
+                deletion_delay: std::sync::atomic::AtomicU64::new(0),
             }),
         }
     }
@@ -1266,6 +1271,8 @@ impl Inner {
         if !self.jconsumers.contains(&handle.stream) {
             self.stream_sync.remove(&handle.stream);
         }
+        #[cfg(test)]
+        tokio::time::sleep(Duration::from_millis(self.deletion_delay.load(Ordering::SeqCst))).await;
         let _ = js.js.delete_consumer_from_stream(&name, format!("{STREAM_PREFIX}{}", handle.stream)).await;
     }
 
@@ -2952,6 +2959,42 @@ mod tests {
         assert_eq!(0, within_second_interval, "no attempt until the interval has passed again");
         assert!(made.is_some(), "the consumer is made once NATS takes it");
         assert_eq!(1, left.len(), "{left:?}");
+    }
+
+    /// A subscriber does not wait for NATS to delete the consumers its
+    /// subscription evicts (those of streams no client here subscribed to
+    /// for `--history_ttl`): their copies stop at once, and NATS deletes them
+    /// in the background (here each deletion takes 3 s). A subscriber used to
+    /// wait for every deletion, one request after the other.
+    #[test]
+    fn a_subscriber_does_not_wait_for_evicted_consumers_to_be_deleted() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "evicted");
+        let url = server.url();
+        let config = Config { history_ttl: 1, ..Config::new() };
+        let broker = Nats::new(None, &config, &NatsConfig { servers: url.clone(), ..NatsConfig::new() });
+        broker.start().unwrap();
+        broker.ready(SERVER_START).unwrap();
+        for stream in ["a", "b"] {
+            broker.subscribe(stream);
+            broker.unsubscribe(stream);
+        }
+        std::thread::sleep(Duration::from_millis(1100));
+        broker.inner.deletion_delay.store(3000, Ordering::SeqCst);
+
+        let started = Instant::now();
+        broker.subscribe("c");
+        let took = started.elapsed();
+        let evicted = ["a", "b"].map(|s| broker.inner.jconsumers.peek(s).is_none());
+        let deleted = eventually(Duration::from_secs(15), || {
+            ["a", "b"].iter().all(|s| consumers(&url, s).is_empty()).then_some(())
+        });
+        broker.shutdown().unwrap();
+        drop(server);
+
+        assert!(took < Duration::from_secs(2), "the subscriber waited {took:?}");
+        assert_eq!([true, true], evicted, "the expired consumers are evicted");
+        assert!(deleted.is_some(), "NATS deletes them");
     }
 
     /// Without a failed attempt a subscriber waits for the consumer; after
