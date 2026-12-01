@@ -193,15 +193,20 @@ impl Ready {
         lock(&self.state).clone()
     }
 
+    /// Waits up to `timeout` while initialization is pending; a settled state
+    /// answers at once, without [`blocking::wait`].
     fn wait(&self, timeout: Duration) -> Result<(), BrokerError> {
-        let state = blocking::wait(|| {
-            let guard = lock(&self.state);
-            let (guard, _) = self
-                .cv
-                .wait_timeout_while(guard, timeout, |s| *s == ReadyState::Pending)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.clone()
-        });
+        let state = match self.state() {
+            ReadyState::Pending => blocking::wait(|| {
+                let guard = lock(&self.state);
+                let (guard, _) = self
+                    .cv
+                    .wait_timeout_while(guard, timeout, |s| *s == ReadyState::Pending)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.clone()
+            }),
+            settled => settled,
+        };
         match state {
             ReadyState::Ready => Ok(()),
             ReadyState::Pending => Err(err("timeout waiting for JetStream to be ready")),
@@ -414,23 +419,32 @@ impl StreamSync {
         Self { state: Mutex::new(SyncState { active: false, active_since: now, last_touch: now }), cv: Condvar::new() }
     }
 
-    /// Waits until the stream is idle (blocking).
+    /// Waits until the stream is idle (blocking); an idle stream answers at
+    /// once, without [`blocking::wait`].
     fn sync(&self) {
+        if Self::busy_for(&mut lock(&self.state)).is_none() {
+            return;
+        }
         blocking::wait(|| {
             let mut st = lock(&self.state);
-            loop {
-                if !st.active {
-                    return;
-                }
-                let now = Instant::now();
-                let idle_at = st.last_touch + STREAM_HISTORY_SYNC_PERIOD;
-                if now >= idle_at {
-                    st.active = false;
-                    return;
-                }
-                st = self.cv.wait_timeout(st, idle_at - now).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+            while let Some(left) = Self::busy_for(&mut st) {
+                st = self.cv.wait_timeout(st, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
             }
         });
+    }
+
+    /// How long the stream stays active without another message; `None`
+    /// once it is idle (marked so when its last message is old enough).
+    fn busy_for(st: &mut SyncState) -> Option<Duration> {
+        if !st.active {
+            return None;
+        }
+        let left = (st.last_touch + STREAM_HISTORY_SYNC_PERIOD).checked_duration_since(Instant::now());
+        if left.is_none_or(|d| d.is_zero()) {
+            st.active = false;
+            return None;
+        }
+        left
     }
 
     fn restart(&self) {
@@ -1734,6 +1748,45 @@ mod tests {
         let start = Instant::now();
         s.sync();
         assert!(start.elapsed() < STREAM_HISTORY_SYNC_PERIOD);
+    }
+
+    /// A JetStream that is ready, or has failed, and a stream that is idle
+    /// answer without a wait: the calling thread keeps its command pool seat
+    /// ([`blocking::wait`] is not called). A wait still goes through it.
+    #[test]
+    fn settled_states_answer_without_a_wait() {
+        thread_local! {
+            static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        fn hook(wait: &mut dyn FnMut()) {
+            WAITS.with(|w| w.set(w.get() + 1));
+            wait();
+        }
+        let waits = || WAITS.with(std::cell::Cell::get);
+        blocking::set_thread_hook(Some(hook));
+        let ready = |state| Ready { state: Mutex::new(state), cv: Condvar::new() };
+        let lapsed = StreamSync::new();
+        lapsed.restart();
+        std::thread::sleep(STREAM_HISTORY_SYNC_PERIOD);
+
+        let answers = (
+            ready(ReadyState::Ready).wait(Duration::from_secs(1)),
+            ready(ReadyState::Failed("e".into())).wait(Duration::from_secs(1)).map_err(|e| e.message),
+        );
+        StreamSync::new().sync();
+        lapsed.sync();
+        let without = waits();
+        let pending = ready(ReadyState::Pending).wait(Duration::from_millis(1)).map_err(|e| e.message);
+        let busy = StreamSync::new();
+        busy.restart();
+        busy.sync();
+        let with = waits();
+        blocking::set_thread_hook(None);
+
+        assert_eq!((Ok(()), Err("e".to_owned())), answers);
+        assert_eq!(0, without, "no wait for a settled state");
+        assert_eq!(Err("timeout waiting for JetStream to be ready".to_owned()), pending);
+        assert_eq!(2, with, "a pending JetStream and a busy stream wait through the hook");
     }
 
     #[derive(Default)]
