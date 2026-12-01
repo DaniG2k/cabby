@@ -32,7 +32,7 @@
 //! * **Locks.** Hub-level bookkeeping (sessions, identifiers) is one `RwLock`; each
 //!   session's list of subscriptions has its own mutex, so subscribing different
 //!   sessions does not serialize on a hub-wide write lock. Lock order is
-//!   session list, then gate. Session methods (`get_id`, `send`, ...) are never
+//!   hub state, then session list, then gate. Session methods (`get_id`, `send`, ...) are never
 //!   called while any hub or gate lock is held, so sessions may call into the
 //!   hub while holding their own locks.
 //!
@@ -660,7 +660,8 @@ impl<S: ?Sized + HubSession> Hub<S> {
         self.inner.gates.iter().map(Gate::size).sum()
     }
 
-    /// Registers a session.
+    /// Registers a session. A session registered again keeps its
+    /// subscriptions: they are removed with it.
     pub fn add_session(&self, session: Arc<S>) {
         let uid = session.get_id();
         let identifiers: Arc<str> = session.get_identifiers().into();
@@ -671,8 +672,19 @@ impl<S: ?Sized + HubSession> Hub<S> {
             streams: Mutex::new(SessionStreams::default()),
         });
 
+        let mut state = write(&self.inner.state);
+        let replaced = state.insert(key, info);
+        if let (Some(old), Some(new)) = (&replaced, state.sessions.get(&key)) {
+            // The gates keep the session's subscriptions, so the new entry
+            // takes over their list, and the replaced one (which a
+            // subscription in progress may hold) takes no more. No one else
+            // sees the new entry before the state's lock is released.
+            let mut old = lock(&old.streams);
+            old.removed = true;
+            lock(&new.streams).list = std::mem::take(&mut old.list);
+        }
+        drop(state);
         // Dropped outside the lock.
-        let replaced = write(&self.inner.state).insert(key, info);
         drop(replaced);
 
         log_debug!(self.inner.log, "registered", "sid" => uid, "ids" => &*identifiers);
