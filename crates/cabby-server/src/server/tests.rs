@@ -278,6 +278,19 @@ fn limits_concurrent_connections() {
     server.shutdown();
 }
 
+/// A connection cap above what a Tokio semaphore can count (`--max-conn`
+/// up to `i64::MAX`) starts the server, which then has no practical cap.
+#[test]
+fn a_connection_cap_too_large_to_count_starts_the_server() {
+    for max_conn in [tokio::sync::Semaphore::MAX_PERMITS + 1, usize::MAX] {
+        let server = HttpServer::new("127.0.0.1", "0", None, max_conn).unwrap();
+        server.setup_handler("/health", health_endpoint());
+        let addr = start(&server);
+        assert_eq!(200, get(addr, "/health").status);
+        server.shutdown();
+    }
+}
+
 #[test]
 fn shuts_down_gracefully() {
     let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();

@@ -492,7 +492,8 @@ impl HttpServer {
 
         let inner = Arc::clone(&self.inner);
         let tls = self.tls.clone();
-        let limit = (self.max_conn > 0).then(|| Arc::new(Semaphore::new(self.max_conn)));
+        // A cap above what a semaphore counts (about 2^61) is no cap in practice.
+        let limit = (self.max_conn > 0).then(|| Arc::new(Semaphore::new(self.max_conn.min(Semaphore::MAX_PERMITS))));
         let addr = self.addr.clone();
         runtime_handle().spawn(async move {
             match TcpListener::from_std(listener) {
