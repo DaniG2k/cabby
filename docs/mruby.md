@@ -71,7 +71,7 @@ crates/cabby-mruby-sys/        the only crate with `unsafe` (it does not inherit
   shim/cabby_mruby.c           the gomruby.h equivalents: every raising call behind its own
                                jump buffer (rooting its values, unwinding on a raise), type
                                checks before mruby dereferences a value, the trampoline for
-                               Rust methods
+                               Rust methods, a read-only `ENV`
   shim/gc_live.c               compiles mruby's gc.c plus a liveness test that needs its
                                private layout (built instead of src/gc.c)
   shim/vm_live.c               compiles mruby's vm.c plus frame unwinding and nested runs
@@ -152,6 +152,12 @@ let safe Rust cause undefined behavior, so `cabby-mruby-sys` keeps these invaria
   frames of the old one. The shim wraps both and raises mruby's own
   `FiberError: can't cross C function boundary` in that case; from Ruby code fibers work
   as usual. `Fiber.yield` from a proc run inside a Rust method is refused the same way.
+- **`ENV` is read-only.** mruby-env's `ENV` reads the process environment, which other threads
+  of the server read at the same time. Its writers (`ENV[]=`, `store`, and `delete` and `clear`,
+  which use `[]=`) called `setenv` and `unsetenv`, which race with those reads. `cabby_open`
+  removes them from `ENV`, so a script that writes to `ENV` gets a `NoMethodError`; reading
+  (`ENV['NAME']`, `fetch`, `key?`, `keys`, `to_hash`, ...) works as before. The vendored gem
+  stays as published (deviation D-NEW).
 - **No unwinding into C.** Rust methods run under `catch_unwind`. A panic becomes a
   `RuntimeError` inside the VM and is re-raised in Rust as soon as the VM call returns.
 - **Checked types.** The shim checks types where mruby casts without checking (procs for

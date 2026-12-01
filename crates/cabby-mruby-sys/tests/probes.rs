@@ -401,3 +401,35 @@ fn a_formatter_that_always_raises_survives() {
     }
     vm.close();
 }
+
+/// `ENV` reads the process environment and has no way to change it. Its
+/// writers called `setenv` and `unsetenv` on the VM's thread while other
+/// threads may read the environment (Rust's `std::env` locks against Rust
+/// writers only), which is a data race. Reading still works.
+#[test]
+fn env_is_read_only() {
+    let vm = Vm::open();
+    let refused = |code: &str| {
+        let wrapped = format!("begin\n{code}\n:changed\nrescue NoMethodError\n:refused\nend");
+        vm.load_string(&wrapped).expect("rescued").to_s().expect("to_s")
+    };
+    for code in [
+        "ENV['CABBY_PROBE_ENV'] = 'x'",
+        "ENV.store('CABBY_PROBE_ENV', 'x')",
+        "ENV['PATH'] = nil",
+        "ENV.delete('PATH')",
+        "ENV.clear",
+    ] {
+        assert_eq!(refused(code), "refused", "{code}");
+    }
+    let writers = vm.load_string("[:[]=, :store, :delete, :clear].select { |m| ENV.respond_to?(m) }").expect("writers");
+    assert_eq!(writers.ary_len(), 0);
+    assert!(std::env::var_os("CABBY_PROBE_ENV").is_none());
+
+    let path = std::env::var("PATH").expect("PATH is set");
+    assert_eq!(vm.load_string("ENV['PATH']").expect("read").to_s().expect("to_s"), path);
+    assert_eq!(vm.load_string("ENV.fetch('PATH')").expect("fetch").to_s().expect("to_s"), path);
+    assert_eq!(vm.load_string("ENV.key?('PATH')").expect("key?").to_s().expect("to_s"), "true");
+    assert_eq!(vm.load_string("ENV.to_hash['PATH']").expect("to_hash").to_s().expect("to_s"), path);
+    vm.close();
+}

@@ -226,6 +226,10 @@ Differences from the AnyCable Go server are listed by ID in
   its user's last) and adds the application's (members get its `join`), in that order, with the
   memory, SQLite and Redis brokers (across servers with Redis). A later application join with
   another id is refused as before (D-157).
+- In builds with the `mruby` feature, `ENV` is read-only in scripts (`--metrics_log_formatter`):
+  `ENV['NAME'] = value`, `ENV.store`, `ENV.delete` and `ENV.clear` raise `NoMethodError`. They
+  changed the process environment while other threads of the server read it. Reading `ENV` works
+  as before (D-NEW, [`docs/mruby.md`](docs/mruby.md#memory-safety-model)).
 
 ### Fixed
 

@@ -233,6 +233,28 @@ static void guard_fiber_switches(mrb_state *mrb) {
   wrap_method(mrb, fiber, "transfer", &fiber_transfer_orig, cabby_fiber_transfer);
 }
 
+/* ENV (mruby-env) reads the process environment, which other threads of the
+ * process read at the same time. Its writers ([]=, store, and delete and clear
+ * built on them) call setenv and unsetenv, which race with those reads (Rust's
+ * std::env only locks against Rust's own writers), so they are removed: ENV is
+ * read-only. The vendored gem stays as published. */
+static void env_read_only(mrb_state *mrb) {
+  static const char *const writers[] = {"[]=", "store", "delete", "clear"};
+  mrb_value object = mrb_obj_value(mrb->object_class);
+  mrb_sym env = mrb_intern_lit(mrb, "ENV");
+  struct RClass *singleton;
+  size_t i;
+  if (!mrb_const_defined(mrb, object, env)) {
+    return;
+  }
+  singleton = mrb_class_ptr(mrb_singleton_class(mrb, mrb_const_get(mrb, object, env)));
+  for (i = 0; i < sizeof writers / sizeof writers[0]; i++) {
+    if (mrb_obj_respond_to(mrb, singleton, mrb_intern_cstr(mrb, writers[i]))) {
+      mrb_undef_method(mrb, singleton, writers[i]);
+    }
+  }
+}
+
 mrb_state *cabby_open(void) {
   mrb_state *mrb = mrb_open();
   int ai;
@@ -241,7 +263,7 @@ mrb_state *cabby_open(void) {
   }
   ai = mrb_gc_arena_save(mrb);
   {
-    CABBY_CALL(mrb, NO_ROOTS, guard_fiber_switches(mrb));
+    CABBY_CALL(mrb, NO_ROOTS, guard_fiber_switches(mrb); env_read_only(mrb));
     if (!ok_) {
       mrb_close(mrb);
       return NULL;
