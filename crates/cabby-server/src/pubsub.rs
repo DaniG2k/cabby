@@ -302,19 +302,38 @@ impl cabby_core::broker::Broadcaster for RedisSubscriber {
     }
 }
 
-/// Why a stream name is not used as a NATS subject, if it is not: a `*` or
-/// `>` token makes the subject a pattern; NATS reserves the subjects that
-/// start with `$` (JetStream's API, key-value buckets, the system account),
-/// and the NATS broker keeps stream history in those that start with
-/// [`cabby_core::nats::HISTORY_STREAM_PREFIX`]. A name without `*` or `>`, the
-/// common case, takes one pass.
+/// Why a stream name is not used as a NATS subject, if it is not: a subject
+/// has no blanks and no empty token; a `*` or `>` token makes it a pattern;
+/// NATS reserves the subjects that start with `$` (JetStream's API, key-value
+/// buckets, the system account), and the NATS broker keeps stream history in
+/// those that start with [`cabby_core::nats::HISTORY_STREAM_PREFIX`]. One pass
+/// over the name.
 fn refused_subject(stream: &str) -> Option<&'static str> {
-    if stream.contains(['*', '>']) && stream.split('.').any(|token| token == "*" || token == ">") {
-        Some("a stream name with a * or > token is a NATS subject pattern")
-    } else if stream.starts_with('$') {
-        Some("NATS reserves the subjects that start with $")
-    } else if stream.starts_with(cabby_core::nats::HISTORY_STREAM_PREFIX) {
-        Some("the NATS broker keeps stream history in the subjects that start with _ac_")
+    const BLANK: &str = "a NATS subject has no blanks";
+    const EMPTY_TOKEN: &str = "a NATS subject has no empty token (an empty name, or a leading, trailing or double dot)";
+    const PATTERN: &str = "a stream name with a * or > token is a NATS subject pattern";
+    if stream.starts_with('$') {
+        return Some("NATS reserves the subjects that start with $");
+    }
+    if stream.starts_with(cabby_core::nats::HISTORY_STREAM_PREFIX) {
+        return Some("the NATS broker keeps stream history in the subjects that start with _ac_");
+    }
+    // At a token's start; the token so far is a lone `*` or `>`.
+    let (mut token_start, mut wildcard) = (true, false);
+    for b in stream.bytes() {
+        match b {
+            b' ' | b'\t' | b'\r' | b'\n' => return Some(BLANK),
+            b'.' if token_start => return Some(EMPTY_TOKEN),
+            b'.' if wildcard => return Some(PATTERN),
+            b'.' => token_start = true,
+            b'*' | b'>' => (wildcard, token_start) = (token_start, false),
+            _ => (wildcard, token_start) = (false, false),
+        }
+    }
+    if token_start {
+        Some(EMPTY_TOKEN)
+    } else if wildcard {
+        Some(PATTERN)
     } else {
         None
     }

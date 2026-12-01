@@ -593,7 +593,10 @@ async fn run_connection(
             p = publications.recv() => match p {
                 None => return,
                 Some((subject, payload)) => {
-                    let _ = client.publish(subject, payload.into()).await;
+                    // A publication the client refuses (larger than the server takes, say).
+                    if let Err(e) = client.publish(subject, payload.into()).await {
+                        log_error!(log, "failed to publish message", "error" => e.to_string());
+                    }
                 }
             },
         }
