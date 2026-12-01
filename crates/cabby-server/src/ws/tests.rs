@@ -671,6 +671,20 @@ fn closes_protocol_errors_with_gorilla_texts() {
     server.shutdown();
 }
 
+/// Frames are failed in order: a frame whose payload fails (invalid UTF-8,
+/// 1007) before a frame with a protocol error in the same read closes the
+/// connection for the first, not with the later frame's 1002.
+#[test]
+fn the_first_failing_frame_of_a_read_decides_the_close() {
+    let (server, addr, rx) = ws_server(&Config::new());
+    let (mut stream, conn) = raw_session(addr, &rx);
+    stream.write_all(&[raw_frame(0x81, &[0xff, 0xfe], false), raw_frame(0x83, b"x", false)].concat()).unwrap();
+    let err = conn.read().expect_err("invalid UTF-8");
+    assert!(err.0.starts_with("websocket: invalid UTF-8"), "{err}");
+    assert_eq!((8, 1007u16.to_be_bytes().to_vec()), read_raw_frame(&mut stream));
+    server.shutdown();
+}
+
 // --- Vectored, pre-framed writes -----------------------------------------------
 
 type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;

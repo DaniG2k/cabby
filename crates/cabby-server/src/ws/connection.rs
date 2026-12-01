@@ -864,7 +864,10 @@ async fn handle_inbound<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if matches!(msg, Some(Err(_)))
+    // The frame scanner's error reaches tungstenite as a read error, after
+    // the frames before it: an error tungstenite finds in one of those comes
+    // first and is handled below.
+    if matches!(msg, Some(Err(WsError::Io(_))))
         && let Some(message) = ws.get_ref().protocol_error.clone()
     {
         // gorilla `handleProtocolError`: 1002 with the error text.
