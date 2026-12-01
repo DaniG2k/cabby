@@ -2600,6 +2600,32 @@ mod tests {
         assert_eq!(expected, got, "the history in the new epoch");
     }
 
+    /// A second consumer made for a stream that has one (two subscribes at
+    /// the same time) is dropped, and the stream's sync state stays with the
+    /// consumer that copies it: a history read still waits until the copy
+    /// has caught up. Dropping the second consumer used to take it away.
+    #[test]
+    fn dropping_a_second_consumer_of_a_stream_keeps_its_sync_state() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "second-consumer");
+        let broker = ready_broker(&server.url());
+        broker.subscribe("s");
+        let live = broker.inner.jconsumers.peek("s").map(|h| h.stream);
+        let (inner, js) = (broker.inner.clone(), broker.inner.js_ready().unwrap());
+        let kept = block_on(async move {
+            let second = inner.create_consumer(&js, "s").await.expect("a second consumer");
+            // The live consumer has just copied a message.
+            inner.stream_sync.touch("s");
+            inner.drop_consumer(&js, second).await;
+            read(&inner.stream_sync.entries).get("s").map(|s| lock(&s.state).active)
+        });
+        broker.shutdown().unwrap();
+        drop(server);
+
+        assert_eq!(Some("s".to_owned()), live, "the stream's consumer");
+        assert_eq!(Some(true), kept, "the stream's sync state, still active");
+    }
+
     /// A broadcast to a stream no client here subscribes to leaves nothing
     /// for history reads to wait for (no copy of it is made here), and the
     /// last subscriber of a stream whose consumer could not be made takes
