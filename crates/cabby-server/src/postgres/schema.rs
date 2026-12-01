@@ -185,15 +185,38 @@ fn db(e: tokio_postgres::Error) -> PgError {
     PgError(error_text(&e))
 }
 
-/// An error of the step `what`, naming it when a limit ended it.
+/// A statement timeout Cabby sets, as an error names it: what it is for,
+/// and how long it is.
+type StatementLimit = (&'static str, Duration);
+
+/// The statement timeout of the startup's statements.
+const STARTUP_STATEMENT: StatementLimit = ("Cabby's limit for one statement at startup", LIMITS.statement);
+
+/// The statement timeout of a background index build.
+const INDEX_BUILD_STATEMENT: StatementLimit = ("Cabby's limit for building an index", INDEX_BUILD_TIMEOUT);
+
+fn describe((what, d): StatementLimit) -> String {
+    format!("{what}, {}", seconds(d))
+}
+
+/// An error of the startup's step `what`, naming it when a limit ended it.
 fn step<'a>(what: &'a str, lock: Duration) -> impl FnOnce(tokio_postgres::Error) -> PgError + 'a {
+    step_within(what, lock, STARTUP_STATEMENT)
+}
+
+/// [`step`] for a statement that runs within `statement`.
+fn step_within<'a>(
+    what: &'a str,
+    lock: Duration,
+    statement: StatementLimit,
+) -> impl FnOnce(tokio_postgres::Error) -> PgError + 'a {
     move |e| match e.code() {
         Some(c) if *c == SqlState::LOCK_NOT_AVAILABLE => PgError(format!(
             "timed out after {}s waiting for a lock to {what}: another session holds a conflicting lock (see pg_locks and pg_stat_activity)",
             lock.as_secs()
         )),
         Some(c) if *c == SqlState::QUERY_CANCELED => {
-            let why = format!("Cabby's limit for one statement at startup, {}", seconds(LIMITS.statement));
+            let why = describe(statement);
             PgError(format!("failed to {what}, cause: {}", limit_text(&e, &[("statement_timeout", &why)])))
         }
         _ => db(e),
@@ -305,12 +328,14 @@ async fn try_build_added_indexes(client: &tokio_postgres::Client, n: &Names, lat
             // `IF NOT EXISTS` would keep it.
             Some(false) => {
                 let sql = format!("DROP INDEX CONCURRENTLY IF EXISTS {name}");
-                client.batch_execute(&sql).await.map_err(step(&format!("run {sql}"), LIMITS.lock))?;
+                let what = format!("run {sql}");
+                client.batch_execute(&sql).await.map_err(step_within(&what, LIMITS.lock, INDEX_BUILD_STATEMENT))?;
             }
             None => {}
         }
         let sql = statement.replacen("CREATE INDEX IF NOT EXISTS", "CREATE INDEX CONCURRENTLY IF NOT EXISTS", 1);
-        client.batch_execute(&sql).await.map_err(step(&format!("run {}", summary(&sql)), LIMITS.lock))?;
+        let what = format!("run {}", summary(&sql));
+        client.batch_execute(&sql).await.map_err(step_within(&what, LIMITS.lock, INDEX_BUILD_STATEMENT))?;
     }
     client.query_one("SELECT pg_advisory_unlock($1)", &[&n.lock_key(Lock::Index)]).await.map_err(db)?;
     Ok(())
@@ -595,6 +620,15 @@ mod tests {
                         ERROR: canceling statement due to statement timeout \
                         (statement_timeout: Cabby's limit for one statement at startup, 30s)";
         assert_eq!(Err(expected.to_owned()), prepare_on(addr, true, LIMITS));
+    }
+
+    /// A statement that runs into a statement timeout is reported with the
+    /// timeout set for it: the startup's 30 s, or a background index build's
+    /// 600 s. Before, an index build that ran out was reported with the 30 s.
+    #[test]
+    fn statement_limits_name_their_timeouts() {
+        assert_eq!("Cabby's limit for one statement at startup, 30s", describe(STARTUP_STATEMENT));
+        assert_eq!("Cabby's limit for building an index, 600s", describe(INDEX_BUILD_STATEMENT));
     }
 
     /// The documented waits (D-071): 15 s for another node's migration, 5 s

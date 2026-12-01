@@ -544,6 +544,10 @@ Differences from the AnyCable Go server are listed by ID in
   space, or starting with a digit) made the whole exposition invalid, so Prometheus scraped
   nothing. Such a key is now written with `_` for those characters (`app-name` as `app_name`, a
   leading `_` before a digit); StatsD and the log keep the keys as given (D-067).
+- With the Postgres adapters, an index built in the background at startup that ran into its
+  600-second statement timeout was logged as having run into the startup's 30-second limit
+  (`statement_timeout: Cabby's limit for one statement at startup, 30s`); the warning now names
+  the limit of the build.
 
 ### Fixed (new defaults)
 
