@@ -928,6 +928,14 @@ impl Broker for PostgresBroker {
 mod tests {
     use super::*;
 
+    /// Nodes of every version take the same pruning lock: its key for the
+    /// default names does not change.
+    #[test]
+    fn the_prune_lock_key_stays_the_same() {
+        let names = Names::from_config(&PostgresConfig::new()).unwrap();
+        assert_eq!(7_857_318_057_714_155_082, prune_lock_key(&names));
+    }
+
     #[test]
     fn epochs_are_short_random_ids() {
         let e = new_epoch(SHARED_EPOCH_LEN);

@@ -652,4 +652,13 @@ mod tests {
         assert_ne!(a, lock_key(&Names::from_config(&c).unwrap()));
         assert_ne!(a, index_lock_key(&Names::from_config(&PostgresConfig::new()).unwrap()));
     }
+
+    /// Nodes of every version take the same locks: the keys of the default
+    /// names do not change.
+    #[test]
+    fn the_migration_and_index_lock_keys_stay_the_same() {
+        let names = Names::from_config(&PostgresConfig::new()).unwrap();
+        assert_eq!(-2_092_696_122_321_436_389, lock_key(&names));
+        assert_eq!(-4_988_622_016_944_962_070, index_lock_key(&names));
+    }
 }

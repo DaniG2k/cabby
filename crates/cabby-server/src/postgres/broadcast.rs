@@ -590,6 +590,14 @@ impl Drop for PostgresBroadcaster {
 mod tests {
     use super::*;
 
+    /// Nodes of every version take the same claim lock: its key for the
+    /// default names does not change.
+    #[test]
+    fn the_claim_lock_key_stays_the_same() {
+        let names = Names::from_config(&PostgresConfig::new()).unwrap();
+        assert_eq!(-887_090_853_994_564_138, claim_lock_key(&names));
+    }
+
     /// The production waits and limits; the tests that shorten them pass their
     /// own [`ClaimTiming`].
     #[test]
