@@ -412,8 +412,9 @@ pub struct Session {
     registration: Mutex<()>,
     /// Held across each write of the session's cache entry, from its
     /// serialization to the broker's answer, so the writes reach the broker
-    /// in the order they were made; true once its disconnect has written
-    /// the entry, which no other write follows (see [`Session::cache_entry`]).
+    /// in the order they were made; true once the entry has had its last
+    /// write, which no other write follows: its disconnect's, or none for a
+    /// restored session that was not welcomed (see [`Session::cache_entry`]).
     cache_entry: Mutex<bool>,
     /// Serializes connection writes (upstream `wmu`).
     write_lock: Mutex<()>,
@@ -1318,8 +1319,9 @@ impl Session {
     /// Holds the lock of the session's cache entry writes, waiting for a
     /// write in progress (a command's commit waiting for the broker) with
     /// its command pool seat given up (D-036). The guard says whether the
-    /// disconnect has written the entry already: a write that finds it so is
-    /// not made, and the disconnect's write sets it.
+    /// entry has had its last write: a write that finds it so is not made.
+    /// The disconnect's write sets it, and so does a restore that does not
+    /// welcome the session (its entry goes back under the previous id).
     pub(super) fn cache_entry(&self) -> MutexGuard<'_, bool> {
         cabby_core::utils::blocking::lock(&self.cache_entry)
     }

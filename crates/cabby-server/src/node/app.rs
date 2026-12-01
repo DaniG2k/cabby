@@ -1123,17 +1123,50 @@ impl Node {
         }
     }
 
-    /// Writes an entry a restore took back under its session id `prev_sid`,
-    /// for a client that left before it was welcomed under its new id: it
-    /// comes back with the same id. An entry of identifiers disconnected
-    /// remotely meanwhile stays taken (D-084).
-    fn put_back(&self, s: &Session, broker: &dyn Broker, prev_sid: &str, entry: &CacheEntryIn, data: Vec<u8>) {
-        let cache = CacheWrite { identifiers: entry.ids.clone(), authenticated_at: entry.authenticated_at };
+    /// Whether the restored session `s` is welcomed: whether it is still
+    /// open. Decided under its entry's lock, so that its disconnect's write
+    /// of the entry comes after a welcome, never instead of one. A session
+    /// that closed leaves no entry under its id, which its client never got:
+    /// one its disconnect wrote already is deleted, and a disconnect still to
+    /// come writes none.
+    fn welcomes(&self, s: &Session, broker: &dyn Broker) -> bool {
+        let mut released = s.cache_entry();
+        if !s.is_closed() {
+            return true;
+        }
+        if std::mem::replace(&mut *released, true)
+            && let Err(e) = broker.delete_session(&s.get_id())
+        {
+            log_error!(s.logger(), "failed to delete session from cache", "error" => e.message);
+        }
+        false
+    }
+
+    /// Gives back what a restore took, for a client that left before it was
+    /// welcomed under its new id: the entry, written again under its
+    /// session id `prev_sid` (an entry of identifiers disconnected remotely
+    /// meanwhile stays taken, D-084), and the `presence` it moved to the new
+    /// id (D-143). The client comes back with the same id.
+    fn put_back(
+        &self,
+        s: &Session,
+        broker: &dyn Broker,
+        prev_sid: &str,
+        cache: CacheWrite,
+        data: Vec<u8>,
+        presence: &[String],
+    ) {
+        log_debug!(s.logger(), "skip restore result: closed");
         self.write_cache_as(self.writable(cache), || {
             if let Err(e) = broker.commit_session(prev_sid, &data) {
                 log_error!(s.logger(), "failed to put session back in cache", "old_sid" => prev_sid, "error" => e.message);
             }
         });
+        if !presence.is_empty()
+            && let Err(e) = broker.restore_presence(&s.get_id(), prev_sid, presence)
+        {
+            log_debug!(s.logger(), "failed to put presence back", "old_sid" => prev_sid, "error" => e.message);
+        }
     }
 
     fn restore_from_cache(&self, s: &Arc<Session>, prev_sid: String) -> bool {
@@ -1158,12 +1191,14 @@ impl Node {
             }
         };
 
-        // The entry, when the session closed meanwhile.
-        let unclaimed = {
+        // What the entry was authenticated with, to give it back.
+        let cache = CacheWrite { identifiers: entry.ids.clone(), authenticated_at: entry.authenticated_at };
+
+        {
             let _reg = s.registration();
-            if s.is_closed() {
-                Some(entry)
-            } else {
+            // A session that closed meanwhile is not registered, and holds
+            // nothing of the entry.
+            if !s.is_closed() {
                 // Registered before the remote disconnects are checked: one
                 // recorded after the check finds the session in the hub.
                 s.set_identifiers(&entry.ids);
@@ -1189,13 +1224,7 @@ impl Node {
                         self.hub.subscribe_session(s, &stream_id, &identifier);
                     }
                 }
-                None
             }
-        };
-        if let Some(entry) = unclaimed {
-            log_debug!(s.logger(), "skip restore result: closed");
-            self.put_back(s, broker.as_ref(), &prev_sid, &entry, data);
-            return false;
         }
 
         // Presence the previous session held follows it (D-143).
@@ -1214,6 +1243,14 @@ impl Node {
             }
         }
 
+        // A client counts as welcomed once its welcome is queued on the
+        // connection, the last point the server knows of: one whose
+        // connection drops after that, before the welcome reaches it, has
+        // used the old id.
+        if !self.welcomes(s, broker.as_ref()) {
+            self.put_back(s, broker.as_ref(), &prev_sid, cache, data, &presence);
+            return false;
+        }
         s.send(&Reply {
             kind: WELCOME_TYPE.to_owned(),
             sid,
@@ -1683,13 +1720,15 @@ impl Node {
         let sid = s.get_id();
         {
             // The entry's last write: after a commit still on its way to the
-            // broker (it holds the lock), and no later one is made.
+            // broker (it holds the lock), and no later one is made. None for
+            // a restored session that was not welcomed: its restore gave the
+            // entry back under the previous id.
             let mut released = s.cache_entry();
-            *released = true;
+            let given_back = std::mem::replace(&mut *released, true);
             if s.non_recoverable() {
                 // Closed by a remote disconnect: the entry must not be restored.
                 let _ = broker.delete_session(&sid);
-            } else if !self.write_entry(s) {
+            } else if !given_back && !self.write_entry(s) {
                 // Written again rather than touched: the entry no longer says
                 // that the session is connected, so it can be restored. A
                 // failed write would leave it saying so until it expires.
