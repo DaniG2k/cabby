@@ -40,8 +40,10 @@ print(" ".join(str(s.getsockname()[1]) for s in socks))')
             --cluster-announce-ip 127.0.0.1 --protected-mode no --save "" --appendonly no --daemonize yes
         done
         nodes=""; for p in '"$cports"'; do nodes="$nodes 127.0.0.1:$p"; done
-        for _ in $(seq 1 50); do redis-cli -p '"${cports%% *}"' ping 2>/dev/null | grep -q PONG && break; sleep 0.1; done
-        redis-cli --cluster create $nodes --cluster-yes >/dev/null
+        for p in '"$cports"'; do
+          for _ in $(seq 1 100); do redis-cli -p "$p" ping 2>/dev/null | grep -q PONG && break; sleep 0.1; done
+        done
+        for _ in 1 2 3; do redis-cli --cluster create $nodes --cluster-yes >/dev/null 2>&1 && break; sleep 1; done
         exec tail -f /dev/null' >/dev/null; }
     cports=$(docker port cabby-svc-redis-cluster | sed 's/.*://' | sort -u | tr '\n' ' ')
     for _ in $(seq 1 100); do
