@@ -215,24 +215,70 @@ fn quote_list<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
     format!("[{}]", items.into_iter().map(quote).collect::<Vec<_>>().join(", "))
 }
 
-/// Creates `dir` (and any missing parents) and makes it private: on Unix it
-/// must be a directory (not a symlink) owned by `owner`, and gets mode 0700,
-/// set through an open handle that is checked to be that directory. Errors
-/// name `dir`.
-fn create_private_dir(dir: &Path, owner: u32) -> std::io::Result<()> {
-    let named = |e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", dir.display()));
+/// The shared parent of the default store dirs: `nats-data` in the temp dir.
+fn default_store_parent() -> PathBuf {
+    std::env::temp_dir().join("nats-data")
+}
+
+/// Creates `dir` (mode 0700 on Unix) unless something is there already;
+/// its parent must exist. Never follows a symlink at `dir`. Errors name
+/// `dir`.
+fn make_dir(dir: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(dir).map_err(named)?;
+    match builder.create(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            Err(std::io::Error::new(e.kind(), format!("{}: {e}", dir.display())))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether `name` names one entry of a directory: not empty, no path
+/// separator, not `.` or `..`.
+fn is_plain_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(n)), None) if n == name)
+}
+
+/// Creates the default store dir `<parent>/<name>` (`parent` is
+/// `<tmp>/nats-data`, which another user may have created first). `name`
+/// must be a plain directory name ([`is_plain_name`]), so the store dir
+/// stays in `parent`; `parent` is created when missing and checked
+/// ([`check_shared_parent`]) before anything is made in it; then the store
+/// dir is made private ([`create_private_dir`]).
+fn create_default_store(parent: &Path, name: &str, owner: u32) -> std::io::Result<PathBuf> {
+    if !is_plain_name(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "server name {name:?} can't name a directory in {}; set --enats_store_dir or another --enats_server_name",
+                parent.display()
+            ),
+        ));
+    }
+    make_dir(parent)?;
+    check_shared_parent(parent, owner)?;
+    let store = parent.join(name);
+    create_private_dir(&store, owner)?;
+    Ok(store)
+}
+
+/// Creates `dir` (its parent must exist) and makes it private: on Unix it
+/// must be a directory (not a symlink) owned by `owner`, and gets mode 0700,
+/// set through an open handle that is checked to be that directory. Errors
+/// name `dir`.
+fn create_private_dir(dir: &Path, owner: u32) -> std::io::Result<()> {
+    make_dir(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+        let named = |e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", dir.display()));
         let refuse = |why: String| std::io::Error::other(format!("{}: {why}", dir.display()));
         let link = std::fs::symlink_metadata(dir).map_err(named)?;
         if !link.file_type().is_dir() {
@@ -490,7 +536,7 @@ impl Service {
     /// temp dir), when JetStream is on without `store_dir`.
     fn default_store_dir(&self) -> Option<PathBuf> {
         (self.config.jetstream && self.config.store_dir.is_empty())
-            .then(|| std::env::temp_dir().join("nats-data").join(self.server_name()))
+            .then(|| default_store_parent().join(self.server_name()))
     }
 
     /// The nats-server configuration equivalent to upstream's `server.Options`.
@@ -586,9 +632,8 @@ impl Service {
 
         let (conf_path, owner) = write_private_config(port, &conf)
             .map_err(|e| EnatsError(format!("failed to start NATS server, cause: writing config: {e}")))?;
-        if let Some(store) = &default_store
-            && let Err(e) = create_private_dir(store, owner)
-                .and_then(|()| store.parent().map_or(Ok(()), |parent| check_shared_parent(parent, owner)))
+        if default_store.is_some()
+            && let Err(e) = create_default_store(&default_store_parent(), &self.server_name(), owner)
         {
             let _ = std::fs::remove_file(&conf_path);
             return Err(EnatsError(format!("failed to start NATS server, cause: creating store dir: {e}")));
@@ -1388,6 +1433,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         let dir = scratch("dir").join("store");
+        std::fs::create_dir(dir.parent().unwrap()).unwrap();
         create_private_dir(&dir, owner).expect("create private dir");
         assert_eq!(0o700, mode(&dir));
 
@@ -1505,5 +1551,46 @@ mod tests {
         assert!(err.to_string().contains("not a directory"), "{err}");
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_dir_all(&parent);
+    }
+    /// The default store dir's parent is checked before anything is made in
+    /// it: a symlinked `nats-data` is refused, and nothing is created where
+    /// it points.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_shared_parent_is_refused_before_the_store_dir_is_made() {
+        let base = scratch("parent-first");
+        let target = base.join("elsewhere");
+        std::fs::create_dir_all(&target).unwrap();
+        let parent = base.join("nats-data");
+        std::os::unix::fs::symlink(&target, &parent).unwrap();
+
+        let err = create_default_store(&parent, "server", my_uid()).expect_err("a symlinked parent");
+
+        assert!(err.to_string().contains("not a directory"), "{err}");
+        assert!(!target.join("server").exists(), "nothing is made through the symlink");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The default store dir is made in its parent, which is made when
+    /// missing; a server name that is not a plain directory name is refused
+    /// and nothing is made, so the store dir never leaves `nats-data`.
+    #[cfg(unix)]
+    #[test]
+    fn the_default_store_dir_stays_in_its_parent() {
+        let base = scratch("store-name");
+        std::fs::create_dir_all(&base).unwrap();
+        let parent = base.join("nats-data");
+        let me = my_uid();
+
+        for name in ["../escaped", "a/b", "/abs", ".", "..", "", "name/"] {
+            let err = create_default_store(&parent, name, me).expect_err(name);
+            assert!(err.to_string().contains("set --enats_store_dir"), "{name}: {err}");
+        }
+        assert!(std::fs::read_dir(&base).unwrap().next().is_none(), "nothing is made");
+
+        let store = create_default_store(&parent, "nats-1", me).expect("a plain name");
+        assert_eq!(parent.join("nats-1"), store);
+        assert_eq!((0o700, 0o700), (mode(&parent), mode(&store)));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -36,7 +36,11 @@ This document is the packaging strategy. The Go runtime dependency it keeps is d
   - server name: the configured name, or the service address plus a random suffix, as upstream;
   - host and port from `service_addr`;
   - `debug`, `trace` and `max_payload`;
-  - JetStream with `store_dir`, defaulting to `$TMPDIR/nats-data/<server name>`;
+  - JetStream with `store_dir`, defaulting to `$TMPDIR/nats-data/<server name>`: `nats-data`
+    is made (mode 0700) when missing and must be a directory, not a symlink, owned by the user
+    running Cabby or root and writable by others only when sticky; then the store directory is
+    made in it with mode 0700 and must belong to that user. A server name that is not a plain
+    directory name (a `/`, `.` or `..`) stops the start: set `--enats_store_dir`;
   - the cluster (name, host, port, routes);
   - the gateway (name, host, port, advertise address, remote gateways in
     `name:url1,url2` form).

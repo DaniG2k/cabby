@@ -519,6 +519,14 @@ Differences from the AnyCable Go server are listed by ID in
   credentials (D-NEW).
 - With a host given in brackets (`--host=[::]`), the startup log names the server's address with
   one pair of brackets (`http://[::]:8080`); before, it wrote `http://[[::]]:8080`.
+- With embedded NATS and JetStream on without `--enats_store_dir`, the default store directory
+  (`nats-data/<server name>` in the temp directory) is made only once `nats-data` has passed its
+  checks (a directory, not a symlink, owned by the user running Cabby or root, writable by others
+  only when sticky). Before, the store directory was made first, also inside the directory a
+  symlinked `nats-data` pointed to, and the start failed after. A server name
+  (`--enats_server_name`) that is not a plain directory name (one with a `/`, or `.` or `..`)
+  now stops the start with an error that names `--enats_store_dir`; before, it put the store
+  directory outside `nats-data`.
 
 ### Fixed (new defaults)
 
