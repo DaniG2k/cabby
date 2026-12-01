@@ -4,7 +4,7 @@
 //! requests carrying an `x-user` header and rejects the others (as enforced JWT
 //! does), and sessions on connections that report their frames.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -73,6 +73,13 @@ impl ManualClock {
     }
 }
 
+impl ManualClock {
+    /// Timers armed and not fired or stopped.
+    fn armed(&self) -> usize {
+        lock(&self.state).timers.iter().filter(|(_, done, _)| !done.load(Ordering::SeqCst)).count()
+    }
+}
+
 impl Clock for ManualClock {
     fn now(&self) -> Instant {
         self.start + lock(&self.state).offset
@@ -106,6 +113,11 @@ struct RecordingBroker {
     /// Runs once when the next commit has been serialized, before it is
     /// stored: a commit on its way to the broker.
     on_commit: Mutex<Option<Callback>>,
+    /// The next commits fail, one per item: `true` for one whose answer is
+    /// lost (stored all the same), `false` for one that is not stored.
+    failing_commits: Mutex<VecDeque<bool>>,
+    /// The sessions whose entries were read (`restore_session`), in order.
+    reads: Mutex<Vec<String>>,
     /// The sessions of each batch of touches (the node's sender thread).
     batches: Mutex<Vec<Vec<String>>>,
     /// Whether calls wait, and how many are waiting.
@@ -127,6 +139,8 @@ impl RecordingBroker {
             writes: Mutex::new(Vec::new()),
             on_restore: Mutex::new(None),
             on_commit: Mutex::new(None),
+            failing_commits: Mutex::new(VecDeque::new()),
+            reads: Mutex::new(Vec::new()),
             batches: Mutex::new(Vec::new()),
             stall: Mutex::new((false, 0)),
             stall_changed: Condvar::new(),
@@ -171,6 +185,15 @@ impl RecordingBroker {
             }
             st.1 -= 1;
         });
+    }
+
+    /// The next commits fail (see [`RecordingBroker::failing_commits`]).
+    fn fail_commits(&self, stored: &[bool]) {
+        lock(&self.failing_commits).extend(stored);
+    }
+
+    fn reads_of(&self, sid: &str) -> usize {
+        lock(&self.reads).iter().filter(|s| *s == sid).count()
     }
 
     fn writes_for(&self, sid: &str) -> Vec<String> {
@@ -227,11 +250,19 @@ impl Broker for RecordingBroker {
         if let Some(f) = on_commit {
             f();
         }
-        lock(&self.writes).push(format!("commit {sid}"));
-        self.memory.commit_session(sid, &data)
+        let failure = lock(&self.failing_commits).pop_front();
+        if failure != Some(false) {
+            lock(&self.writes).push(format!("commit {sid}"));
+            self.memory.commit_session(sid, &data)?;
+        }
+        match failure {
+            Some(_) => Err(BrokerError { message: "failed to save session: no answer".into() }),
+            None => Ok(()),
+        }
     }
     fn restore_session(&self, sid: &str) -> Result<Option<Vec<u8>>, BrokerError> {
         self.call();
+        lock(&self.reads).push(sid.to_owned());
         self.memory.restore_session(sid)
     }
     fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
@@ -1193,6 +1224,64 @@ fn a_commit_on_its_way_when_the_session_goes_does_not_leave_it_marked_connected(
     let mut channels = restored.session.subscriptions().channels();
     channels.sort();
     assert_eq!(vec!["chat", "news"], channels);
+}
+
+/// Waits until `done` holds: the node writes again on the command pool.
+fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// A disconnect whose write of the entry fails (the broker did not answer)
+/// leaves the entry saying that the session is connected, so the node
+/// writes it again 1 s later, then after 2 s, 4 s, ... while it fails: once
+/// written, the session is restored.
+#[test]
+fn a_failed_write_of_a_disconnect_is_made_again_until_it_is_written() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+    let commits = rig.broker.commits_for("alice-1");
+    rig.broker.fail_commits(&[false, false]);
+    rig.drop_connection(&alice);
+    assert!(marked_connected(&rig, "alice-1"), "the failed write left the entry as it was");
+
+    rig.clock.advance(Duration::from_secs(1));
+    eventually("a second try, failed, and the next one set", || {
+        lock(&rig.broker.failing_commits).is_empty() && rig.clock.armed() == 1
+    });
+    assert!(marked_connected(&rig, "alice-1"));
+    rig.clock.advance(Duration::from_secs(1));
+    rig.clock.advance(Duration::from_secs(1));
+    eventually("the third try writes the entry", || rig.broker.commits_for("alice-1") > commits);
+    assert!(!marked_connected(&rig, "alice-1"), "the entry says alice is connected");
+
+    let (restored, first) = rig.connect("alice-2", None, Some("alice-1"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-2","restored":true,"restored_ids":["chat"]}"#, first);
+    assert_eq!(ALICE, restored.session.get_identifiers());
+}
+
+/// A failed write of a disconnect that did reach the broker (its answer was
+/// lost) is not made again over an entry taken since: the node reads the
+/// entry first, and writes it only while it still says that the session
+/// is connected.
+#[test]
+fn a_write_of_a_disconnect_that_reached_the_broker_is_not_made_again() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+    rig.broker.fail_commits(&[true]);
+    rig.drop_connection(&alice);
+    let commits = rig.broker.commits_for("alice-1");
+    let (_, first) = rig.connect("alice-2", None, Some("alice-1"));
+    assert!(is_restored(&first), "{first}");
+
+    let reads = rig.broker.reads_of("alice-1");
+    rig.clock.advance(Duration::from_secs(1));
+    eventually("the node reads the entry again", || rig.broker.reads_of("alice-1") > reads);
+    assert_eq!(None, rig.broker.restore_session("alice-1").expect("a read"), "the taken entry is back");
+    assert_eq!(commits, rig.broker.commits_for("alice-1"));
 }
 
 /// A client whose connection drops while its session is being restored,
