@@ -808,6 +808,34 @@ mod tests {
         assert_eq!(6, dropped);
     }
 
+    /// Closing a connection whose actor waits for the NATS client (here a
+    /// client that never connects, with its command queue full) lets go of
+    /// the connection's task and its dispatcher thread once the close's wait
+    /// is over. They used to stay for as long as the client waited.
+    #[test]
+    fn closing_a_stalled_connection_lets_its_task_and_thread_go() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let config = NatsConfig { servers: format!("nats://127.0.0.1:{port}"), ..NatsConfig::new() };
+        let handler = Arc::new(());
+        let held = Arc::downgrade(&handler);
+        let on_message = move |_: Incoming| {
+            let _ = &handler;
+        };
+        let conn = Connection::open(&config, "cabby-test-stalled", Logger::root(), on_message, |_| {}).unwrap();
+        // More than the client queues while it is not connected (2048): the
+        // actor hands them over, then waits for room there.
+        for _ in 0..2100 {
+            conn.publish("s", Vec::new()).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        conn.close();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while held.strong_count() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(0, held.strong_count(), "the dispatcher thread still holds the handler");
+    }
+
     #[test]
     fn block_on_works_inside_other_runtimes() {
         assert_eq!(2, block_on(async { 1 + 1 }));
