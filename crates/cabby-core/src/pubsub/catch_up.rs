@@ -564,6 +564,14 @@ impl CatchUp {
         }
         let id = shared.rounds.fetch_add(1, Ordering::AcqRel) + 1;
         let Scan { held, unknown, without_position } = shared.scan(id);
+        // The reads still queued are for earlier catch-ups, which the
+        // connection was lost again before: they end now, as superseded, so
+        // the queue keeps one read per stream however often the connection
+        // comes back while the readers are busy.
+        let superseded = std::mem::take(&mut lock(&shared.queue).reads);
+        for read in superseded {
+            shared.end(read, None);
+        }
         if without_position.count > 0 {
             log_warn!(shared.log, "streams without a known position were not caught up after pub/sub was disconnected, the messages they missed meanwhile were not delivered",
                 "streams" => without_position.count, "stream" => without_position.example());
@@ -915,31 +923,42 @@ impl Shared {
         Some(seeds.waiting.drain(..due).collect())
     }
 
-    fn catch_up(&self, Read { stream, lane, round }: Read) {
-        let Some(broker) = self.broker.get() else { return };
+    fn catch_up(&self, read: Read) {
+        let outcome = self.read_missed(&read);
+        self.end(read, outcome);
+    }
+
+    /// Reads what the stream missed, trying again until the round's deadline;
+    /// `None` when the stream no longer waits for this round.
+    fn read_missed(&self, Read { stream, lane, round }: &Read) -> Option<Result<Missed, BrokerError>> {
+        let broker = self.broker.get()?;
         let mut delay = RETRY_FIRST;
-        let outcome = loop {
+        loop {
             let from = {
                 let st = lane.state();
-                if st.waits_for(round.id).is_err() {
-                    break None;
-                }
+                st.waits_for(round.id).ok()?;
                 st.position.clone()
             };
             if round.failing.load(Ordering::Acquire) && round.past_deadline() {
-                break Some(Err(BrokerError { message: "gave up after the deadline".to_owned() }));
+                return Some(Err(BrokerError { message: "gave up after the deadline".to_owned() }));
             }
-            match read(broker.as_ref(), &stream, &from) {
-                Ok(missed) => break Some(Ok(missed)),
+            match read(broker.as_ref(), stream, &from) {
+                Ok(missed) => return Some(Ok(missed)),
                 Err(e) => {
                     round.failing.store(true, Ordering::Release);
                     if Instant::now() + delay >= round.deadline || !self.pause(delay) {
-                        break Some(Err(e));
+                        return Some(Err(e));
                     }
                     delay = (delay * 2).min(RETRY_MAX);
                 }
             }
-        };
+        }
+    }
+
+    /// Ends the stream's read with what it read (`outcome`, see
+    /// [`Shared::read_missed`]), notes it in the round's report, and logs the
+    /// report when it was the round's last read.
+    fn end(&self, Read { stream, lane, round }: Read, outcome: Option<Result<Missed, BrokerError>>) {
         let (missed, result) = match outcome {
             None => (Vec::new(), None),
             Some(Ok(Missed { messages, gap })) => (messages, Some(Ok(gap))),
