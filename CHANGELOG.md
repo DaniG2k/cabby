@@ -352,6 +352,10 @@ Differences from the AnyCable Go server are listed by ID in
   dropped at shutdown`). Before, the queue was dropped without a word, so broadcasts made in the
   last moments before a shutdown, including those of the broadcasters the shutdown drains first,
   could reach no other server (D-040).
+- With the Postgres broadcaster and several servers, a server that finds the claim lock taken
+  tries again a second later, as documented. Before, it tried again at every insert into the
+  outbox while another server drained it: each insert statement cost every other server a
+  transaction (D-070).
 
 ### Fixed (new defaults)
 

@@ -259,16 +259,20 @@ impl Claimer {
         // When to try again without a notification.
         let mut next = self.timing.poll_interval;
         let mut retries: u32 = 0;
+        // The last round found the claim lock taken: wait for `next`, not for
+        // a notification.
+        let mut busy = false;
         loop {
             tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
-                () = wake.notified(), if retries == 0 => {}
+                () = wake.notified(), if retries == 0 && !busy => {}
                 () = tokio::time::sleep(next) => {}
             }
             if stop.is_cancelled() {
                 return;
             }
+            busy = false;
             if client.as_ref().is_none_or(tokio_postgres::Client::is_closed) {
                 match self.connect().await {
                     Ok(c) => client = Some(c),
@@ -286,9 +290,11 @@ impl Claimer {
                     retries = 0;
                     self.timing.poll_interval
                 }
-                // The holder drains to empty; notifications and the poll cover the rest.
+                // The holder drains to empty, including the rows inserted
+                // meanwhile; the retry and the poll cover the rest.
                 Ok(Round::Busy) => {
                     retries = 0;
+                    busy = true;
                     self.timing.busy_retry
                 }
                 Ok(Round::HandlerFailed) => {
