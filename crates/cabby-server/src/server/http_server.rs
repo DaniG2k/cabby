@@ -622,9 +622,15 @@ const LISTEN_BACKLOG: i32 = i32::MAX;
 
 /// A non-blocking listening socket on `addr`: `SO_REUSEADDR` where the
 /// standard library sets it (not on Windows) and the longest listen queue.
+/// An IPv6 socket takes IPv4 connections too (`IPV6_V6ONLY` off, whatever
+/// the system's default, as Go's `net.Listen` sets it), so the IPv6 wildcard
+/// address listens on both; a system that refuses keeps its default.
 fn listen(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    if addr.is_ipv6() {
+        let _ = socket.set_only_v6(false);
+    }
     #[cfg(not(windows))]
     socket.set_reuse_address(true)?;
     socket.bind(&addr.into())?;
@@ -1309,6 +1315,29 @@ mod tests {
     fn listeners_reuse_the_address() {
         let listener = bind("127.0.0.1", "0").unwrap();
         assert!(socket2::SockRef::from(&listener).reuse_address().unwrap());
+    }
+
+    /// An empty host (and `::`) listens on IPv6 and IPv4 with one socket,
+    /// also where the system makes IPv6 sockets IPv6-only by default
+    /// (`net.ipv6.bindv6only=1` on Linux).
+    #[test]
+    fn the_ipv6_wildcard_listens_on_ipv4_too() {
+        for host in ["", "::", "[::]"] {
+            // Without IPv6 on this host, `::` does not bind and an empty host
+            // listens on the IPv4 wildcard.
+            let Ok(listener) = bind(host, "0") else {
+                assert!(!host.is_empty(), "an empty host binds");
+                continue;
+            };
+            let addr = listener.local_addr().unwrap();
+            if !addr.is_ipv6() {
+                assert!(addr.ip().is_unspecified(), "{host:?}: {addr}");
+                continue;
+            }
+            assert!(!socket2::SockRef::from(&listener).only_v6().unwrap(), "{host:?}");
+            let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port());
+            std::net::TcpStream::connect_timeout(&v4, Duration::from_secs(5)).expect("an IPv4 client connects");
+        }
     }
 
     #[test]

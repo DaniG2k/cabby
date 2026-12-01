@@ -245,6 +245,9 @@ Differences from the AnyCable Go server are listed by ID in
   more clients connected at once (a reconnect burst after a deploy or a network outage), the
   connection attempts past the queue were dropped and those clients connected only after a
   retry, a second or more later.
+- A server listening on the IPv6 wildcard address (an empty `--host`, or `--host=::`) takes IPv4
+  connections too on hosts whose IPv6 sockets are IPv6-only by default (Linux
+  `net.ipv6.bindv6only=1`); before, it took IPv6 connections only there.
 - With the Redis broker and several servers, a client that restored its session on another server
   could appear twice in a stream's presence: the server it left touched the previous session's
   presence at the disconnect, and when that touch reached Redis after the restore it added the
