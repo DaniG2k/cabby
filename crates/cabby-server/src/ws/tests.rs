@@ -334,18 +334,49 @@ fn sends_pings_and_reports_pongs() {
     server.shutdown();
 }
 
+/// While a message waits to be read from the connection, the server reads
+/// nothing more from the socket: a client that sends while nothing is read
+/// is held back by TCP once the socket buffers are full, and every message
+/// then arrives, in order.
 #[test]
 fn reading_applies_back_pressure() {
+    // 32 MiB in all, several times what loopback socket buffers hold.
+    const MESSAGES: usize = 1024;
+    let payload = |i: usize| format!("{i:08}").repeat(4096);
     let (server, addr, rx) = ws_server(&Config::new());
     let mut ws = client(addr, "actioncable-v1-json");
     let (conn, _) = session(&rx);
 
-    for i in 0..50 {
-        ws.send(Message::text(format!("{i}"))).unwrap();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let sender = {
+        let sent = Arc::clone(&sent);
+        std::thread::spawn(move || {
+            for i in 0..MESSAGES {
+                ws.send(Message::text(payload(i))).unwrap();
+                sent.fetch_add(1, Ordering::SeqCst);
+            }
+            ws
+        })
+    };
+
+    // Nothing is read: the client stops sending once the buffers are full.
+    let started = Instant::now();
+    let mut last = usize::MAX;
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = sent.load(Ordering::SeqCst);
+        assert!(now < MESSAGES, "the client sent every message while none was read");
+        if now == last {
+            break;
+        }
+        assert!(started.elapsed() < IO_DEADLINE, "the client kept sending");
+        last = now;
     }
-    for i in 0..50 {
-        assert_eq!(format!("{i}").into_bytes(), conn.read().unwrap());
+
+    for i in 0..MESSAGES {
+        assert_eq!(payload(i).into_bytes(), conn.read().unwrap(), "message {i}");
     }
+    let _ws = sender.join().unwrap();
     server.shutdown();
 }
 
