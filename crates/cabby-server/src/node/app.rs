@@ -1125,15 +1125,25 @@ impl Node {
         }
     }
 
-    /// Whether the restored session `s` is welcomed: whether it is still
-    /// open. Decided under its entry's lock, so that its disconnect's write
-    /// of the entry comes after a welcome, never instead of one. A session
-    /// that closed leaves no entry under its id, which its client never got:
-    /// one its disconnect wrote already is deleted, and a disconnect still to
-    /// come writes none.
+    /// Welcomes the restored session `s` if it is still open; returns
+    /// whether it did. Decided, and the welcome queued, under its entry's
+    /// lock, so that its disconnect's write of the entry comes after a
+    /// welcome, never instead of one. Nothing on a frame's way to the
+    /// connection takes that lock again: a disconnect it starts (a slow
+    /// client, a failed write) runs on another thread. A session that closed
+    /// leaves no entry under its id, which its client never got: one its
+    /// disconnect wrote already is deleted, and a disconnect still to come
+    /// writes none.
     fn welcomes(&self, s: &Session, broker: &dyn Broker) -> bool {
         let mut released = s.cache_entry();
         if !s.is_closed() {
+            s.send(&Reply {
+                kind: WELCOME_TYPE.to_owned(),
+                sid: s.get_id(),
+                restored: true,
+                restored_ids: s.subscriptions().channels(),
+                ..Default::default()
+            });
             return true;
         }
         if std::mem::replace(&mut *released, true)
@@ -1258,13 +1268,6 @@ impl Node {
             self.put_back(s, broker.as_ref(), &prev_sid, cache, data, &presence);
             return false;
         }
-        s.send(&Reply {
-            kind: WELCOME_TYPE.to_owned(),
-            sid,
-            restored: true,
-            restored_ids: s.subscriptions().channels(),
-            ..Default::default()
-        });
 
         self.commit_session(s);
 

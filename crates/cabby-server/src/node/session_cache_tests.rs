@@ -19,6 +19,7 @@ use cabby_core::common::{
     PresenceInfo, RemoteCommandMessage, RemoteDisconnectMessage, SessionEnv, Status, StreamMessage, StringMap,
     UNAUTHORIZED_REASON, disconnection_message,
 };
+use cabby_core::encoders::SentFrame;
 use serde_json::Value;
 
 use super::*;
@@ -536,12 +537,7 @@ impl Rig {
     /// A session of the extended protocol (it uses the cache); `user` sends
     /// credentials, `prev_sid` asks to restore that session.
     fn client(&self, sid: &str, user: Option<&str>, prev_sid: Option<&str>) -> Client {
-        let mut opts =
-            vec![SessionOption::KeepaliveIntervals { sessions_ttl: SESSIONS_TTL / 2, presence_ttl: Duration::ZERO }];
-        if let Some(prev) = prev_sid {
-            opts.push(SessionOption::PrevSid(prev.to_owned()));
-        }
-        self.client_with(sid, user, opts)
+        self.client_with(sid, user, cached_opts(prev_sid))
     }
 
     /// A session of the plain protocol (it does not use the cache).
@@ -588,6 +584,17 @@ impl Rig {
         [METRICS_RESTORED_SESSIONS, METRICS_FAILED_RESTORES]
             .map(|name| self.metrics.counter(name).map_or_else(|| panic!("no counter {name}"), |c| c.value()))
     }
+}
+
+/// The options of a session of the extended protocol (it uses the cache);
+/// `prev_sid` asks to restore that session.
+fn cached_opts(prev_sid: Option<&str>) -> Vec<SessionOption> {
+    let mut opts =
+        vec![SessionOption::KeepaliveIntervals { sessions_ttl: SESSIONS_TTL / 2, presence_ttl: Duration::ZERO }];
+    if let Some(prev) = prev_sid {
+        opts.push(SessionOption::PrevSid(prev.to_owned()));
+    }
+    opts
 }
 
 fn is_restored(welcome: &str) -> bool {
@@ -1453,5 +1460,104 @@ fn a_restore_whose_client_leaves_after_its_welcome_is_queued_restores_under_the_
     assert!(!is_restored(&first), "the old id was used: {first}");
     let (restored, first) = rig.connect("alice-4", None, Some("alice-2"));
     assert_eq!(r#"{"type":"welcome","sid":"alice-4","restored":true,"restored_ids":["chat"]}"#, first);
+    assert_eq!(ALICE, restored.session.get_identifiers());
+}
+
+/// A transport that queues frames without blocking, as the WebSocket
+/// connection does, and holds a welcome on its way to the queue until the
+/// test lets it through.
+#[derive(Default)]
+struct HeldWelcome {
+    /// Whether a welcome is on its way, whether it may pass, whether it was queued.
+    state: Mutex<(bool, bool, bool)>,
+    changed: Condvar,
+}
+
+impl HeldWelcome {
+    fn wait_for_welcome(&self) {
+        let st = lock(&self.state);
+        let (st, _) = self.changed.wait_timeout_while(st, WAIT, |(arrived, _, _)| !*arrived).unwrap();
+        assert!(st.0, "no welcome");
+    }
+
+    fn let_through(&self) {
+        lock(&self.state).1 = true;
+        self.changed.notify_all();
+    }
+
+    fn queued(&self) -> bool {
+        lock(&self.state).2
+    }
+}
+
+impl Connection for HeldWelcome {
+    fn write(&self, _msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
+        Ok(())
+    }
+    fn write_binary(&self, _msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
+        Ok(())
+    }
+    fn write_ping(&self, _deadline: Instant) -> Result<(), ConnectionError> {
+        Ok(())
+    }
+    fn read(&self) -> Result<Vec<u8>, ConnectionError> {
+        Err(ConnectionError("websocket: close 1000 (normal)".into()))
+    }
+    fn close(&self, _code: i32, _reason: &str) {}
+    fn nonblocking(&self) -> bool {
+        true
+    }
+    fn try_write_frame(&self, frame: &Arc<SentFrame>, _timeout: Duration) -> Result<bool, ConnectionError> {
+        let welcome = serde_json::from_slice::<Value>(&frame.payload).is_ok_and(|v| v["type"] == "welcome");
+        if welcome {
+            let mut st = lock(&self.state);
+            st.0 = true;
+            self.changed.notify_all();
+            while !st.1 {
+                st = self.changed.wait(st).unwrap_or_else(PoisonError::into_inner);
+            }
+            st.2 = true;
+        }
+        Ok(true)
+    }
+}
+
+/// A restored session whose client leaves while its welcome is on its way
+/// to the connection: the disconnect's write of the entry waits until the
+/// welcome is queued, so it comes after the welcome, never instead of one,
+/// and the session is restored under the new id. Before, the welcome was
+/// queued after the entry's lock was let go, and the disconnect wrote the
+/// entry in between.
+#[test]
+fn a_disconnect_while_the_welcome_of_a_restore_is_queued_writes_the_entry_after_it() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+    rig.drop_connection(&alice);
+
+    let conn = Arc::new(HeldWelcome::default());
+    let session = Session::new(&rig.node, conn.clone(), "/cable", None, "alice-2", cached_opts(Some("alice-1")));
+    let restore = {
+        let (node, session) = (rig.node.clone(), session.clone());
+        std::thread::spawn(move || node.authenticate(&session, &[]).map(|res| res.map(|res| res.status)))
+    };
+    conn.wait_for_welcome();
+    let leaving = {
+        let session = session.clone();
+        std::thread::spawn(move || session.disconnect("", CLOSE_ABNORMAL_CLOSURE))
+    };
+    // The disconnect cannot finish while the welcome is on its way. (Before,
+    // it did at once; the wait bounds that case.)
+    let early = rig.teardowns.recv_timeout(Duration::from_millis(200)).ok();
+    assert_eq!(None, early, "the disconnect wrote the entry before the welcome was queued");
+
+    conn.let_through();
+    assert_eq!(Ok(Some(Status::Success)), restore.join().expect("the restore"));
+    leaving.join().expect("the disconnect");
+    assert_eq!("alice-2", rig.teardowns.recv_timeout(WAIT).expect("a teardown"));
+    assert!(conn.queued());
+    assert_eq!([1, 0], rig.restore_counters());
+
+    let (restored, first) = rig.connect("alice-3", None, Some("alice-2"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-3","restored":true,"restored_ids":["chat"]}"#, first);
     assert_eq!(ALICE, restored.session.get_identifiers());
 }
