@@ -1064,6 +1064,74 @@ mod tests {
         hub.shutdown();
     }
 
+    /// A session registered again keeps its subscriptions, and they end when
+    /// it is removed.
+    #[test]
+    fn a_session_registered_again_keeps_its_subscriptions_until_it_is_removed() {
+        let hub: Hub = Hub::new(1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session: SessionRef = Arc::new(Recorder { sid: "1".into(), frames: tx });
+        hub.add_session(Arc::clone(&session));
+        hub.subscribe_session(&session, "s", "c");
+        hub.add_session(Arc::clone(&session));
+        hub.broadcast("s", "1");
+        let frame = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("still subscribed");
+        assert_eq!(br#"{"identifier":"c","message":1}"#.to_vec(), frame);
+
+        hub.remove_session(&session);
+        assert_eq!((0, 0, 0), (hub.size(), hub.uniq_size(), hub.streams_size()));
+        hub.shutdown();
+    }
+
+    /// A session that subscribes to `s` under `c` from the first `get_id` call
+    /// once armed (the hub calls it holding no lock, so it may call the hub).
+    #[derive(Default)]
+    struct Subscribing {
+        hub: OnceLock<Weak<Hub>>,
+        me: OnceLock<Weak<dyn HubSession>>,
+        armed: AtomicBool,
+    }
+
+    impl HubSession for Subscribing {
+        fn get_id(&self) -> String {
+            if self.armed.swap(false, Ordering::SeqCst)
+                && let (Some(hub), Some(me)) =
+                    (self.hub.get().and_then(Weak::upgrade), self.me.get().and_then(Weak::upgrade))
+            {
+                hub.subscribe_session(&me, "s", "c");
+            }
+            "1".into()
+        }
+
+        fn get_identifiers(&self) -> String {
+            "ids".into()
+        }
+
+        fn send(&self, _msg: &EncodedMessage) {}
+
+        fn disconnect_with_message(&self, _msg: &EncodedMessage, _code: &str) {}
+    }
+
+    /// The session subscribes to a stream while an unsubscribe of the same
+    /// stream runs: the subscription is either kept in full or removed in
+    /// full, so removing the session leaves no stream behind.
+    #[test]
+    fn an_unsubscribe_meeting_a_subscribe_leaves_no_stream_behind() {
+        let hub = Arc::new(Hub::new(1));
+        let subscribing = Arc::new(Subscribing::default());
+        let session: SessionRef = subscribing.clone();
+        assert!(subscribing.hub.set(Arc::downgrade(&hub)).is_ok());
+        assert!(subscribing.me.set(Arc::downgrade(&session)).is_ok());
+        hub.add_session(Arc::clone(&session));
+        subscribing.armed.store(true, Ordering::SeqCst);
+        hub.unsubscribe_session(&session, "s", "c");
+        subscribing.armed.store(false, Ordering::SeqCst);
+
+        hub.remove_session(&session);
+        assert_eq!((0, 0), (hub.size(), hub.streams_size()));
+        hub.shutdown();
+    }
+
     /// A session for remote disconnects: records the disconnect frame it gets
     /// (with its name), closes, and unregisters itself from the hub while it
     /// disconnects, as a node's session does.
