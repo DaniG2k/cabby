@@ -102,7 +102,11 @@ impl SslConfig {
 pub const DEFAULT_IDLE_TIMEOUT_SECS: i64 = 620;
 
 /// HTTP server settings (upstream `server.Config`, TOML table `[server]`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// `Default` is Go's zero value for the upstream settings and the default
+/// for the Cabby-only ones, which Go's value does not have: a `[server]`
+/// table decoded over it keeps `idle_timeout` at 620 when the table leaves
+/// it out (as `--print-config` does at that value).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub host: String,
     pub port: i64,
@@ -130,13 +134,27 @@ cabby_core::toml_section!(Config, "server.Config" {
     "request_id_as_session_id" => request_id_as_session_id,
 });
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: 0,
+            allowed_origins: String::new(),
+            max_conn: 0,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT_SECS,
+            health_path: String::new(),
+            ssl: SslConfig::default(),
+            request_id_as_session_id: false,
+        }
+    }
+}
+
 impl Config {
     /// Defaults (upstream `server.NewConfig`).
     pub fn new() -> Self {
         Self {
             host: "localhost".to_owned(),
             port: 8080,
-            idle_timeout: DEFAULT_IDLE_TIMEOUT_SECS,
             health_path: "/health".to_owned(),
             ssl: SslConfig::new(),
             ..Default::default()
