@@ -1186,66 +1186,9 @@ struct PusherBroadcast<'a> {
     data: &'a str,
 }
 
-/// Go's `unhex`.
-fn unhex(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Percent-decoding (Go `url.QueryUnescape` with `plus`, `url.PathUnescape`-like
-/// otherwise) to bytes, which need not be UTF-8, as Go's strings. `None` for a
-/// malformed escape.
-fn unescape(s: &str, plus: bool) -> Option<Vec<u8>> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                let hi = unhex(*bytes.get(i + 1)?)?;
-                let lo = unhex(*bytes.get(i + 2)?)?;
-                out.push(hi << 4 | lo);
-                i += 3;
-            }
-            b'+' if plus => {
-                out.push(b' ');
-                i += 1;
-            }
-            c => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    Some(out)
-}
-
-/// The first value of a query parameter (Go `r.URL.Query().Get(key)`), as bytes:
-/// pairs with a `;` or a malformed escape are skipped, as Go's `ParseQuery` does.
-fn query_param(query: &str, key: &str) -> Vec<u8> {
-    for pair in query.split('&') {
-        if pair.is_empty() || pair.contains(';') {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let (Some(k), Some(v)) = (unescape(k, true), unescape(v, true)) else {
-            continue;
-        };
-        if k == key.as_bytes() {
-            return v;
-        }
-    }
-    Vec::new()
-}
-
 /// Go's `r.URL.Path` (percent-decoded), as bytes.
 fn request_path(uri: &http::Uri) -> Vec<u8> {
-    let raw = uri.path();
-    unescape(raw, false).unwrap_or_else(|| raw.as_bytes().to_vec())
+    server::percent_decode(uri.path())
 }
 
 /// Bytes in log attributes (invalid UTF-8 as U+FFFD).
@@ -1342,11 +1285,14 @@ impl RestApi {
         }
 
         let path = request_path(uri);
+        // The decoded values, as bytes; pairs with a `;` or an invalid escape are
+        // skipped, as Go's `ParseQuery` does.
         let query = uri.query().unwrap_or_default();
-        let key = query_param(query, "auth_key");
-        let auth_timestamp = query_param(query, "auth_timestamp");
-        let auth_version = query_param(query, "auth_version");
-        let signature = query_param(query, "auth_signature");
+        let param = |key: &str| server::query_get(query, key).unwrap_or_default();
+        let key = param("auth_key");
+        let auth_timestamp = param("auth_timestamp");
+        let auth_version = param("auth_version");
+        let signature = param("auth_signature");
 
         let Some(ts) = std::str::from_utf8(&auth_timestamp).ok().and_then(|t| t.parse::<i64>().ok()) else {
             log(
@@ -1374,7 +1320,7 @@ impl RestApi {
             return Err(401);
         }
 
-        let body_md5 = query_param(query, "body_md5");
+        let body_md5 = param("body_md5");
 
         // The decoded path and values, as bytes (Go's strings need not be UTF-8).
         let mut string_to_sign = Vec::with_capacity(160);

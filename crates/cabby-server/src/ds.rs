@@ -317,31 +317,7 @@ fn url_path(target: &str) -> Result<String, DsError> {
     {
         path = rest.find('/').map_or("", |i| &rest[i..]);
     }
-    if !path.contains('%') {
-        return Ok(path.to_owned());
-    }
-    let bytes = path.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = bytes
-                .get(i + 1..i + 3)
-                .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
-                .and_then(|h| std::str::from_utf8(h).ok());
-            match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                Some(b) => {
-                    out.push(b);
-                    i += 3;
-                    continue;
-                }
-                None => return Ok(path.to_owned()),
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).map_err(|_| DsError("stream name is not valid UTF-8".to_owned()))
+    String::from_utf8(server::percent_decode(path)).map_err(|_| DsError("stream name is not valid UTF-8".to_owned()))
 }
 
 /// Parses and validates a request against the mount path (upstream `StreamParamsFromReq`).

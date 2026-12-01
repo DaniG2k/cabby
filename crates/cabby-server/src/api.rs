@@ -11,7 +11,7 @@ use cabby_core::logger::Logger;
 use cabby_core::toml_config::toml_quote;
 use cabby_core::{log_debug, log_error};
 
-use crate::server::{AllowedOrigins, CORS_ALLOW_HEADERS, CORS_ALLOW_METHODS};
+use crate::server::{AllowedOrigins, CORS_ALLOW_HEADERS, CORS_ALLOW_METHODS, percent_decode};
 
 /// Upstream `defaultAPIPath`.
 pub const DEFAULT_API_PATH: &str = "/api";
@@ -444,27 +444,6 @@ fn presence_users_stream(path: &[u8]) -> Option<&[u8]> {
         let stream = path[i + PREFIX.len()..].strip_suffix(b"/users")?;
         (!stream.is_empty() && !stream.contains(&b'/')).then_some(stream)
     })
-}
-
-/// Decodes `%XX` escapes into bytes (Go matches on the decoded `URL.Path`).
-/// Invalid escapes are kept as written.
-fn percent_decode(path: &str) -> Vec<u8> {
-    let hex = |b: Option<&u8>| b.and_then(|&b| (b as char).to_digit(16));
-    let bytes = path.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let (Some(h), Some(l)) = (hex(bytes.get(i + 1)), hex(bytes.get(i + 2)))
-        {
-            out.push((h * 16 + l) as u8);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    out
 }
 
 #[cfg(test)]

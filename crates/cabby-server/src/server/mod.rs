@@ -22,12 +22,12 @@ pub use http_server::{
     ServerDefaults, ServerError, client_closed, conn_info, current_defaults, empty, error_response, for_port, full,
     not_found, read_body, read_body_within, runtime_handle, set_defaults, status_response,
 };
-pub(crate) use request::logged_protocols;
 pub use request::{
     CORS_ALLOW_HEADERS, CORS_ALLOW_METHODS, DefaultHeadersExtractor, HEALTH_MESSAGE, HeadersExtractor, HttpRequest,
     HttpResponse, NotUtf8, REMOTE_ADDR_HEADER, RequestError, RequestInfo, fetch_uid, health_handler, query_param,
     query_param_utf8, write_cors_headers,
 };
+pub(crate) use request::{logged_protocols, percent_decode, query_get};
 #[cfg(test)]
 pub(crate) use response_writer::channel_response_with_limits;
 pub use response_writer::{

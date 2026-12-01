@@ -129,10 +129,7 @@ impl Origin {
         }
         let host = authority.host().to_owned();
         let port = authority.port_u16().unwrap_or(if https { 443 } else { 80 });
-        let basic_auth = credentials.map(|c| {
-            let decoded = percent_decode(c);
-            format!("Basic {}", base64_encode(decoded.as_bytes()))
-        });
+        let basic_auth = credentials.map(|c| format!("Basic {}", base64_encode(&crate::server::percent_decode(c))));
         let base_path = uri.path().trim_end_matches('/').to_owned();
         Ok(Self {
             https,
@@ -179,27 +176,6 @@ impl Origin {
     pub(crate) fn raw(&self) -> &str {
         &self.raw
     }
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1].is_ascii_hexdigit()
-            && bytes[i + 2].is_ascii_hexdigit()
-            && let Ok(b) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("zz"), 16)
-        {
-            out.push(b);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn base64_encode(input: &[u8]) -> String {

@@ -300,7 +300,7 @@ fn url_scheme(raw: &str) -> Option<&str> {
 /// are skipped. Keys and values that are not valid UTF-8 once decoded are
 /// converted lossily (D-122; Go keeps the bytes).
 fn parse_query(target: &str) -> HashMap<String, String> {
-    query_pairs(target).map(|(key, value)| (lossy(key), lossy(value))).collect()
+    query_pairs(target_query(target)).map(|(key, value)| (lossy(key), lossy(value))).collect()
 }
 
 /// The first value of a query parameter of a request target, `""` when missing
@@ -308,7 +308,7 @@ fn parse_query(target: &str) -> HashMap<String, String> {
 /// that is not valid UTF-8 once decoded is converted lossily (D-122); for a
 /// parameter that names something, use [`query_param_utf8`].
 pub fn query_param(target: &str, key: &str) -> String {
-    query_value(target, key).map(lossy).unwrap_or_default()
+    query_get(target_query(target), key).map(lossy).unwrap_or_default()
 }
 
 /// A query parameter whose decoded value is not valid UTF-8 (D-120).
@@ -320,26 +320,30 @@ pub struct NotUtf8(pub String);
 /// value that is not valid UTF-8 once decoded names nothing, and is an error
 /// (D-120), so two values that differ in such bytes never read as one name.
 pub fn query_param_utf8(target: &str, key: &str) -> Result<String, NotUtf8> {
-    match query_value(target, key) {
+    match query_get(target_query(target), key) {
         None => Ok(String::new()),
         Some(value) => String::from_utf8(value).map_err(|_| NotUtf8(key.to_owned())),
     }
 }
 
-/// The decoded first value of `key` (Go `Values.Get`).
-fn query_value(target: &str, key: &str) -> Option<Vec<u8>> {
-    query_pairs(target).find(|(k, _)| k == key.as_bytes()).map(|(_, v)| v)
+/// The query of a request target. A request target has no fragment: Go
+/// (`url.ParseRequestURI`) keeps a `#` in the query.
+fn target_query(target: &str) -> &str {
+    target.split_once('?').map_or("", |(_, q)| q)
 }
 
-/// The decoded pairs of a request target's query in order, skipping those Go's
-/// `url.ParseQuery` rejects (a `;`, an invalid escape).
-fn query_pairs(target: &str) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + '_ {
-    // A request target has no fragment: Go (`url.ParseRequestURI`) keeps a `#`
-    // in the query.
-    let query = target.split_once('?').map_or("", |(_, q)| q);
+/// The decoded first value of `key` in a query (Go `url.ParseQuery(query).Get(key)`),
+/// as bytes, which need not be UTF-8.
+pub(crate) fn query_get(query: &str, key: &str) -> Option<Vec<u8>> {
+    query_pairs(query).find(|(k, _)| k == key.as_bytes()).map(|(_, v)| v)
+}
+
+/// The decoded pairs of a query in order, skipping those Go's `url.ParseQuery`
+/// rejects (a `;`, an invalid escape).
+fn query_pairs(query: &str) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + '_ {
     query.split('&').filter(|pair| !pair.is_empty() && !pair.contains(';')).filter_map(|pair| {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        Some((query_unescape(key)?, query_unescape(value)?))
+        Some((unescape(key, true)?, unescape(value, true)?))
     })
 }
 
@@ -347,9 +351,18 @@ fn lossy(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-/// Go `url.QueryUnescape`: the decoded bytes (`None` on an invalid escape).
-fn query_unescape(s: &str) -> Option<Vec<u8>> {
-    if !s.contains(['%', '+']) {
+/// Decodes the `%XX` escapes of a request path (Go's `URL.Path`) or of URL
+/// credentials, to bytes, which need not be UTF-8. A string with an invalid
+/// escape is kept as written: Go's server answers a request path with one
+/// `400` before any handler sees it, and so does this server.
+pub(crate) fn percent_decode(s: &str) -> Vec<u8> {
+    unescape(s, false).unwrap_or_else(|| s.as_bytes().to_vec())
+}
+
+/// Go's `unescape`: `%XX` escapes (two hex digits, no sign) and, in a query
+/// component (`url.QueryUnescape`), `+` as a space; `None` on an invalid escape.
+fn unescape(s: &str, plus: bool) -> Option<Vec<u8>> {
+    if !s.contains('%') && !(plus && s.contains('+')) {
         return Some(s.as_bytes().to_vec());
     }
     let bytes = s.as_bytes();
@@ -358,14 +371,11 @@ fn query_unescape(s: &str) -> Option<Vec<u8>> {
     while i < bytes.len() {
         match bytes[i] {
             b'%' => {
-                // Two hex digits (`from_str_radix` alone would accept a sign, e.g. `%+f`).
-                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?)
-                    .ok()
-                    .filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()))?;
-                out.push(u8::from_str_radix(hex, 16).ok()?);
+                let hex = |at: usize| bytes.get(at).and_then(|&c| char::from(c).to_digit(16));
+                out.push((hex(i + 1)? << 4 | hex(i + 2)?) as u8);
                 i += 3;
             }
-            b'+' => {
+            b'+' if plus => {
                 out.push(b' ');
                 i += 1;
             }
@@ -447,6 +457,16 @@ mod tests {
         assert_eq!("a b\u{f}", query_param("/events?stream=a+b%0F", "stream"));
         // Request targets have no fragment (Go keeps `#` in the query).
         assert_eq!("a#frag", query_param("/events?stream=a#frag", "stream"));
+    }
+
+    /// Paths and URL credentials: escapes decode to bytes, which need not be
+    /// UTF-8, and `+` stays; a string with an invalid escape is kept as written.
+    #[test]
+    fn percent_decodes_paths() {
+        assert_eq!(b"/a b+c/\xff".to_vec(), percent_decode("/a%20b+c/%FF"));
+        assert_eq!(b"/a%2/%41".to_vec(), percent_decode("/a%2/%41"));
+        assert_eq!(b"/a%+1".to_vec(), percent_decode("/a%+1"));
+        assert_eq!(b"/plain".to_vec(), percent_decode("/plain"));
     }
 
     #[test]
