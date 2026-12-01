@@ -129,6 +129,21 @@ struct Prepared {
     cors_hosts: Option<http_server::AllowedOrigins>,
 }
 
+impl Prepared {
+    /// Derives the authorization token (from `secret_base` when there is no
+    /// secret, stored as the secret) and the CORS settings; true when the
+    /// secret was generated now.
+    fn derive(conf: &mut HttpConfig) -> (Self, bool) {
+        let generated = conf.secret.is_empty() && !conf.secret_base.is_empty();
+        if generated {
+            conf.secret = MessageVerifier::new(&conf.secret_base).sign(BROADCAST_KEY_PHRASE.as_bytes());
+        }
+        let auth_header = if conf.secret.is_empty() { String::new() } else { format!("Bearer {}", conf.secret) };
+        let cors_hosts = conf.add_cors_headers.then(|| http_server::AllowedOrigins::new(&conf.cors_hosts));
+        (Prepared { auth_header, cors_hosts }, generated)
+    }
+}
+
 /// What the startup record of the endpoint says when it requires no
 /// authorization.
 const OPEN_BROADCAST_ENDPOINT: &str = "anyone who can reach it can broadcast to any stream and disconnect \
@@ -160,28 +175,31 @@ pub struct HttpBroadcaster {
 }
 
 impl HttpBroadcaster {
+    /// The endpoint for `config`: it requires the authorization the
+    /// configuration asks for from the start, also when served without
+    /// [`HttpBroadcaster::prepare`].
     pub fn new(node: Arc<dyn Handler>, config: &HttpConfig) -> Self {
+        let (prepared, _) = Prepared::derive(&mut config.clone());
         Self {
             inner: Arc::new(HttpInner {
                 node,
                 conf: Mutex::new(config.clone()),
-                prepared: RwLock::new(Prepared::default()),
+                prepared: RwLock::new(prepared),
                 body_timeout: http_server::BODY_READ_TIMEOUT,
             }),
             server: Mutex::new(None),
         }
     }
 
-    /// Derives the authorization token and CORS settings (upstream `Prepare`).
+    /// Derives the authorization token and CORS settings (upstream `Prepare`),
+    /// and logs a token generated from the application secret.
     pub fn prepare(&self) -> Result<(), BroadcastError> {
         let mut conf = self.inner.conf.lock().unwrap_or_else(|e| e.into_inner());
-        if conf.secret.is_empty() && !conf.secret_base.is_empty() {
-            conf.secret = MessageVerifier::new(&conf.secret_base).sign(BROADCAST_KEY_PHRASE.as_bytes());
+        let (prepared, generated) = Prepared::derive(&mut conf);
+        if generated {
             log(Level::Info, "auto-generated authorization secret from the application secret", &[]);
         }
-        let auth_header = if conf.secret.is_empty() { String::new() } else { format!("Bearer {}", conf.secret) };
-        let cors_hosts = conf.add_cors_headers.then(|| http_server::AllowedOrigins::new(&conf.cors_hosts));
-        *self.inner.prepared.write().unwrap_or_else(|e| e.into_inner()) = Prepared { auth_header, cors_hosts };
+        *self.inner.prepared.write().unwrap_or_else(|e| e.into_inner()) = prepared;
         Ok(())
     }
 
@@ -702,6 +720,33 @@ mod tests {
         assert_eq!(Some("POST, OPTIONS"), preflight.header("access-control-allow-methods"));
         assert_eq!(1, recorder.0.lock().unwrap().len());
         server.shutdown();
+    }
+
+    /// A broadcaster served without `prepare` (a library caller mounting
+    /// its handler) requires the authorization its configuration asks for,
+    /// a secret or one derived from the application secret.
+    #[test]
+    fn an_unprepared_endpoint_requires_its_authorization() {
+        for (secret, secret_base) in [("s3cr3t", ""), ("", "app-secret")] {
+            let recorder = Arc::new(Recorder::default());
+            let mut config = HttpConfig::new();
+            config.secret = secret.into();
+            config.secret_base = secret_base.into();
+            let broadcaster = HttpBroadcaster::new(Arc::clone(&recorder) as Arc<dyn Handler>, &config);
+            let request = |authorization: &str| HttpRequest {
+                method: "POST".into(),
+                headers: vec![("Authorization".into(), authorization.into())],
+                body: b"{\"stream\":\"a\"}".to_vec(),
+            };
+            assert_eq!(401, broadcaster.handle(&request("")), "{secret:?} {secret_base:?}");
+            let token = if secret.is_empty() {
+                MessageVerifier::new(secret_base).sign(BROADCAST_KEY_PHRASE.as_bytes())
+            } else {
+                secret.to_owned()
+            };
+            assert_eq!(201, broadcaster.handle(&request(&format!("Bearer {token}"))));
+            assert_eq!(1, recorder.0.lock().unwrap().len());
+        }
     }
 
     /// The startup record says whether broadcasts need authorization: at info
