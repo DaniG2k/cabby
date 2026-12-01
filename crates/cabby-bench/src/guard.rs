@@ -12,7 +12,9 @@
 //! ceilings are below those limits: a scenario never runs without limits, and the
 //! guard stops it before the container's limits are reached. It then starts the
 //! scenario command, finds the server process by its command name
-//! (`/proc/<pid>/comm`, `cabby` by default) and samples it every `--interval`:
+//! (`/proc/<pid>/comm`, `cabby` by default; the kernel keeps the first 15 bytes
+//! of a name, so a longer `--process` matches by those) and samples it every
+//! `--interval`:
 //! threads (`Threads` in `/proc/<pid>/status`), resident memory (`VmRSS`), open
 //! file descriptors (`/proc/<pid>/fd`) and CPU time (`/proc/<pid>/stat`), plus
 //! the container's `pids.current` and `memory.current`.
@@ -23,7 +25,8 @@
 //! and exits with [`EXIT_CEILING`] or [`EXIT_TIMEOUT`]. As the container's first
 //! process, its exit also ends every process left in the container. Otherwise it
 //! exits with the scenario's exit code. The peaks, the CPU time and the reason
-//! for a stop go to `--out` as JSON ([`GuardReport`]).
+//! for a stop go to `--out` as JSON ([`GuardReport`]). A run in which no server
+//! process was seen gets a warning on stderr: the server's ceilings never applied.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -306,14 +309,25 @@ fn container_now() -> (u64, u64) {
     )
 }
 
-/// Processes named `name` (`/proc/<pid>/comm`), other than this one.
+/// The bytes of a command name the kernel keeps (`TASK_COMM_LEN` less the NUL).
+const COMM_LEN: usize = 15;
+
+/// Whether `/proc/<pid>/comm` text names process `name`: the kernel cuts a
+/// command name to its first [`COMM_LEN`] bytes, so a longer name matches by those.
+pub fn comm_matches(comm: &[u8], name: &str) -> bool {
+    let comm = comm.strip_suffix(b"\n").unwrap_or(comm);
+    let name = name.as_bytes();
+    comm == &name[..name.len().min(COMM_LEN)]
+}
+
+/// Processes named `name` ([`comm_matches`]), other than this one.
 fn find_processes(name: &str) -> Vec<u32> {
     let me = std::process::id();
     let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
     let mut pids: Vec<u32> = dir
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|pid| *pid != me && read(&format!("/proc/{pid}/comm")).is_some_and(|c| c.trim_end() == name))
+        .filter(|pid| *pid != me && std::fs::read(format!("/proc/{pid}/comm")).is_ok_and(|c| comm_matches(&c, name)))
         .collect();
     pids.sort_unstable();
     pids
@@ -510,7 +524,20 @@ fn watch(cfg: &GuardConfig, (pids, memory): (u64, u64), child: &mut Child, stder
     r.oom_kills = read_first(&["/sys/fs/cgroup/memory.events", "/sys/fs/cgroup/memory/memory.oom_control"])
         .map_or(0, |t| oom_kills(&t));
     r.elapsed_seconds = start.elapsed().as_secs_f64();
+    if let Some(w) = unwatched(&r) {
+        let _ = writeln!(stderr, "cabby-bench guard: {w}");
+    }
     r
+}
+
+/// The warning for a run in which no server process was seen.
+fn unwatched(r: &GuardReport) -> Option<String> {
+    r.server_pids.is_empty().then(|| {
+        format!(
+            "no process named {:?} was seen during the run: the --max-threads and --max-rss-mb ceilings did not apply",
+            r.process
+        )
+    })
 }
 
 #[cfg(test)]
@@ -646,5 +673,24 @@ mod tests {
             assert!(v.get(key).is_some(), "{key} missing: {v}");
         }
         assert_eq!("threads", v["stopped"]["reason"]);
+    }
+
+    /// The kernel keeps the first 15 bytes of a command name: a longer
+    /// `--process` matches by those, a shorter one only exactly.
+    #[test]
+    fn command_names_match_as_the_kernel_keeps_them() {
+        assert!(comm_matches(b"cabby\n", "cabby"));
+        assert!(!comm_matches(b"cabby-bench\n", "cabby"));
+        assert!(!comm_matches(b"cabby\n", "cabby-bench"));
+        assert!(comm_matches(b"anycable-go-1.6\n", "anycable-go-1.6.22"));
+        assert!(!comm_matches(b"anycable-go-1.7\n", "anycable-go-1.6.22"));
+        assert!(comm_matches(b"exactly-15-byte\n", "exactly-15-byte"));
+    }
+
+    #[test]
+    fn a_run_without_the_server_is_reported() {
+        let r = GuardReport { process: "anycable-go".into(), ..GuardReport::default() };
+        assert!(unwatched(&r).is_some_and(|w| w.starts_with("no process named \"anycable-go\" was seen")));
+        assert_eq!(None, unwatched(&GuardReport { server_pids: vec![42], ..r }));
     }
 }
