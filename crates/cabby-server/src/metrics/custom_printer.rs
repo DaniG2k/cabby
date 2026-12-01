@@ -172,8 +172,12 @@ impl IntervalWriter for RubyPrinter {
         }
     }
 
-    /// Upstream `Stop` does nothing; the VM thread ends with the printer.
-    fn stop(&self) {}
+    /// Lets the VM thread end once it has formatted what it was already
+    /// handed: no snapshot comes once the metrics stop, so the thread and its
+    /// VM need not wait for the printer to be dropped.
+    fn stop(&self) {
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
 
     /// Hands the interval snapshot to the VM thread; a snapshot it has not
     /// formatted yet is replaced (D-124).
@@ -335,6 +339,28 @@ mod tests {
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "and only one");
         let pending = printer.pending.lock().unwrap().take();
         assert_eq!(Some(999), pending.and_then(|s| s.get("n").copied()), "the newest snapshot waits");
+    }
+
+    /// Stopping the printer closes its VM thread's channel once the wakeup
+    /// already sent is read, so the thread ends; a write after the stop wakes
+    /// nothing. Before, the thread and its VM stayed until the printer was
+    /// dropped.
+    #[test]
+    fn a_stopped_printer_lets_its_vm_thread_end() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let printer = RubyPrinter {
+            path: "formatter.rb".into(),
+            tx: Mutex::new(Some(tx)),
+            pending: Slot::default(),
+            emit: Arc::new(|_: &str| {}),
+        };
+        printer.write(&gauge_metrics(1)).expect("write");
+
+        printer.stop();
+        printer.write(&gauge_metrics(2)).expect("a write after the stop");
+
+        assert!(matches!(rx.try_recv(), Ok(Msg::Print)), "the wakeup sent before the stop is read");
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)), "then the channel ends");
     }
 
     /// D-124 with the VM: a formatter whose `call` takes 0.3 s formats the
