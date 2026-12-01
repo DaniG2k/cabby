@@ -3,10 +3,12 @@
 //! With a multi-node pub/sub (Redis, Postgres) a node's first subscription to
 //! a stream becomes active asynchronously, after the session is registered in
 //! the hub. A message published before it is active never reaches the node,
-//! though the client may already have its `confirm_subscription`. So a
-//! command that adds streams waits, before its transmissions are sent, until
-//! the subscriber reports those streams active ([`Activations`]), at most
-//! [`ACTIVATION_TIMEOUT`]; then it goes on as before, with a warning.
+//! though the client may already have its `confirm_subscription` (or, for a
+//! restored session, its welcome). So a command that adds streams waits,
+//! before its transmissions are sent, until the subscriber reports those
+//! streams active ([`Activations`]), at most [`ACTIVATION_TIMEOUT`]; then it
+//! goes on as before, with a warning. A restore waits likewise for the
+//! streams it subscribes to again, before the welcome.
 //!
 //! Nothing waits for a stream the subscriber does not report (a stream the
 //! node is already subscribed to, a subscriber without a connection, or one
@@ -43,7 +45,10 @@ fn wait_with(activations: &Activations, s: &Session, streams: &[String], timeout
 mod tests {
     use std::time::Instant;
 
+    use cabby_core::common::Status;
+
     use super::super::test_support::{Fixture, wait_until};
+    use super::super::{CLOSE_ABNORMAL_CLOSURE, SessionOption};
     use super::*;
 
     /// D-105: the confirmation of a subscription is sent once the stream's
@@ -109,6 +114,43 @@ mod tests {
         f.conn("a").wait_frames(1);
         assert_eq!(vec!["confirm_subscription:chat".to_owned()], f.conn("a").frames());
         assert!(f.activations().any_pending(&["chat".to_owned()]));
+    }
+
+    /// D-105: a restored session is welcomed once the pub/sub subscriptions of
+    /// the streams it subscribes to again are active, and a message published
+    /// after the welcome is delivered. The previous session left the node
+    /// with its stream, so the restore subscribes to it anew.
+    #[test]
+    fn deviation_d105_a_restored_session_is_welcomed_once_its_streams_are_active() {
+        let f = Fixture::with_history();
+        // Sessions that use the session cache.
+        let cached = || SessionOption::KeepaliveIntervals {
+            sessions_ttl: Duration::from_secs(60),
+            presence_ttl: Duration::ZERO,
+        };
+        let previous = f.client("a", vec![cached()]);
+        f.node.authenticated(&previous, "a");
+        f.pubsub.activate("chat");
+        f.spawn_subscribe(&previous, "chat", None).join().unwrap();
+        previous.disconnect("", CLOSE_ABNORMAL_CLOSURE);
+
+        let s = f.client("b", vec![cached(), SessionOption::PrevSid("a".into())]);
+        let restore = {
+            let (node, s) = (f.node.clone(), s.clone());
+            std::thread::spawn(move || node.authenticate(&s, &[]).map(|res| res.map(|res| res.status)))
+        };
+        wait_until("the restore subscribes again", || f.pubsub.subscribe_calls("chat") == 2);
+        wait_until("the restore waits, or returns", || f.activations().waiting() > 0 || restore.is_finished());
+        assert!(!restore.is_finished(), "the session was welcomed before its pub/sub subscription was active");
+        // Published before the subscription is active: lost, as with Redis.
+        f.pubsub.publish("chat", "before");
+        assert_eq!(Vec::<String>::new(), f.conn("b").frames());
+
+        f.pubsub.activate("chat");
+        assert_eq!(Ok(Some(Status::Success)), restore.join().unwrap());
+        f.pubsub.publish("chat", "after");
+        f.conn("b").wait_frames(2);
+        assert_eq!(vec!["welcome:".to_owned(), "message:after@2".to_owned()], f.conn("b").frames());
     }
 
     /// Nothing waits for a stream that is not pending, and a pending stream

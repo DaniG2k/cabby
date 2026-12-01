@@ -297,6 +297,12 @@ Differences from the AnyCable Go server are listed by ID in
 - With the NATS and Postgres brokers, a session cache touch that failed left no trace in the logs.
   Failed touches are now logged as `session cache touches failed`, at most once every 10 seconds,
   with how many failed since the last line and the first error.
+- Redis and Postgres pub/sub (`--pubsub=redis`, `--pubsub=postgres`): a restored session now gets
+  every message published after its welcome. The welcome (`restored: true`) was sent as soon as
+  the session subscribed to its streams again, and when the server had no other client on one of
+  them, a message another server published in the next few milliseconds was lost. The welcome now
+  waits until those streams' pub/sub subscriptions are active, at most 1 s, as a subscription's
+  confirmation does (D-105).
 
 ### Fixed (new defaults)
 

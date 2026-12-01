@@ -1196,6 +1196,7 @@ impl Node {
         // What the entry was authenticated with, to give it back.
         let cache = CacheWrite { identifiers: entry.ids.clone(), authenticated_at: entry.authenticated_at };
 
+        let mut resubscribed = Vec::new();
         {
             let _reg = s.registration();
             // A session that closed meanwhile is not registered, and holds
@@ -1224,10 +1225,14 @@ impl Node {
                     for stream in streams {
                         let stream_id = broker.subscribe(&stream);
                         self.hub.subscribe_session(s, &stream_id, &identifier);
+                        resubscribed.push(stream);
                     }
                 }
             }
         }
+
+        // D-105: the welcome goes once the streams' pub/sub subscriptions are active.
+        super::activation::wait_for_streams(&self.activations, s, &resubscribed);
 
         // Presence the previous session held follows it (D-143).
         let env = s.get_env();

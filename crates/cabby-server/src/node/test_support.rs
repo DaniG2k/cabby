@@ -282,9 +282,17 @@ impl Fixture {
 
     /// An authenticated session `sid`.
     pub fn session(&self, sid: &str) -> Arc<Session> {
+        let s = self.client(sid, Vec::new());
+        self.node.authenticated(&s, sid);
+        s
+    }
+
+    /// A session `sid` over a recording connection ([`Fixture::conn`]), with
+    /// `opts`, not authenticated yet.
+    pub fn client(&self, sid: &str, opts: Vec<SessionOption>) -> Arc<Session> {
         let rec = Arc::new(Rec::default());
         lock(&self.conns).insert(sid.to_owned(), rec.clone());
-        self.session_over(sid, Arc::new(RecConn(rec)), Vec::new())
+        Session::new(&self.node, Arc::new(RecConn(rec)), "/cable", None, sid, opts)
     }
 
     /// An authenticated session `sid` over `conn`, with `opts`.
