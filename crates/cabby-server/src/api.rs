@@ -11,7 +11,7 @@ use cabby_core::logger::Logger;
 use cabby_core::toml_config::toml_quote;
 use cabby_core::{log_debug, log_error};
 
-use crate::server::{AllowedOrigins, CORS_ALLOW_HEADERS, CORS_ALLOW_METHODS, percent_decode};
+use crate::server::{AllowedOrigins, percent_decode, write_cors_headers};
 
 /// Upstream `defaultAPIPath`.
 pub const DEFAULT_API_PATH: &str = "/api";
@@ -188,11 +188,6 @@ impl HttpResponse {
         self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
         self.headers.push((name.to_owned(), value.to_owned()));
     }
-
-    /// Go `w.Header().Add(name, value)`.
-    fn add_header(&mut self, name: &str, value: &str) {
-        self.headers.push((name.to_owned(), value.to_owned()));
-    }
 }
 
 /// Accepts broadcast payloads (upstream `broadcast.Handler`).
@@ -303,7 +298,11 @@ impl Server {
     fn publish_check(&self, req: &HttpRequest) -> Check {
         let mut resp = HttpResponse::default();
         if let Some(hosts) = &self.cors_hosts {
-            write_cors_headers(&mut resp, req, hosts);
+            let mut cors = http::HeaderMap::new();
+            write_cors_headers(&mut cors, req.header("Origin").unwrap_or_default(), hosts);
+            resp.headers.extend(cors.iter().map(|(name, value)| {
+                (name.as_str().to_owned(), String::from_utf8_lossy(value.as_bytes()).into_owned())
+            }));
             if req.method == "OPTIONS" {
                 resp.status = 200;
                 return Check::Done(resp);
@@ -417,22 +416,6 @@ fn not_found() -> HttpResponse {
 /// The API server's logger (upstream `l.With("context", "api")`).
 pub fn api_logger() -> Logger {
     Logger::default().with("context", "api")
-}
-
-/// Upstream `server.WriteCORSHeaders`.
-fn write_cors_headers(resp: &mut HttpResponse, req: &HttpRequest, origins: &AllowedOrigins) {
-    if origins.allows_any() {
-        resp.set_header("Access-Control-Allow-Origin", "*");
-    } else {
-        resp.add_header("Vary", "Origin");
-        let origin = req.header("Origin").unwrap_or_default();
-        if origins.allows(origin) {
-            resp.set_header("Access-Control-Allow-Origin", &origin.to_lowercase());
-        }
-    }
-    resp.set_header("Access-Control-Allow-Methods", CORS_ALLOW_METHODS);
-    resp.set_header("Access-Control-Allow-Credentials", "true");
-    resp.set_header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
 }
 
 /// The stream of a `.../presence/<stream>/users` path (upstream regexp

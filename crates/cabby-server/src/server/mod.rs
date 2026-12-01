@@ -24,8 +24,8 @@ pub use http_server::{
 };
 pub use request::{
     CORS_ALLOW_HEADERS, CORS_ALLOW_METHODS, DefaultHeadersExtractor, HEALTH_MESSAGE, HeadersExtractor, HttpRequest,
-    HttpResponse, NotUtf8, REMOTE_ADDR_HEADER, RequestError, RequestInfo, fetch_uid, health_handler, query_param,
-    query_param_utf8, write_cors_headers,
+    HttpResponse, NotUtf8, REMOTE_ADDR_HEADER, RequestError, RequestInfo, SharedHeadersExtractor, fetch_uid,
+    health_handler, query_param, query_param_utf8, write_cors_headers,
 };
 pub(crate) use request::{logged_protocols, percent_decode, query_get};
 #[cfg(test)]

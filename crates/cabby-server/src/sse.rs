@@ -802,8 +802,7 @@ fn new_sse_session(
 
 // ------------------------------------------------------------------ handler
 
-/// Headers extractor shared with the handler's threads.
-pub type SharedHeadersExtractor = Arc<dyn HeadersExtractor + Send + Sync>;
+pub use crate::server::SharedHeadersExtractor;
 
 /// The SSE endpoint (upstream `SSEHandler`).
 pub struct Handler {

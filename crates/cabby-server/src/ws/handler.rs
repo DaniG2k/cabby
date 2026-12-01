@@ -28,8 +28,7 @@ pub type SessionCallback = Box<dyn FnOnce() + Send>;
 /// logged.
 pub type SessionHandler = Arc<dyn Fn(WsConnection, RequestInfo, SessionCallback) -> Result<(), String> + Send + Sync>;
 
-/// Headers extractor shared with the upgrade tasks.
-pub type SharedHeadersExtractor = Arc<dyn HeadersExtractor + Send + Sync>;
+pub use crate::server::SharedHeadersExtractor;
 
 struct Inner {
     /// Upstream `l.With("context", "ws")`.

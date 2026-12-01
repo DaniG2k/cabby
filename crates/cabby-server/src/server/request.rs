@@ -2,6 +2,7 @@
 //! CORS (upstream `server/{health_handler,headers_extractor,request_info,cors}.go`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use cabby_core::logger::LogFilter;
 
@@ -79,6 +80,9 @@ pub fn health_handler(_req: &HttpRequest) -> HttpResponse {
 pub trait HeadersExtractor {
     fn extract_headers(&self, req: &HttpRequest) -> HashMap<String, String>;
 }
+
+/// A headers extractor shared with the endpoints' tasks and threads.
+pub type SharedHeadersExtractor = Arc<dyn HeadersExtractor + Send + Sync>;
 
 /// The WebSocket subprotocol prefix that carries a token (upstream).
 const ANYCABLE_TOKEN_PROTOCOL: &str = "anycable-token.";

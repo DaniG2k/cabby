@@ -1195,8 +1195,7 @@ impl Connection for PollConnection {
 
 // ------------------------------------------------------------------ handler
 
-/// Headers extractor shared with the handler's threads.
-pub type SharedHeadersExtractor = Arc<dyn HeadersExtractor + Send + Sync>;
+pub use crate::server::SharedHeadersExtractor;
 
 /// The Durable Streams HTTP endpoint (upstream `DSHandler`).
 pub struct Handler {
