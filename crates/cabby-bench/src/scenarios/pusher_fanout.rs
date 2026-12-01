@@ -17,13 +17,12 @@
 //! stamped (`{"t":<ns>}`), and the clients time each delivery. The summary has
 //! the delivery latency (overall, by phase within the second and per 100 ms
 //! window), delivered/expected counts and the server's CPU time over the window.
-//! Exit codes: 0 every broadcast reached every subscriber, 1 otherwise, 2 flag
+//! Exit codes: 0 every broadcast reached every subscriber once, 1 otherwise, 2 flag
 //! error.
 
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::load::{self, Post, Proto, ServerWindow, Timeline};
@@ -281,7 +280,7 @@ fn run_with_config(cfg: &RunConfig, stdout: &mut dyn Write, stderr: &mut dyn Wri
         cpu: crate::resources::cpu_time(&pid).unwrap_or_default().saturating_sub(cpu_start),
         seconds: window.elapsed().as_secs_f64(),
     };
-    let delivered = timeline.delivered.load(Ordering::Relaxed);
+    let deliveries = timeline.deliveries();
     let peaks = monitor.stop();
 
     out.push_str(&format!("clients={}\n", cfg.clients));
@@ -293,8 +292,7 @@ fn run_with_config(cfg: &RunConfig, stdout: &mut dyn Write, stderr: &mut dyn Wri
     out.push_str(&format!("failed_posts={}\n", published.failed));
     out.push_str(&format!("late_ticks={}\n", published.late));
     out.push_str(&format!("window_seconds={:.2}\n", published.seconds));
-    out.push_str(&format!("expected={}\n", published.expected));
-    out.push_str(&format!("delivered={delivered}\n"));
+    deliveries.write(&mut out, published.expected);
     timeline.write(&mut out, "latency");
     server_window.write(&mut out);
     out.push_str(&format!("peak_server_threads={}\n", peaks.threads));
@@ -311,7 +309,7 @@ fn run_with_config(cfg: &RunConfig, stdout: &mut dyn Write, stderr: &mut dyn Wri
     });
     let _ = server.shutdown();
     let server_ok = super::write_server_exit(stdout, &server);
-    if !ok || !server_ok || delivered < published.expected || published.failed > 0 { 1 } else { 0 }
+    if !ok || !server_ok || !deliveries.complete(published.expected) || published.failed > 0 { 1 } else { 0 }
 }
 
 #[cfg(test)]

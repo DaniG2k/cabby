@@ -19,7 +19,8 @@
 //! the second and per 100 ms window (`latency_phase_*`, `latency_window_*`), so a
 //! pause that comes back once a second stands out; `history_*` is the time from a
 //! history request to its `confirm_history`. Exit codes: 0 every broadcast reached
-//! every reader and every history request was confirmed, 1 otherwise, 2 flag error.
+//! every reader once and every history request was confirmed, 1 otherwise, 2 flag
+//! error.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -365,7 +366,7 @@ fn run_with_config(cfg: &RunConfig, stdout: &mut dyn Write, stderr: &mut dyn Wri
         cpu: crate::resources::cpu_time(&pid).unwrap_or_default().saturating_sub(cpu_start),
         seconds: window.elapsed().as_secs_f64(),
     };
-    let delivered = timeline.delivered.load(Ordering::Relaxed);
+    let deliveries = timeline.deliveries();
     block_on(async {
         for t in history_tasks {
             let _ = tokio::time::timeout(Duration::from_secs(40), t).await;
@@ -388,8 +389,7 @@ fn run_with_config(cfg: &RunConfig, stdout: &mut dyn Write, stderr: &mut dyn Wri
     out.push_str(&format!("failed_posts={}\n", published.failed));
     out.push_str(&format!("late_ticks={}\n", published.late));
     out.push_str(&format!("window_seconds={:.2}\n", published.seconds));
-    out.push_str(&format!("expected={}\n", published.expected));
-    out.push_str(&format!("delivered={delivered}\n"));
+    deliveries.write(&mut out, published.expected);
     timeline.write(&mut out, "latency");
     let hs = history.latency.snapshot();
     out.push_str(&format!("history_requests={}\n", history.sent.load(Ordering::Relaxed)));
@@ -413,7 +413,11 @@ fn run_with_config(cfg: &RunConfig, stdout: &mut dyn Write, stderr: &mut dyn Wri
     let _ = server.shutdown();
     let server_ok = super::write_server_exit(stdout, &server);
     let history_ok = history.sent.load(Ordering::Relaxed) == history.confirmed.load(Ordering::Relaxed);
-    if !ok || !server_ok || delivered < published.expected || published.failed > 0 || !history_ok { 1 } else { 0 }
+    if !ok || !server_ok || !deliveries.complete(published.expected) || published.failed > 0 || !history_ok {
+        1
+    } else {
+        0
+    }
 }
 
 #[cfg(test)]

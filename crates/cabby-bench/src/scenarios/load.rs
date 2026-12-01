@@ -5,8 +5,13 @@
 //!
 //! Every timed broadcast carries its dispatch time on the harness's monotonic
 //! clock, `{"t":<ns>}` ([`stamped`]); a reader finds it in an Action Cable message
-//! (`"t":`) and in a Pusher event, whose data is a JSON string (`\"t\":`).
+//! (`"t":`) and in a Pusher event, whose data is a JSON string (`\"t\":`). No two
+//! broadcasts carry the same stamp, so a frame that arrives twice on one
+//! connection is a duplicate delivery ([`Timeline::receive`]): it counts once, and
+//! as a duplicate, and cannot hide a lost delivery.
 
+use std::collections::HashSet;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -46,8 +51,35 @@ pub(crate) struct Timeline {
     /// Worst latency (ns) of each window since `start_ns`.
     windows: Vec<AtomicU64>,
     start_ns: u64,
+    /// Distinct deliveries.
     pub delivered: AtomicU64,
+    /// Frames a connection had already received.
+    duplicates: AtomicU64,
 }
+
+/// [`Timeline`]'s delivery counts at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Deliveries {
+    pub delivered: u64,
+    pub duplicates: u64,
+}
+
+impl Deliveries {
+    /// The `expected`, `delivered` and `duplicates` summary lines.
+    pub fn write(&self, out: &mut String, expected: u64) {
+        out.push_str(&format!("expected={expected}\n"));
+        out.push_str(&format!("delivered={}\n", self.delivered));
+        out.push_str(&format!("duplicates={}\n", self.duplicates));
+    }
+
+    /// Whether every expected delivery arrived, none of them twice.
+    pub fn complete(&self, expected: u64) -> bool {
+        self.delivered >= expected && self.duplicates == 0
+    }
+}
+
+/// The frames one connection received (64-bit hashes), for [`Timeline::receive`].
+pub(crate) type Seen = HashSet<u64>;
 
 impl Timeline {
     /// A timeline covering `span` from now (later deliveries count overall and by
@@ -60,6 +92,27 @@ impl Timeline {
             windows: (0..n).map(|_| AtomicU64::new(0)).collect(),
             start_ns: now_ns(),
             delivered: AtomicU64::new(0),
+            duplicates: AtomicU64::new(0),
+        }
+    }
+
+    /// Takes a frame one connection received (`seen`: the frames it received
+    /// before): a stamped frame is recorded the first time and counted as a
+    /// duplicate after. Returns whether it was stamped.
+    pub fn receive(&self, seen: &mut Seen, text: &str) -> bool {
+        let Some(sent) = stamp(text) else { return false };
+        if seen.insert(BuildHasherDefault::<DefaultHasher>::default().hash_one(text)) {
+            self.record(sent);
+        } else {
+            self.duplicates.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    }
+
+    pub fn deliveries(&self) -> Deliveries {
+        Deliveries {
+            delivered: self.delivered.load(Ordering::Relaxed),
+            duplicates: self.duplicates.load(Ordering::Relaxed),
         }
     }
 
@@ -129,9 +182,13 @@ pub(crate) fn write_latency(out: &mut String, name: &str, h: &HistogramSnapshot)
 
 // ------------------------------------------------------------------ payloads
 
-/// A stamped payload: `{"t":<now ns>}`.
+/// A stamped payload: `{"t":<now ns>}`. Stamps strictly increase, so no two
+/// broadcasts carry the same one.
 pub(crate) fn stamped() -> String {
-    format!("{{\"t\":{}}}", now_ns())
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = now_ns();
+    let prev = LAST.update(Ordering::Relaxed, Ordering::Relaxed, |last| now.max(last + 1));
+    format!("{{\"t\":{}}}", now.max(prev + 1))
 }
 
 /// The dispatch time stamped in a received frame of either protocol.
@@ -295,6 +352,7 @@ pub(crate) async fn open_many(proto: &Proto, port: u16, subsets: &[Vec<String>])
 /// `timeline` and answering Pusher pings.
 pub(crate) async fn read(ws: Ws, timeline: Arc<Timeline>, stop: tokio_util::sync::CancellationToken) {
     let (mut tx, mut rx) = ws.split();
+    let mut seen = Seen::new();
     loop {
         let msg = tokio::select! {
             () = stop.cancelled() => break,
@@ -302,9 +360,7 @@ pub(crate) async fn read(ws: Ws, timeline: Arc<Timeline>, stop: tokio_util::sync
         };
         match msg {
             Some(Ok(Message::Text(t))) => {
-                if let Some(sent) = stamp(&t) {
-                    timeline.record(sent);
-                } else if t.contains(pusher::PING) {
+                if !timeline.receive(&mut seen, &t) && t.contains(pusher::PING) {
                     let _ = tx.send(Message::text(pusher::PONG_FRAME)).await;
                 }
             }
@@ -542,5 +598,34 @@ mod tests {
             r#"{"command":"history","identifier":"{\"channel\":\"$pubsub\",\"stream_name\":\"s\"}","history":{"since":5}}"#,
             command("history", &identifier("s"), ",\"history\":{\"since\":5}")
         );
+    }
+
+    /// A frame that arrives twice on one connection counts once, and as a
+    /// duplicate: it does not make up for a lost delivery. The same broadcast on
+    /// another channel is another delivery.
+    #[test]
+    fn a_repeated_frame_is_a_duplicate_not_a_delivery() {
+        let t = Timeline::new(Duration::from_secs(1));
+        let mut seen = Seen::new();
+        let on_c1 = r#"{"event":"bench","channel":"c1","data":"{\"t\":7}"}"#;
+        let on_c2 = r#"{"event":"bench","channel":"c2","data":"{\"t\":7}"}"#;
+        for frame in [on_c1, on_c1, on_c2] {
+            assert!(t.receive(&mut seen, frame));
+        }
+        assert!(!t.receive(&mut seen, r#"{"event":"pusher:ping","data":{}}"#));
+        let d = t.deliveries();
+        assert_eq!(Deliveries { delivered: 2, duplicates: 1 }, d);
+        assert!(!d.complete(3), "a lost delivery is not hidden");
+        assert!(!d.complete(2), "a duplicate fails the run");
+        assert!(Deliveries { delivered: 2, duplicates: 0 }.complete(2));
+        let mut out = String::new();
+        d.write(&mut out, 3);
+        assert_eq!("expected=3\ndelivered=2\nduplicates=1\n", out);
+    }
+
+    #[test]
+    fn stamps_strictly_increase() {
+        let stamps: Vec<u64> = (0..1000).map(|_| stamp(&stamped()).expect("stamped")).collect();
+        assert!(stamps.windows(2).all(|w| w[0] < w[1]), "{stamps:?}");
     }
 }
