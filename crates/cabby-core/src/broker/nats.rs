@@ -778,12 +778,16 @@ impl Inner {
         }
     }
 
+    /// Keeps `task` for [`Inner::close`] to abort; aborts it if the broker is
+    /// closed. `closed` is read under the lock `close` drains the tasks with,
+    /// so a task is never kept after that.
     fn track(&self, task: AbortHandle) {
+        let mut tasks = lock(&self.tasks);
         if self.closed.load(Ordering::SeqCst) {
+            drop(tasks);
             task.abort();
             return;
         }
-        let mut tasks = lock(&self.tasks);
         tasks.retain(|t| !t.is_finished());
         tasks.push(task);
     }
@@ -1221,8 +1225,9 @@ impl Inner {
         let client = js.js.client();
         let old = lock(&state.name).clone();
         for attempt in 0u32.. {
+            // A broker shut down (or gone) never connects again.
+            let inner = inner.upgrade().filter(|i| !i.closed.load(Ordering::SeqCst))?;
             if client.connection_state() == State::Connected {
-                let inner = inner.upgrade().filter(|i| !i.closed.load(Ordering::SeqCst))?;
                 match inner.open_consumer(js, stream, Some(copied_from), state).await {
                     Ok(opened) => {
                         let _ = js.js.delete_consumer_from_stream(&old, format!("{STREAM_PREFIX}{stream}")).await;
@@ -1231,6 +1236,7 @@ impl Inner {
                     Err(e) => e.log(if attempt == 0 { Level::Error } else { Level::Debug }, stream),
                 }
             }
+            drop(inner);
             tokio::time::sleep(Duration::from_millis(100 << attempt.min(6)).min(CONSUMER_RETRY_MAX)).await;
         }
         None
