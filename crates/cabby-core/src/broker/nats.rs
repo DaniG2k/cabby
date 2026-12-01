@@ -344,6 +344,7 @@ impl<T: Clone> Lru<T> {
         match cell.get_or_try_init(create).await {
             Ok(v) => {
                 let v = v.clone();
+                self.keep(key, &cell, &v, &mut evicted);
                 evicted.extend(self.expire(key, in_use));
                 (Ok(v), evicted)
             }
@@ -353,6 +354,21 @@ impl<T: Clone> Lru<T> {
                     entries.remove(key);
                 }
                 (Err(e), evicted)
+            }
+        }
+    }
+
+    /// Keeps `value`, just made in `cell`, as the value of `key`. A creation
+    /// this fetch waited for may have failed and removed the entry meanwhile
+    /// (the fetch then made the value itself): the cell goes back in. If the
+    /// key has a new entry by now, that one stays and `value` is evicted.
+    fn keep(&self, key: &str, cell: &Arc<tokio::sync::OnceCell<T>>, value: &T, evicted: &mut Vec<T>) {
+        let mut entries = lock(&self.entries);
+        match entries.get(key) {
+            Some(slot) if Arc::ptr_eq(&slot.cell, cell) => {}
+            Some(_) => evicted.push(value.clone()),
+            None => {
+                entries.insert(key.to_owned(), Slot { cell: Arc::clone(cell), last_active: Instant::now() });
             }
         }
     }
@@ -2770,6 +2786,89 @@ mod tests {
             let (v, _) = lru.fetch("used", unused, || async { Ok::<_, ()>(4) }).await;
             assert_eq!(Ok(4), v, "made again");
         });
+    }
+
+    /// A fetch that waited for another one's creation, which failed, creates
+    /// the value itself: the value stays in the map although the failed
+    /// creation removed the entry meanwhile. It used to be kept nowhere: a
+    /// consumer made so was never evicted, and the next fetch made another.
+    #[test]
+    fn a_value_made_after_a_failed_creation_is_kept() {
+        let lru = Lru::<u32>::new(Duration::from_secs(60));
+        let unused = |_: &str| false;
+        let (refuse, refused) = tokio::sync::oneshot::channel::<()>();
+        run(async {
+            let failing = lru.fetch("k", unused, || async {
+                let _ = refused.await;
+                Err::<u32, _>("refused")
+            });
+            let waiting = async {
+                // Starts once the failing creation is under way, and waits for it.
+                tokio::task::yield_now().await;
+                lru.fetch("k", unused, || async { Ok::<_, &str>(2) }).await
+            };
+            let trigger = async {
+                for _ in 0..3 {
+                    tokio::task::yield_now().await;
+                }
+                let _ = refuse.send(());
+            };
+            let ((failed, _), (made, evicted), ()) = tokio::join!(failing, waiting, trigger);
+            assert_eq!((Err("refused"), Ok(2), vec![]), (failed, made, evicted));
+        });
+        assert_eq!(Some(2), lru.peek("k"), "the value made is kept");
+    }
+
+    /// When a fetch's creation ends after the key got a new entry (the
+    /// creation it waited for failed and another fetch made the entry), the
+    /// value it made is handed back as evicted, for the caller to clean up:
+    /// the map's entry stays the value.
+    #[test]
+    fn a_value_made_for_a_replaced_entry_is_handed_back() {
+        let lru = Lru::<u32>::new(Duration::from_secs(60));
+        let unused = |_: &str| false;
+        let (refuse, refused) = tokio::sync::oneshot::channel::<()>();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let (go_on, gone_on) = tokio::sync::oneshot::channel::<()>();
+        run(async {
+            let failing = lru.fetch("k", unused, || async {
+                let _ = refused.await;
+                Err::<u32, _>("refused")
+            });
+            let waiting = async {
+                tokio::task::yield_now().await;
+                lru.fetch("k", unused, || async {
+                    let _ = finished.await;
+                    Ok::<_, &str>(2)
+                })
+                .await
+            };
+            let replacing = async {
+                for _ in 0..3 {
+                    tokio::task::yield_now().await;
+                }
+                let _ = refuse.send(());
+                // The failed creation removed the entry; this fetch makes a new one.
+                for _ in 0..3 {
+                    tokio::task::yield_now().await;
+                }
+                lru.fetch("k", unused, || async {
+                    let _ = finish.send(());
+                    let _ = gone_on.await;
+                    Ok::<_, &str>(3)
+                })
+                .await
+            };
+            let trigger = async {
+                for _ in 0..12 {
+                    tokio::task::yield_now().await;
+                }
+                let _ = go_on.send(());
+            };
+            let ((failed, _), (made, evicted), (replaced, _), ()) = tokio::join!(failing, waiting, replacing, trigger);
+            assert_eq!((Err("refused"), Ok(2), vec![2], Ok(3)), (failed, made, evicted, replaced));
+        });
+        assert_eq!(Some(3), lru.peek("k"), "the map's entry stays");
     }
 
     /// When NATS no longer has the messages between the copy's last one and

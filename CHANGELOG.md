@@ -322,6 +322,11 @@ Differences from the AnyCable Go server are listed by ID in
   was busy, so a node that fell behind used memory without bound. Up to 65,536 messages now wait
   per connection; further ones are dropped and logged as
   `the node is not keeping up with NATS messages; dropped messages` (D-NEW).
+- With the NATS broker, when making a stream's JetStream consumer failed while another client's
+  subscription to the stream waited for it, the consumer that subscription then made was kept
+  nowhere: it was never deleted, and the next subscription made another one, so every message
+  was copied twice and logged as `failed to store message in local broker`. That consumer is now
+  kept, or deleted when another one was made meanwhile.
 
 ### Fixed (new defaults)
 
