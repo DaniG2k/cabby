@@ -438,6 +438,8 @@ pub const PUBLISH_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct Connection {
     publications: tokio::sync::mpsc::Sender<(String, Vec<u8>)>,
     control: tokio::sync::mpsc::UnboundedSender<Control>,
+    /// The actor task, aborted when it does not finish closing in time.
+    actor: tokio::task::AbortHandle,
 }
 
 impl Connection {
@@ -481,8 +483,8 @@ impl Connection {
         let dispatcher = Dispatcher::spawn(name, log.clone(), on_message);
         let (publications, publications_rx) = tokio::sync::mpsc::channel(PUBLISH_QUEUE_CAPACITY);
         let (control, control_rx) = tokio::sync::mpsc::unbounded_channel();
-        runtime().spawn(run_connection(client, control_rx, publications_rx, dispatcher, log));
-        Ok(Self { publications, control })
+        let actor = runtime().spawn(run_connection(client, control_rx, publications_rx, dispatcher, log));
+        Ok(Self { publications, control, actor: actor.abort_handle() })
     }
 
     /// Queues a publication, waiting while the queue is full (up to
@@ -515,19 +517,32 @@ impl Connection {
     }
 
     /// Drops all subscriptions and closes the connection, waiting (bounded) for
-    /// queued publications to be flushed.
+    /// queued publications to be flushed. An actor that has not closed by
+    /// then (it waits for a stalled client) is aborted, which lets the client,
+    /// the subscriptions' tasks and the dispatcher thread go.
     pub fn close(&self) {
         let (tx, rx) = mpsc::sync_channel(1);
-        if self.control.send(Control::Close(tx)).is_ok() {
-            let _ = blocking::wait(move || rx.recv_timeout(DRAIN_TIMEOUT * 2 + Duration::from_secs(1)));
+        if self.control.send(Control::Close(tx)).is_ok()
+            && blocking::wait(move || rx.recv_timeout(DRAIN_TIMEOUT * 2 + Duration::from_secs(1))).is_err()
+        {
+            self.actor.abort();
         }
     }
 }
 
 /// One subscription's reader task: forwards messages to the dispatcher until
-/// told to stop, then unsubscribes and acknowledges.
+/// told to stop, then unsubscribes and acknowledges. Dropped (with the actor),
+/// it aborts the task.
 struct SubscriptionTask {
-    stop: tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>,
+    /// Taken when the task is told to stop.
+    stop: Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>,
+    reader: tokio::task::AbortHandle,
+}
+
+impl Drop for SubscriptionTask {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
 }
 
 async fn run_connection(
@@ -599,7 +614,7 @@ async fn subscribe(
     let mut sub = client.subscribe(subject.to_owned()).await.map_err(|e| NatsError(e.to_string()))?;
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<()>>();
     let d = dispatcher.clone();
-    tokio::spawn(async move {
+    let reader = tokio::spawn(async move {
         loop {
             tokio::select! {
                 msg = sub.next() => match msg {
@@ -616,15 +631,15 @@ async fn subscribe(
             }
         }
     });
-    subscriptions.insert(subject.to_owned(), SubscriptionTask { stop: stop_tx });
+    subscriptions.insert(subject.to_owned(), SubscriptionTask { stop: Some(stop_tx), reader: reader.abort_handle() });
     Ok(())
 }
 
 /// Stops a reader task and waits until its UNSUB is queued, so that later
 /// publications are not delivered to it (Go unsubscribes synchronously).
-async fn stop_subscription(task: SubscriptionTask) {
+async fn stop_subscription(mut task: SubscriptionTask) {
     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-    if task.stop.send(ack_tx).is_ok() {
+    if task.stop.take().is_some_and(|stop| stop.send(ack_tx).is_ok()) {
         let _ = ack_rx.await;
     }
 }
