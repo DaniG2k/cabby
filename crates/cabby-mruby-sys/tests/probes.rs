@@ -500,3 +500,28 @@ fn env_is_read_only() {
     assert_eq!(vm.load_string("ENV.to_hash['PATH']").expect("to_hash").to_s().expect("to_s"), path);
     vm.close();
 }
+
+/// While a collection marks (over many allocations), an object it has not
+/// reached yet is not garbage. The metrics printer's calls with a formatter
+/// that returns a string it made earlier: that string (old, reachable from a
+/// constant, rooted only after marking started) was reported collected, and
+/// reading it panicked.
+#[test]
+fn values_a_collection_has_not_marked_yet_are_alive() {
+    let vm = Vm::open();
+    let script = "module MetricsFormatter\n  LINE = 'the same line ' * 4\n  def self.call(data)\n    LINE\n  end\nend";
+    vm.load_string(script).expect("script");
+    let module = vm.module_get("MetricsFormatter").expect("module");
+    module.gc_protect();
+    for i in 0..20_000_i64 {
+        let ai = vm.arena_save();
+        let rhash = vm.load_string("{}").expect("hash");
+        for n in ["clients_num", "clients_uniq_num", "client_msg_total", "broadcast_msg_total", "rpc_call_total"] {
+            rhash.hash_set(&vm.string(n), &vm.fixnum(i)).expect("set");
+        }
+        let line = module.call("call", &[rhash], None).expect("call");
+        assert_eq!(line.to_s().expect("the line"), "the same line ".repeat(4), "print {i}");
+        vm.arena_restore(ai);
+    }
+    vm.close();
+}
