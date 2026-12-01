@@ -9,7 +9,6 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Result, anyhow};
@@ -61,8 +60,7 @@ fn build_locked(out: &Path, how: &Build<'_>, command: impl FnOnce(&Path) -> Comm
     if how.reuse == Reuse::Existing && out.exists() {
         return Ok(());
     }
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let tmp = out.with_file_name(format!(".{name}.tmp-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let tmp = out.with_file_name(format!(".{name}.tmp-{}", crate::unique_suffix()));
     let mut cmd = command(&tmp);
     let status = cmd.status();
     let built = match status {
@@ -80,15 +78,11 @@ fn build_locked(out: &Path, how: &Build<'_>, command: impl FnOnce(&Path) -> Comm
 mod tests {
     use super::*;
     use std::sync::Barrier;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     fn scratch() -> PathBuf {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "cabby-go-build-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = std::env::temp_dir().join(format!("cabby-go-build-{}", crate::unique_suffix()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

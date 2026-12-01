@@ -142,9 +142,7 @@ pub fn call<A: Serialize, R: DeserializeOwned>(op: &str, args: A) -> R {
 /// the process environment or working directory (presets, CLI flags, log filtering),
 /// so tests never mutate the shared bridge's or the test process's state.
 pub fn call_isolated<A: Serialize, R: DeserializeOwned>(env: &[(&str, &str)], op: &str, args: A) -> R {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let cwd = std::env::temp_dir().join(format!("cabby-bridge-{}-{seq}", std::process::id()));
+    let cwd = std::env::temp_dir().join(format!("cabby-bridge-{}", crate::unique_suffix()));
     std::fs::create_dir_all(&cwd).unwrap_or_else(|e| panic!("creating {}: {e}", cwd.display()));
     let result = (|| -> Result<Value> {
         let mut cmd = Command::new(bridge_binary()?);

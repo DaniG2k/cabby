@@ -61,6 +61,13 @@ pub use backend::{Backend, backend};
 pub fn workspace_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().expect("workspace root")
 }
+
+/// `<pid>-<n>`, a different `n` on every call: for scratch file and
+/// directory names that no other test, in this process or another, uses.
+pub fn unique_suffix() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
 pub mod clock;
 pub mod jwt;
 mod loopback_server;

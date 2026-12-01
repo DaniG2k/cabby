@@ -301,7 +301,7 @@ impl ConfigFile {
     pub fn new(tag: &str, toml: &str) -> Self {
         let dir = workspace_root().join("target/tmp");
         std::fs::create_dir_all(&dir).expect("creating target/tmp");
-        let path = dir.join(format!("conformance-{tag}-{}.toml", std::process::id()));
+        let path = dir.join(format!("conformance-{tag}-{}.toml", crate::unique_suffix()));
         std::fs::write(&path, toml).expect("writing the configuration file");
         Self(path)
     }
@@ -321,6 +321,17 @@ impl Drop for ConfigFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two files with the same tag (tests running in parallel) are separate:
+    /// neither overwrites the other, and dropping one keeps the other.
+    #[test]
+    fn config_files_with_the_same_tag_are_separate() {
+        let a = ConfigFile::new("same-tag", "a = 1\n");
+        let b = ConfigFile::new("same-tag", "b = 2\n");
+        assert_ne!(a.0, b.0);
+        drop(a);
+        assert_eq!("b = 2\n", std::fs::read_to_string(&b.0).expect("the second file"));
+    }
 
     /// Pins D-064: servers under test inherit no server configuration.
     #[test]
