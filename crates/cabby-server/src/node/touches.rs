@@ -13,11 +13,13 @@
 //! at most [`QUEUE_SIZE`] touches, and a touch that finds it full (the broker
 //! is not keeping up) is dropped and counted; the count is logged at most
 //! once per [`DROP_LOG_INTERVAL`]. A queued touch whose session closed
-//! meanwhile is not sent (its disconnect touches the entry itself). A commit,
-//! which writes the entry, is never queued: it runs in the session's command
-//! and the next command waits for it.
+//! meanwhile is not sent (its disconnect touches the entry itself). A batch
+//! whose broker call panics is given up, and the sender goes on with the
+//! next. A commit, which writes the entry, is never queued: it runs in the
+//! session's command and the next command waits for it.
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -129,7 +131,9 @@ fn send(queue: &Queue, node: &Weak<Node>) {
             lock(&queue.state).sending = false;
             return;
         };
-        node.touch_sessions(&batch);
+        // A batch whose broker call panics must not take the sender with it
+        // (as a task must not take a pool's worker): the next batch is sent.
+        let _ = catch_unwind(AssertUnwindSafe(|| node.touch_sessions(&batch)));
     }
 }
 
