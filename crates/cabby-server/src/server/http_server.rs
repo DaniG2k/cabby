@@ -414,8 +414,10 @@ impl std::fmt::Debug for HttpServer {
     }
 }
 
-/// Go `net.JoinHostPort`.
+/// Go `net.JoinHostPort`, for a host as [`bind`] reads it: one given in
+/// brackets is written in one pair.
 fn join_host_port(host: &str, port: &str) -> String {
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
     if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
 }
 
@@ -1408,10 +1410,14 @@ mod tests {
         }
     }
 
+    /// A host given in brackets (`--host=[::]`, which the server binds as
+    /// `::`) is written in one pair of brackets.
     #[test]
     fn joins_host_and_port() {
         assert_eq!("localhost:80", join_host_port("localhost", "80"));
         assert_eq!("[::1]:80", join_host_port("::1", "80"));
+        assert_eq!("[::]:8080", join_host_port("[::]", "8080"));
+        assert_eq!(":8080", join_host_port("", "8080"));
     }
 
     #[test]

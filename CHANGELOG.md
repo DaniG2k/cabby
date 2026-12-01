@@ -517,6 +517,8 @@ Differences from the AnyCable Go server are listed by ID in
   `500`, every time. Before, the same failure was answered `401` or `500` depending on timing
   (an SSE read always `401`), so clients could take a server-side failure for rejected
   credentials (D-NEW).
+- With a host given in brackets (`--host=[::]`), the startup log names the server's address with
+  one pair of brackets (`http://[::]:8080`); before, it wrote `http://[[::]]:8080`.
 
 ### Fixed (new defaults)
 
