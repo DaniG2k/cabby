@@ -43,7 +43,8 @@ struct Last {
 struct State {
     last: HashMap<Member, Last>,
     /// (when, member, entry), oldest first; an entry superseded by a later
-    /// one of its member only takes room until it comes out.
+    /// one of its member takes room until it comes out, or until superseded
+    /// entries fill half the memory.
     order: VecDeque<(Instant, Member, u64)>,
     next_entry: u64,
 }
@@ -80,6 +81,12 @@ impl DeliveredPresence {
             return false;
         }
         let State { last, order, next_entry } = &mut *st;
+        // Superseded entries go at once when they fill half the memory, so
+        // that only remembered members take its room (amortized: at least
+        // half the capacity is admitted between two passes).
+        if order.len() >= self.capacity && last.len() <= self.capacity / 2 {
+            order.retain(|(_, member, entry)| last.get(member).is_some_and(|l| l.entry == *entry));
+        }
         // Room for one more, and nothing older than the window.
         while let Some((at, _, _)) = order.front() {
             if order.len() < self.capacity && now.saturating_duration_since(*at) < self.window {
@@ -114,6 +121,23 @@ mod tests {
         assert!(d.admit("hall", "alice", 1), "another stream");
         assert!(d.admit("room", "alice", 6));
         assert!(!d.admit("room", "alice", 5));
+    }
+
+    /// Announcements of one member that keep coming do not push the other
+    /// members out of the memory: only the members it remembers take its
+    /// room. A member announced more often than the memory holds members
+    /// used to make it forget every other one.
+    #[test]
+    fn a_member_announced_often_does_not_push_the_others_out() {
+        let d = DeliveredPresence::new(4, Duration::from_secs(10));
+        let t0 = Instant::now();
+        assert!(d.admit_at("s", "a", 1, t0));
+        for seq in 1..=20 {
+            assert!(d.admit_at("s", "flapping", seq, t0));
+        }
+        assert!(!d.admit_at("s", "a", 1, t0), "a is still remembered");
+        let st = d.state.lock().unwrap();
+        assert!(st.order.len() <= 4, "{} entries", st.order.len());
     }
 
     /// The memory keeps the last `capacity` members, each for the window;
