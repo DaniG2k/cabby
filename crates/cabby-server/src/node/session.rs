@@ -1671,18 +1671,21 @@ impl Session {
     }
 
     /// Closes first, then detaches from the node and writes the close frame
-    /// directly (upstream `DisconnectNow`).
+    /// directly (upstream `DisconnectNow`). A session that is not connected
+    /// (not yet, or no longer) is left as it is, but its connection is closed
+    /// and its queue takes no further frame all the same: the writer stopped
+    /// or the reading ended, and a transport waiting for the close (one that
+    /// ends its response then) must not wait for a close frame that is never
+    /// written.
     pub fn disconnect_now(self: &Arc<Self>, reason: &str, code: i32) {
-        if !self.is_connected() {
-            return;
+        if self.is_connected() {
+            // Close first: detaching from the node may block for a long time
+            // (a full disconnect queue), and in-flight commands must see the
+            // session as closed meanwhile.
+            self.close();
+            self.disconnect_from_node();
         }
 
-        // Close first: detaching from the node may block for a long time (a
-        // full disconnect queue), and in-flight commands must see the session
-        // as closed meanwhile.
-        self.close();
-
-        self.disconnect_from_node();
         let _ = self.write_frame(&Arc::new(SentFrame::close(code, reason)));
 
         self.write_queue.close();
@@ -3427,5 +3430,68 @@ mod tests {
         assert!(ConnectionError("websocket: close 1005 (no status)".into()).is_close());
         assert!(!ConnectionError("websocket: close 1006 (abnormal closure)".into()).is_close());
         assert!(ConnectionError("write tcp: i/o timeout".into()).is_timeout());
+    }
+
+    /// A connection whose writes fail; reports each close as `close:<code>`.
+    struct Broken(Mutex<Sender<String>>);
+
+    impl Connection for Broken {
+        fn write(&self, _msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
+            Err(ConnectionError("write: broken pipe".into()))
+        }
+        fn write_binary(&self, msg: &[u8], deadline: Instant) -> Result<(), ConnectionError> {
+            self.write(msg, deadline)
+        }
+        fn write_ping(&self, _deadline: Instant) -> Result<(), ConnectionError> {
+            Ok(())
+        }
+        fn read(&self) -> Result<Vec<u8>, ConnectionError> {
+            Err(ConnectionError("read: connection reset".into()))
+        }
+        fn close(&self, code: i32, _reason: &str) {
+            let _ = lock(&self.0).send(format!("close:{code}"));
+        }
+    }
+
+    fn broken() -> (Arc<Session>, Receiver<String>) {
+        let (tx, rx) = channel();
+        (Session::build(Arc::new(Broken(Mutex::new(tx))), SessionEnv::new("/cable", None)), rx)
+    }
+
+    /// A session disconnected with a message (as on server shutdown) whose
+    /// message then fails to be written closes its connection: a transport
+    /// that ends its response once its connection is closed does not wait for
+    /// the close frame that comes after the message. Its queue takes no
+    /// further frame.
+    #[test]
+    fn a_failed_write_after_the_session_was_disconnected_closes_the_connection() {
+        let (s, rx) = broken();
+        s.set_connected(true);
+        s.disconnect_with_message(&DisconnectMessage::new(SERVER_RESTART_REASON, true), SERVER_RESTART_REASON);
+        assert!(s.is_closed() && !s.is_connected());
+
+        // The writer writes the message, which fails.
+        s.send_messages();
+        assert_eq!(format!("close:{CLOSE_ABNORMAL_CLOSURE}"), next(&rx));
+        super::super::test_support::wait_until("the queue closes", || s.write_queue.is_closed_atomic());
+    }
+
+    /// A write that fails before the session is connected (while it is
+    /// authenticated) closes the connection and the queue. The session itself
+    /// goes on: its authentication registers it, and the end of its
+    /// connection's reading then disconnects it, so the application that
+    /// authenticated it is told of its disconnect.
+    #[test]
+    fn a_failed_write_before_the_session_is_connected_closes_the_connection() {
+        let (s, rx) = broken();
+        s.send_messages();
+        s.send(&Reply { kind: PONG_TYPE.to_owned(), ..Default::default() });
+        assert_eq!(format!("close:{CLOSE_ABNORMAL_CLOSURE}"), next(&rx));
+        super::super::test_support::wait_until("the queue closes", || s.write_queue.is_closed_atomic());
+        assert!(!s.is_closed());
+
+        s.set_connected(true);
+        s.read_ended(&ConnectionError("read: connection reset".into()));
+        assert!(s.is_closed() && !s.is_connected());
     }
 }
