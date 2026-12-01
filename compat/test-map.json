@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 405
+      "cases": 409
     },
     "translation": {
       "reviewed": 919,
@@ -27696,6 +27696,15 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::delivery_order_test::a_publishing_redis_broker_hands_a_message_without_a_channel_name_to_its_broadcaster",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Broadcast"
+      ],
+      "reference_status": "unverified",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::delivery_order_test::a_publishing_redis_broker_publishes_under_the_channel_prefix",
       "relation": "regression",
       "links": [
@@ -28666,6 +28675,15 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::redis_test::presence_moves::a_restore_onto_a_session_with_another_id_removes_the_previous_id",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state"
+      ],
+      "reference_status": "unverified",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::redis_test::presence_moves::a_touch_after_a_restore_on_another_server_does_not_bring_the_previous_session_back",
       "relation": "regression",
       "links": [
@@ -28693,12 +28711,30 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::redis_test::presence_moves::adding_back_a_session_that_a_restore_moved_does_nothing",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state"
+      ],
+      "reference_status": "unverified",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::redis_test::presence_moves::presence_lost_in_redis_comes_back_and_presence_moved_elsewhere_does_not",
       "relation": "regression",
       "links": [
         "ef995afb:broker/memory_test.go#TestMemory_expirePresence"
       ],
       "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::presence_moves::presence_moved_back_to_the_previous_session_is_added_back_when_redis_loses_it",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_expirePresence"
+      ],
+      "reference_status": "unverified",
       "rust_status": "pass"
     },
     {
