@@ -191,6 +191,8 @@ fn run_binary(
         }
         if start.elapsed() > BINARY_DEADLINE {
             let _ = child.kill();
+            // Reaped, so no exited child is left behind.
+            let _ = child.wait();
             bail!("{exe} exceeded {BINARY_DEADLINE:?}");
         }
         std::thread::sleep(Duration::from_millis(50));
