@@ -22,7 +22,7 @@ use cabby_server::postgres::{Metrics, PostgresBroadcaster, PostgresBroker, Postg
 use cabby_testkit::jwt::unix_from_now;
 use cabby_testkit::postgres::{PgScope, rust_only};
 use cabby_testkit::reference::broker::{TestCacheable, new_config};
-use cabby_testkit::session_take;
+use cabby_testkit::{session_take, session_touch};
 
 /// Lets time pass on the database clock.
 fn let_server_ttl_elapse(d: Duration) {
@@ -297,6 +297,18 @@ fn postgres_a_session_state_is_taken_once() {
     let (a, b) = (broker(&scope, &config, None), broker(&scope, &config, None));
     session_take::taken_once(&a, &b, "take");
     session_take::taken_once_at_the_same_moment(&a, &b, "take", 8);
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_Sessions
+/// note: Deviation D-071: a batch of session touches (a server's keepalive touches) extends every entry it names, on the database clock (4 s TTL here); a session without an entry, first in the batch, is skipped and not created. Cabby only (`Broker::touch_sessions`).
+#[test]
+fn postgres_a_batch_of_touches_touches_every_session() {
+    let scope = scope();
+    let mut config = new_config();
+    config.sessions_ttl = 4;
+    let broker = broker(&scope, &config, None);
+    let answer = session_touch::a_batch_touches_every_entry(&broker, Duration::from_secs(4), "touch");
+    assert_eq!(Ok(()), answer, "a session without an entry is not a failure");
 }
 
 /// Polls until `sid` no longer restores (at most 10 s).
