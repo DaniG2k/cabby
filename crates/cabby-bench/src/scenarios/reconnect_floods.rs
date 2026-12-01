@@ -922,7 +922,9 @@ fn record_sample(
     probe_stats: &ClientStats,
 ) -> Sample {
     let m = server.metrics().unwrap_or_default();
-    let res = server.resources().unwrap_or_default();
+    // Threads and memory only: a descriptor scan every second would cost one
+    // readlink per server connection.
+    let res = server.resources_light().unwrap_or_default();
     let mut smp = Sample {
         at: start.elapsed(),
         rpc_pending: m.get("rpc_pending_num"),

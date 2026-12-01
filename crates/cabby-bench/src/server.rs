@@ -600,6 +600,12 @@ impl Server {
         crate::resources::sample(self.pid)
     }
 
+    /// [`Server::resources`] without the descriptor scan (`open_fds` and `sockets`
+    /// are 0), for frequent samples.
+    pub fn resources_light(&self) -> Result<ProcessResources, BenchError> {
+        crate::resources::sample_light(self.pid)
+    }
+
     /// Everything the harness forwarded from the server's stdout/stderr to its own
     /// stderr. Empty unless the log is [`ServerLog::Stderr`].
     pub fn forwarded_output(&self) -> String {

@@ -69,6 +69,12 @@ pub fn sample(pid: u32) -> Result<ProcessResources, BenchError> {
     sample_path(&pid.to_string(), true)
 }
 
+/// [`sample`] without the descriptor scan (`open_fds` and `sockets` are 0), cheap
+/// enough to take every second next to a server holding many connections.
+pub fn sample_light(pid: u32) -> Result<ProcessResources, BenchError> {
+    sample_path(&pid.to_string(), false)
+}
+
 /// Samples the harness's own process.
 pub fn sample_self() -> Result<ProcessResources, BenchError> {
     sample_path("self", true)
@@ -188,5 +194,20 @@ impl ResourceMonitor {
 impl Drop for ResourceMonitor {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_light_sample_skips_the_descriptors() {
+        let pid = std::process::id();
+        let full = sample(pid).expect("full sample");
+        let light = sample_light(pid).expect("light sample");
+        assert!(full.open_fds > 0);
+        assert_eq!((0, 0), (light.open_fds, light.sockets));
+        assert!(light.threads > 0 && light.rss_bytes > 0);
     }
 }
