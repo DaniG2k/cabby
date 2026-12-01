@@ -19,9 +19,11 @@ impl std::fmt::Display for NatsError {
 
 impl std::error::Error for NatsError {}
 
-/// Upstream `nats.NATSConfig`. `Default` is Go's zero value; upstream defaults
-/// come from [`NatsConfig::new`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Upstream `nats.NATSConfig`. `Default` is [`NatsConfig::new`], not Go's
+/// zero value: an adapter's own NATS section in a configuration file is
+/// decoded over it, so a setting the section leaves out has its default
+/// (no limit on reconnect attempts, D-151).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NatsConfig {
     /// Comma-separated server URLs.
     pub servers: String,
@@ -53,6 +55,12 @@ crate::toml_section!(NatsConfig, "nats.NATSConfig" {
     "dont_randomize_servers" => dont_randomize_servers,
     "max_reconnect_attempts" => max_reconnect_attempts,
 });
+
+impl Default for NatsConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl NatsConfig {
     /// Upstream `nats.NewNATSConfig()`.

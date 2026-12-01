@@ -281,6 +281,11 @@ Differences from the AnyCable Go server are listed by ID in
   and whisper into it. Signed names of that form are accepted as before (D-159).
   `docs/configuration.md`
   says what public streams allow ([Public streams](docs/configuration.md#public-streams)).
+- An adapter's own NATS section in the configuration file (`[nats_pubsub.NATS]` for NATS pub/sub,
+  `[nats_broadcast.nats]` for the NATS broadcaster) sets no limit on reconnect attempts unless it
+  says `max_reconnect_attempts`, as `[nats]` does; before, such a section without the setting
+  allowed a single reconnect attempt. A section without `servers` connects to
+  `nats://127.0.0.1:4222`, the default (D-151).
 
 ### Fixed (new defaults)
 
