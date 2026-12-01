@@ -291,6 +291,12 @@ Differences from the AnyCable Go server are listed by ID in
   reason (`parse "http://host:abc/cable?jid=...": invalid port ":abc" after host`). Before, the
   token was read from the query of such a URL. Tokens in the JWT header or a `cabby-token.<jwt>`
   subprotocol, and requests with a valid `Host`, are not affected.
+- NATS pub/sub does not subscribe to or publish on a stream whose name NATS would take as a subject
+  pattern (`*` or `>` as a whole dot-separated token, as in `chat.>`) or that starts with `$` (the
+  subjects NATS reserves) or `_ac_` (the NATS broker's stream history). A subscription to such a
+  stream is logged as `ERR failed to subscribe` with the reason, and its clients get no broadcasts
+  (D-NEW, [`docs/nats.md`](docs/nats.md#stream-names-and-nats-subjects)). Names with dots, and with
+  `*` or `>` inside a token, work as before.
 
 ### Fixed
 
@@ -557,6 +563,9 @@ Differences from the AnyCable Go server are listed by ID in
   string it made earlier (a constant, or a line kept from a previous call) no longer stops the
   metrics output with a `mruby value was garbage collected` panic. While mruby's collector was
   marking, such a string was taken for collected.
+- Redis and NATS pub/sub keep their internal channel, which carries remote commands, subscribed
+  while the server runs, also when a stream of the same name loses its last client on the server
+  (D-NEW).
 
 ### Fixed (new defaults)
 
