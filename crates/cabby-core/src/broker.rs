@@ -267,6 +267,11 @@ pub trait Broker: Send + Sync {
 /// read and its delete before it gives up.
 const TAKE_ATTEMPTS: usize = 3;
 
+/// [`Broker::take_session`]'s error when the entry was written again
+/// between each of its reads and the delete that followed: nothing was
+/// taken (see [`take_by_compare`]).
+pub const SESSION_KEPT_CHANGING: &str = "session entry changed on every attempt to take it";
+
 /// [`Broker::take_session`] for a store that deletes an entry only while it
 /// still is what was read: `read` returns the entry and its version (`None`
 /// when there is none), `delete` deletes it if it still has that version and
@@ -1808,7 +1813,8 @@ mod tests {
 
     /// A store that deletes by version: an entry written again between the
     /// read and the delete is read and shown again; one taken meanwhile is
-    /// gone; one written again on every attempt is not taken.
+    /// gone; one written again on every attempt is not taken, which is told
+    /// apart from an entry that is not there.
     #[test]
     fn take_by_compare_reads_an_entry_written_meanwhile_again() {
         let versions = Mutex::new(vec![(b"v1".to_vec(), 1), (b"v2".to_vec(), 2)]);
@@ -1840,7 +1846,8 @@ mod tests {
             },
             |_, ()| Ok(false),
         );
-        assert_eq!((Ok(None), TAKE_ATTEMPTS), (busy, attempts.get()));
+        let changing = BrokerError { message: SESSION_KEPT_CHANGING.to_owned() };
+        assert_eq!((Err(changing), TAKE_ATTEMPTS), (busy, attempts.get()));
     }
 
     /// Takes of one session at the same moment: exactly one gets it.
