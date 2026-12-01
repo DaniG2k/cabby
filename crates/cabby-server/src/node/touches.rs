@@ -160,22 +160,54 @@ mod tests {
         fn close(&self, _code: i32, _reason: &str) {}
     }
 
+    fn session(node: &Arc<Node>, sid: &str) -> Arc<Session> {
+        Session::new(node, Arc::new(Silent), "/cable", None, sid, Vec::new())
+    }
+
+    /// Touches with a sender that is "running" but takes nothing: the queue
+    /// only fills.
+    fn stalled(capacity: usize) -> Touches {
+        let touches = Touches::with_capacity(capacity, Logger::default());
+        lock(&touches.queue.state).sending = true;
+        touches
+    }
+
     /// Touches past the queue's capacity are dropped and counted; the count
     /// is logged with the first drop of a period.
     #[test]
     fn touches_past_the_capacity_are_dropped_and_counted() {
         let node = Node::new(Config::new(), Vec::new());
-        let touches = Touches::with_capacity(2, Logger::default());
-        // A sender is "running" but takes nothing: the queue only fills.
-        lock(&touches.queue.state).sending = true;
-        let session = Session::new(&node, Arc::new(Silent), "/cable", None, "s", Vec::new());
-        for _ in 0..5 {
-            touches.push(&node, Arc::clone(&session));
+        let touches = stalled(2);
+        for i in 0..5 {
+            touches.push(&node, session(&node, &i.to_string()));
         }
         let st = lock(&touches.queue.state);
         assert_eq!(2, st.sessions.len());
         assert!(st.logged.is_some(), "the first drop is logged");
         assert_eq!(2, st.dropped, "the drops after the logged one are counted for the next line");
+    }
+
+    /// A session whose touch waits in the queue is not queued again, so it
+    /// takes one place whatever the number of its keepalive ticks; once its
+    /// touch has been taken, its next one is queued.
+    #[test]
+    fn a_session_waits_in_the_queue_once() {
+        let node = Node::new(Config::new(), Vec::new());
+        let touches = stalled(2);
+        let (a, b) = (session(&node, "a"), session(&node, "b"));
+        for _ in 0..3 {
+            touches.push(&node, Arc::clone(&a));
+        }
+        touches.push(&node, Arc::clone(&b));
+        {
+            let st = lock(&touches.queue.state);
+            assert_eq!((0, None), (st.dropped, st.logged), "nothing is dropped");
+        }
+
+        let batch = touches.queue.next_batch().expect("a batch");
+        assert!(batch.len() == 2 && Arc::ptr_eq(&batch[0], &a) && Arc::ptr_eq(&batch[1], &b), "{batch:?}");
+        touches.push(&node, Arc::clone(&a));
+        assert_eq!(1, lock(&touches.queue.state).sessions.len(), "queued again");
     }
 
     /// The sender sends batches of at most [`BATCH`] touches, in the order
@@ -184,9 +216,7 @@ mod tests {
     fn batches_are_taken_in_order() {
         let node = Node::new(Config::new(), Vec::new());
         let queue = Queue { capacity: QUEUE_SIZE, state: Mutex::default(), queued: Condvar::new() };
-        let sessions: Vec<Arc<Session>> = (0..BATCH + 1)
-            .map(|i| Session::new(&node, Arc::new(Silent), "/cable", None, &i.to_string(), Vec::new()))
-            .collect();
+        let sessions: Vec<Arc<Session>> = (0..BATCH + 1).map(|i| session(&node, &i.to_string())).collect();
         lock(&queue.state).sessions.extend(sessions.iter().cloned());
         let first = queue.next_batch().expect("a batch");
         assert_eq!(BATCH, first.len());
