@@ -424,6 +424,11 @@ Differences from the AnyCable Go server are listed by ID in
 - The Redis `next Redis reconnect attempt in ...` log record writes a delay of a minute or more
   in minutes and seconds (`1m4s`), as it writes every other duration; before, it wrote seconds
   only (`64s`). Such delays come with a `max_reconnect_attempts` above 5.
+- With `--pong_timeout`, a client whose authentication outlasted its first pong deadline (the
+  first ping, which comes within one and a half ping intervals, plus the pong timeout) got no more
+  pings once connected, and its session cache and presence entries were no longer kept alive,
+  until it sent a message. A pong deadline that passes before the session is connected now only
+  makes way for the next one, and its other timers go on (D-NEW).
 
 ### Fixed (new defaults)
 

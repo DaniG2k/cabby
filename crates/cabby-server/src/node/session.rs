@@ -1137,6 +1137,12 @@ impl Session {
 
     fn handle_no_pong(self: &Arc<Self>) {
         if !self.is_connected() {
+            // Not connected yet (its authentication still runs): it owes no
+            // pong. The timer that fired is armed again for the next
+            // deadline, so its pings, its handshake deadline and its
+            // keepalives go on (D-NEW).
+            lock(&self.timers).pong = None;
+            self.schedule();
             return;
         }
         self.logger().log(cabby_core::logger::Level::Warn, "disconnecting session due to no pongs", &[]);
@@ -2643,6 +2649,88 @@ mod tests {
         clock.advance(Duration::from_secs(2));
         assert!(!s.is_closed());
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Frames up to the close (pings left out).
+    fn frames_until_close(rx: &Receiver<String>) -> Vec<String> {
+        let mut frames = Vec::new();
+        loop {
+            let frame = next(rx);
+            if !frame.starts_with(r#"{"type":"ping""#) {
+                frames.push(frame.clone());
+            }
+            if frame.starts_with("close:") {
+                return frames;
+            }
+        }
+    }
+
+    /// A session whose authentication outlasts its first pong deadline owes no pong
+    /// yet: the deadline passes without a disconnect, and once the session is
+    /// connected its pings and its pong deadline go on as usual.
+    #[test]
+    fn a_pong_deadline_before_the_session_is_connected_keeps_its_timers() {
+        let clock = TestClock::new();
+        let (s, rx) = session(
+            &clock,
+            vec![
+                SessionOption::PingInterval(Duration::from_secs(3)),
+                SessionOption::PongTimeout(Duration::from_secs(1)),
+            ],
+        );
+        s.start_timers();
+
+        // The first ping comes within 4.5s, its pong deadline a second later.
+        clock.advance(Duration::from_secs(6));
+        assert!(!s.is_closed());
+        assert_eq!(1, clock.pending(), "a timer is armed for the next ping");
+
+        // Connected, then its first message (which answers the pings so far).
+        s.set_connected(true);
+        s.keepalive();
+        while rx.try_recv().is_ok() {}
+        let ping = lock(&s.timers).ping.expect("a ping scheduled");
+        clock.advance(ping - clock.now());
+        assert!(next(&rx).starts_with(r#"{"type":"ping","message":"#), "pings go on");
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            vec![
+                r#"{"type":"disconnect","reason":"no_pong","reconnect":true}"#.to_owned(),
+                format!("close:{CLOSE_NORMAL_CLOSURE}")
+            ],
+            frames_until_close(&rx),
+            "the pong timeout applies once it is connected"
+        );
+    }
+
+    /// A pong deadline that passes before the handshake deadline leaves it armed:
+    /// an idle session that is never connected is still disconnected at its
+    /// handshake deadline.
+    #[test]
+    fn a_pong_deadline_before_the_handshake_deadline_keeps_it() {
+        let clock = TestClock::new();
+        let deadline = clock.now() + Duration::from_secs(30);
+        let (s, rx) = session(
+            &clock,
+            vec![
+                SessionOption::PingInterval(Duration::from_secs(3)),
+                SessionOption::PongTimeout(Duration::from_secs(1)),
+                SessionOption::HandshakeMessageDeadline(deadline),
+            ],
+        );
+        s.start_timers();
+
+        clock.advance(Duration::from_secs(29));
+        assert!(!s.is_closed());
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            vec![
+                r#"{"type":"disconnect","reason":"idle_timeout","reconnect":false}"#.to_owned(),
+                format!("close:{CLOSE_NORMAL_CLOSURE}")
+            ],
+            frames_until_close(&rx)
+        );
+        assert!(s.is_closed());
     }
 
     #[test]
