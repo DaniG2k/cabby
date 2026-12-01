@@ -467,24 +467,25 @@ impl WsConnection {
     /// and the end right away.
     pub fn set_inbound_handler(&self, handler: Arc<dyn InboundHandler>) {
         let shared = self.shared();
-        let mut state = shared.lock();
-        if let Some(reason) = state.done.clone() {
-            let pending = state.inbound.take();
-            drop(state);
-            if let Some(msg) = pending {
-                handler.on_message(msg, ReadPermit(Weak::new()));
+        loop {
+            let mut state = shared.lock();
+            // A message already received goes first. The handler is set only
+            // once no message waits, so the end (which the io loop reports to
+            // a handler it finds set) comes after it.
+            if let Some(msg) = state.inbound.take() {
+                state.inflight = true;
+                drop(state);
+                handler.on_message(msg, ReadPermit(Arc::downgrade(&self.owner.0)));
+                continue;
             }
-            handler.on_end(ConnectionError(reason));
+            match state.done.clone() {
+                Some(reason) => {
+                    drop(state);
+                    handler.on_end(ConnectionError(reason));
+                }
+                None => state.inbound_handler = Some(handler),
+            }
             return;
-        }
-        state.inbound_handler = Some(Arc::clone(&handler));
-        let pending = state.inbound.take();
-        if pending.is_some() {
-            state.inflight = true;
-        }
-        drop(state);
-        if let Some(msg) = pending {
-            handler.on_message(msg, ReadPermit(Arc::downgrade(&self.owner.0)));
         }
     }
 
@@ -2195,5 +2196,53 @@ mod tests {
         gate.allow(usize::MAX);
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!((vec![], unread), (inbox.messages(), gate.wire().input.len()));
+    }
+
+    /// Records what an inbound handler is given. Handed the first message, it
+    /// asks for a close and returns only once the io loop has ended, so the
+    /// connection ends while that message is being handed over.
+    struct EndsOnFirstMessage {
+        conn: WsConnection,
+        io_loop_ended: Arc<std::sync::atomic::AtomicBool>,
+        events: Mutex<Vec<String>>,
+    }
+
+    impl InboundHandler for EndsOnFirstMessage {
+        fn on_message(&self, msg: Bytes, _permit: ReadPermit) {
+            close_without_waiting(&self.conn, 1000, "");
+            let started = Instant::now();
+            while !self.io_loop_ended.load(std::sync::atomic::Ordering::SeqCst) {
+                assert!(started.elapsed() < Duration::from_secs(10), "the io loop did not end");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.events.lock().unwrap().push(format!("message {}", String::from_utf8_lossy(&msg)));
+        }
+
+        fn on_end(&self, _err: ConnectionError) {
+            self.events.lock().unwrap().push("end".to_owned());
+        }
+    }
+
+    /// A message received before the inbound handler is set is handed to it
+    /// before the end, also when the connection ends while it is handed over.
+    #[tokio::test]
+    async fn the_end_follows_a_message_received_before_the_handler() {
+        let gate = Gate::default();
+        gate.allow(usize::MAX);
+        let (conn, io_loop) = gate.connect().await;
+        let io_loop_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended = Arc::clone(&io_loop_ended);
+        tokio::spawn(async move {
+            io_loop.await;
+            ended.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        gate.client_sends(1, b"first");
+        until("the message in the inbound slot", || conn.shared().lock().inbound.is_some()).await;
+
+        let handler = Arc::new(EndsOnFirstMessage { conn: conn.clone(), io_loop_ended, events: Mutex::default() });
+        let (set_on, set) = (conn.clone(), Arc::clone(&handler));
+        tokio::task::spawn_blocking(move || set_on.set_inbound_handler(set)).await.unwrap();
+        until("the end", || handler.events.lock().unwrap().len() == 2).await;
+        assert_eq!(vec!["message first".to_owned(), "end".to_owned()], *handler.events.lock().unwrap());
     }
 }
