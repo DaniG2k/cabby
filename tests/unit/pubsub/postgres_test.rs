@@ -449,6 +449,37 @@ fn deviation_d070_postgres_a_notification_burst_does_not_stall_listen() {
 }
 
 /// regression-for: pubsub/redis_test.go#TestRedisCommon/Broadcast
+/// note: Deviation D-070: broadcasts made before a node's subscriber shuts down reach the other nodes: the shutdown sends the publications still queued before it stops. Here the publishing node's connections are held (fault proxy frozen) while the broadcasts are made and the shutdown starts, and released 300 ms later.
+#[test]
+fn deviation_d070_postgres_broadcasts_made_before_shutdown_reach_the_other_nodes() {
+    let h = Postgres::new();
+    let receiving = TestHandler::new();
+    let other = ShutdownGuard(h.subscriber(&receiving));
+    other.0.start().expect("start");
+    other.0.subscribe("drained");
+    h.wait("drained");
+    let proxy = FaultProxy::start(h.scope.addr());
+    let publishing = proxied(&h, &proxy, &TestHandler::new(), Metrics::none());
+    let sent = ["first", "second", "third"];
+
+    proxy.freeze();
+    std::thread::scope(|t| {
+        t.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            proxy.thaw();
+        });
+        for data in sent {
+            publishing.0.broadcast(&msg("drained", data));
+        }
+        publishing.0.shutdown().expect("shutdown");
+    });
+
+    for data in sent {
+        assert_eq!(data, receiving.receive().expect("message").data);
+    }
+}
+
+/// regression-for: pubsub/redis_test.go#TestRedisCommon/Broadcast
 /// note: Deviation D-070: start opens the publish connection (and prepares its statements) before it returns, as it does the LISTEN connection, so the first broadcast after start doesn't wait for a connection.
 #[test]
 fn deviation_d070_postgres_start_opens_the_publish_connection() {
