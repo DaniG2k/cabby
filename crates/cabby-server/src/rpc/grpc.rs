@@ -184,6 +184,9 @@ struct Subchannel {
     failed: Notify,
     /// The address is no longer listed, or the client is closed.
     removed: CancellationToken,
+    /// Its open connections (each also counted in [`State::active`]): a
+    /// count of its own, as a connection must not keep its subchannel alive.
+    active: Arc<AtomicI64>,
 }
 
 impl Subchannel {
@@ -194,9 +197,9 @@ impl Subchannel {
     }
 
     /// A background attempt got no answer. A call's attempt may have fared better:
-    /// with a connection open, it decides.
+    /// with a connection of this subchannel open, it decides.
     fn attempt_timed_out(&self, state: &State) {
-        if state.active.load(Ordering::Relaxed) == 0 {
+        if self.active.load(Ordering::Relaxed) == 0 {
             self.attempt_failed(state);
         } else {
             state.resolve_now.notify_one();
@@ -204,10 +207,13 @@ impl Subchannel {
     }
 }
 
-/// A connection counted in [`State::active`] while open.
+/// A connection counted in [`State::active`] and in its subchannel's count
+/// while open.
 struct Counted {
     inner: ClientStream,
     state: Arc<State>,
+    /// Its subchannel's [`Subchannel::active`].
+    own: Arc<AtomicI64>,
     /// The peer closed the connection or it failed (as opposed to being
     /// dropped by this side).
     lost: bool,
@@ -230,6 +236,7 @@ impl Drop for Counted {
     fn drop(&mut self) {
         cabby_core::log_debug!(grpc_logger(), "disconnected", "addr" => &self.addr);
         self.state.active.fetch_sub(1, Ordering::Relaxed);
+        self.own.fetch_sub(1, Ordering::Relaxed);
         if self.lost {
             // grpc-go refreshes the name resolver on any connection loss.
             self.state.resolve_now.notify_one();
@@ -395,6 +402,7 @@ impl Inner {
             failing: AtomicBool::new(false),
             failed: Notify::new(),
             removed: self.stop.child_token(),
+            active: Arc::default(),
         })
     }
 
@@ -582,7 +590,9 @@ impl Inner {
                         s.failing.store(false, Ordering::Relaxed);
                         cabby_core::log_debug!(grpc_logger(), "connected", "addr" => &addr);
                         state.active.fetch_add(1, Ordering::Relaxed);
-                        Ok(TokioIo::new(Counted { inner, state, lost: false, addr }))
+                        s.active.fetch_add(1, Ordering::Relaxed);
+                        let own = Arc::clone(&s.active);
+                        Ok(TokioIo::new(Counted { inner, state, own, lost: false, addr }))
                     }
                     Err(e) => {
                         s.attempt_failed(&state);
@@ -1100,18 +1110,41 @@ mod tests {
         b.task.abort();
     }
 
-    /// While a connection is open, an unanswered attempt does not fail it.
+    /// While a connection of its subchannel is open, an unanswered attempt
+    /// does not fail it.
     #[tokio::test]
     async fn an_unanswered_attempt_does_not_fail_an_open_connection() {
         let b = backend().await;
         let lookups = Arc::new(AtomicUsize::new(0));
         let client = unanswered(&b, &lookups);
-        client.inner.state.active.store(1, Ordering::Relaxed);
+        // The first use makes the subchannel; its attempts start once this
+        // test yields (a single-threaded runtime).
+        let subs = client.inner.subchannels.get_or_init(|| client.inner.init()).await;
+        subs.load()[0].active.store(1, Ordering::Relaxed);
         call(&client).await;
 
         until("the attempt timed out", || lookups.load(Ordering::SeqCst) >= 2).await;
         assert_eq!(Ok(()), client.ready());
         assert!(!client.inner.transient_failure());
+        client.close();
+        b.task.abort();
+    }
+
+    /// An unanswered attempt fails its subchannel while only other
+    /// subchannels have connections open: calls stop going to that backend
+    /// and it is retried in the background. Before, any open connection of
+    /// the client kept it from failing.
+    #[tokio::test]
+    async fn an_unanswered_attempt_fails_its_backend_while_other_backends_are_connected() {
+        let b = backend().await;
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let client = unanswered(&b, &lookups);
+        // A connection to another backend is open.
+        client.inner.state.active.store(1, Ordering::Relaxed);
+        call(&client).await;
+
+        until("the backend is failing", || client.inner.transient_failure()).await;
+        until("the backend is retried", || b.accepts.load(Ordering::SeqCst) >= 3).await;
         client.close();
         b.task.abort();
     }

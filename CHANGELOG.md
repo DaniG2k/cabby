@@ -531,6 +531,11 @@ Differences from the AnyCable Go server are listed by ID in
   several servers, the claim pass each server ran before every read took the entries other
   servers were still handling, so those were broadcast twice. Claim passes now take entries idle
   for 2 seconds, at most every 2 seconds (D-147).
+- gRPC RPC to several backends (`grpc-list://`, or a name that resolves to several addresses): a
+  backend that stopped answering kept getting its share of the calls while another backend had a
+  connection open. Its connection attempts that got no answer did not mark it failed, so the calls
+  sent to it waited for their timeout and it was not retried in the background. Now such a
+  backend gets no calls while the others are up, and is retried until it answers.
 
 ### Fixed (new defaults)
 
