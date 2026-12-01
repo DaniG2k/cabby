@@ -540,6 +540,10 @@ Differences from the AnyCable Go server are listed by ID in
   could miss the messages published before its channel was listened to: the catch-up after the
   outage (D-146) ran as soon as the channels known when the connection came back were listened
   to. The connection now counts as back once the channels added meanwhile are listened to too.
+- Prometheus metrics: a `--metrics_tags` key that is not a label name (one with a `-`, `.` or
+  space, or starting with a digit) made the whole exposition invalid, so Prometheus scraped
+  nothing. Such a key is now written with `_` for those characters (`app-name` as `app_name`, a
+  leading `_` before a digit); StatsD and the log keep the keys as given (D-067).
 
 ### Fixed (new defaults)
 
