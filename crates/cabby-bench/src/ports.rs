@@ -231,22 +231,33 @@ pub fn reserve_n<const N: usize>() -> [Port; N] {
     std::array::from_fn(|_| reserve())
 }
 
+/// For the crate's tests: who may start a process.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{PoisonError, RwLock, RwLockReadGuard};
+pub(crate) mod testing {
+    use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
     /// From its fork to its exec, a child process holds copies of this
     /// process's sockets. A probe's listener that is closed in that window
     /// stays open in the child, the probe's own connect reaches it, and the
     /// free port is dropped as taken (harmless outside these tests: the pool
     /// has other ports). The tests that count the ports of a pool hold this
-    /// shared; the test that starts a process holds it alone.
+    /// shared; a test that starts processes holds it alone.
     static STARTING_A_PROCESS: RwLock<()> = RwLock::new(());
 
-    fn no_process_starts() -> RwLockReadGuard<'static, ()> {
+    pub(crate) fn no_process_starts() -> RwLockReadGuard<'static, ()> {
         STARTING_A_PROCESS.read().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Held by a test for as long as it starts processes.
+    pub(crate) fn starting_processes() -> RwLockWriteGuard<'static, ()> {
+        STARTING_A_PROCESS.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{no_process_starts, starting_processes};
+    use super::*;
 
     /// The pool behind [`reserve`] is shared by the tests running in parallel,
     /// so the queue is checked on a pool of the test's own; it locks blocks of
@@ -322,7 +333,7 @@ mod tests {
 
     #[test]
     fn a_listener_of_another_process_is_not_the_servers() {
-        let _alone = STARTING_A_PROCESS.write().unwrap_or_else(PoisonError::into_inner);
+        let _alone = starting_processes();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         assert!(listening(std::process::id(), port), "this process listens on {port}");

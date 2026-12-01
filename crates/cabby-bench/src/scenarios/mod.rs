@@ -608,6 +608,7 @@ mod tests {
     #[test]
     fn a_server_that_exited_early_fails_the_run() {
         use crate::server::testing::{supervised, wait_exited};
+        let _alone = crate::ports::testing::starting_processes();
         let stopped = supervised("sleep", &["5"]);
         let _ = stopped.shutdown();
         let mut out = Vec::new();

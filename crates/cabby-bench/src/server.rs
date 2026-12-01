@@ -661,7 +661,9 @@ pub(crate) mod testing {
     use super::*;
 
     /// A process supervised as a server, for tests of what the harness does when
-    /// the server is gone.
+    /// the server is gone. The test holds
+    /// [`crate::ports::testing::starting_processes`] (the harness starts `kill` to
+    /// stop a server, too).
     pub(crate) fn supervised(program: &str, args: &[&str]) -> Server {
         let child = Command::new(program)
             .args(args)
@@ -691,6 +693,7 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{supervised, wait_exited};
     use super::*;
+    use crate::ports::testing::starting_processes;
 
     /// Pins D-064: a benchmarked server inherits no server configuration from
     /// the harness's environment, as servers under test don't.
@@ -739,6 +742,7 @@ mod tests {
     /// and the harness's shutdown then reports how it ended.
     #[test]
     fn an_exited_server_is_seen_as_gone() {
+        let _alone = starting_processes();
         let running = supervised("sleep", &["5"]);
         assert!(!running.has_exited());
         assert!(running.shutdown().is_ok());

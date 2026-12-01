@@ -335,6 +335,7 @@ mod tests {
     /// that is not their return.
     #[test]
     fn an_exited_server_does_not_count_as_returned() {
+        let _alone = crate::ports::testing::starting_processes();
         let server = supervised("sh", &["-c", "exit 0"]);
         assert!(wait_exited(&server));
         let (returned, _) = wait_fds_returned(&server, 100, Instant::now(), Duration::from_secs(1));
