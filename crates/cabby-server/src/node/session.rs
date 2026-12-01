@@ -410,6 +410,11 @@ pub struct Session {
     connected: AtomicBool,
     /// Serializes hub registration with disconnects (upstream `rmu`).
     registration: Mutex<()>,
+    /// Held across each write of the session's cache entry, from its
+    /// serialization to the broker's answer, so the writes reach the broker
+    /// in the order they were made; true once its disconnect has written
+    /// the entry, which no other write follows (see [`Session::cache_entry`]).
+    cache_entry: Mutex<bool>,
     /// Serializes connection writes (upstream `wmu`).
     write_lock: Mutex<()>,
     write_queue: Queue<Arc<SentFrame>>,
@@ -574,6 +579,7 @@ impl Session {
             close_token: CancellationToken::new(),
             connected: AtomicBool::new(false),
             registration: Mutex::new(()),
+            cache_entry: Mutex::new(false),
             write_lock: Mutex::new(()),
             write_queue: Queue::lazy(WRITE_QUEUE_CAPACITY),
             writer: AtomicU8::new(WRITER_DETACHED),
@@ -1304,6 +1310,15 @@ impl Session {
         lock(&self.registration)
     }
 
+    /// Holds the lock of the session's cache entry writes, waiting for a
+    /// write in progress (a command's commit waiting for the broker) with
+    /// its command pool seat given up (D-036). The guard says whether the
+    /// disconnect has written the entry already: a write that finds it so is
+    /// not made, and the disconnect's write sets it.
+    pub(super) fn cache_entry(&self) -> MutexGuard<'_, bool> {
+        cabby_core::utils::blocking::lock(&self.cache_entry)
+    }
+
     /// Starts the reader loop; `callback` runs when it ends (upstream `Serve`).
     pub fn serve(self: &Arc<Self>, callback: Box<dyn FnOnce() + Send>) -> Result<(), NodeError> {
         struct Finally(Option<Box<dyn FnOnce() + Send>>);
@@ -1624,6 +1639,10 @@ impl Session {
     fn mark_unrecoverable_in_cache(&self) {
         self.mark_unrecoverable();
         if !self.is_resumeable() || !self.is_authenticated() {
+            return;
+        }
+        let released = self.cache_entry();
+        if *released {
             return;
         }
         let broker = self.settings().broker.clone();

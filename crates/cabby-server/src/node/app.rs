@@ -935,12 +935,27 @@ impl Node {
         caches.iter().for_each(|cache| self.cache_written(cache));
     }
 
+    /// Writes the session's cache entry, unless its disconnect has written
+    /// it already ([`Session::cache_entry`]).
     fn commit_session(&self, s: &Arc<Session>) {
+        let released = s.cache_entry();
+        if !*released {
+            self.write_entry(s);
+        }
+    }
+
+    /// Writes the session's cache entry when it may
+    /// ([`Node::write_session_cache`]); false when the broker failed. The
+    /// caller holds [`Session::cache_entry`].
+    fn write_entry(&self, s: &Session) -> bool {
+        let mut written = true;
         self.write_session_cache(s, || {
-            if let Err(e) = self.broker().commit_session(&s.get_id(), s.as_ref()) {
+            if let Err(e) = self.broker().commit_session(&s.get_id(), s) {
                 log_error!(s.logger(), "failed to persist session in cache", "error" => e.message);
+                written = false;
             }
         });
+        written
     }
 
     /// Restores the session from the broker cache or calls the controller; on
@@ -1650,13 +1665,19 @@ impl Node {
         }
 
         let sid = s.get_id();
-        if s.non_recoverable() {
-            // Closed by a remote disconnect: the entry must not be restored.
-            let _ = broker.delete_session(&sid);
-        } else {
-            // Written again rather than touched: the entry no longer says
-            // that the session is connected, so it can be restored.
-            self.commit_session(s);
+        {
+            // The entry's last write: after a commit still on its way to the
+            // broker (it holds the lock), and no later one is made.
+            let mut released = s.cache_entry();
+            *released = true;
+            if s.non_recoverable() {
+                // Closed by a remote disconnect: the entry must not be restored.
+                let _ = broker.delete_session(&sid);
+            } else {
+                // Written again rather than touched: the entry no longer says
+                // that the session is connected, so it can be restored.
+                self.write_entry(s);
+            }
         }
         let _ = broker.touch_presence(&sid);
 
