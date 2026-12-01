@@ -327,6 +327,10 @@ Differences from the AnyCable Go server are listed by ID in
   nowhere: it was never deleted, and the next subscription made another one, so every message
   was copied twice and logged as `failed to store message in local broker`. That consumer is now
   kept, or deleted when another one was made meanwhile.
+- With the NATS broker, every stream broadcast through a server kept a small entry in its memory
+  for good, so a server broadcasting to ever new streams (one per user or record, say) grew
+  without bound. Only the streams copied for the server's subscribers keep one now, until their
+  last subscriber leaves or their consumer is dropped.
 
 ### Fixed (new defaults)
 

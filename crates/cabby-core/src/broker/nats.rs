@@ -486,7 +486,9 @@ impl StreamSync {
     }
 }
 
-/// Upstream `streamsSynchronizer`.
+/// Upstream `streamsSynchronizer`. It holds the streams copied here: an
+/// entry goes when the stream's consumer is dropped or its last subscriber
+/// leaves, and a broadcast to a stream not subscribed here adds none.
 #[derive(Default)]
 struct StreamsSynchronizer {
     entries: RwLock<HashMap<String, Arc<StreamSync>>>,
@@ -951,8 +953,11 @@ impl Inner {
     async fn add(self: Arc<Self>, js: Js, stream: String, data: String) -> Result<u64, BrokerError> {
         let made = |e| decorate("failed to create JetStream Stream", e);
         self.ensure_stream_exists(&js.js, &stream).await.map_err(made)?;
-        // Touch on publish so that a following history read sees this message.
-        self.stream_sync.touch(&stream);
+        // Touch on publish so that a following history read sees this message,
+        // for a stream copied here (others leave no entry behind).
+        if self.tracker.has(&stream) {
+            self.stream_sync.touch(&stream);
+        }
         let subject = format!("{STREAM_PREFIX}{stream}");
         let payload = bytes::Bytes::from(data);
         let ack = match publish_to(&js.js, &subject, payload.clone()).await {
@@ -1583,6 +1588,9 @@ impl Broker for Nats {
     fn unsubscribe(&self, stream: &str) -> String {
         self.inner.tracker.remove(stream, &mut || {
             self.inner.consumer_retries.forget(stream);
+            // No history read waits for the stream now (a kept consumer's
+            // messages touch it again; dropping it removes that).
+            self.inner.stream_sync.remove(stream);
             if let Some(b) = &self.inner.broadcaster {
                 b.unsubscribe(stream);
             }
@@ -2582,6 +2590,34 @@ mod tests {
         assert!(copied.is_some() && goes_on.is_some(), "copied: {copied:?}, goes on: {goes_on:?}");
         assert_eq!(0, failed, "both failing attempts were made");
         assert_eq!(vec![named], left, "the consumer the broker names, alone");
+    }
+
+    /// A broadcast to a stream no client here subscribes to leaves nothing
+    /// for history reads to wait for (no copy of it is made here), and the
+    /// last subscriber of a stream whose consumer could not be made takes
+    /// what it left with it. Each stream broadcast through a server used to
+    /// leave an entry for good.
+    #[test]
+    fn broadcasts_and_subscriptions_leave_no_sync_state_behind() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "sync-state");
+        let broker = ready_broker(&server.url());
+        for n in 0..20 {
+            broker.handle_broadcast(&message(&format!("s{n}"), "a")).unwrap();
+        }
+        let after_broadcasts = read(&broker.inner.stream_sync.entries).len();
+
+        broker.inner.failing_attempts.store(1, Ordering::SeqCst);
+        broker.subscribe("failed");
+        let consumer = broker.inner.jconsumers.peek("failed").map(|h| h.stream);
+        broker.unsubscribe("failed");
+        let after_unsubscribe = read(&broker.inner.stream_sync.entries).len();
+        broker.shutdown().unwrap();
+        drop(server);
+
+        assert_eq!(0, after_broadcasts, "broadcasts to streams not subscribed here");
+        assert_eq!(None, consumer, "the consumer could not be made");
+        assert_eq!(0, after_unsubscribe, "the last subscriber is gone");
     }
 
     /// The consumer of a stream without subscribers here is dropped after a
