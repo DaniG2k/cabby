@@ -2152,6 +2152,77 @@ mod presence_moves {
         assert!(events.all().is_empty(), "{:?}", events.all());
     }
 
+    /// The keys of `stream`'s presence, in the order the presence scripts take them.
+    fn presence_keys(scope: &RedisScope, stream: &str) -> Vec<String> {
+        ["pinfo", "prefs", "psids", "pdl", "pout", "pdue", "pseq", "pmoved"].map(|k| key(scope, stream, k)).to_vec()
+    }
+
+    /// regression-for: node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state
+    /// note: Deviation D-143: the join a server sends to add back a session's presence it found missing at a touch, which reaches Redis after a restore on another server moved that presence, puts nothing back and announces nothing (the script answers that the session moved). Before, the join put the previous session back next to the restored one, until it expired. The race between the touch's answer and the join is narrow, so the test sends that join itself. not_observable on Go: AnyCable rejects --broker=redis.
+    #[test]
+    fn adding_back_a_session_that_a_restore_moved_does_nothing() {
+        rb::rust_only();
+        let scope = scope();
+        let events = Arc::new(Events::default());
+        let (a, b, _proxies) = alice_on_a(&scope, &events);
+        restore_on_b(&scope, &b);
+
+        let keys = presence_keys(&scope, "room");
+        let mut eval = vec!["EVAL", cabby_server::broker::redis::JOIN_LUA, "8"];
+        eval.extend(keys.iter().map(String::as_str));
+        // session, ID, info, TTL, key lifetime, no socket, lease, no replace, an add-back
+        eval.extend(["old", "alice", "\"a\"", "3000", "66000", "", "4000", "0", "1"]);
+        let reply = scope.command(&eval).expect("EVAL");
+
+        assert_eq!(Some(-2), reply.items().first().and_then(|r| r.as_int()), "{reply:?}");
+        assert!(!holds(&scope, "room", "old") && holds(&scope, "room", "new"));
+        assert_eq!(vec!["alice"], ids(&a, "room"));
+        assert!(events.all().is_empty(), "{:?}", events.all());
+    }
+
+    /// regression-for: node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state
+    /// note: Deviation D-143: a session restored after it joined the stream under another ID: it keeps its own ID, and the previous session's ID, whose last session that was, leaves, announced once. Before, the previous ID stayed listed without a session, for as long as the stream had presence, and no leave was announced. not_observable on Go: AnyCable rejects --broker=redis.
+    #[test]
+    fn a_restore_onto_a_session_with_another_id_removes_the_previous_id() {
+        rb::rust_only();
+        let scope = scope();
+        let events = Arc::new(Events::default());
+        let (_a, b, _proxies) = alice_on_a(&scope, &events);
+        b.presence_add("room", "new", "bob", json!("b")).expect("add");
+
+        b.restore_presence("old", "new", &["room".to_owned()]).expect("restore");
+
+        assert_eq!(vec!["bob"], ids(&b, "room"));
+        assert!(!holds(&scope, "room", "old") && holds(&scope, "room", "new"));
+        let alice = |events: &Events| events.all().into_iter().filter(|(_, _, id)| id == "alice").collect::<Vec<_>>();
+        assert_eq!(vec![(PRESENCE_LEAVE_TYPE.to_owned(), "room".to_owned(), "alice".to_owned())], alice(&events));
+        let left = b.presence_remove("room", "new").expect("leave").map(|e| (e.kind, e.id));
+        assert_eq!(Some((PRESENCE_LEAVE_TYPE.to_owned(), "bob".to_owned())), left);
+        assert!(ids(&b, "room").is_empty());
+    }
+
+    /// regression-for: broker/memory_test.go#TestMemory_expirePresence
+    /// note: Deviation D-143: a presence moved back to the previous session (its restored session left before it was welcomed, and its server gave the presence back) no longer counts that session as moved: when Redis loses the previous session's entry, its touch adds it back. Before, it stayed recorded as moved for 2 x presence_ttl + 60 s, and its touches put nothing back. not_observable on Go: AnyCable rejects --broker=redis.
+    #[test]
+    fn presence_moved_back_to_the_previous_session_is_added_back_when_redis_loses_it() {
+        rb::rust_only();
+        let scope = scope();
+        let events = Arc::new(Events::default());
+        let (_a, b, _proxies) = alice_on_a(&scope, &events);
+        restore_on_b(&scope, &b);
+        b.restore_presence("new", "old", &["room".to_owned()]).expect("put back");
+        assert!(holds(&scope, "room", "old") && !holds(&scope, "room", "new"));
+        // Redis loses the session's entry (as an eviction of fields would).
+        scope.command(&["HDEL", &key(&scope, "room", "psids"), "old"]).expect("HDEL");
+        scope.command(&["ZREM", &key(&scope, "room", "pdl"), "old"]).expect("ZREM");
+
+        b.touch_presence("old").expect("touch");
+        thread::sleep(SENT);
+
+        assert!(holds(&scope, "room", "old"), "presence Redis lost comes back: {:?}", events.all());
+        assert_eq!(vec!["alice"], ids(&b, "room"));
+    }
+
     /// regression-for: broker/memory_test.go#TestMemory_expirePresence
     /// note: Deviation D-143: a session whose presence Redis lost is still added back at its touch, while one that a restore on another server moved is not, on the same server and in the same batch. not_observable on Go: AnyCable rejects --broker=redis.
     #[test]

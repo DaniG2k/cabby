@@ -61,6 +61,10 @@ use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo};
 
 mod presence;
 
+/// The join script, for tests that run it directly.
+#[doc(hidden)]
+pub use presence::JOIN_LUA;
+
 use crate::metrics::Instrumenter;
 use crate::redis::connect::{self, Commands, ConnectSpec};
 use crate::redis::{ChannelPrefix, RedisConfig};

@@ -62,7 +62,8 @@
 //! at its touch (Redis lost it, or it expired while Redis was unreachable) is
 //! added again; one that a restore moved to another session (its touch,
 //! queued at its disconnect, can reach Redis after the restore on another
-//! node) is not, and the node forgets that stream for it. A replace whose
+//! node, and so can the join adding it back after a touch that came before
+//! the restore) is not, and the node forgets that stream for it. A replace whose
 //! call failed (Redis may have run it, its answer lost, or not) is kept
 //! under the new ID and run again at the session's next touch or join; the
 //! script changes nothing once it has run. After a failed call, a node
@@ -138,19 +139,29 @@ end
     };
 }
 
-/// A session joins. KEYS: pinfo, prefs, psids, pdl, pout, pdue, pseq. ARGV:
-/// session, presence ID, info, TTL (ms), key lifetime (ms), the socket the
-/// join skips (D-136, or empty), lease (ms), `1` for a replace. When the
-/// session is in the stream with another ID, a join returns `{-1, '', '',
-/// ''}` (nothing changes); a replace removes that ID's share first (its
-/// leave recorded when the session was its last), then joins. Returns `{1,
-/// announcement, left ID, its leave}` when the ID is new to the stream, `{0,
-/// '', left ID, its leave}` otherwise (the last two empty when nothing left).
-pub(crate) const JOIN_LUA: &str = concat!(
+/// A session joins. KEYS: pinfo, prefs, psids, pdl, pout, pdue, pseq,
+/// pmoved. ARGV: session, presence ID, info, TTL (ms), key lifetime (ms),
+/// the socket the join skips (D-136, or empty), lease (ms), `1` for a
+/// replace, `1` for an add-back (its node found the presence missing at a
+/// touch). When the session is in the stream with another ID, a join
+/// returns `{-1, '', '', ''}` (nothing changes); a replace removes that ID's
+/// share first (its leave recorded when the session was its last), then
+/// joins. An add-back of a session that is not in the stream because a
+/// restore moved its presence (`pmoved`, see [`MOVE_LUA`]) returns `{-2,
+/// '', '', ''}` (nothing changes). Returns `{1, announcement, left ID, its
+/// leave}` when the ID is new to the stream, `{0, '', left ID, its leave}`
+/// otherwise (the last two empty when nothing left). Public for tests.
+pub const JOIN_LUA: &str = concat!(
     stream_lua!(),
     r#"
 repair(tonumber(ARGV[4]), tonumber(ARGV[7]))
 local old = redis.call('HGET', KEYS[3], ARGV[1])
+if not old and ARGV[9] == '1' then
+  local moved = redis.call('ZSCORE', KEYS[8], ARGV[1])
+  if moved and tonumber(moved) > now then
+    return {-2, '', '', ''}
+  end
+end
 local gone, left = '', ''
 if old and old ~= ARGV[2] then
   if ARGV[8] ~= '1' then
@@ -234,17 +245,23 @@ return 1
 
 /// A restored session takes over the presence of the session it restores.
 /// KEYS: as [`JOIN_LUA`]. ARGV: previous session, session, TTL (ms), key
-/// lifetime (ms), lease (ms). Returns `{1, id, info}` for
-/// the presence the session now holds in the stream (a call run again finds
-/// it moved already), or `{0, '', ''}` when neither session is in the stream.
-/// The previous session is recorded in `pmoved` for one key lifetime, so a
-/// late touch of it (see [`TOUCH_LUA`]) does not add it back; entries past
-/// their time are dropped here.
+/// lifetime (ms), lease (ms). Returns `{1, id, info, left ID, its leave}`
+/// for the presence the session now holds in the stream (a call run again
+/// finds it moved already), or `{0, '', '', '', ''}` when neither session
+/// is in the stream. When the session holds presence there already (it
+/// joined first), it keeps it, and the previous session's share goes: its
+/// ID leaves when that was its last session (the leave recorded, the last
+/// two items; empty otherwise). The previous session is recorded in
+/// `pmoved` for one key lifetime, so a late touch of it (see [`TOUCH_LUA`])
+/// or a join adding it back (see [`JOIN_LUA`]) does not bring it back;
+/// entries past their time are dropped here, and the session that now
+/// holds the presence (one moved back to it) no longer counts as moved.
 pub(crate) const MOVE_LUA: &str = concat!(
     stream_lua!(),
     r#"
 repair(tonumber(ARGV[3]), tonumber(ARGV[5]))
 local prev = redis.call('HGET', KEYS[3], ARGV[1])
+local gone, left = '', ''
 if prev then
   redis.call('HDEL', KEYS[3], ARGV[1])
   redis.call('ZREM', KEYS[4], ARGV[1])
@@ -256,17 +273,23 @@ if prev then
   redis.call('ZADD', KEYS[8], string.format('%d', now + tonumber(ARGV[4])), ARGV[1])
   redis.call('PEXPIRE', KEYS[8], ARGV[4])
   if redis.call('HSETNX', KEYS[3], ARGV[2], prev) == 0 then
-    -- The new session joined already: the previous one's share goes.
-    redis.call('HINCRBY', KEYS[2], prev, -1)
+    -- The new session joined already: the previous one's share goes, and
+    -- its ID with it when that was its last session.
+    if redis.call('HINCRBY', KEYS[2], prev, -1) <= 0 then
+      redis.call('HDEL', KEYS[2], prev)
+      redis.call('HDEL', KEYS[1], prev)
+      gone, left = prev, announce(prev, 'leave', '', '', tonumber(ARGV[5]))
+    end
   end
 end
 local pid = redis.call('HGET', KEYS[3], ARGV[2])
 if not pid then
-  return {0, '', ''}
+  return {0, '', '', '', ''}
 end
+redis.call('ZREM', KEYS[8], ARGV[2])
 redis.call('ZADD', KEYS[4], string.format('%d', now + tonumber(ARGV[3])), ARGV[2])
 keep(ARGV[4])
-return {1, pid, redis.call('HGET', KEYS[1], pid) or 'null'}
+return {1, pid, redis.call('HGET', KEYS[1], pid) or 'null', gone, left}
 "#
 );
 
@@ -646,10 +669,20 @@ fn try_op(local: &Local) -> Option<MutexGuard<'_, ()>> {
     }
 }
 
+/// Forgets `stream` for the session `sid`, whose presence there a restore on
+/// another node moved: the node touches it no more and adds nothing back.
+fn forget_moved_stream(state: &mut LocalState, sid: &str, stream: &str) {
+    state.streams.remove(stream);
+    log_debug!(log(), "presence moved to a restored session", "sid" => sid, "stream" => stream);
+}
+
 /// Why a join failed: Redis refused it (the session is in the stream with
-/// another ID), or the call failed.
+/// another ID; or, for an add-back, a restore moved its presence), or the
+/// call failed.
+#[derive(Debug)]
 enum Refused {
     Mismatch,
+    Moved,
     Failed(BrokerError),
 }
 
@@ -657,6 +690,7 @@ impl Refused {
     fn into_error(self) -> BrokerError {
         match self {
             Refused::Mismatch => err("presence ID mismatch"),
+            Refused::Moved => err("presence moved to a restored session"),
             Refused::Failed(e) => e,
         }
     }
@@ -674,6 +708,7 @@ fn parse_join(stream: &str, pid: &str, reply: &Value) -> Result<JoinAnnouncement
         _ => None,
     }) {
         Some((-1, ..)) => Err(Refused::Mismatch),
+        Some((-2, ..)) => Err(Refused::Moved),
         Some((0 | 1, stored, gone, left)) => Ok((announcement(&gone, left), announcement(pid, stored))),
         _ => Err(Refused::Failed(unexpected("presence join", reply))),
     }
@@ -733,13 +768,14 @@ impl Presence {
         Call::Eval { lua, keys, args }
     }
 
-    /// A join of `joined`, or with `replace` a replace (see [`JOIN_LUA`]).
-    fn join_call(&self, keys: &Keys, stream: &str, sid: &str, joined: &Joined, replace: bool) -> Call {
+    /// A join of `joined`, with `replace` a replace, with `back` an add-back
+    /// (see [`JOIN_LUA`]).
+    fn join_call(&self, keys: &Keys, stream: &str, sid: &str, joined: &Joined, replace: bool, back: bool) -> Call {
         let mut a = args(&[sid, &joined.pid, &joined.info]);
         a.extend([arg(self.timing.ttl_ms), arg(self.timing.lifetime_ms)]);
         a.push(joined.exclude.clone().unwrap_or_default().into_bytes());
         a.push(arg(self.timing.lease_ms));
-        a.push(arg(i64::from(replace)));
+        a.extend([arg(i64::from(replace)), arg(i64::from(back))]);
         Self::script(Lua::Join, keys.presence(stream), a)
     }
 
@@ -875,7 +911,7 @@ impl Presence {
         let streams = [stream.to_owned()];
         let calls = vec![
             self.index_call(keys, self.join_within(), &streams),
-            self.join_call(keys, stream, sid, joined, replace),
+            self.join_call(keys, stream, sid, joined, replace, false),
         ];
         let what = || format!("failed to add presence in Redis: stream={stream}");
         // Not run again after a connection error: a join that ran is
@@ -1036,6 +1072,7 @@ impl Presence {
         let what = || "failed to restore presence in Redis".to_owned();
         let mut replies = self.batch(inner, what, calls, Mode { idempotent: true, parallel: true })?.into_iter();
         let mut failure = None;
+        let mut leaves = Vec::new();
         for (_, local, restore) in pending {
             let mut state = lock(&local.state);
             let mut undone = Vec::new();
@@ -1044,13 +1081,20 @@ impl Presence {
                 let parsed = reply.and_then(|r| {
                     items(&r)
                         .and_then(|i| match i {
-                            [moved, pid, info] => Some((int(moved)?, text(pid)?, text(info)?)),
+                            [moved, pid, info, gone, left] => {
+                                Some((int(moved)?, text(pid)?, text(info)?, text(gone)?, text(left)?))
+                            }
                             _ => None,
                         })
                         .ok_or_else(|| unexpected("presence restore", &r))
                 });
+                if let Ok((.., gone, left)) = &parsed
+                    && !left.is_empty()
+                {
+                    leaves.push(Announcement { stream: stream.clone(), pid: gone.clone(), stored: left.clone() });
+                }
                 match parsed {
-                    Ok((1, pid, info)) => {
+                    Ok((1, pid, info, ..)) => {
                         // A join the session made since is kept.
                         state.streams.entry(stream).or_insert(Joined {
                             pid,
@@ -1069,6 +1113,11 @@ impl Presence {
                 }
             }
             state.restore = (!undone.is_empty()).then_some(Restore { streams: undone, ..restore });
+        }
+        // The leaves of IDs whose last session was the one moved (the restored
+        // session held another ID there): delivered once no state is locked.
+        for a in leaves {
+            self.deliver(a);
         }
         failure.map_or(Ok(()), Err)
     }
@@ -1280,8 +1329,7 @@ impl Presence {
         for (sid, stream) in moved {
             let Some(local) = sessions.get(sid) else { continue };
             let Some(_guard) = try_op(local) else { continue };
-            lock(&local.state).streams.remove(stream);
-            log_debug!(log(), "presence moved to a restored session", "sid" => sid, "stream" => stream);
+            forget_moved_stream(&mut lock(&local.state), sid, stream);
         }
     }
 
@@ -1336,15 +1384,22 @@ impl Presence {
             streams.chunks(INDEX_STREAMS).map(|c| self.index_call(keys, self.join_within(), c)).collect();
         let indexes = calls.len();
         calls.extend(
-            joins.iter().map(|(sid, stream, joined, _)| self.join_call(keys, stream, sid, joined, joined.replace)),
+            joins
+                .iter()
+                .map(|(sid, stream, joined, _)| self.join_call(keys, stream, sid, joined, joined.replace, true)),
         );
         let what = || "failed to add presence back in Redis".to_owned();
         let Ok(replies) = self.batch(inner, what, calls, Mode::ONCE) else { return };
         let mut announcements = Vec::new();
         for ((sid, stream, joined, local), reply) in joins.into_iter().zip(replies.into_iter().skip(indexes)) {
-            let Ok((left, join)) = reply.map_err(Refused::Failed).and_then(|r| parse_join(&stream, &joined.pid, &r))
-            else {
-                continue;
+            let (left, join) = match reply.map_err(Refused::Failed).and_then(|r| parse_join(&stream, &joined.pid, &r)) {
+                Ok(joins) => joins,
+                // A restore on another node moved it since the touch.
+                Err(Refused::Moved) => {
+                    forget_moved_stream(&mut lock(&local.state), sid, &stream);
+                    continue;
+                }
+                Err(_) => continue,
             };
             if joined.replace {
                 lock(&local.state).replaced(&stream, &joined.pid);
@@ -1544,6 +1599,22 @@ mod tests {
         assert!(!p.stale_claim("hall", 9000));
         *lock(&p.stale_logged) = Instant::now().checked_sub(STALE_CLAIM_LOG_INTERVAL);
         assert!(p.stale_claim("hall", 9000));
+    }
+
+    /// Deviation D-143: a join refused because the session holds another ID
+    /// and an add-back refused because a restore moved the session are told
+    /// apart from a join that was made.
+    #[test]
+    fn deviation_d143_join_replies() {
+        let reply = |code: i64, stored: &str, gone: &str, left: &str| {
+            array(vec![Value::Int(code), bulk(stored), bulk(gone), bulk(left)])
+        };
+        assert!(matches!(parse_join("room", "u1", &reply(-1, "", "", "")), Err(Refused::Mismatch)));
+        assert!(matches!(parse_join("room", "u1", &reply(-2, "", "", "")), Err(Refused::Moved)));
+        let (left, join) = parse_join("room", "u1", &reply(1, "7\njoin\n\n{}", "u0", "6\nleave\n\n")).unwrap();
+        assert_eq!(Some(("u0", 6)), left.as_ref().map(|a| (a.pid.as_str(), a.seq())));
+        assert_eq!(Some(("u1", 7)), join.as_ref().map(|a| (a.pid.as_str(), a.seq())));
+        assert!(matches!(parse_join("room", "u1", &reply(0, "", "", "")), Ok((None, None))));
     }
 
     /// An announcement's number is the first line of what Redis stores.

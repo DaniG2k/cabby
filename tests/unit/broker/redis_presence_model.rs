@@ -3,7 +3,9 @@
 //! Three brokers on the shared test Redis, each through its own fault proxy,
 //! run a random sequence of presence operations: joins, re-joins with new
 //! info, a second session of a member on another broker, a member that moves
-//! to another broker (its session leaves, a new one joins there), leaves,
+//! to another broker (its session leaves, a new one joins there), a session
+//! restored on any broker (its broker touches the previous session once more,
+//! before or after the restore, as it does at a disconnect), leaves,
 //! removals of presence a session never joined, sessions that stop touching,
 //! a broker stopped or dropped, and faults (a connection cut before a request or
 //! between a request and its reply, one broker or every broker cut off for
@@ -422,7 +424,7 @@ impl World {
     fn step(&mut self) -> (String, HashSet<(String, String)>) {
         let mut allowed = HashSet::new();
         let stream = STREAMS[self.rng.below(STREAMS.len())];
-        let kind = self.rng.below(15);
+        let kind = self.rng.below(16);
         let live = self.live();
         let what = match kind {
             0..=3 => {
@@ -569,6 +571,41 @@ impl World {
                 self.join(j, &stream, &pid, &info);
                 format!("{pid} moves from broker {from} to broker {to} in {stream}")
             }
+            14 => {
+                // A session restored on any broker (a reconnect with its id):
+                // the new session takes its presence over without an
+                // announcement, and the broker it left touches it once more
+                // (the touch at its disconnect), before or after the restore.
+                let Some(i) = self.pick(&live) else { return ("nothing".into(), allowed) };
+                let (from, to, sid) = (self.sessions[i].broker, self.rng.below(BROKERS), self.new_sid());
+                let old = self.sessions[i].sid.clone();
+                let streams: Vec<String> = self.sessions[i].joined.keys().cloned().collect();
+                let touch_first = self.rng.below(2) == 0;
+                let fault = match self.rng.below(4) {
+                    0 => {
+                        self.proxies[to].sever_on(sid.as_bytes());
+                        " (connection cut before the request)"
+                    }
+                    1 => {
+                        self.proxies[to].cut_after(sid.as_bytes());
+                        " (reply lost)"
+                    }
+                    _ => "",
+                };
+                if touch_first {
+                    let _ = self.brokers[from].touch_presence(&old);
+                }
+                // A failed restore is kept by the broker and done at the next touch.
+                let _ = self.brokers[to].restore_presence(&old, &sid, &streams);
+                if !touch_first {
+                    let _ = self.brokers[from].touch_presence(&old);
+                }
+                let joined = std::mem::take(&mut self.sessions[i].joined);
+                self.sessions[i].touching = false;
+                self.sessions.push(Session { sid, broker: to, joined, touching: true });
+                let when = if touch_first { "before" } else { "after" };
+                format!("{old} restored on broker {to} (touched on broker {from} {when}){fault}")
+            }
             _ => {
                 // Redis loses the scope's data (as FLUSHALL would); only when
                 // every session touches (presence of a gone session is lost
@@ -629,7 +666,7 @@ fn env(name: &str, default: usize) -> usize {
 
 /// regression-for: broker/memory_test.go#TestMemory_Presence
 /// regression-for: broker/memory_test.go#TestMemory_expirePresence
-/// note: Deviation D-143: random presence operations and faults on three Redis brokers (fixed seeds) agree with a model after every step: the brokers' lists, the announcements three simulated servers deliver (each through a node's memory of delivered announcements; one in the reported order, two with the brokers' reports interleaved at random and random copies): the same members, none delivered twice; and no leave for a member that kept a touched session except where the docs allow it. CABBY_PRESENCE_MODEL_SEEDS and CABBY_PRESENCE_MODEL_STEPS run it longer; CABBY_PRESENCE_MODEL_DELIVER_ALL=1 turns the servers' memory off. not_observable on Go: AnyCable rejects --broker=redis.
+/// note: Deviation D-143: random presence operations (restores included) and faults on three Redis brokers (fixed seeds) agree with a model after every step: the brokers' lists, the announcements three simulated servers deliver (each through a node's memory of delivered announcements; one in the reported order, two with the brokers' reports interleaved at random and random copies): the same members, none delivered twice; and no leave for a member that kept a touched session except where the docs allow it. CABBY_PRESENCE_MODEL_SEEDS and CABBY_PRESENCE_MODEL_STEPS run it longer; CABBY_PRESENCE_MODEL_DELIVER_ALL=1 turns the servers' memory off. not_observable on Go: AnyCable rejects --broker=redis.
 #[test]
 fn random_operations_and_faults_agree_with_the_model() {
     rb::rust_only();

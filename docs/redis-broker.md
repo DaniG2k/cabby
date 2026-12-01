@@ -341,7 +341,9 @@ the user.
 
 Presence follows a restored session (`X-ANYCABLE-RESTORE-SID`) to the node that restores it: the
 session's presence moves to the restored session, without an announcement, and that node touches
-it from then on. When Redis fails during the restore, the node keeps the previous session, the
+it from then on. The node the session left brings nothing back for the previous session: neither
+its touch that reaches Redis after the move nor its join adding back presence that a touch found
+missing before the move (the move records the previous session in `pmoved`). When Redis fails during the restore, the node keeps the previous session, the
 new one and the streams, and moves the presence at the session's next touch (or before its next
 join or leave there), so the user is not announced as leaving; a leave whose move fails again
 leaves the presence to expire after the TTL, as after a failed leave. A subscription whose presence the application set (one of its answers joined it)
