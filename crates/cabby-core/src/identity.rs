@@ -486,17 +486,21 @@ fn verify_hmac_jwt(token: &str, secret: &[u8], now: SystemTime) -> Result<Map<St
         .map_err(|e| jwt_error(ERR_TOKEN_MALFORMED, "could not base64 decode signature", &[&e]))?;
 
     let signing_input = &token.as_bytes()[..header.len() + 1 + payload.len()];
-    let valid = match alg {
-        "HS256" => verify_mac::<Hmac<Sha256>>(secret, signing_input, &signature),
-        "HS384" => verify_mac::<Hmac<Sha384>>(secret, signing_input, &signature),
-        "HS512" => verify_mac::<Hmac<Sha512>>(secret, signing_input, &signature),
+    let verify: fn(&[u8], &[u8], &[u8]) -> bool = match alg {
+        "HS256" => verify_mac::<Hmac<Sha256>>,
+        "HS384" => verify_mac::<Hmac<Sha384>>,
+        "HS512" => verify_mac::<Hmac<Sha512>>,
         // Other methods are rejected by the key function.
         other => {
             let reason = format!("unexpected signing method: {other}");
             return Err(jwt_error(ERR_TOKEN_UNVERIFIABLE, "error while executing keyfunc", &[&reason]));
         }
     };
-    if !valid {
+    // Anyone can sign with an empty key: it verifies nothing.
+    if secret.is_empty() {
+        return Err(jwt_error(ERR_TOKEN_UNVERIFIABLE, "error while executing keyfunc", &["key is invalid"]));
+    }
+    if !verify(secret, signing_input, &signature) {
         return Err(jwt_error(ERR_TOKEN_SIGNATURE_INVALID, "", &["signature is invalid"]));
     }
 
