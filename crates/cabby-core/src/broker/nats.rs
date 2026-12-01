@@ -2382,6 +2382,55 @@ mod tests {
         assert_eq!(made.map(|(created, _)| (created, 1)), later, "the stream is made again once, with the broadcast");
     }
 
+    /// The consumer of a stream without subscribers here is dropped after a
+    /// while (`--history_ttl`), and its copy stays. When a client subscribes
+    /// again, nothing shows that the copy comes from the stream NATS has:
+    /// here NATS deleted the stream meanwhile and it was made again with more
+    /// messages than the copy held. The new consumer copies the stream from
+    /// its start, so the history holds the new stream's messages only. It
+    /// used to go on after the copy's last offset and serve the old messages
+    /// and the new ones as one history.
+    #[test]
+    fn a_copy_whose_consumer_was_dropped_is_copied_again_from_the_start() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "dropped");
+        let url = server.url();
+        let mut broker = Nats::new(None, &Config::new(), &nats_config(server.port));
+        let unused_for = Duration::from_millis(100);
+        Arc::get_mut(&mut broker.inner).expect("not shared yet").jconsumers = Lru::new(unused_for);
+        broker.start().unwrap();
+        broker.ready(SERVER_START).unwrap();
+        broker.subscribe("s");
+        for data in ["1", "2", "3"] {
+            broker.handle_broadcast(&message("s", data)).unwrap();
+        }
+        let copied = eventually(Duration::from_secs(10), || (history(&broker, "s").len() == 3).then_some(()));
+
+        broker.unsubscribe("s");
+        std::thread::sleep(unused_for * 2);
+        // Another stream's consumer drops the unused one.
+        broker.subscribe("t");
+        let dropped = broker.inner.jconsumers.peek("s").is_none();
+        let (deleted_url, name) = (url.clone(), format!("{STREAM_PREFIX}s"));
+        block_on(async move {
+            let js = jetstream::new(async_nats::connect(deleted_url).await.unwrap());
+            js.delete_stream(name).await.unwrap();
+        });
+        for data in ["a", "b", "c", "d", "e"] {
+            broker.handle_broadcast(&message("s", data)).unwrap();
+        }
+        broker.subscribe("s");
+        let expected: Vec<(String, u64)> =
+            ["a", "b", "c", "d", "e"].iter().zip(1..).map(|(d, n)| (d.to_string(), n)).collect();
+        let complete = eventually(Duration::from_secs(10), || (history(&broker, "s") == expected).then_some(()));
+        let got = history(&broker, "s");
+        broker.shutdown().unwrap();
+        drop(server);
+
+        assert!(copied.is_some() && dropped, "copied: {copied:?}, dropped: {dropped}");
+        assert!(complete.is_some(), "the new stream's messages only: {got:?}");
+    }
+
     /// While the consumer of a stream is made again, history requests for the
     /// stream are rejected (the copy may lack the latest messages); once the
     /// consumer is back, history is served again, complete. Here NATS is down
