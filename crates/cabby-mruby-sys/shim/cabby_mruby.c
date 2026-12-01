@@ -432,7 +432,7 @@ static void backtrace_of(mrb_state *mrb, struct RObject *exc, mrb_value ary) {
     struct RProc *proc = ci->proc;
     mrb_irep *irep;
     mrb_code *pc;
-    uint32_t offset;
+    uintptr_t index;
     const char *filename;
     int32_t lineno;
 
@@ -456,17 +456,18 @@ static void backtrace_of(mrb_state *mrb, struct RObject *exc, mrb_value ary) {
     } else {
       pc = pc0;
     }
-    /* mruby's lookups below report line -1 for a pc outside the irep; the
-     * offset is computed on integers so an unrelated pc stays well defined. */
-    if (pc == NULL || irep->iseq == NULL) {
+    /* A pc outside the irep (a stale frame's) has no line. The index is
+     * computed on integers, so an unrelated pc stays well defined, and checked
+     * at full width before mruby's 32-bit lookups get it. */
+    if (pc == NULL || irep->iseq == NULL || (uintptr_t)pc < (uintptr_t)irep->iseq) {
       continue;
     }
-    offset = (uint32_t)(((uintptr_t)pc - (uintptr_t)irep->iseq) / sizeof(mrb_code));
-    if ((uintptr_t)pc < (uintptr_t)irep->iseq) {
+    index = ((uintptr_t)pc - (uintptr_t)irep->iseq) / sizeof(mrb_code);
+    if (index >= irep->ilen) {
       continue;
     }
-    filename = mrb_debug_get_filename(irep, offset);
-    lineno = mrb_debug_get_line(irep, offset);
+    filename = mrb_debug_get_filename(irep, (uint32_t)index);
+    lineno = mrb_debug_get_line(irep, (uint32_t)index);
     if (lineno == -1) {
       continue;
     }
