@@ -329,14 +329,6 @@ impl FromToml for Option<HashMap<String, String>> {
     }
 }
 
-// The `[logging]` table of the main configuration file (upstream `logger.Config`
-// tags). Declared here so that `logger` itself stays with its own implementation.
-crate::toml_section!(crate::logger::Config, "logger.Config" {
-    "level" => log_level,
-    "format" => log_format,
-    "debug" => debug,
-});
-
 // ------------------------------------------------------------------ generation
 
 /// Go `%q` of a string (`strconv.Quote`), for error texts that quote a value

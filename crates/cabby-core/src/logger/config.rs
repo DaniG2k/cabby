@@ -1,7 +1,5 @@
 //! Logging settings (upstream `logger/config.go`).
 
-use serde::Deserialize;
-
 /// Logging settings (upstream `logger.Config`, TOML table `[logging]`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Config {
@@ -18,14 +16,12 @@ pub struct Config {
 #[error("{0}")]
 pub struct TomlError(pub String);
 
-/// The keys present in a TOML document; absent keys keep their current values, as
-/// with `toml.Decode` into an initialized struct. Unknown keys are ignored.
-#[derive(Deserialize)]
-struct Overrides {
-    level: Option<String>,
-    format: Option<String>,
-    debug: Option<bool>,
-}
+// The `[logging]` table of the configuration file (upstream `logger.Config` tags).
+crate::toml_section!(Config, "logger.Config" {
+    "level" => log_level,
+    "format" => log_format,
+    "debug" => debug,
+});
 
 impl Config {
     /// Defaults (upstream `logger.NewConfig`).
@@ -46,18 +42,29 @@ impl Config {
         out
     }
 
-    /// Decodes TOML over the current values (upstream `toml.Decode(s, &conf)`).
+    /// Decodes TOML over the current values (upstream `toml.Decode(s, &conf)`),
+    /// as the configuration file's `[logging]` table is decoded.
     pub fn decode_toml(&mut self, toml: &str) -> Result<(), TomlError> {
-        let o: Overrides = toml::from_str(toml).map_err(|e| TomlError(e.to_string()))?;
-        if let Some(level) = o.level {
-            self.log_level = level;
-        }
-        if let Some(format) = o.format {
-            self.log_format = format;
-        }
-        if let Some(debug) = o.debug {
-            self.debug = debug;
-        }
+        crate::toml_config::decode(self, toml).map_err(|e| TomlError(e.0))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `[logging]` decodes as the configuration file decodes it: keys match
+    /// case-insensitively, unknown keys are ignored, and a value of the wrong
+    /// type fails with the file decoder's text. Before, this method had a
+    /// decoder of its own, which matched keys exactly.
+    #[test]
+    fn decode_toml_decodes_like_the_configuration_file() {
+        let mut c = Config::new();
+        c.decode_toml("Level = \"debug\"\nFORMAT = \"json\"\nother = 1\n").expect("decoded");
+        assert_eq!(Config { log_level: "debug".into(), log_format: "json".into(), debug: false }, c);
+
+        let file_error = crate::toml_config::decode(&mut Config::new(), "debug = \"yes\"").expect_err("a string").0;
+        assert_eq!(Err(TomlError(file_error)), Config::new().decode_toml("debug = \"yes\""));
     }
 }
