@@ -2537,6 +2537,32 @@ mod tests {
         assert_eq!(made.map(|(created, _)| (created, 1)), later, "the stream is made again once, with the broadcast");
     }
 
+    /// A copy that would make its consumer again once the broker is shut down
+    /// (its handle was kept after the shutdown aborted the others: a consumer
+    /// made while the broker shut down) stops at once, also while its client
+    /// is not connected (here one that never connects). It used to wait for
+    /// the connection, which a shut-down broker never makes again, and kept
+    /// its task and NATS client for good.
+    #[test]
+    fn a_copy_stops_making_its_consumer_again_once_the_broker_is_shut_down() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "reopen-closed");
+        let broker = ready_broker(&server.url());
+        let kv = broker.inner.js().unwrap().kv;
+        broker.shutdown().unwrap();
+        let unreachable = nats_config(unique_port());
+        let inner = Arc::downgrade(&broker.inner);
+        let reopened = block_on(async move {
+            let client = client::connect(&unreachable, Logger::root(), |_| {}).await.unwrap();
+            let js = Js { js: jetstream::new(client), kv };
+            let state = CopyState::default();
+            let reopen = Inner::reopen(&inner, &js, "s", 0, &state);
+            tokio::time::timeout(Duration::from_secs(2), reopen).await.map(|opened| opened.is_none())
+        });
+        drop(server);
+        assert_eq!(Ok(true), reopened.map_err(|_| "still trying after 2 s"));
+    }
+
     /// An attempt to make a consumer again that fails once NATS has made the
     /// consumer (its first fetch, here) deletes that consumer before the next
     /// attempt: when the copy goes on, NATS has one consumer for the stream,
