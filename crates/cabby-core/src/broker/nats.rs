@@ -792,6 +792,22 @@ impl Inner {
         self.local.set_epoch(value);
     }
 
+    /// Takes a new epoch found in the epoch bucket (stored by another server,
+    /// or made again after NATS lost its JetStream data). The copies hold
+    /// messages of the old one, which their streams may no longer have
+    /// (offsets start again at 1 in a store that was lost): every consumer
+    /// not being made again already is made again, which checks its stream
+    /// ([`Inner::open_consumer`]); meanwhile the copies serve no history.
+    fn adopt_epoch(&self, epoch: &str) {
+        log_warn!(log(), "epoch updated", "epoch" => epoch);
+        self.write_epoch(epoch);
+        for handle in self.jconsumers.values() {
+            if !handle.state.stale.load(Ordering::SeqCst) {
+                handle.state.lost.notify_one();
+            }
+        }
+    }
+
     fn track(&self, task: AbortHandle) {
         if self.closed.load(Ordering::SeqCst) {
             task.abort();
@@ -862,8 +878,7 @@ impl Inner {
                 let Some(inner) = inner.upgrade() else { return };
                 let value = String::from_utf8_lossy(&entry.value).into_owned();
                 if inner.epoch() != value {
-                    log_warn!(log(), "epoch updated", "epoch" => &value);
-                    inner.write_epoch(&value);
+                    inner.adopt_epoch(&value);
                 }
             }
         });
@@ -964,14 +979,13 @@ impl Inner {
             Err(e) if e.kind() == PublishErrorKind::StreamNotFound => {
                 log_warn!(log(), "JetStream stream is gone, creating it again", "stream" => &stream);
                 self.jstreams.invalidate(&stream);
-                // The consumers went with the stream (with every stream, when
-                // the epoch went too): their copies start again.
-                let lost = if self.after_stream_loss(&js).await {
-                    self.jconsumers.values()
-                } else {
-                    self.jconsumers.peek(&stream).into_iter().collect()
-                };
-                lost.iter().for_each(|handle| handle.state.lost.notify_one());
+                // The consumer went with the stream (every consumer, when the
+                // epoch went too: the new epoch makes them all again).
+                if !self.after_stream_loss(&js).await
+                    && let Some(handle) = self.jconsumers.peek(&stream)
+                {
+                    handle.state.lost.notify_one();
+                }
                 self.ensure_stream_exists(&js.js, &stream).await.map_err(made)?;
                 publish_to(&js.js, &subject, payload).await
             }
@@ -1010,8 +1024,7 @@ impl Inner {
         match self.calculate_epoch(&js.js).await {
             Ok((epoch, _)) if epoch == self.epoch() => false,
             Ok((epoch, bucket)) => {
-                log_warn!(log(), "epoch updated", "epoch" => &epoch);
-                self.write_epoch(&epoch);
+                self.adopt_epoch(&epoch);
                 match bucket.watch_with_history(EPOCH_KEY).await {
                     Err(e) => log_warn!(log(), "failed to set up epoch watcher", "error" => e.to_string()),
                     Ok(watch) => self.watch_epoch(watch),
@@ -2595,6 +2608,43 @@ mod tests {
         assert!(copied.is_some() && goes_on.is_some(), "copied: {copied:?}, goes on: {goes_on:?}");
         assert_eq!(0, failed, "both failing attempts were made");
         assert_eq!(vec![named], left, "the consumer the broker names, alone");
+    }
+
+    /// An epoch another server stores (as after NATS lost its JetStream
+    /// data, when offsets start again at 1) reaches this server through its
+    /// watcher, and every copy here checks its stream again: its consumer is
+    /// made again, and the history, in the new epoch, is complete. Only a
+    /// broadcast that found its stream gone made the copies check theirs;
+    /// until each consumer failed on its own, the copies served what they
+    /// held in the new epoch.
+    #[test]
+    fn an_epoch_from_another_server_makes_every_copy_check_its_stream() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "foreign-epoch");
+        let (here, there) = (ready_broker(&server.url()), ready_broker(&server.url()));
+        here.subscribe("s");
+        for data in ["1", "2"] {
+            here.handle_broadcast(&message("s", data)).unwrap();
+        }
+        let copied = eventually(Duration::from_secs(10), || (history(&here, "s").len() == 2).then_some(()));
+        let handle = here.inner.jconsumers.peek("s").unwrap();
+        let first = lock(&handle.state.name).clone();
+
+        there.set_epoch("other").unwrap();
+        let adopted = eventually(Duration::from_secs(10), || (here.epoch() == "other").then_some(()));
+        let remade = eventually(Duration::from_secs(5), || {
+            let name = lock(&handle.state.name).clone();
+            (name != first && !handle.state.stale.load(Ordering::SeqCst)).then_some(())
+        });
+        let expected: Vec<(String, u64)> = vec![("1".into(), 1), ("2".into(), 2)];
+        let got = history(&here, "s");
+        here.shutdown().unwrap();
+        there.shutdown().unwrap();
+        drop(server);
+
+        assert!(copied.is_some() && adopted.is_some(), "copied: {copied:?}, adopted: {adopted:?}");
+        assert!(remade.is_some(), "the consumer is made again");
+        assert_eq!(expected, got, "the history in the new epoch");
     }
 
     /// A broadcast to a stream no client here subscribes to leaves nothing
