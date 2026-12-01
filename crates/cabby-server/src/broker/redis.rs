@@ -159,10 +159,10 @@ impl Keys {
     }
 
     /// The stream's presence (see [`presence`]): `pinfo`, `prefs`, `psids`,
-    /// `pdl`, `pout`, `pdue` and `pseq`, in the order the presence scripts
-    /// take them.
+    /// `pdl`, `pout`, `pdue`, `pseq` and `pmoved`, in the order the presence
+    /// scripts take them.
     pub(crate) fn presence(&self, stream: &str) -> Vec<String> {
-        ["pinfo", "prefs", "psids", "pdl", "pout", "pdue", "pseq"]
+        ["pinfo", "prefs", "psids", "pdl", "pout", "pdue", "pseq", "pmoved"]
             .iter()
             .map(|k| format!("{}:{{s:{stream}}}:{k}", self.prefix))
             .collect()
@@ -1618,7 +1618,8 @@ mod tests {
                 "app:{s:chat/1}:pdl",
                 "app:{s:chat/1}:pout",
                 "app:{s:chat/1}:pdue",
-                "app:{s:chat/1}:pseq"
+                "app:{s:chat/1}:pseq",
+                "app:{s:chat/1}:pmoved"
             ],
             keys.presence("chat/1")
         );

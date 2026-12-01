@@ -17,6 +17,10 @@
 //!   unacknowledged announcement is delivered again.
 //! * `<prefix>:{s:<stream>}:pseq`: the number of the stream's latest
 //!   announcement.
+//! * `<prefix>:{s:<stream>}:pmoved`: a sorted set, session ID -> until when
+//!   the session counts as moved: a restore on any node gave its presence to
+//!   the restored session (see [`MOVE_LUA`]), so a touch that reaches Redis
+//!   later does not bring it back.
 //!
 //! A join or touch gives the keys a TTL of `2 x presence_ttl + 60 s`, and
 //! Redis deletes them when they are empty.
@@ -56,8 +60,10 @@
 //! session (no round trip on the caller's thread), and a background thread
 //! sends the queued touches in batches. A session whose presence is missing
 //! at its touch (Redis lost it, or it expired while Redis was unreachable) is
-//! added again. After a failed call, a node touches all its sessions before
-//! its next expiry pass.
+//! added again; one that a restore moved to another session (its touch,
+//! queued at its disconnect, can reach Redis after the restore on another
+//! node) is not, and the node forgets that stream for it. After a failed
+//! call, a node touches all its sessions before its next expiry pass.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -188,13 +194,18 @@ return {1, pid, announce(pid, 'leave', '', '', tonumber(ARGV[2]))}
 /// A session is touched. KEYS: as [`JOIN_LUA`]. ARGV: session, TTL (ms), key
 /// lifetime (ms), lease (ms). Returns 1; 0 when the session
 /// is not in the stream (nothing is added); 2 when it is but its ID's info is
-/// missing (the node adds it again, which announces nothing).
+/// missing (the node adds it again, which announces nothing); 3 when it is
+/// not because a restore moved its presence to another session (`pmoved`).
 pub(crate) const TOUCH_LUA: &str = concat!(
     stream_lua!(),
     r#"
 repair(tonumber(ARGV[2]), tonumber(ARGV[4]))
 local pid = redis.call('HGET', KEYS[3], ARGV[1])
 if not pid or not redis.call('ZSCORE', KEYS[4], ARGV[1]) then
+  local moved = redis.call('ZSCORE', KEYS[8], ARGV[1])
+  if moved and tonumber(moved) > now then
+    return 3
+  end
   return 0
 end
 redis.call('ZADD', KEYS[4], string.format('%d', now + tonumber(ARGV[2])), ARGV[1])
@@ -211,6 +222,9 @@ return 1
 /// lifetime (ms), lease (ms). Returns `{1, id, info}` for
 /// the presence the session now holds in the stream (a call run again finds
 /// it moved already), or `{0, '', ''}` when neither session is in the stream.
+/// The previous session is recorded in `pmoved` for one key lifetime, so a
+/// late touch of it (see [`TOUCH_LUA`]) does not add it back; entries past
+/// their time are dropped here.
 pub(crate) const MOVE_LUA: &str = concat!(
     stream_lua!(),
     r#"
@@ -219,6 +233,13 @@ local prev = redis.call('HGET', KEYS[3], ARGV[1])
 if prev then
   redis.call('HDEL', KEYS[3], ARGV[1])
   redis.call('ZREM', KEYS[4], ARGV[1])
+  -- At most 100 entries past their time go per move (commands the documented ACL allows).
+  local stale = redis.call('ZRANGEBYSCORE', KEYS[8], '-inf', string.format('%d', now), 'LIMIT', 0, 100)
+  if #stale > 0 then
+    redis.call('ZREM', KEYS[8], unpack(stale))
+  end
+  redis.call('ZADD', KEYS[8], string.format('%d', now + tonumber(ARGV[4])), ARGV[1])
+  redis.call('PEXPIRE', KEYS[8], ARGV[4])
   if redis.call('HSETNX', KEYS[3], ARGV[2], prev) == 0 then
     -- The new session joined already: the previous one's share goes.
     redis.call('HINCRBY', KEYS[2], prev, -1)
@@ -1136,16 +1157,36 @@ impl Presence {
         if replies[..indexes].iter().all(Result::is_ok) {
             self.indexed(&reindex);
         }
-        let missing: Vec<(String, String)> = touches
-            .into_iter()
-            .zip(replies.into_iter().skip(indexes))
-            .filter(|(_, r)| matches!(r.as_ref().map(int), Ok(Some(0 | 2))))
-            .map(|(t, _)| t)
-            .collect();
+        let mut missing: Vec<(String, String)> = Vec::new();
+        let mut moved: Vec<(String, String)> = Vec::new();
+        for (touch, reply) in touches.into_iter().zip(replies.into_iter().skip(indexes)) {
+            match reply.as_ref().map(int) {
+                Ok(Some(0 | 2)) => missing.push(touch),
+                Ok(Some(3)) => moved.push(touch),
+                _ => {}
+            }
+        }
+        if !moved.is_empty() {
+            self.forget_moved(&moved);
+        }
         if !missing.is_empty() {
             self.add_back(inner, missing);
         }
         ok
+    }
+
+    /// Forgets the streams whose presence a restore on another node moved
+    /// away from the session (touch answer 3): the node touches them no more
+    /// and adds nothing back. A session busy with its own presence call is
+    /// left to its next touch.
+    fn forget_moved(&self, moved: &[(String, String)]) {
+        let sessions = lock(&self.sessions);
+        for (sid, stream) in moved {
+            let Some(local) = sessions.get(sid) else { continue };
+            let Some(_guard) = try_op(local) else { continue };
+            lock(&local.state).streams.remove(stream);
+            log_debug!(log(), "presence moved to a restored session", "sid" => sid, "stream" => stream);
+        }
     }
 
     /// Does the pending restores of `sids` (see [`Presence::settle`]); a

@@ -133,6 +133,13 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Fixed
 
+- With the Redis broker and several servers, a client that restored its session on another server
+  could appear twice in a stream's presence: the server it left touched the previous session's
+  presence at the disconnect, and when that touch reached Redis after the restore it added the
+  previous session back, announced a join, and kept it until it expired (D-143). The restore now
+  records the previous session for 2 x `presence_ttl` + 60 seconds, and a late touch of it adds
+  nothing; the server it left stops touching it.
+
 - With the Postgres broker, a stream that got no message for 10 × `--history_ttl` and then got
   messages again reused the offsets of its earlier messages, so one position named two messages: a
   client returning with an earlier position was sent the new messages as its missed history, and

@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 385
+      "cases": 389
     },
     "translation": {
       "reviewed": 919,
@@ -28567,6 +28567,42 @@
       "relation": "regression",
       "links": [
         "ef995afb:broker/memory_test.go#TestMemory_Presence"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::presence_moves::a_touch_after_a_restore_on_another_server_does_not_bring_the_previous_session_back",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::presence_moves::a_touch_before_a_restore_on_another_server_changes_nothing",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::presence_moves::a_touch_that_reaches_redis_after_a_restore_on_another_server_puts_nothing_back",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::presence_moves::presence_lost_in_redis_comes_back_and_presence_moved_elsewhere_does_not",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_expirePresence"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"

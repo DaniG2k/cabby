@@ -161,6 +161,7 @@ a leave is recorded for every listed member and the sessions still touched join 
 | `<prefix>:{s:<stream>}:pdl` | sorted set: session ID -> deadline (milliseconds, Redis clock) | as `pinfo` |
 | `<prefix>:{s:<stream>}:pout`, `<prefix>:{s:<stream>}:pdue` | hash: presence ID -> its latest announcement not yet acknowledged; sorted set: presence ID -> when it is delivered again | as `pinfo`, at most an hour after the last announcement; deleted once acknowledged |
 | `<prefix>:{s:<stream>}:pseq` | string: the number of the stream's latest announcement | an hour after the last announcement |
+| `<prefix>:{s:<stream>}:pmoved` | sorted set: session ID -> until when (milliseconds, Redis clock) it counts as moved to the session that restored it | 2 x `presence_ttl` + 60 s after the last restore |
 | `<prefix>:{presence}:due` | sorted set: stream -> when its next session may expire | 2 x `presence_ttl` + 60 s after the last join or expiry pass |
 | `<prefix>:{presence}:ver`, `<prefix>:{presence}:seq` | hash: stream -> version; counter | as `due` |
 | `<prefix>:{presence}:pass` | hash: when a pass last claimed, until when passes hold off | as `due` |
