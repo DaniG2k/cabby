@@ -448,3 +448,161 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod stream_name_tests {
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use cabby_core::common::{RemoteCommandMessage, StreamMessage};
+    use cabby_core::pubsub::{Handler, Subscriber};
+
+    use super::{INTERNAL_CHANNEL, NatsClientConfig, NatsConfig, NatsSubscriber, RedisConfig, RedisSubscriber};
+
+    /// What a subscriber handed the node.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Got {
+        Message(String, String),
+        Command(String),
+    }
+
+    struct Recorder(Mutex<Sender<Got>>);
+
+    impl Handler for Recorder {
+        fn broadcast(&self, msg: &StreamMessage) {
+            let _ = self.0.lock().unwrap().send(Got::Message(msg.stream.clone(), msg.data.clone()));
+        }
+
+        fn execute_remote_command(&self, cmd: &RemoteCommandMessage) {
+            let _ = self.0.lock().unwrap().send(Got::Command(cmd.command.clone()));
+        }
+    }
+
+    fn recorder() -> (Arc<Recorder>, Receiver<Got>) {
+        let (tx, rx) = mpsc::channel();
+        (Arc::new(Recorder(Mutex::new(tx))), rx)
+    }
+
+    /// A Redis subscriber that wants its internal channel, as `start` makes
+    /// it (no connection is made).
+    fn redis_subscriber(prefix: &str) -> RedisSubscriber {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut redis = crate::redis::RedisConfig::new();
+        redis.url = format!("redis://{closed}");
+        let config = RedisConfig { channel_prefix: prefix.into(), redis: Some(redis), ..RedisConfig::new() };
+        let s = RedisSubscriber::new(recorder().0, &config).unwrap();
+        s.subscriptions.subscribe(&s.channel);
+        s
+    }
+
+    /// A stream named like the internal channel shares its Redis channel
+    /// (with or without a channel prefix): when its last subscriber leaves,
+    /// the channel, which carries the remote commands, stays subscribed.
+    #[test]
+    fn redis_keeps_the_internal_channel_when_a_stream_of_its_name_is_left() {
+        for prefix in ["", "staging"] {
+            let s = redis_subscriber(prefix);
+            Subscriber::subscribe(&s, INTERNAL_CHANNEL);
+            Subscriber::unsubscribe(&s, INTERNAL_CHANNEL);
+            assert!(!s.subscriptions.subscribe(&s.channel), "prefix {prefix:?}: the internal channel is still wanted");
+        }
+    }
+
+    /// A `nats-server` of a test's own, with its monitoring endpoint; killed
+    /// when dropped.
+    struct NatsServer {
+        child: std::process::Child,
+        url: String,
+        monitor: std::net::SocketAddr,
+    }
+
+    impl NatsServer {
+        /// `None` (the test is skipped) without a `nats-server` binary
+        /// ([`crate::enats::server_binary_found`]).
+        fn start() -> Option<Self> {
+            if !crate::enats::server_binary_found() {
+                return None;
+            }
+            let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            let (client, monitor) = (free(), free());
+            let child = std::process::Command::new(crate::enats::server_binary())
+                .args(["-a", "127.0.0.1", "-p", &client.port().to_string(), "-m", &monitor.port().to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("start nats-server");
+            let server = Self { child, url: format!("nats://{client}"), monitor };
+            eventually("nats-server to answer", || server.subjects().ok());
+            Some(server)
+        }
+
+        /// The subjects of the subscriptions the server holds.
+        fn subjects(&self) -> std::io::Result<Vec<String>> {
+            use std::io::{Read, Write};
+            let mut conn = std::net::TcpStream::connect(self.monitor)?;
+            conn.write_all(b"GET /subsz?subs=1 HTTP/1.0\r\n\r\n")?;
+            let mut response = String::new();
+            conn.read_to_string(&mut response)?;
+            let body = response.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+            let subsz: serde_json::Value = serde_json::from_str(body).map_err(std::io::Error::other)?;
+            let list = subsz["subscriptions_list"].as_array().into_iter().flatten();
+            Ok(list.filter_map(|sub| sub["subject"].as_str().map(str::to_owned)).collect())
+        }
+
+        /// The subjects once the server holds a subscription on `subject`: a
+        /// subscriber's subscription changes reach the server in the order
+        /// they are made, so every earlier one is applied then.
+        fn subjects_with(&self, subject: &str) -> Vec<String> {
+            eventually(&format!("a subscription on {subject}"), || {
+                self.subjects().ok().filter(|subjects| subjects.iter().any(|s| s == subject))
+            })
+        }
+    }
+
+    impl Drop for NatsServer {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn eventually<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(found) = f() {
+                return found;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn nats_client_config(url: &str) -> NatsClientConfig {
+        NatsClientConfig { servers: url.to_owned(), ..NatsClientConfig::new() }
+    }
+
+    fn nats_subscriber(url: &str) -> (NatsSubscriber, Receiver<Got>) {
+        let (node, rx) = recorder();
+        let config = NatsConfig { nats: Some(nats_client_config(url)), ..NatsConfig::new() };
+        let s = NatsSubscriber::new(node, &config).unwrap();
+        s.start(mpsc::channel().0).unwrap();
+        (s, rx)
+    }
+
+    /// The NATS counterpart: the internal channel's subject stays
+    /// subscribed.
+    #[test]
+    fn nats_keeps_the_internal_channel_when_a_stream_of_its_name_is_left() {
+        let Some(server) = NatsServer::start() else { return };
+        let (s, _) = nats_subscriber(&server.url);
+        s.subscribe(INTERNAL_CHANNEL);
+        s.unsubscribe(INTERNAL_CHANNEL);
+        s.subscribe("probe");
+        assert!(
+            server.subjects_with("probe").iter().any(|s| s == INTERNAL_CHANNEL),
+            "the internal channel is subscribed"
+        );
+        s.shutdown().unwrap();
+    }
+}
