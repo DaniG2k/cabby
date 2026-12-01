@@ -25,8 +25,10 @@
 //!
 //! While a connection is up, a channel that becomes desired is reported to the
 //! owner's [`Activations`] until Redis confirms it (or the `SUBSCRIBE` fails,
-//! the channel is no longer desired, or the connection is lost), so the node
-//! can wait for it before confirming a subscription (D-105).
+//! the channel is no longer desired, the connection is lost, or the channel
+//! turns out to be still subscribed: released and wanted again before the
+//! engine acted on either), so the node can wait for it before confirming a
+//! subscription (D-105).
 //!
 //! An owner with a [`CatchUp`] hears when a connection is lost, and when a
 //! new one has every desired channel subscribed (a `PING` answered after the
@@ -512,6 +514,15 @@ impl Session {
             }
             let (to_sub, to_unsub): (Vec<String>, Vec<String>) = {
                 let desired = engine.shared.desired();
+                // Still subscribed on this connection, with no UNSUBSCRIBE of
+                // ours pending (released and wanted again before this pass):
+                // active, though no confirmation is coming.
+                channels
+                    .iter()
+                    .filter(|c| {
+                        desired.contains(*c) && self.confirmed.contains(*c) && !self.expected_unsub.contains_key(*c)
+                    })
+                    .for_each(|c| engine.shared.settled(c));
                 let to_sub = channels
                     .iter()
                     .filter(|c| desired.contains(*c) && !self.confirmed.contains(*c) && !self.dropped.contains(*c));

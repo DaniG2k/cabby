@@ -334,6 +334,15 @@ Differences from the AnyCable Go server are listed by ID in
   for good, so a server broadcasting to ever new streams (one per user or record, say) grew
   without bound. Only the streams copied for the server's subscribers keep one now, until their
   last subscriber leaves or their consumer is dropped.
+- With the NATS broker, the history of a stream that no client on the server had subscribed to for
+  `--history_ttl` could mix two streams when a client subscribed again: if NATS had deleted the
+  stream and made it again meanwhile, the server's copy went on after its last offset with the
+  new stream's messages. The copy is now made again from the stream's start (D-152).
+- With Redis pub/sub, a stream whose last client on the server left and that got a new one before
+  the server had released its Redis subscription stayed subscribed in Redis but was never reported
+  active again: every subscription to it on that server waited 1 second and logged `pub/sub
+  subscription is not active yet`, until the stream lost its last client again or the connection to
+  Redis was lost. Such a stream is now active at once (D-105).
 
 ### Fixed (new defaults)
 
