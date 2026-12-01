@@ -477,7 +477,7 @@ impl LegacyRedisConfig {
 pub struct LegacyRedisBroadcaster {
     node: Arc<dyn Handler>,
     redis: RedisClientConfig,
-    subscriptions: Arc<crate::redis::subscription::Subscriptions>,
+    subscriptions: crate::redis::subscription::Subscriptions,
     started: std::sync::atomic::AtomicBool,
     log: Logger,
 }

@@ -117,7 +117,7 @@ struct Shared {
 type Fatal = Box<dyn Fn(String) + Send + Sync>;
 
 impl Subscriptions {
-    pub(crate) fn new(settings: Settings) -> Arc<Self> {
+    pub(crate) fn new(settings: Settings) -> Self {
         let (tx, rx) = unbounded_channel();
         let shared = Arc::new(Shared {
             settings,
@@ -128,7 +128,7 @@ impl Subscriptions {
             stop: CancellationToken::new(),
             finished: Signal::default(),
         });
-        Arc::new(Self { shared })
+        Self { shared }
     }
 
     /// Wants `channel` subscribed (idempotent); false if it already was.

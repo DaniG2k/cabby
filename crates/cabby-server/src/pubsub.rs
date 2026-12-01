@@ -125,7 +125,7 @@ pub struct RedisSubscriber {
     prefix: ChannelPrefix,
     redis: RedisClientConfig,
     spec: crate::redis::connect::ConnectSpec,
-    subscriptions: Arc<redis_sub::Subscriptions>,
+    subscriptions: redis_sub::Subscriptions,
     publisher: std::sync::Mutex<Option<Arc<crate::redis::publisher::Publisher>>>,
     log: Logger,
 }
