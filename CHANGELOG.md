@@ -294,6 +294,9 @@ Differences from the AnyCable Go server are listed by ID in
   `--history_ttl` could mix two streams when a client subscribed again: if NATS had deleted the
   stream and made it again meanwhile, the server's copy went on after its last offset with the
   new stream's messages. The copy is now made again from the stream's start (D-152).
+- A whisper another server sends while this server catches a stream up after a pub/sub outage
+  (D-146) is held with the stream's messages and reaches clients after the messages sent before
+  it, as a broadcast does (D-155).
 
 ### Fixed (new defaults)
 

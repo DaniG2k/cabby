@@ -16,6 +16,8 @@
 //! is dropped only when the read delivered it: one below the position is
 //! still handed over (another server's message that arrived after a higher
 //! offset). The missed messages reach clients as ordinary live messages.
+//! A whisper from another server, which arrives as a remote command
+//! (D-155), takes the live path of its stream too.
 //!
 //! A loss before a stream is caught up sends it back to waiting: it keeps
 //! the messages it holds, what a read made before the loss returns is
@@ -76,7 +78,7 @@ use std::time::{Duration, Instant};
 
 use super::{Activations, Handler};
 use crate::broker::{Broker, BrokerError, StreamPosition};
-use crate::common::{RemoteCommandMessage, StreamMessage};
+use crate::common::{RemoteCommandMessage, StreamMessage, WHISPER_COMMAND};
 use crate::logger::Logger;
 use crate::utils::blocking;
 use crate::{log_debug, log_error, log_info, log_warn};
@@ -628,7 +630,18 @@ impl Handler for CatchUp {
         shared.deliver(&mut st, msg);
     }
 
+    /// A whisper travels as the [`WHISPER_COMMAND`] on its stream's channel
+    /// (D-155): the whisper it carries takes the live path, so it is held
+    /// with the stream's messages and keeps its place among them. Other
+    /// commands, and a whisper command that does not decode (the node reports
+    /// it), go to the node.
     fn execute_remote_command(&self, cmd: &RemoteCommandMessage) {
+        if cmd.command == WHISPER_COMMAND
+            && let Ok(whisper) = cmd.to_whisper_message()
+        {
+            self.broadcast(&whisper);
+            return;
+        }
         self.shared.node.execute_remote_command(cmd);
     }
 
@@ -1045,7 +1058,7 @@ mod tests {
 
     use super::*;
     use crate::broker::{Cacheable, Config, Memory, PresenceInfoOptions, SystemClock};
-    use crate::common::{PresenceEvent, PresenceInfo, StreamMessageMetadata, WHISPER_COMMAND};
+    use crate::common::{PresenceEvent, PresenceInfo, StreamMessageMetadata};
 
     fn msg(epoch: &str, offset: u64) -> StreamMessage {
         StreamMessage { stream: "s".into(), epoch: epoch.into(), offset, ..Default::default() }
