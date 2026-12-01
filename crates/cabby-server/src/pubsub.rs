@@ -671,8 +671,17 @@ mod stream_name_tests {
         }
         let history = Some("the NATS broker keeps stream history in the subjects that start with _ac_");
         assert_eq!(history, super::refused_subject("_ac_chat"));
+        let blank = Some("a NATS subject has no blanks");
+        for name in ["a b", "a\tb", "a\r\nb", " "] {
+            assert_eq!(blank, super::refused_subject(name), "{name:?}");
+        }
+        let empty_token =
+            Some("a NATS subject has no empty token (an empty name, or a leading, trailing or double dot)");
+        for name in ["", ".", "a.", ".a", "a..b"] {
+            assert_eq!(empty_token, super::refused_subject(name), "{name:?}");
+        }
         for name in
-            ["chat", "chat.1", "a.b.c", "a*", "b>", "c.*d", "e>.f", "x$", "ac_chat", "_a_chat", INTERNAL_CHANNEL]
+            ["chat", "chat.1", "a.b.c", "a*", "b>", "**", "c.*d", "e>.f", "x$", "ac_chat", "_a_chat", INTERNAL_CHANNEL]
         {
             assert_eq!(None, super::refused_subject(name), "{name}");
         }
