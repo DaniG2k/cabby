@@ -131,6 +131,8 @@ pub struct Summary {
     pub messages_missing_ids: u64,
     pub duplicates: u64,
     pub ordering_violations: u64,
+    /// Payloads that named another stream than the one they arrived on, and
+    /// messages for a stream the client did not subscribe to.
     pub misrouted: u64,
     /// Messages whose payload was not a ledger payload.
     pub unparsable: u64,
@@ -448,6 +450,7 @@ pub fn run_with_config(cfg: RunConfig, opts: RunOpts, stdout: &mut dyn Write, st
     let issued: HashMap<String, u64> =
         targets.iter().map(|(k, v)| (k.clone(), u64::try_from(*v).unwrap_or(0))).collect();
     let seq = deliveries.report(&subsets, &issued);
+    let unrouted = pool.unrouted();
 
     // Clients leave; the server's sockets and fds should return to the baseline.
     pool.close();
@@ -490,7 +493,7 @@ pub fn run_with_config(cfg: RunConfig, opts: RunOpts, stdout: &mut dyn Write, st
         messages_missing_ids: seq.missing,
         duplicates: seq.duplicates,
         ordering_violations: seq.ordering_violations,
-        misrouted: seq.misrouted,
+        misrouted: seq.misrouted + unrouted,
         unparsable: seq.unparsable,
         latency: deliveries.latency(),
         post_round_trip: pub_counters.round_trip(),

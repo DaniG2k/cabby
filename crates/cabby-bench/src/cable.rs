@@ -218,6 +218,8 @@ pub(crate) struct Conn {
     wire: Wire,
     /// When the reader stopped ([`now_ns`]), 0 while it runs.
     ended_ns: AtomicU64,
+    /// Messages for a subscription the connection has no route for ([`Conn::unrouted`]).
+    unrouted: AtomicU64,
 }
 
 fn read_error(e: impl std::fmt::Display) -> BenchError {
@@ -286,6 +288,7 @@ impl Conn {
             raw: dialed.raw,
             wire,
             ended_ns: AtomicU64::new(0),
+            unrouted: AtomicU64::new(0),
         });
         let reader = match activity {
             Some(a) => rt().spawn(Arc::clone(&conn).read_loop_pusher(stream, a)),
@@ -331,15 +334,16 @@ impl Conn {
                         f.signal_done();
                     }
                 }
-                _ => {
-                    let sink = ev.identifier.as_deref().and_then(|id| self.route_sink(id));
-                    if let Some(sink) = sink {
+                _ => match ev.identifier.as_deref().map(|id| self.route_sink(id)) {
+                    Some(Some(sink)) => {
                         tokio::select! {
                             () = self.cancel.cancelled() => break,
                             () = sink.deliver(ev) => {}
                         }
                     }
-                }
+                    Some(None) if ev.message.is_some() => self.count_unrouted(),
+                    _ => {}
+                },
             }
         }
         self.close_routes();
@@ -403,16 +407,17 @@ impl Conn {
                         r.flags.signal_done();
                     }
                 }
-                _ => {
-                    let sink = f.channel.as_deref().and_then(|c| self.route_sink(c));
-                    if let Some(sink) = sink {
+                _ => match f.channel.as_deref().map(|c| self.route_sink(c)) {
+                    Some(Some(sink)) => {
                         let ev = RawEvent { kind: f.event, message: f.data, identifier: f.channel };
                         tokio::select! {
                             () = self.cancel.cancelled() => break,
                             () = sink.deliver(ev) => {}
                         }
                     }
-                }
+                    Some(None) => self.count_unrouted(),
+                    None => {}
+                },
             }
         }
         self.close_routes();
@@ -430,6 +435,17 @@ impl Conn {
             }
             Wire::Pusher => (stream.to_owned(), pusher::subscribe_frame(stream)),
         }
+    }
+
+    fn count_unrouted(&self) {
+        self.unrouted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Messages that named a subscription (identifier or channel) the connection has
+    /// no route for: one it never subscribed to, or one it already left (a message
+    /// in flight when it unsubscribed).
+    pub(crate) fn unrouted(&self) -> u64 {
+        self.unrouted.load(Ordering::Relaxed)
     }
 
     fn route_flags(&self, id: &str) -> Option<Arc<SubFlags>> {
@@ -651,5 +667,50 @@ mod tests {
             c.encode().replace('\\', "/")
         );
         assert_eq!(r#"{"command":"pong"}"#, Command::new("pong", None).encode());
+    }
+
+    /// A one-connection Action Cable server: it welcomes the client, answers its
+    /// first subscribe command with `answer(<identifier as JSON>)` and reads until
+    /// the client leaves. Returns its URL and task.
+    fn serve_one(answer: fn(&str) -> Vec<String>) -> (String, JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("non-blocking");
+        let url = format!("ws://{}/cable", listener.local_addr().expect("address"));
+        let server = rt().spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(stream).await.expect("handshake");
+            ws.send(WsMessage::text(r#"{"type":"welcome"}"#)).await.expect("welcome");
+            let Some(Ok(WsMessage::Text(subscribe))) = ws.next().await else { panic!("no subscribe") };
+            let cmd: Command = serde_json::from_str(subscribe.as_str()).expect("command");
+            for frame in answer(&gojson::string(&cmd.identifier.expect("identifier"))) {
+                ws.send(WsMessage::text(frame)).await.expect("send");
+            }
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        (url, server)
+    }
+
+    /// A message for a subscription the client does not have is counted, not
+    /// silently dropped; the client's own messages still arrive.
+    #[test]
+    fn messages_for_unknown_subscriptions_are_counted() {
+        let (url, server) = serve_one(|id| {
+            let other = gojson::string(&crate::client::stream_identifier("other"));
+            vec![
+                format!(r#"{{"type":"confirm_subscription","identifier":{id}}}"#),
+                format!(r#"{{"identifier":{other},"message":"not yours"}}"#),
+                format!(r#"{{"identifier":{id},"message":"yours"}}"#),
+            ]
+        });
+        let client = Client::new(&url);
+        client.connect().expect("connect");
+        let sub = client.subscribe(&crate::client::stream_identifier("mine")).expect("subscribe");
+        let ev = sub.recv().expect("a message");
+        assert!(sub.subscribed());
+        assert_eq!(Some(serde_json::json!("yours")), ev.message);
+        assert_eq!(1, client.conn().expect("connected").unrouted());
+        client.close().expect("close");
+        block_on(server).expect("server task");
     }
 }

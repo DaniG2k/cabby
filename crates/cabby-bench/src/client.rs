@@ -187,6 +187,12 @@ impl Client {
         }
     }
 
+    /// Messages for a stream the client is not subscribed to ([`Conn::unrouted`]);
+    /// 0 once closed.
+    pub(crate) fn unrouted(&self) -> u64 {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |c| c.unrouted())
+    }
+
     /// Blocks until the next message, or until the client is closed and drained.
     pub fn receive(&self) -> Option<Message> {
         block_on(async { self.merged_rx.lock().await.recv().await })

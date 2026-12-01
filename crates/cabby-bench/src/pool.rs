@@ -181,6 +181,12 @@ impl ClientPool {
         self.entries.iter().map(|e| e.streams.clone()).collect()
     }
 
+    /// Messages the open clients received for streams they did not subscribe to
+    /// (pool clients never unsubscribe, so each one is a misrouted delivery).
+    pub fn unrouted(&self) -> u64 {
+        self.entries.iter().map(|e| e.client.unrouted()).sum()
+    }
+
     /// Each client's id (the one its messages are counted and recorded under) and
     /// stream subset, in pool order.
     pub fn client_streams(&self) -> Vec<(String, Vec<String>)> {
