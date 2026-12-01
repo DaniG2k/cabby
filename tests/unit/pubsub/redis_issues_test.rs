@@ -155,3 +155,37 @@ fn deviation_d105_a_stream_is_pending_until_redis_confirms_it() {
     s.scope.publish(&stream, &payload).expect("PUBLISH");
     assert_eq!("live", s.handler.receive().expect("message").data);
 }
+
+/// regression-for: pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast
+/// note: Deviation D-105: a stream unsubscribed and subscribed again before the subscriber acts on either change stays subscribed in Redis; it is not reported as pending (nothing is sent to Redis, so no confirmation would end the wait). The subscriber is kept busy with another stream's SUBSCRIBE (fault proxy frozen) while both changes are made.
+/// note: not_observable on Go: its subscribers report nothing (Go's Subscribe returns once Redis confirms).
+#[test]
+fn deviation_d105_a_stream_subscribed_again_at_once_is_not_left_pending() {
+    let s = setup("d105again");
+    let stream = s.scope.name("again");
+    let other = s.scope.name("other");
+    s.subscriber.0.subscribe(&stream);
+    s.scope.wait_numsub(&stream, 1, WAIT).expect("stream subscribed");
+    services::wait_until("Redis confirms the subscription", WAIT, || (!s.handler.pending(&stream)).then_some(()))
+        .expect("active");
+
+    s.proxy.freeze();
+    s.subscriber.0.subscribe(&other);
+    // The subscriber sends the SUBSCRIBE and waits for its reply, which the
+    // frozen proxy holds: both changes below wait for it together.
+    std::thread::sleep(Duration::from_millis(200));
+    s.subscriber.0.unsubscribe(&stream);
+    s.subscriber.0.subscribe(&stream);
+    s.proxy.thaw();
+
+    services::wait_until("Redis confirms the other stream", WAIT, || (!s.handler.pending(&other)).then_some(()))
+        .expect("other active");
+    services::wait_until("the stream is active", Duration::from_secs(3), || {
+        (!s.handler.pending(&stream)).then_some(())
+    })
+    .expect("the stream subscribed again is reported active");
+    assert_eq!(1, s.scope.numsub(&stream));
+    let payload = json!({"stream": stream, "data": "still live"}).to_string();
+    s.scope.publish(&stream, &payload).expect("PUBLISH");
+    assert_eq!("still live", s.handler.receive().expect("message").data);
+}
