@@ -9,12 +9,12 @@
 //! Like the shared services, these need Docker; without it a test fails with
 //! the reason.
 
-use std::net::TcpListener;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::ports::{self, Port};
 use crate::services::unique;
 
 /// The Redis image of `compat/scripts/services.sh`.
@@ -31,10 +31,6 @@ fn docker(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).expect("a free port")
-}
-
 /// A running topology.
 pub struct Topology {
     name: String,
@@ -42,19 +38,23 @@ pub struct Topology {
     pub ports: Vec<u16>,
     /// The command line of the server on each port (to start it again).
     servers: Vec<String>,
+    /// The reservations of `ports` ([`crate::ports`]), held while the container
+    /// publishes them.
+    _leases: Vec<Port>,
 }
 
 impl Topology {
     fn start(tag: &str, n: usize) -> Result<Self> {
         let name = format!("cabby-presence-{}", unique(tag)).replace('_', "-");
-        let ports: Vec<u16> = (0..n).map(|_| free_port()).collect();
+        let leases: Vec<Port> = (0..n).map(|_| ports::reserve()).collect();
+        let ports: Vec<u16> = leases.iter().map(Port::get).collect();
         let mut args = vec!["run".to_owned(), "-d".to_owned(), "--rm".to_owned(), "--name".to_owned(), name.clone()];
         for p in &ports {
             args.extend(["-p".to_owned(), format!("127.0.0.1:{p}:{p}")]);
         }
         args.extend([REDIS_IMAGE.to_owned(), "sleep".to_owned(), "infinity".to_owned()]);
         docker(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
-        Ok(Self { name, ports, servers: Vec::new() })
+        Ok(Self { name, ports, servers: Vec::new(), _leases: leases })
     }
 
     /// `redis-cli -p <port> <args>` in the container.
@@ -136,14 +136,15 @@ impl Topology {
     /// Three masters, all slots assigned, no replicas.
     pub fn cluster(tag: &str) -> Result<Self> {
         let mut t = Self::start(tag, 3)?;
+        // The bus ports (Redis's default, the port plus 10000) lie above the
+        // reserved range, so no node's bus port is another node's port.
         t.servers = t
             .ports
             .iter()
-            .enumerate()
-            .map(|(i, p)| {
+            .map(|p| {
                 format!(
                     "redis-server --port {p} --cluster-enabled yes --cluster-config-file /tmp/nodes-{p}.conf --cluster-port {} --cluster-announce-ip 127.0.0.1 --save '' --appendonly no",
-                    21000 + i
+                    p + 10000
                 )
             })
             .collect();
