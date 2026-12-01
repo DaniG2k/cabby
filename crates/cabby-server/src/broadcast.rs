@@ -387,7 +387,7 @@ pub struct RedisBroadcaster {
 
 impl RedisBroadcaster {
     pub fn new(node: Arc<dyn Handler>, config: &RedisConfig) -> Self {
-        let name = crate::redis::connect::nanoid6();
+        let name = cabby_core::utils::nanoid(6);
         let redis = crate::redis::or_defaults(config.redis.as_ref());
         // Upstream: `l.With("context", "broadcast").With("provider", "redisx").With("consumer", name)`.
         let log = Logger::default().with("context", "broadcast").with("provider", "redisx").with("consumer", &name);

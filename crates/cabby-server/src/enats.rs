@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use cabby_core::logger::{Level, Logger};
 use cabby_core::toml_config::{string_list, toml_quote};
+use cabby_core::utils::nanoid;
 use cabby_core::{log_at, log_debug, log_error};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,13 +215,6 @@ fn quote_list<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
     format!("[{}]", items.into_iter().map(quote).collect::<Vec<_>>().join(", "))
 }
 
-fn random_suffix(size: usize) -> String {
-    const ALPHABET: &[u8; 64] = b"_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    let mut bytes = vec![0u8; size];
-    let _ = getrandom::fill(&mut bytes);
-    bytes.iter().map(|b| ALPHABET[usize::from(b & 63)] as char).collect()
-}
-
 /// Creates `dir` (and any missing parents) and makes it private: on Unix it
 /// must be a directory (not a symlink) owned by `owner`, and gets mode 0700,
 /// set through an open handle that is checked to be that directory. Errors
@@ -323,8 +317,7 @@ fn create_private_file(
 fn write_private_config(port: u16, conf: &str) -> std::io::Result<(PathBuf, u32)> {
     use std::io::Write as _;
 
-    let path =
-        std::env::temp_dir().join(format!("cabby-enats-{}-{}-{}.conf", std::process::id(), port, random_suffix(12)));
+    let path = std::env::temp_dir().join(format!("cabby-enats-{}-{}-{}.conf", std::process::id(), port, nanoid(12)));
     let file = create_private_file(&path, |f| f.write_all(conf.as_bytes()))?;
     #[cfg(unix)]
     let owner = {
@@ -485,7 +478,7 @@ impl Service {
         let mut name = lock(&self.name);
         if name.is_empty() {
             *name = if self.config.name.is_empty() {
-                format!("{}-{}", self.config.service_addr.replace(':', "-").replace('/', ""), random_suffix(3))
+                format!("{}-{}", self.config.service_addr.replace(':', "-").replace('/', ""), nanoid(3))
             } else {
                 self.config.name.clone()
             };
@@ -1012,7 +1005,7 @@ mod tests {
     fn path_lookup_finds_an_executable_nats_server() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = std::env::temp_dir().join(format!("cabby-path-lookup-{}-{}", std::process::id(), random_suffix(6)));
+        let root = std::env::temp_dir().join(format!("cabby-path-lookup-{}-{}", std::process::id(), nanoid(6)));
         let (plain, runnable, empty) = (root.join("plain"), root.join("runnable"), root.join("empty"));
         for dir in [&plain, &runnable, &empty] {
             std::fs::create_dir_all(dir).unwrap();
@@ -1367,7 +1360,7 @@ mod tests {
 
     #[cfg(unix)]
     fn scratch(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("cabby-enats-{tag}-{}-{}", std::process::id(), random_suffix(8)))
+        std::env::temp_dir().join(format!("cabby-enats-{tag}-{}-{}", std::process::id(), nanoid(8)))
     }
 
     #[cfg(unix)]

@@ -15,7 +15,7 @@ use crate::common::{
     PRESENCE_INFO_TYPE, PRESENCE_JOIN_TYPE, PRESENCE_LEAVE_TYPE, PresenceEvent, PresenceInfo, RemoteCommandMessage,
     StreamMessage,
 };
-use crate::utils::{ItemId, PriorityQueue};
+use crate::utils::{ItemId, PriorityQueue, nanoid};
 
 /// A broker operation failed (Go `error`), compared by message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -420,17 +420,6 @@ fn unix_millis(t: SystemTime) -> i64 {
         Ok(d) => d.as_millis() as i64,
         Err(e) => -(e.duration().as_millis() as i64),
     }
-}
-
-/// A random URL-friendly ID (go-nanoid `Nanoid(size)`). Upstream ignores
-/// generator errors (the ID is then empty); so does this.
-fn nanoid(size: usize) -> String {
-    const ALPHABET: &[u8; 64] = b"_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    let mut bytes = vec![0u8; size];
-    if getrandom::fill(&mut bytes).is_err() {
-        return String::new();
-    }
-    bytes.iter().map(|b| ALPHABET[usize::from(b & 63)] as char).collect()
 }
 
 /// A stored history entry (upstream unexported `entry`).

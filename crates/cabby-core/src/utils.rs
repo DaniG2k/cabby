@@ -7,6 +7,7 @@ mod duration;
 mod gopool;
 pub mod localtime;
 mod message_verifier;
+mod nanoid;
 mod priority_queue;
 mod queue;
 mod redact;
@@ -17,6 +18,7 @@ pub use gopool::{
 };
 pub use localtime::LocalTime;
 pub use message_verifier::{MessageVerifier, VerifierError};
+pub use nanoid::{nanoid, try_nanoid};
 pub use priority_queue::{ItemId, PriorityQueue, PriorityQueueItem};
 pub use queue::{Item, PushResult, Queue};
 pub use redact::{redact_refused_url, url_list, userinfo_may_be_cut};

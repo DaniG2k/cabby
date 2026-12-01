@@ -1432,7 +1432,7 @@ impl Broker for RedisBroker {
                 count_arg(self.conf.history_limit).to_string().into_bytes(),
                 ttl.to_string().into_bytes(),
                 ttl.saturating_mul(10).to_string().into_bytes(),
-                connect::nanoid6().into_bytes(),
+                cabby_core::utils::nanoid(6).into_bytes(),
                 token().into_bytes(),
                 channel,
                 head,

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use cabby_core::logger::LogFilter;
+use cabby_core::utils::nanoid;
 
 use super::{AllowedOrigins, ConnInfo};
 
@@ -404,16 +405,6 @@ pub fn fetch_uid(req: &HttpRequest) -> Result<String, RequestError> {
 /// Only printable non-space ASCII, at most [`MAX_REQUEST_ID_LENGTH`] bytes.
 fn valid_request_id(val: &str) -> bool {
     !val.is_empty() && val.len() <= MAX_REQUEST_ID_LENGTH && val.bytes().all(|b| b > b' ' && b <= b'~')
-}
-
-/// A random URL-friendly ID (go-nanoid `Nanoid(size)`, at most 64 characters).
-fn nanoid(size: usize) -> String {
-    const ALPHABET: &[u8; 64] = b"_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    let mut buf = [0u8; 64];
-    let bytes = &mut buf[..size.min(64)];
-    // The OS generator does not fail in practice; upstream ignores the error too.
-    let _ = getrandom::fill(bytes);
-    bytes.iter().map(|b| ALPHABET[usize::from(b & 63)] as char).collect()
 }
 
 /// `Access-Control-Allow-Methods` of [`write_cors_headers`].

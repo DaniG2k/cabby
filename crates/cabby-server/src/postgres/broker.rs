@@ -55,6 +55,7 @@ use cabby_core::broker::{
 };
 use cabby_core::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use cabby_core::logger::Logger;
+use cabby_core::utils::nanoid;
 use cabby_core::{log_error, log_info, log_warn};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -105,14 +106,6 @@ fn decorate(message: &str, cause: &PgError) -> BrokerError {
 /// own epoch (the Redis broker's): never equal to each other.
 const SHARED_EPOCH_LEN: usize = 4;
 const STREAM_EPOCH_LEN: usize = 6;
-
-/// A random epoch of `len` characters (the memory broker's nanoid alphabet).
-fn new_epoch(len: usize) -> String {
-    const ALPHABET: &[u8] = b"useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
-    let mut bytes = vec![0u8; len];
-    let _ = getrandom::fill(&mut bytes);
-    bytes.iter().map(|b| ALPHABET[usize::from(b & 63)] as char).collect()
-}
 
 /// The broker's statements for one set of names.
 struct Sql {
@@ -446,7 +439,7 @@ impl Inner {
 
     /// Inserts a new epoch unless one exists; returns the shared one.
     async fn ensure_epoch(&self) -> Result<String, PgError> {
-        let params: Params = vec![Box::new(new_epoch(SHARED_EPOCH_LEN))];
+        let params: Params = vec![Box::new(nanoid(SHARED_EPOCH_LEN))];
         let rows = self.pool.query(&self.sql.epoch_ensure, &params).await?;
         let epoch: String = rows.first().ok_or_else(|| PgError("no epoch row".into()))?.try_get(0)?;
         Ok(self.observe_epoch(&epoch))
@@ -499,7 +492,7 @@ impl Inner {
             Box::new(msg.stream.clone()),
             Box::new(msg.data.clone()),
             Box::new(deadline),
-            Box::new(new_epoch(STREAM_EPOCH_LEN)),
+            Box::new(nanoid(STREAM_EPOCH_LEN)),
         ];
         let rows = self.pool.query_coded(&self.sql.broadcast, &params).await.map_err(|e| match e.code {
             Some(code) if unstorable(&code) => PgError(format!("{UNSTORABLE}: {}", e.error.0)),
@@ -917,14 +910,6 @@ impl Broker for PostgresBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn epochs_are_short_random_ids() {
-        let e = new_epoch(SHARED_EPOCH_LEN);
-        assert_eq!(4, e.len());
-        assert_ne!(new_epoch(4) + &new_epoch(4) + &new_epoch(4), e.repeat(3));
-        assert_eq!(6, new_epoch(STREAM_EPOCH_LEN).len());
-    }
 
     #[test]
     fn a_missing_url_fails_at_construction() {

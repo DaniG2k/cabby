@@ -113,14 +113,6 @@ fn random_unit() -> f64 {
     (u64::from_le_bytes(b) >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// A 6-character consumer name (upstream `nanoid.Nanoid(6)`).
-pub(crate) fn nanoid6() -> String {
-    const ALPHABET: &[u8] = b"_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    let mut b = [0u8; 6];
-    let _ = getrandom::fill(&mut b);
-    b.iter().map(|x| ALPHABET[(*x & 63) as usize] as char).collect()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Addr {
     Tcp(String, u16),
@@ -1045,12 +1037,6 @@ mod tests {
         assert!(config.connect_spec().unwrap().tcp_settings().keepalive().is_some());
         config.keepalive_ping_interval = -1;
         assert!(config.connect_spec().unwrap().tcp_settings().keepalive().is_none());
-    }
-
-    #[test]
-    fn consumer_names() {
-        let n = nanoid6();
-        assert_eq!(6, n.len());
     }
 
     /// D-138: a Sentinel master's certificate is accepted for the address the

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cabby_core::logger::Logger;
-use cabby_core::utils::go_duration;
+use cabby_core::utils::{go_duration, nanoid};
 use cabby_core::{log_debug, log_error, log_info};
 use redis::aio::ConnectionLike;
 use redis::{Cmd, RedisResult, Value};
@@ -120,7 +120,7 @@ impl Streamer {
                 log,
                 stream: stream.to_owned(),
                 group: group.to_owned(),
-                consumer: options.consumer_name.unwrap_or_else(connect::nanoid6),
+                consumer: options.consumer_name.unwrap_or_else(|| nanoid(6)),
                 block_ms: options.block_ms.unwrap_or(2000),
                 max_reconnect_attempts: config.max_reconnect_attempts,
                 handler,

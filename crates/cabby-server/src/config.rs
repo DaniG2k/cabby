@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use cabby_core::toml_config::{self, string_list, toml_quote};
+use cabby_core::utils::nanoid;
 
 use crate::metrics::StatsdConfig;
 
@@ -277,21 +278,6 @@ cabby_core::toml_section!(Config, "config.Config" {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct ConfigError(pub String);
-
-/// A random URL-friendly ID (go-nanoid `Nanoid(size)`). Upstream ignores
-/// generator errors here too (the ID is then empty); the OS generator does not
-/// fail in practice.
-pub(crate) fn nanoid(size: usize) -> String {
-    try_nanoid(size).unwrap_or_default()
-}
-
-/// [`nanoid`], or the generator's error for callers that return it.
-pub(crate) fn try_nanoid(size: usize) -> Result<String, getrandom::Error> {
-    const ALPHABET: &[u8; 64] = b"_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    let mut bytes = vec![0u8; size];
-    getrandom::fill(&mut bytes)?;
-    Ok(bytes.iter().map(|b| char::from(ALPHABET[usize::from(b & 63)])).collect())
-}
 
 /// A Go `os.ReadFile` error text: `open <path>: no such file or directory`,
 /// or `read <path>: is a directory` (a directory opens, its read fails).
@@ -652,13 +638,6 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn nanoid_uses_the_url_alphabet() {
-        let id = nanoid(6);
-        assert_eq!(id.len(), 6);
-        assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
-    }
 
     /// Pins D-061: the Fly preset reads `CABBY_FLY_RPC_APP_NAME`, then
     /// `ANYCABLE_FLY_RPC_APP_NAME`.

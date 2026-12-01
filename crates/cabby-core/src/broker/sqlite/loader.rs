@@ -12,7 +12,8 @@ use super::files::{self, LockError};
 use super::persister::Database;
 use super::store::{self, StoreError};
 use super::{SqliteOptions, log, units};
-use crate::broker::{BrokerError, Clock, Config, Entry, Memory, nanoid};
+use crate::broker::{BrokerError, Clock, Config, Entry, Memory};
+use crate::utils::nanoid;
 use crate::{log_info, log_warn};
 
 /// How the previous run ended, as the loader found the file.

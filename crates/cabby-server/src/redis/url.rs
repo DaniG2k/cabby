@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use cabby_core::utils::redact_refused_url;
 
+use crate::cli::{go_atoi, go_parse_bool};
+
 /// The parts of a Go `*url.URL` that rueidis reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct GoUrl {
@@ -324,13 +326,13 @@ pub(crate) fn parse_rueidis_listed(raw: &str, shown: Option<&str>) -> Result<Par
         let ps: Vec<&str> = u.path.split('/').collect();
         // A path of `/` selects no database (rueidis 1.0.80).
         if ps.len() == 2 && !ps[1].is_empty() {
-            opt.select_db = go_atoi(ps[1]).ok_or_else(|| invalid_quoted("database number", ps[1]))?;
+            opt.select_db = go_atoi(ps[1]).map_err(|_| invalid_quoted("database number", ps[1]))?;
         } else if ps.len() > 2 {
             return Err(invalid("URL path", &u.path));
         }
     }
     if let Some(db) = u.query_get("db") {
-        opt.select_db = go_atoi(db).ok_or_else(|| invalid_quoted("database number", db))?;
+        opt.select_db = go_atoi(db).map_err(|_| invalid_quoted("database number", db))?;
     }
     if let Some(t) = u.query_get("dial_timeout") {
         opt.dial_timeout = parse_duration(t).ok_or_else(|| invalid_quoted("dial timeout", t))?;
@@ -354,24 +356,6 @@ pub(crate) fn parse_rueidis_listed(raw: &str, shown: Option<&str>) -> Result<Par
     let hidden = cabby_core::utils::userinfo_may_be_cut(raw) || (shown.is_some() && !raw.contains('@'));
     opt.hidden = vec![hidden; opt.init_address.len()];
     Ok(opt)
-}
-
-/// Go `strconv.Atoi` (decimal, optional sign).
-fn go_atoi(s: &str) -> Option<i64> {
-    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
-}
-
-/// Go `strconv.ParseBool`.
-fn go_parse_bool(s: &str) -> Option<bool> {
-    match s {
-        "1" | "t" | "T" | "true" | "TRUE" | "True" => Some(true),
-        "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
-        _ => None,
-    }
 }
 
 /// Go `time.ParseDuration`; negative durations are clamped to zero.

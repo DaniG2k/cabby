@@ -92,7 +92,7 @@ impl Engine {
     /// (`LoadString`).
     pub fn load_string(&self, code: &str) -> Result<(), MrbError> {
         let mut ctx = CompileContext::new(&self.vm);
-        let filename = crate::config::try_nanoid(21).map_err(|e| MrbError::FileName(e.to_string()))?;
+        let filename = cabby_core::utils::try_nanoid(21).map_err(|e| MrbError::FileName(e.to_string()))?;
         ctx.set_filename(&format!("{filename}.rb"));
 
         let mut parser = Parser::new(&self.vm);

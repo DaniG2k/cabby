@@ -503,7 +503,7 @@ impl Node {
         let registered = metrics.is_some();
         let node = Arc::new(Node {
             id,
-            instance: crate::config::nanoid(INSTANCE_LENGTH),
+            instance: cabby_core::utils::nanoid(INSTANCE_LENGTH),
             log,
             config,
             metrics: metrics.unwrap_or_else(|| Arc::new(NoopMetrics)),
