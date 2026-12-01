@@ -113,6 +113,9 @@ pub struct SqliteBroker {
     observer: Arc<dyn SqliteObserver>,
     report: LoadReport,
     writer: Mutex<Writer>,
+    /// Held while a session change is made in memory and queued, so the file
+    /// gets session changes in the order memory had them.
+    session_writes: Mutex<()>,
 }
 
 enum Writer {
@@ -171,6 +174,7 @@ impl SqliteBroker {
             observer,
             report: loaded.report,
             writer: Mutex::new(Writer::Ready(Box::new(persister))),
+            session_writes: Mutex::new(()),
         })
     }
 
@@ -322,6 +326,7 @@ impl Broker for SqliteBroker {
 
     fn commit_session(&self, sid: &str, session: &dyn Cacheable) -> Result<(), BrokerError> {
         let data = session.to_cache_entry()?;
+        let _order = lock(&self.session_writes);
         let expires_at_ms = self.memory.commit_session_data(sid, data.clone());
         self.enqueue(WriteOp::SessionCommit { sid: sid.to_owned(), data, expires_at_ms });
         Ok(())
@@ -332,6 +337,7 @@ impl Broker for SqliteBroker {
     }
 
     fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
+        let _order = lock(&self.session_writes);
         let taken = self.memory.take_session(sid, take)?;
         if taken.is_some() {
             self.enqueue(WriteOp::SessionDelete { sid: sid.to_owned() });
@@ -340,6 +346,7 @@ impl Broker for SqliteBroker {
     }
 
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
+        let _order = lock(&self.session_writes);
         if let Some(expires_at_ms) = self.memory.touch_session_deadline(sid) {
             self.enqueue(WriteOp::SessionTouch { sid: sid.to_owned(), expires_at_ms });
         }
@@ -347,6 +354,7 @@ impl Broker for SqliteBroker {
     }
 
     fn delete_session(&self, sid: &str) -> Result<(), BrokerError> {
+        let _order = lock(&self.session_writes);
         self.memory.delete_session(sid)?;
         self.enqueue(WriteOp::SessionDelete { sid: sid.to_owned() });
         Ok(())

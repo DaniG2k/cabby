@@ -361,6 +361,11 @@ Differences from the AnyCable Go server are listed by ID in
   state), a broadcast, history read or session restore panicked (`Postgres runtime task panicked`).
   Such a call now fails with an error that names the column and both types, like other statement
   errors (D-071).
+- With the SQLite broker, two changes of one session made at the same moment (its state saved
+  at a disconnect while a restore took it, or while it was deleted) could reach the file in the
+  other order than the server made them, so the next start brought back a session that was taken
+  or deleted, until it expired. The file now gets a session's changes in the order the server
+  made them (D-065).
 
 ### Fixed (new defaults)
 
