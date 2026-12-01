@@ -2849,6 +2849,35 @@ mod tests {
         assert_eq!(Attempt::Wait, retries.next("s"));
     }
 
+    /// Stream positions: the last sequence of a stream's JetStream stream,
+    /// empty without one, unknown for a name JetStream refuses. A request
+    /// NATS does not answer (here a server without JetStream, which answers
+    /// none at once) fails the call at that stream, so the pub/sub catch-up
+    /// asks for the streams again later. Before, the call answered `Unknown`
+    /// for such a stream, which the catch-up does not ask for again, and went
+    /// on with the next one: with requests that time out (10 s each), a batch
+    /// of 100 streams held the catch-up for some 17 minutes.
+    #[test]
+    fn stream_positions_fail_when_nats_does_not_answer() {
+        let Some(bin) = nats_server_binary() else { return };
+        let mut server = NatsProcess::start(&bin, true, "positions");
+        let broker = ready_broker(&server.url());
+        broker.handle_broadcast(&message("s", "1")).unwrap();
+        let read = broker.stream_positions(&["s", "none", "a.b"]);
+        let at = StreamPosition::At { epoch: broker.epoch(), offset: 1 };
+
+        server.stop();
+        let _plain = NatsProcess::start_on(&bin, false, "positions-plain", server.port);
+        let client = lock(&broker.inner.client).clone().unwrap();
+        let reconnected = eventually(SERVER_START, || (client.connection_state() == State::Connected).then_some(()));
+        let unanswered = broker.stream_positions(&["s", "none"]);
+        broker.shutdown().unwrap();
+
+        assert_eq!(Ok(vec![at, StreamPosition::Empty, StreamPosition::Unknown]), read);
+        assert!(reconnected.is_some(), "the broker connects to the server without JetStream");
+        assert!(unanswered.is_err(), "{unanswered:?}");
+    }
+
     /// A fetch is not a use: only a value touched after a use that worked
     /// stays; one whose key is in use is never evicted; one NATS no longer
     /// has is forgotten.
