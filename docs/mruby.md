@@ -141,7 +141,10 @@ let safe Rust cause undefined behavior, so `cabby-mruby-sys` keeps these invaria
 - **Backtraces read live frames only.** mruby rebuilds an exception's backtrace from the
   call frames still in memory when it is read; by then they have been popped and their
   procs (and ireps) may be collected. The shim's version of `mrb_exc_backtrace` uses a
-  frame only when its proc is a live Proc, and is otherwise identical.
+  frame only when its proc is a live Proc, and is otherwise identical. The collector is off
+  while it builds the lines: nothing else need reference such a proc and its class, and an
+  allocation (a line, or the class path mruby computes and stores on the class) would
+  otherwise collect them while they are read and written.
 - **Run never clobbers a frame.** At the top level `run`/`context_run` use the root
   frame, as go-mruby, with the stack keep limited to the root frame's registers (only
   those slots are GC roots; a larger keep read collected objects). Inside a Rust method

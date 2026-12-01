@@ -370,17 +370,20 @@ int cabby_take_exc(mrb_state *mrb, mrb_value *out) {
   return 1;
 }
 
-static void backtrace_push(mrb_state *mrb, mrb_value ary, const char *filename, int32_t lineno, const char *method,
-                           const char *class_name, const char *sep) {
+/* Appends one backtrace line. The method and class names are made here, so
+ * the strings they may need are dropped with the line's own. */
+static void backtrace_push(mrb_state *mrb, mrb_value ary, const char *filename, int32_t lineno, mrb_sym mid,
+                           struct RClass *cls, const char *sep) {
   int ai = mrb_gc_arena_save(mrb);
+  const char *method = mrb_sym2name(mrb, mid);
   mrb_value str = mrb_str_new_cstr(mrb, filename);
 
   mrb_str_cat_lit(mrb, str, ":");
   mrb_str_concat(mrb, str, mrb_fixnum_to_str(mrb, mrb_fixnum_value(lineno), 10));
   if (method) {
     mrb_str_cat_lit(mrb, str, ":in ");
-    if (class_name) {
-      mrb_str_cat_cstr(mrb, str, class_name);
+    if (cls) {
+      mrb_str_cat_cstr(mrb, str, mrb_class_name(mrb, cls));
       mrb_str_cat_cstr(mrb, str, sep);
     }
     mrb_str_cat_cstr(mrb, str, method);
@@ -396,7 +399,8 @@ static void backtrace_push(mrb_state *mrb, mrb_value ary, const char *filename, 
  * frames have been popped, and their procs (and so their ireps) may have been
  * collected. A frame is used only when its proc is a live Proc of this VM
  * (then its irep is alive too: the proc holds a reference); the debug lookups
- * reject a pc outside the irep. */
+ * reject a pc outside the irep. The caller keeps the collector off meanwhile
+ * (see cabby_exc_backtrace). */
 static void backtrace_of(mrb_state *mrb, struct RObject *exc, mrb_value ary) {
   struct mrb_context *c = mrb->c;
   mrb_value v;
@@ -466,19 +470,31 @@ static void backtrace_of(mrb_state *mrb, struct RObject *exc, mrb_value ary) {
     if (lineno == -1) {
       continue;
     }
-    backtrace_push(mrb, ary, filename ? filename : "(unknown)", lineno, mrb_sym2name(mrb, ci->mid),
-                   proc->target_class ? mrb_class_name(mrb, proc->target_class) : NULL,
+    backtrace_push(mrb, ary, filename ? filename : "(unknown)", lineno, ci->mid, proc->target_class,
                    ci->target_class == proc->target_class ? "." : "#");
   }
 }
 
+/* The collector stays off while the lines are built: nothing need reference a
+ * popped frame's proc and its class any more, so an allocation (a line, or
+ * the class path that mrb_class_name computes and stores on the class) could
+ * collect them while they are read and written. With the collector off, a
+ * frame found live stays live until the backtrace is complete. */
 int cabby_exc_backtrace(mrb_state *mrb, const mrb_value *exc, mrb_value *out) {
-  PROTECTED(mrb, ROOT(exc), {
-    *out = mrb_ary_new(mrb);
-    if (mrb_obj_is_kind_of(mrb, *exc, mrb->eException_class)) {
-      backtrace_of(mrb, mrb_obj_ptr(*exc), *out);
-    }
-  });
+  mrb_bool gc_disabled = mrb->gc.disabled;
+  int ok;
+  mrb->gc.disabled = TRUE;
+  {
+    CABBY_CALL(mrb, ROOT(exc), {
+      *out = mrb_ary_new(mrb);
+      if (mrb_obj_is_kind_of(mrb, *exc, mrb->eException_class)) {
+        backtrace_of(mrb, mrb_obj_ptr(*exc), *out);
+      }
+    });
+    ok = ok_;
+  }
+  mrb->gc.disabled = gc_disabled;
+  return ok;
 }
 
 int cabby_arena_save(mrb_state *mrb) { return mrb_gc_arena_save(mrb); }
