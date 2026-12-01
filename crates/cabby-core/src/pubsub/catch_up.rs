@@ -574,7 +574,7 @@ impl CatchUp {
         for (stream, lane) in unknown {
             shared.queue_seed(stream, lane, now);
         }
-        shared.seeding.notify_all();
+        shared.wake_seeder();
         if held.is_empty() {
             return;
         }
@@ -707,6 +707,15 @@ impl Shared {
         if first {
             self.seeding.notify_all();
         }
+    }
+
+    /// Wakes the seeder for a change it checks under the seeds' lock but that
+    /// is made without it (the connection coming back): once the lock is
+    /// taken here, the seeder has either seen the change or is waiting, so the
+    /// wake-up is not lost.
+    fn wake_seeder(&self) {
+        drop(blocking::lock(&self.seeds));
+        self.seeding.notify_all();
     }
 
     /// Puts `seed` in the queue in the order of their due times, unless the

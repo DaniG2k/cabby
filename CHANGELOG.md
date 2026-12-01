@@ -443,6 +443,12 @@ Differences from the AnyCable Go server are listed by ID in
   its pub/sub subscriber and its disconnect queue kept it, and with it the hub and the broker
   (with the memory broker, its history), for the life of the process. `DisconnectQueue` and
   `InlineDisconnector` now hold their node weakly: they call its Disconnect while it lives.
+- A server reads the positions of newly subscribed streams for the catch-up after a pub/sub
+  outage (D-146) as soon as its pub/sub connection is back. When the connection came back just
+  as those reads were pausing for the outage, they stayed paused until the next outage ended:
+  streams subscribed meanwhile had no known position, so the next catch-up skipped those that got
+  no message in between, and the messages they missed were not delivered (the warning
+  `streams without a known position were not caught up ...` counted them).
 
 ### Fixed (new defaults)
 
