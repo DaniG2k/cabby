@@ -356,6 +356,11 @@ Differences from the AnyCable Go server are listed by ID in
   tries again a second later, as documented. Before, it tried again at every insert into the
   outbox while another server drained it: each insert statement cost every other server a
   transaction (D-070).
+- With the Postgres adapters and tables made by hand (`--postgres_auto_migrate=false`) whose
+  columns have other types than the documented DDL's (an `INTEGER` offset, a `TEXT` session
+  state), a broadcast, history read or session restore panicked (`Postgres runtime task panicked`).
+  Such a call now fails with an error that names the column and both types, like other statement
+  errors (D-071).
 
 ### Fixed (new defaults)
 

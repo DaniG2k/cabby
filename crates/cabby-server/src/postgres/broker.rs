@@ -448,7 +448,7 @@ impl Inner {
     async fn ensure_epoch(&self) -> Result<String, PgError> {
         let params: Params = vec![Box::new(new_epoch(SHARED_EPOCH_LEN))];
         let rows = self.pool.query(&self.sql.epoch_ensure, &params).await?;
-        let epoch: String = rows.first().map(|r| r.get(0)).ok_or_else(|| PgError("no epoch row".into()))?;
+        let epoch: String = rows.first().ok_or_else(|| PgError("no epoch row".into()))?.try_get(0)?;
         Ok(self.observe_epoch(&epoch))
     }
 
@@ -462,7 +462,7 @@ impl Inner {
 
     async fn refresh_epoch(&self) -> Result<String, PgError> {
         let rows = self.pool.query(&self.sql.epoch_get, &Vec::new()).await?;
-        self.epoch_or_new(rows.first().map(|r| r.get(0))).await
+        self.epoch_or_new(rows.first().map(|r| r.try_get(0)).transpose()?).await
     }
 
     async fn state(&self, sql: &str, stream: &str, arg: i64) -> Result<State, PgError> {
@@ -471,12 +471,13 @@ impl Inner {
             vec![Box::new(stream.to_owned()), Box::new(ttl(self.conf.history_ttl)), Box::new(limit), Box::new(arg)];
         let rows = self.pool.query(sql, &params).await?;
         let row = rows.first().ok_or_else(|| PgError("no result".into()))?;
-        let entries: String = row.get(4);
+        let entries: String = row.try_get(4)?;
         let entries: Vec<(u64, String)> =
             serde_json::from_str(&entries).map_err(|e| PgError(format!("unexpected history rows: {e}")))?;
-        let (shared, own): (Option<String>, Option<String>) = (row.get(0), row.get(5));
+        let (shared, own): (Option<String>, Option<String>) = (row.try_get(0)?, row.try_get(5)?);
+        let (max_seq, low, latest) = (row.try_get(1)?, row.try_get(2)?, row.try_get(3)?);
         let shared = self.epoch_or_new(shared).await?;
-        Ok(State { epoch: own.unwrap_or(shared), max_seq: row.get(1), low: row.get(2), latest: row.get(3), entries })
+        Ok(State { epoch: own.unwrap_or(shared), max_seq, low, latest, entries })
     }
 
     fn messages(stream: &str, epoch: &str, entries: Vec<(u64, String)>) -> Vec<StreamMessage> {
@@ -505,9 +506,10 @@ impl Inner {
             _ => e.error,
         })?;
         let row = rows.first().ok_or_else(|| PgError("no offset returned".into()))?;
-        let seq: i64 = row.get(0);
-        let shared = self.epoch_or_new(row.get(1)).await?;
-        let epoch = row.get::<_, Option<String>>(2).unwrap_or(shared);
+        let (seq, shared, own): (i64, Option<String>, Option<String>) =
+            (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
+        let shared = self.epoch_or_new(shared).await?;
+        let epoch = own.unwrap_or(shared);
         Ok(StreamMessage { offset: u64::try_from(seq).unwrap_or(0), epoch, ..msg.clone() })
     }
 
@@ -620,7 +622,8 @@ impl Inner {
             Prune::Ttl(sql) => tx.execute(sql.as_str(), &[&ttl]).await?,
             Prune::Plain(sql) => tx.execute(sql.as_str(), &[]).await?,
             Prune::Streams { streams, history } => {
-                let gone: Vec<String> = tx.query(streams.as_str(), &[]).await?.iter().map(|r| r.get(0)).collect();
+                let gone: Vec<String> =
+                    tx.query(streams.as_str(), &[]).await?.iter().map(|r| r.try_get(0)).collect::<Result<_, _>>()?;
                 if !gone.is_empty() {
                     tx.execute(history.as_str(), &[&gone]).await?;
                 }
@@ -803,7 +806,7 @@ impl Broker for PostgresBroker {
         let params: Params = vec![Box::new(sid.to_owned())];
         run(&self.inner, |inner| async move {
             let rows = inner.pool.query(&inner.sql.restore, &params).await?;
-            Ok(rows.first().map(|r| r.get::<_, Vec<u8>>(0)))
+            Ok(rows.first().map(|r| r.try_get::<_, Vec<u8>>(0)).transpose()?)
         })
         .map_err(|e| decorate("failed to restore session from Postgres", &e))
     }
@@ -898,8 +901,7 @@ impl Broker for PostgresBroker {
             let params: Params = vec![Box::new(names)];
             let rows = inner.pool.query(&inner.sql.positions, &params).await?;
             let row = rows.first().ok_or_else(|| PgError("no result".into()))?;
-            let epoch: Option<String> = row.get(0);
-            let found: String = row.get(1);
+            let (epoch, found): (Option<String>, String) = (row.try_get(0)?, row.try_get(1)?);
             Ok((epoch.map(|e| inner.observe_epoch(&e)), found))
         })
         .map_err(|e| decorate("failed to read stream positions from Postgres", &e))?;

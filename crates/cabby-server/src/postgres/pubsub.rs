@@ -327,7 +327,7 @@ impl Dispatcher {
     async fn fetch(&self, id: i64) -> Result<Option<String>, PgError> {
         let params: Params = vec![Box::new(id)];
         let rows = self.pool.query(&self.overflow_select, &params).await?;
-        Ok(rows.first().map(|r| r.get(0)))
+        Ok(rows.first().map(|r| r.try_get(0)).transpose()?)
     }
 
     fn subscribed(&self, stream: &str) -> bool {

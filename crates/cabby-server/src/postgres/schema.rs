@@ -364,7 +364,8 @@ async fn stored_version(
 ) -> Result<Option<i64>, PgError> {
     let sql = format!("SELECT value FROM {} WHERE key = 'schema_version'", n.table(META));
     let row = client.query_opt(&sql, &[]).await.map_err(step("read the schema version", limits.lock))?;
-    Ok(row.and_then(|r| r.get::<_, String>(0).parse().ok()))
+    let value: Option<String> = row.map(|r| r.try_get(0)).transpose().map_err(db)?;
+    Ok(value.and_then(|v| v.parse().ok()))
 }
 
 fn newer(n: &Names, version: i64) -> PgError {
