@@ -2796,6 +2796,75 @@ mod tests {
         assert!(served.is_some(), "history is served again, complete: {got:?}");
     }
 
+    /// A copy serves no history from the moment the broker takes an epoch
+    /// from the epoch bucket until its consumer is made again: the epoch the
+    /// copy's offsets belong to may be gone. Before, the copy served its old
+    /// messages under the new epoch until its task woke up.
+    #[test]
+    fn a_copy_serves_no_history_once_the_epoch_changes() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "epoch-window");
+        let broker = ready_broker(&server.url());
+        broker.subscribe("s");
+        for data in ["1", "2"] {
+            broker.handle_broadcast(&message("s", data)).unwrap();
+        }
+        let copied = eventually(Duration::from_secs(10), || (history(&broker, "s").len() == 2).then_some(()));
+
+        broker.inner.adopt_epoch("other");
+        let served = broker.history_from("s", "other", 1).map(|m| m.len()).map_err(|e| e.message);
+        broker.shutdown().unwrap();
+        drop(server);
+
+        assert!(copied.is_some());
+        assert_eq!(Err("the history of s is being copied from JetStream again".to_owned()), served);
+    }
+
+    /// A stream subscribed here whose consumer could not be made serves no
+    /// history, also while its copy holds nothing: JetStream may hold
+    /// messages the copy lacks. Before, its history was served, empty.
+    #[test]
+    fn a_subscribed_stream_without_a_consumer_serves_no_history() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "no-consumer");
+        let broker = ready_broker(&server.url());
+        for data in ["1", "2"] {
+            broker.handle_broadcast(&message("s", data)).unwrap();
+        }
+        broker.inner.failing_attempts.store(1, Ordering::SeqCst);
+        broker.subscribe("s");
+        let without = broker.inner.jconsumers.peek("s").is_none();
+        let served = broker.history_since("s", 0).map(|m| m.map(|m| m.len())).map_err(|e| e.message);
+        broker.shutdown().unwrap();
+        drop(server);
+
+        assert!(without, "the consumer was not made");
+        assert_eq!(Err("the history of s is not being copied from JetStream".to_owned()), served);
+    }
+
+    /// A stream subscribed before JetStream was ready gets its consumer when
+    /// its history is read, which then has the stream's messages. Before, it
+    /// had no consumer until another client subscribed to it, and its history
+    /// was served, empty.
+    #[test]
+    fn a_stream_subscribed_before_jetstream_was_ready_is_copied_when_read() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "late-ready");
+        let broker = ready_broker(&server.url());
+        broker.handle_broadcast(&message("s", "1")).unwrap();
+        broker.inner.ready.set(ReadyState::Pending);
+        broker.subscribe("s");
+        let without = broker.inner.jconsumers.peek("s").is_none();
+
+        broker.inner.ready.set(ReadyState::Ready);
+        let served = history(&broker, "s");
+        broker.shutdown().unwrap();
+        drop(server);
+
+        assert!(without, "no consumer while JetStream was not ready");
+        assert_eq!(vec![("1".to_owned(), 1)], served);
+    }
+
     /// How many JetStream API requests of the account NATS answered with an
     /// error.
     fn api_errors(url: &str) -> u64 {
