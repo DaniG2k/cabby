@@ -301,12 +301,14 @@ impl NumError {
         }
     }
 
-    /// Go `strconv.NumError` wording.
-    fn strconv_text(self) -> &'static str {
-        match self {
+    /// The text of Go's `*strconv.NumError` from `func` (`ParseInt`, `Atoi`,
+    /// ...) parsing `s`: `strconv.ParseInt: parsing "x": invalid syntax`.
+    pub(crate) fn strconv_error(self, func: &str, s: &str) -> String {
+        let reason = match self {
             NumError::Syntax => "invalid syntax",
             NumError::Range => "value out of range",
-        }
+        };
+        format!("strconv.{func}: parsing {}: {reason}", go_quote(s))
     }
 }
 
@@ -484,10 +486,10 @@ pub(crate) fn apply_env(flags: &[Flag], env: &crate::config::EnvMap, state: &mut
                     } else {
                         parse_bool(raw).ok_or_else(|| {
                             format!(
-                                "could not parse {} as bool value from {source} for flag {}: strconv.ParseBool: parsing {}: invalid syntax",
+                                "could not parse {} as bool value from {source} for flag {}: {}",
                                 go_quote(raw),
                                 flag.name,
-                                go_quote(raw)
+                                NumError::Syntax.strconv_error("ParseBool", raw)
                             )
                         })?
                     });
@@ -496,11 +498,10 @@ pub(crate) fn apply_env(flags: &[Flag], env: &crate::config::EnvMap, state: &mut
                 Val::Int(_) if !raw.is_empty() => {
                     let v = parse_int(raw).map_err(|e| {
                         format!(
-                            "could not parse {} as int value from {source} for flag {}: strconv.ParseInt: parsing {}: {}",
+                            "could not parse {} as int value from {source} for flag {}: {}",
                             go_quote(raw),
                             flag.name,
-                            go_quote(raw),
-                            e.strconv_text()
+                            e.strconv_error("ParseInt", raw)
                         )
                     })?;
                     value = Val::Int(v);
@@ -509,11 +510,10 @@ pub(crate) fn apply_env(flags: &[Flag], env: &crate::config::EnvMap, state: &mut
                 Val::Uint(_) if !raw.is_empty() => {
                     let v = parse_uint(raw).map_err(|e| {
                         format!(
-                            "could not parse {} as uint64 value from {source} for flag {}: strconv.ParseUint: parsing {}: {}",
+                            "could not parse {} as uint64 value from {source} for flag {}: {}",
                             go_quote(raw),
                             flag.name,
-                            go_quote(raw),
-                            e.strconv_text()
+                            e.strconv_error("ParseUint", raw)
                         )
                     })?;
                     value = Val::Uint(v);

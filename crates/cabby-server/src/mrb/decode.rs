@@ -23,7 +23,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use cabby_core::toml_config::go_quote;
 use serde::de::{self, DeserializeOwned, DeserializeSeed, IntoDeserializer, MapAccess, SeqAccess, Visitor};
 
 use super::{MrbValue, Value, ValueType};
@@ -162,77 +161,7 @@ fn array_get(array: &super::Array, i: usize) -> Result<MrbValue, DecodeError> {
 
 /// Go `strconv.ParseInt(s, 0, 0)` on a 64-bit platform, with its error texts.
 fn parse_go_int(s: &str) -> Result<i64, String> {
-    let fail = |what: &str| format!("strconv.ParseInt: parsing {}: {what}", go_quote(s));
-    let (neg, body) = match s.as_bytes().first() {
-        Some(b'-') => (true, &s[1..]),
-        Some(b'+') => (false, &s[1..]),
-        _ => (false, s),
-    };
-    let lower = body.to_ascii_lowercase();
-    let (base, digits, prefixed) = if lower.starts_with("0x") {
-        (16, &body[2..], true)
-    } else if lower.starts_with("0o") {
-        (8, &body[2..], true)
-    } else if lower.starts_with("0b") {
-        (2, &body[2..], true)
-    } else if body.len() > 1 && body.starts_with('0') {
-        (8, &body[1..], true)
-    } else {
-        (10, body, false)
-    };
-    if digits.is_empty() || !underscores_ok(body, prefixed) {
-        return Err(fail("invalid syntax"));
-    }
-    let mut n: u64 = 0;
-    let mut overflow = false;
-    for c in digits.chars().filter(|&c| c != '_') {
-        let d = c.to_digit(base).ok_or_else(|| fail("invalid syntax"))?;
-        match n.checked_mul(u64::from(base)).and_then(|n| n.checked_add(u64::from(d))) {
-            Some(v) => n = v,
-            None => overflow = true,
-        }
-    }
-    let limit = if neg { 1u64 << 63 } else { (1u64 << 63) - 1 };
-    if overflow || n > limit {
-        return Err(fail("value out of range"));
-    }
-    if neg { Ok(0i64.wrapping_sub_unsigned(n)) } else { Ok(i64::try_from(n).unwrap_or(i64::MAX)) }
-}
-
-/// Go `strconv.underscoreOK`: underscores only between digits (or after a
-/// base prefix), and only with a base prefix.
-fn underscores_ok(s: &str, prefixed: bool) -> bool {
-    if !s.contains('_') {
-        return true;
-    }
-    if !prefixed {
-        return false;
-    }
-    let bytes = s.as_bytes();
-    let mut saw = b'^';
-    let mut i = 0;
-    if bytes.len() >= 2 && bytes[0] == b'0' && bytes[1].is_ascii_alphabetic() {
-        i = 2;
-        saw = b'0';
-    }
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c.is_ascii_alphanumeric() {
-            saw = b'0';
-        } else if c == b'_' {
-            if saw != b'0' {
-                return false;
-            }
-            saw = b'_';
-        } else {
-            if saw == b'_' {
-                return false;
-            }
-            saw = b'!';
-        }
-        i += 1;
-    }
-    saw != b'_'
+    crate::cli::parse_go_int(s).map_err(|e| e.strconv_error("ParseInt", s))
 }
 
 /// A serde deserializer over one Ruby value; `name` is the Go-style path used
@@ -523,6 +452,8 @@ impl<'de> MapAccess<'de> for Fields {
 
 #[cfg(test)]
 mod tests {
+    use cabby_core::toml_config::go_quote;
+
     use super::*;
 
     /// Error texts quote the input as Go's `strconv.Quote` does (the shared
@@ -536,6 +467,29 @@ mod tests {
         {
             assert_eq!(
                 Err(format!("strconv.ParseInt: parsing {quoted}: invalid syntax")),
+                parse_go_int(input),
+                "{input:?}"
+            );
+        }
+    }
+
+    /// Strings decode into integers as Go `strconv.ParseInt(s, 0, 0)` parses
+    /// them, with the CLI's parser: underscores between digits are allowed in
+    /// every base, decimal included. Before, this module had a copy of its own
+    /// that refused `1_000`.
+    #[test]
+    fn integers_parse_like_strconv_parse_int() {
+        assert_eq!(Ok(1000), parse_go_int("1_000"));
+        assert_eq!(Ok(-1000), parse_go_int("-1_000"));
+        assert_eq!(Ok(31), parse_go_int("0x_1F"));
+        assert_eq!(Ok(i64::MIN), parse_go_int("-9223372036854775808"));
+        assert_eq!(
+            Err(r#"strconv.ParseInt: parsing "9223372036854775808": value out of range"#.to_owned()),
+            parse_go_int("9223372036854775808")
+        );
+        for input in ["1__0", "_1", "1_", "08", "0x", "", "+"] {
+            assert_eq!(
+                Err(format!("strconv.ParseInt: parsing {}: invalid syntax", go_quote(input))),
                 parse_go_int(input),
                 "{input:?}"
             );
