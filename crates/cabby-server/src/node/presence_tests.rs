@@ -515,6 +515,22 @@ fn without_a_presence_stream_the_client_is_told_so_first() {
     assert_eq!(Vec::<(String, Option<Value>)>::new(), rig.members());
 }
 
+/// The error of a join on a subscription without a presence stream, logged
+/// as a warning, names the identifier with its signed stream digests masked,
+/// as every other record does.
+#[test]
+fn a_missing_presence_stream_is_reported_with_the_identifier_filtered() {
+    let rig = rig();
+    let (client, _rx) = rig.session("client");
+    let digest = "0123456789abcdef0123456789abcdef01234567";
+    let identifier = format!("plain--{digest}");
+    rig.subscribe(&client, &identifier);
+    let err = rig.join(&client, &identifier, "42", json!({"name": "Sasha"})).expect_err("no stream").0;
+    let filtered = cabby_core::common::filtered_identifier(&identifier).filtered();
+    assert_eq!(format!("presence stream not found for identifier: {filtered}"), err);
+    assert!(!err.contains(digest), "{err}");
+}
+
 fn announcement(kind: &str, id: &str) -> PresenceEvent {
     let info = (kind == PRESENCE_JOIN_TYPE).then(|| json!({"name": id}));
     PresenceEvent { kind: kind.into(), id: id.into(), info }

@@ -2041,7 +2041,7 @@ impl Node {
         // Check that the presence stream is configured (thus, the feature is enabled)
         let stream = s.channel_state_field(identifier, PRESENCE_STREAM_STATE);
         if stream.is_empty() {
-            return Err(NodeError(format!("presence stream not found for identifier: {identifier}")));
+            return Err(NodeError(format!("presence stream not found for identifier: {}", filtered(identifier))));
         }
 
         // Once an answer has joined the subscription, its presence is the application's.

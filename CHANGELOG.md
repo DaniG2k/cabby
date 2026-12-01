@@ -429,6 +429,10 @@ Differences from the AnyCable Go server are listed by ID in
   pings once connected, and its session cache and presence entries were no longer kept alive,
   until it sent a message. A pong deadline that passes before the session is connected now only
   makes way for the next one, and its other timers go on (D-NEW).
+- The warning for a presence join or leave on a subscription without a presence stream
+  (`presence stream not found for identifier: ...`) masks the signed stream digests in the
+  identifier, as the other log records that name an identifier do; before, it showed them as
+  they are (D-NEW).
 - Rust embedding API: a session whose write fails after it was disconnected (such as its
   `server_restart` message at shutdown) or before it is connected closes its connection. Before,
   an SSE response written through an embedder's own `ResponseWriter`, which does not end the
