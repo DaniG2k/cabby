@@ -1210,7 +1210,7 @@ impl Node {
                     // application authenticates the session instead.
                     self.hub.remove_session(s);
                     s.set_identifiers("");
-                    log_debug!(s.logger(), "session not restored: disconnected remotely", "old_sid" => &prev_sid);
+                    Unrestored::Revoked.log(s, &prev_sid);
                     return false;
                 }
                 let authenticated_at = entry.authenticated_at;
