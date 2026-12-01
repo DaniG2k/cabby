@@ -2338,6 +2338,74 @@ mod tests {
         assert!(served.is_some(), "history is served again, complete: {got:?}");
     }
 
+    /// How many JetStream API requests of the account NATS answered with an
+    /// error.
+    fn api_errors(url: &str) -> u64 {
+        let url = url.to_owned();
+        block_on(async move {
+            let js = jetstream::new(async_nats::connect(url).await.unwrap());
+            js.query_account().await.unwrap().requests.errors
+        })
+    }
+
+    /// A stream whose consumer NATS refuses (here its JetStream stream takes
+    /// one consumer, and has one) is tried again at most once per
+    /// [`CONSUMER_RETRY_MAX`], when a client subscribes, and in the
+    /// background: the subscribers in between make no attempt, so none waits
+    /// for one, and the consumer is made once NATS takes it. Every later
+    /// subscriber used to make an attempt itself and wait for it (up to
+    /// seconds while the attempts time out).
+    #[test]
+    fn a_consumer_nats_refuses_is_tried_again_at_most_once_per_interval() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "refused");
+        let url = server.url();
+        let (taken_url, name) = (url.clone(), format!("{STREAM_PREFIX}s"));
+        let js = block_on(async move { jetstream::new(async_nats::connect(taken_url).await.unwrap()) });
+        let (taken_js, taken_name) = (js.clone(), name.clone());
+        block_on(async move {
+            let config = stream::Config { name: taken_name, max_consumers: 1, ..Default::default() };
+            let made = taken_js.create_stream(config).await.unwrap();
+            let durable = pull::Config { durable_name: Some("taken".to_owned()), ..Default::default() };
+            made.create_consumer(durable).await.unwrap();
+        });
+        let broker = ready_broker(&url);
+
+        broker.subscribe("s");
+        let after_first = api_errors(&url);
+        for _ in 0..3 {
+            broker.subscribe("s");
+        }
+        let within_first_interval = api_errors(&url) - after_first;
+
+        std::thread::sleep(CONSUMER_RETRY_MAX);
+        broker.subscribe("s");
+        let tried_again = eventually(Duration::from_secs(5), || {
+            (api_errors(&url) > after_first + within_first_interval).then_some(())
+        });
+        let after_retry = api_errors(&url);
+        for _ in 0..3 {
+            broker.subscribe("s");
+        }
+        let within_second_interval = api_errors(&url) - after_retry;
+
+        block_on(async move { js.delete_consumer_from_stream("taken", name).await.unwrap() });
+        std::thread::sleep(CONSUMER_RETRY_MAX);
+        broker.subscribe("s");
+        let made = eventually(Duration::from_secs(10), || broker.inner.jconsumers.peek("s").map(|_| ()));
+        let left = consumers(&url, "s");
+        broker.shutdown().unwrap();
+        drop(server);
+
+        assert!(after_first > 0, "the first subscriber's attempt is refused");
+        assert_eq!(0, within_first_interval, "no attempt until the interval has passed");
+        assert!(tried_again.is_some(), "a subscriber after the interval starts one attempt");
+        assert_eq!(after_first + 1, after_retry, "one attempt");
+        assert_eq!(0, within_second_interval, "no attempt until the interval has passed again");
+        assert!(made.is_some(), "the consumer is made once NATS takes it");
+        assert_eq!(1, left.len(), "{left:?}");
+    }
+
     /// A fetch is not a use: only a value touched after a use that worked
     /// stays; one whose key is in use is never evicted; one NATS no longer
     /// has is forgotten.
