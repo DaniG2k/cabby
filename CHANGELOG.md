@@ -230,6 +230,13 @@ Differences from the AnyCable Go server are listed by ID in
   `ENV['NAME'] = value`, `ENV.store`, `ENV.delete` and `ENV.clear` raise `NoMethodError`. They
   changed the process environment while other threads of the server read it. Reading `ENV` works
   as before (D-NEW, [`docs/mruby.md`](docs/mruby.md#memory-safety-model)).
+- With JWT identification (`--jwt_secret`) and the token in the query string (`?jid=`), the
+  session URL (the request's scheme, `Host` header and target) must parse as a URL. A request with
+  a malformed `Host`, such as `host:abc` (a port that is not a number) or `[::1` (no closing
+  bracket), is disconnected with `Auth Error`, and the authentication error names the URL and the
+  reason (`parse "http://host:abc/cable?jid=...": invalid port ":abc" after host`). Before, the
+  token was read from the query of such a URL. Tokens in the JWT header or a `cabby-token.<jwt>`
+  subprotocol, and requests with a valid `Host`, are not affected.
 
 ### Fixed
 

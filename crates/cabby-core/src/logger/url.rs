@@ -1,9 +1,13 @@
-//! A port of the parts of Go's `net/url` that `FilteredURL` relies on: `url.Parse`
-//! (which inputs are rejected and how the URL is split) and `URL.String()` (how it is
-//! reassembled). Kept faithful so filtered URLs read exactly as upstream logs them.
+//! A port of the parts of Go's `net/url` that `FilteredURL` and the JWT
+//! identifier rely on: `url.Parse` (which inputs are rejected, with Go's error
+//! texts, and how the URL is split), `url.QueryUnescape`, and `URL.String()` (how
+//! it is reassembled). Kept faithful so filtered URLs read exactly as upstream
+//! logs them.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
+
+use crate::toml_config::go_quote;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -11,6 +15,7 @@ enum Mode {
     Host,
     Zone,
     UserPassword,
+    QueryComponent,
     Fragment,
 }
 
@@ -47,6 +52,7 @@ fn should_escape(c: u8, mode: Mode) -> bool {
         b'$' | b'&' | b'+' | b',' | b'/' | b':' | b';' | b'=' | b'?' | b'@' => match mode {
             Mode::Path => return c == b'?',
             Mode::UserPassword => return matches!(c, b'@' | b'/' | b'?' | b':'),
+            Mode::QueryComponent => return true,
             Mode::Fragment => return false,
             Mode::Host | Mode::Zone => {}
         },
@@ -64,14 +70,35 @@ fn unhex(c: u8) -> u8 {
     }
 }
 
+/// Why a URL or one of its parts did not parse (Go's `EscapeError`,
+/// `InvalidHostError` and the other texts `url.Parse` wraps).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ParseError(String);
+pub(crate) struct ParseError(String);
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A `url.Parse` failure, as Go's `*url.Error` prints it: `parse "<url>": <reason>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UrlError {
+    url: String,
+    reason: ParseError,
+}
+
+impl fmt::Display for UrlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "parse {}: {}", go_quote(&self.url), self.reason)
+    }
+}
 
 fn err<T>(msg: impl Into<String>) -> Result<T, ParseError> {
     Err(ParseError(msg.into()))
 }
 
-/// Go `unescape` (no query-component mode: `+` is never special here).
+/// Go `unescape`: `+` is a space in [`Mode::QueryComponent`] only.
 fn unescape(s: &str, mode: Mode) -> Result<Vec<u8>, ParseError> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -81,22 +108,26 @@ fn unescape(s: &str, mode: Mode) -> Result<Vec<u8>, ParseError> {
             b'%' => {
                 if i + 2 >= b.len() || !b[i + 1].is_ascii_hexdigit() || !b[i + 2].is_ascii_hexdigit() {
                     let end = (i + 3).min(b.len());
-                    return err(format!("invalid URL escape {:?}", String::from_utf8_lossy(&b[i..end])));
+                    return err(format!("invalid URL escape {}", go_quote(&String::from_utf8_lossy(&b[i..end]))));
                 }
                 let v = (unhex(b[i + 1]) << 4) | unhex(b[i + 2]);
                 let esc = &s[i..i + 3];
                 if mode == Mode::Host && unhex(b[i + 1]) < 8 && esc != "%25" {
-                    return err(format!("invalid URL escape {esc:?}"));
+                    return err(format!("invalid URL escape {}", go_quote(esc)));
                 }
                 if mode == Mode::Zone && esc != "%25" && v != b' ' && should_escape(v, Mode::Host) {
-                    return err(format!("invalid URL escape {esc:?}"));
+                    return err(format!("invalid URL escape {}", go_quote(esc)));
                 }
                 out.push(v);
                 i += 3;
             }
+            b'+' if mode == Mode::QueryComponent => {
+                out.push(b' ');
+                i += 1;
+            }
             c => {
                 if matches!(mode, Mode::Host | Mode::Zone) && c < 0x80 && should_escape(c, mode) {
-                    return err(format!("invalid character {:?} in host name", c as char));
+                    return err(format!("invalid character {} in host name", go_quote(&char::from(c).to_string())));
                 }
                 out.push(c);
                 i += 1;
@@ -109,6 +140,11 @@ fn unescape(s: &str, mode: Mode) -> Result<Vec<u8>, ParseError> {
 fn unescape_str(s: &str, mode: Mode) -> Result<String, ParseError> {
     // Decoded bytes need not be UTF-8; Go strings hold them as is.
     unescape(s, mode).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Go `url.QueryUnescape`: percent-decoding, with `+` as a space.
+pub(crate) fn query_unescape(s: &str) -> Result<String, ParseError> {
+    unescape_str(s, Mode::QueryComponent)
 }
 
 /// Go `escape`.
@@ -202,18 +238,18 @@ fn valid_ipv6_literal(s: &str) -> Result<(), ParseError> {
     if zone.is_none() && matches!(addr.parse::<IpAddr>(), Ok(IpAddr::V4(_))) {
         return err("invalid IP-literal");
     }
-    err(format!("invalid host: ParseAddr({s:?}): invalid IP address"))
+    err(format!("invalid host: ParseAddr({}): invalid IP address", go_quote(s)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct UserInfo {
+pub(crate) struct UserInfo {
     pub username: String,
     pub password: Option<String>,
 }
 
 /// A parsed URL (Go `url.URL`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct GoUrl {
+pub(crate) struct GoUrl {
     pub scheme: String,
     pub opaque: String,
     pub user: Option<UserInfo>,
@@ -250,12 +286,14 @@ fn get_scheme(raw: &str) -> Result<(&str, &str), ParseError> {
 }
 
 impl GoUrl {
-    /// Go `url.Parse`.
-    pub fn parse(raw: &str) -> Result<GoUrl, ParseError> {
+    /// Go `url.Parse`. As in Go, the error names the URL without its fragment,
+    /// unless the fragment is what failed.
+    pub fn parse(raw: &str) -> Result<GoUrl, UrlError> {
         let (u, frag) = raw.split_once('#').unwrap_or((raw, ""));
-        let mut url = Self::parse_no_fragment(u)?;
+        let mut url = Self::parse_no_fragment(u).map_err(|reason| UrlError { url: u.to_owned(), reason })?;
         if !frag.is_empty() {
-            url.fragment = unescape_str(frag, Mode::Fragment)?;
+            url.fragment =
+                unescape_str(frag, Mode::Fragment).map_err(|reason| UrlError { url: raw.to_owned(), reason })?;
             url.raw_fragment =
                 if escape(&url.fragment, Mode::Fragment) == frag { String::new() } else { frag.to_owned() };
         }
@@ -367,7 +405,7 @@ fn parse_host(scheme: &str, host: &str) -> Result<String, ParseError> {
             let Some(close) = host.rfind(']') else { return err("missing ']' in host") };
             let colon_port = &host[close + 1..];
             if !valid_optional_port(colon_port) {
-                return err(format!("invalid port {colon_port:?} after host"));
+                return err(format!("invalid port {} after host", go_quote(colon_port)));
             }
             let colon_port = unescape_str(colon_port, Mode::Host)?;
             let hostname = &host[1..close];
@@ -385,7 +423,7 @@ fn parse_host(scheme: &str, host: &str) -> Result<String, ParseError> {
                 let i = if last != first && scheme != "http" && scheme != "https" { last } else { first };
                 let colon_port = &host[i..];
                 if !valid_optional_port(colon_port) {
-                    return err(format!("invalid port {colon_port:?} after host"));
+                    return err(format!("invalid port {} after host", go_quote(colon_port)));
                 }
             }
             unescape_str(host, Mode::Host)
@@ -452,7 +490,7 @@ mod tests {
     use super::*;
 
     fn roundtrip(s: &str) -> String {
-        GoUrl::parse(s).map(|u| u.to_string()).unwrap_or_else(|e| format!("error: {}", e.0))
+        GoUrl::parse(s).map(|u| u.to_string()).unwrap_or_else(|e| format!("error: {}", e.reason))
     }
 
     #[test]

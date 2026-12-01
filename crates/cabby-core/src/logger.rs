@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 mod config;
 mod format;
 mod gofmt;
-mod url;
+pub(crate) mod url;
 mod values;
 
 pub use config::{Config, TomlError};

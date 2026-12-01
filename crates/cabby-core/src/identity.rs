@@ -16,6 +16,7 @@ use sha2::{Sha256, Sha384, Sha512};
 use crate::common::{
     CommandResult, ConnectResult, Controller, ControllerError, Outcome, SessionEnv, Status, StringMap,
 };
+use crate::logger::url::{GoUrl, query_unescape};
 use crate::logger::{self, LogValuer, Logger};
 use crate::toml_config::{self, DeValue, DecodeError, Decoder, FromToml};
 
@@ -283,7 +284,7 @@ impl JwtIdentifier {
         }
 
         let raw_query = url_raw_query(&env.url)?;
-        let params = parse_query(raw_query).map_err(ControllerError::new)?;
+        let params = parse_query(&raw_query).map_err(ControllerError::new)?;
         Ok(params.into_iter().find(|(k, _)| *k == self.param_name).map(|(_, v)| v).unwrap_or_default())
     }
 }
@@ -545,18 +546,9 @@ fn numeric_date(claims: &Map<String, Value>, key: &str) -> Result<Option<i128>, 
 
 // ------------------------------------------------------------------ URL query
 
-/// The raw query of a URL (Go `url.Parse(u).RawQuery`).
-fn url_raw_query(url: &str) -> Result<&str, ControllerError> {
-    let parse_error = |reason: &str| ControllerError::new(format!("parse {}: {reason}", toml_config::go_quote(url)));
-    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(parse_error("net/url: invalid control character in URL"));
-    }
-    let (rest, fragment) = url.split_once('#').unwrap_or((url, ""));
-    unescape(fragment, false).map_err(|e| parse_error(&e))?;
-    if rest.ends_with('?') && rest.matches('?').count() == 1 {
-        return Ok("");
-    }
-    Ok(rest.split_once('?').map_or("", |(_, q)| q))
+/// The raw query of a URL (Go `url.Parse(u).RawQuery`), or Go's `*url.Error`.
+fn url_raw_query(url: &str) -> Result<String, ControllerError> {
+    GoUrl::parse(url).map(|u| u.raw_query).map_err(|e| ControllerError::new(e.to_string()))
 }
 
 /// Go `url.ParseQuery`, in document order. Parsing continues past bad pairs and
@@ -574,10 +566,10 @@ fn parse_query(query: &str) -> Result<Vec<(String, String)>, String> {
             continue;
         }
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        match (unescape(key, true), unescape(value, true)) {
+        match (query_unescape(key), query_unescape(value)) {
             (Ok(k), Ok(v)) => params.push((k, v)),
             (Err(e), _) | (_, Err(e)) => {
-                err.get_or_insert(e);
+                err.get_or_insert(e.to_string());
             }
         }
     }
@@ -585,40 +577,6 @@ fn parse_query(query: &str) -> Result<Vec<(String, String)>, String> {
         Some(e) => Err(e),
         None => Ok(params),
     }
-}
-
-/// Go percent-decoding (`url.QueryUnescape` when `query`: `+` is a space).
-fn unescape(s: &str, query: bool) -> Result<String, String> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                let hex = |b: u8| (b as char).to_digit(16);
-                match (bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) {
-                    (Some(h), Some(l)) => {
-                        out.push((h * 16 + l) as u8);
-                        i += 3;
-                    }
-                    _ => {
-                        let end = (i + 3).min(bytes.len());
-                        let bad = String::from_utf8_lossy(&bytes[i..end]);
-                        return Err(format!("invalid URL escape {}", toml_config::go_quote(&bad)));
-                    }
-                }
-            }
-            b'+' if query => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 #[cfg(test)]
@@ -635,6 +593,41 @@ mod tests {
         assert_eq!(parse_query("a=1;b=2"), Err("invalid semicolon separator in query".into()));
         assert_eq!(url_raw_query("ws://x/cable?jid=1#frag").unwrap(), "jid=1");
         assert!(url_raw_query("ws://x/\ncable").is_err());
+    }
+
+    /// The query string the token is read from comes from the session URL
+    /// parsed as Go's `url.Parse` parses it. Valid URLs give their query as
+    /// before; a URL Go refuses, such as one built from a malformed `Host`
+    /// header, fails with Go's `*url.Error` text. Before, only control
+    /// characters and the fragment were checked, so `http://host:abc/...`
+    /// gave its query.
+    #[test]
+    fn session_urls_parse_like_go_url_parse() {
+        for (url, query) in [
+            ("ws://x/cable?jid=1#frag", "jid=1"),
+            ("http://example.com:8080/cable?jid=a&b=2", "jid=a&b=2"),
+            ("https://[::1]:443/cable?jid=1", "jid=1"),
+            ("http://[fe80::1%25en0]/cable?jid=1", "jid=1"),
+            ("http://my_host/cable?jid=1", "jid=1"),
+            ("http://caf\u{e9}.example/cable?jid=1", "jid=1"),
+            ("http://u:p@h/cable?jid=1", "jid=1"),
+            ("http:///cable?jid=1", "jid=1"),
+            ("http://h/caf%C3%A9?jid=1", "jid=1"),
+            ("http://h/a?b?c", "b?c"),
+            ("http://h/cable?", ""),
+            ("http://h/cable", ""),
+        ] {
+            assert_eq!(Ok(query), url_raw_query(url).as_deref().map_err(|e| &e.message), "{url}");
+        }
+        for (url, quoted, reason) in [
+            ("http://host:abc/cable?jid=1", r#""http://host:abc/cable?jid=1""#, r#"invalid port ":abc" after host"#),
+            ("http://[::1/cable?jid=1", r#""http://[::1/cable?jid=1""#, "missing ']' in host"),
+            ("http://a b/cable?jid=1", r#""http://a b/cable?jid=1""#, r#"invalid character " " in host name"#),
+            ("http://h/\ncable#x", r#""http://h/\ncable""#, "net/url: invalid control character in URL"),
+            ("http://h/cable?jid=1#%zz", r#""http://h/cable?jid=1#%zz""#, r#"invalid URL escape "%zz""#),
+        ] {
+            assert_eq!(Err(format!("parse {quoted}: {reason}")), url_raw_query(url).map_err(|e| e.message), "{url}");
+        }
     }
 
     /// Deviation D-076: the session id is a JSON string in the welcome message
