@@ -345,6 +345,11 @@ impl<T: Clone> Lru<T> {
         }
     }
 
+    /// Whether `key` has a value, or one being made (not a use).
+    fn contains(&self, key: &str) -> bool {
+        lock(&self.entries).contains_key(key)
+    }
+
     /// The value of `key`, if it has one (not a use).
     fn peek(&self, key: &str) -> Option<T> {
         lock(&self.entries).get(key).and_then(|s| s.cell.get().cloned())
@@ -1235,7 +1240,12 @@ impl Inner {
         let name = lock(&handle.state.name).clone();
         log_debug!(log(), "deleting JetStream consumer", "consumer" => &name, "stream" => &handle.stream);
         handle.task.abort();
-        self.stream_sync.remove(&handle.stream);
+        // A consumer evicted for another of its stream (a second one made at
+        // the same time, an expired one made again) leaves the stream's sync
+        // state to that one.
+        if !self.jconsumers.contains(&handle.stream) {
+            self.stream_sync.remove(&handle.stream);
+        }
         let _ = js.js.delete_consumer_from_stream(&name, format!("{STREAM_PREFIX}{}", handle.stream)).await;
     }
 
