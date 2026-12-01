@@ -109,9 +109,10 @@ pub struct Runner {
     node_broker: Option<Arc<dyn core_broker::Broker>>,
     /// The router route for the Pusher channel, attached once the broker exists.
     pusher_controller: Option<Arc<DeferredController>>,
-    /// Shut down when [`Runner::run`] or [`Runner::run_node`] fails after it
-    /// was created: the SQLite broker, so a failed start leaves its file clean
-    /// (everything it assigned is persisted) and the next start keeps the epoch.
+    /// Shut down when [`Runner::run`], [`Runner::run_node`] or [`Runner::embed`]
+    /// fails after it was created: the SQLite broker, so a failed start leaves
+    /// its file clean (everything it assigned is persisted) and the next start
+    /// keeps the epoch.
     startup_cleanup: Option<Arc<dyn Shutdownable>>,
     /// Whether the broadcast adapters were set (flag, variable or file)
     /// rather than left at the default or filled in by a preset.
@@ -302,7 +303,7 @@ impl Runner {
 
     /// On a failed start (or a component failure), shuts down what must not be
     /// left half-open; a no-op after a completed shutdown.
-    fn clean_up_after(&self, result: &Result<(), CliError>) {
+    fn clean_up_after<T>(&self, result: &Result<T, CliError>) {
         if result.is_err()
             && let Some(cleanup) = &self.startup_cleanup
         {
@@ -595,7 +596,9 @@ impl Runner {
             mruby_support(),
             open_file_limit()
         ));
-        let node = self.build_node()?;
+        let built = self.build_node();
+        self.clean_up_after(&built);
+        let node = built?;
         let metrics = self.metrics.clone();
         let events = self.events.clone();
         self.runtime.spawn(async move {
