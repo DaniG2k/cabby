@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 
 use cabby_core::broker::{
     Broadcaster, Broker, BrokerError, Cacheable, Config as BrokerConfig, DeliveryOrder, PresenceInfoOptions,
-    StreamPosition, StreamsTracker, take_by_compare,
+    StreamPosition, StreamsTracker, TouchFailures, take_by_compare,
 };
 use cabby_core::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use cabby_core::logger::Logger;
@@ -129,6 +129,8 @@ struct Sql {
     /// `$1`: the session, `$2`: its state as read. Deletes it while it still
     /// holds that state; returns a row when it did.
     take: String,
+    /// `$1`: the sessions, `$2`: the TTL in ms. Extends each of their entries
+    /// that has not expired.
     touch: String,
     delete: String,
     prune: Vec<Prune>,
@@ -236,7 +238,7 @@ impl Sql {
                 "DELETE FROM {sessions} WHERE sid = $1 AND data = $2 AND expires_at_ms > {NOW_MS} RETURNING sid"
             ),
             touch: format!(
-                "UPDATE {sessions} SET expires_at_ms = {NOW_MS} + $2 WHERE sid = $1 AND expires_at_ms > {NOW_MS}"
+                "UPDATE {sessions} SET expires_at_ms = {NOW_MS} + $2 WHERE sid = ANY($1) AND expires_at_ms > {NOW_MS}"
             ),
             delete: format!("DELETE FROM {sessions} WHERE sid = $1"),
             prune: vec![
@@ -393,6 +395,15 @@ impl PostgresBroker {
         let name = stream.to_owned();
         run(&self.inner, |inner| async move { inner.state(select(&inner.sql), &name, arg).await })
             .map_err(|e| decorate("failed to read history from Postgres", &e))
+    }
+
+    /// Extends the entries of `sids` that have not expired by `sessions_ttl`,
+    /// in one statement; `what` names a failure.
+    fn touch(&self, sids: Vec<String>, what: &str) -> Result<(), BrokerError> {
+        let ttl_ms = ttl(self.inner.conf.sessions_ttl).saturating_mul(1000);
+        let params: Params = vec![Box::new(sids), Box::new(ttl_ms)];
+        run(&self.inner, |inner| async move { inner.pool.query(&inner.sql.touch, &params).await.map(drop) })
+            .map_err(|e| decorate(what, &e))
     }
 
     /// Deletes expired rows now (the background task does it every
@@ -814,10 +825,18 @@ impl Broker for PostgresBroker {
     }
 
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
-        let ttl_ms = ttl(self.inner.conf.sessions_ttl).saturating_mul(1000);
-        let params: Params = vec![Box::new(sid.to_owned()), Box::new(ttl_ms)];
-        run(&self.inner, |inner| async move { inner.pool.query(&inner.sql.touch, &params).await.map(drop) })
-            .map_err(|e| decorate("failed to touch session in Postgres", &e))
+        self.touch(vec![sid.to_owned()], "failed to touch session in Postgres")
+    }
+
+    /// One statement for the batch: each entry is extended as a touch of it
+    /// alone extends it (not once expired), and a session without one is
+    /// skipped.
+    fn touch_sessions(&self, sids: &[String]) -> Result<(), TouchFailures> {
+        if sids.is_empty() {
+            return Ok(());
+        }
+        self.touch(sids.to_vec(), &format!("failed to touch {} sessions in Postgres", sids.len()))
+            .map_err(|e| TouchFailures::all(sids.len(), e))
     }
 
     fn delete_session(&self, sid: &str) -> Result<(), BrokerError> {

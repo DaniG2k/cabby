@@ -274,9 +274,9 @@ Differences from the AnyCable Go server are listed by ID in
   of the plain protocol waited up to the broker timeout (5 s) for its welcome. A session's own
   commands still run one at a time and in order: its next command waits for its commit.
 - Session cache touches no longer run on the threads that send every session's pings (D-153). A
-  connected session's keepalive touch is queued and sent with others in one request by a
-  background thread (one pipelined operation with the Redis broker), so a broker that does not
-  answer cannot delay pings. While the broker does not keep up, at most 8,192 touches wait;
+  connected session's keepalive touch is queued and sent with others by a background thread (one
+  pipelined operation with the Redis broker, one statement with Postgres, up to 64 requests at
+  once with NATS), so a broker that does not answer cannot delay pings. While the broker does not keep up, at most 8,192 touches wait;
   further ones are dropped and logged at most once every 10 seconds.
 - With `--public_streams` (or `--public`) and the Pusher endpoint configured, public stream names
   that start with `private-` (including `private-encrypted-`) or `presence-` are refused on

@@ -34,7 +34,7 @@ use tokio_stream::StreamExt;
 
 use super::{
     Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, Memory, NatsConfig, PresenceInfoOptions,
-    StreamPosition, StreamsTracker, SystemClock, lock, nanoid, read, take_by_compare, write,
+    StreamPosition, StreamsTracker, SystemClock, TouchFailures, lock, nanoid, read, take_by_compare, write,
 };
 use crate::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use crate::logger::{Level, Logger};
@@ -61,6 +61,9 @@ const STREAM_HISTORY_SYNC_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// How long `Shutdown` waits for the connection to drain.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How many session touches of one batch wait for JetStream at once.
+const TOUCHES_IN_FLIGHT: usize = 64;
 
 fn err(message: impl Into<String>) -> BrokerError {
     BrokerError { message: message.into() }
@@ -1374,6 +1377,28 @@ async fn write_back_session(
     kv.update(key, value, revision).await.map(|_| ()).map_err(|e| decorate("failed to touch session in NATS", e))
 }
 
+/// [`refresh_session`] for each of `keys`, at most [`TOUCHES_IN_FLIGHT`] at
+/// once, each on its own: one that fails does not stop the others. The
+/// results come in the order the touches finish.
+async fn refresh_sessions<K>(kv: Arc<K>, keys: Vec<String>) -> Vec<Result<(), BrokerError>>
+where
+    K: SessionKv + Send + Sync + 'static,
+{
+    let mut results = Vec::with_capacity(keys.len());
+    let mut keys = keys.into_iter();
+    let mut running = tokio::task::JoinSet::new();
+    loop {
+        while running.len() < TOUCHES_IN_FLIGHT
+            && let Some(key) = keys.next()
+        {
+            let kv = Arc::clone(&kv);
+            running.spawn(async move { refresh_session(&*kv, &key).await });
+        }
+        let Some(done) = running.join_next().await else { return results };
+        results.push(done.unwrap_or_else(|e| Err(decorate("failed to touch session in NATS", e))));
+    }
+}
+
 /// Deletes `key` if `revision` is still its latest revision; `Ok(false)` when
 /// it is not (the key was written, deleted or expired meanwhile).
 async fn delete_at_revision(kv: &kv::Store, key: &str, revision: u64) -> Result<bool, BrokerError> {
@@ -1590,6 +1615,17 @@ impl Broker for Nats {
         let js = self.inner.js_ready()?;
         let key = format!("{SESSIONS_PREFIX}{sid}");
         block_on(async move { refresh_session(&js.kv, &key).await })
+    }
+
+    /// The touches run on the NATS runtime, several at once
+    /// ([`refresh_sessions`]); each as a touch of its session alone runs.
+    fn touch_sessions(&self, sids: &[String]) -> Result<(), TouchFailures> {
+        if sids.is_empty() {
+            return Ok(());
+        }
+        let js = self.inner.js_ready().map_err(|e| TouchFailures::all(sids.len(), e))?;
+        let keys = sids.iter().map(|sid| format!("{SESSIONS_PREFIX}{sid}")).collect();
+        TouchFailures::of(block_on(refresh_sessions(Arc::new(js.kv), keys)))
     }
 
     fn delete_session(&self, sid: &str) -> Result<(), BrokerError> {
@@ -2012,6 +2048,8 @@ mod tests {
         state: Mutex<(u64, HashMap<String, Revisioned>)>,
         /// The error every `update` returns, if set.
         fail_update: Mutex<Option<String>>,
+        /// The reads waiting for an answer, and the most there were at once.
+        reading: Mutex<(usize, usize)>,
     }
 
     impl FakeKv {
@@ -2037,7 +2075,16 @@ mod tests {
     }
 
     impl SessionKv for FakeKv {
+        /// Answers after the other tasks ready to run have run, as a read
+        /// that waits for the server.
         async fn latest(&self, key: &str) -> Result<Option<Revisioned>, String> {
+            {
+                let mut reading = lock(&self.reading);
+                reading.0 += 1;
+                reading.1 = reading.1.max(reading.0);
+            }
+            tokio::task::yield_now().await;
+            lock(&self.reading).0 -= 1;
             Ok(lock(&self.state).1.get(key).cloned())
         }
 
@@ -2122,6 +2169,25 @@ mod tests {
             run(refresh_session(&kv, "sid")).unwrap_err().message
         );
         assert_eq!(Some(("a".to_owned(), 1)), kv.value("sid"));
+    }
+
+    /// A batch's touches wait for the bucket several at once, at most
+    /// [`TOUCHES_IN_FLIGHT`]; each session is touched on its own, so one
+    /// without a key fails alone.
+    #[test]
+    fn a_batch_of_touches_runs_several_at_once() {
+        let kv = Arc::new(FakeKv::default());
+        let keys: Vec<String> = (0..3 * TOUCHES_IN_FLIGHT).map(|i| format!("sid-{i}")).collect();
+        let committed = keys.iter().map(|key| kv.commit(key, "a")).max().unwrap();
+        let batch = std::iter::once("missing".to_owned()).chain(keys.iter().cloned()).collect();
+
+        let results = run(refresh_sessions(Arc::clone(&kv), batch));
+
+        let failed: Vec<String> = results.into_iter().filter_map(Result::err).map(|e| e.message).collect();
+        assert_eq!(vec!["failed to restore session from NATS, cause: nats: key not found"], failed);
+        assert!(keys.iter().all(|key| kv.value(key).is_some_and(|(_, r)| r > committed)), "every key is written back");
+        let most = lock(&kv.reading).1;
+        assert!((2..=TOUCHES_IN_FLIGHT).contains(&most), "{most} touches waited at once");
     }
 
     /// Connects to the server at `url`, retrying until the start deadline,
