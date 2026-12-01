@@ -371,7 +371,8 @@ answer in time:
 - session commits, restores and touches fail; a client whose session can't be restored is
   authenticated again, as a new session. Only the sessions that use Redis wait for it: a command
   waiting for Redis gives its command pool seat up (D-036), so clients of the plain protocol and
-  commands that need no broker go on at once. The touches that keep connected sessions' entries
+  commands that need no broker go on at once; so does the disconnect of a session closed by a
+  timer (no pong) or a failed write, so other sessions' pings and writes go on. The touches that keep connected sessions' entries
   alive are sent in batches by a background thread; while Redis does not answer they queue up to
   8192, and further ones are dropped and logged at most once every 10 s (`session cache touches
   dropped`, D-153): a touch only extends an entry's TTL;

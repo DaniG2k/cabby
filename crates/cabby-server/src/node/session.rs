@@ -1682,13 +1682,31 @@ impl Session {
         self.write_queue.close();
     }
 
+    /// Detaches the session from the node, once: the thread that marks it
+    /// disconnected does. On a task pool worker (a timer, a write drain), the
+    /// node's part (the hub, the broker, the Disconnect call, which may each
+    /// wait on the network) runs on the command pool instead, where such
+    /// waits give their seat up (D-036): a worker would keep its thread, and
+    /// a broker that does not answer would hold back other sessions' timers
+    /// and writes.
     fn disconnect_from_node(self: &Arc<Self>) {
         let was_connected = {
             let _reg = self.registration();
             self.connected.swap(false, Ordering::AcqRel)
         };
+        if !was_connected {
+            return;
+        }
+        if super::tasks::on_task_pool() {
+            let me = self.clone();
+            super::tasks::execute(Box::new(move || me.detach_from_node()));
+        } else {
+            self.detach_from_node();
+        }
+    }
 
-        if was_connected && let Some(executor) = self.executor() {
+    fn detach_from_node(self: &Arc<Self>) {
+        if let Some(executor) = self.executor() {
             let _ = executor.disconnect(self);
         }
     }

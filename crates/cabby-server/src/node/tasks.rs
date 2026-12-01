@@ -153,6 +153,12 @@ pub(super) fn spawn(task: Task) {
     submit(task_pool(), task);
 }
 
+/// Whether the current thread is a task pool worker, which keeps its thread
+/// while it waits (see [`blocking`]).
+pub(super) fn on_task_pool() -> bool {
+    WORKER_OF.with(Cell::get).is_some_and(|pool| std::ptr::eq(pool, task_pool()))
+}
+
 /// Runs a node task that may block on the controller (authentication, a client
 /// command) on the command pool. Tasks start in submission order.
 pub fn execute(task: Task) {

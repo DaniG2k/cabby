@@ -303,6 +303,13 @@ Differences from the AnyCable Go server are listed by ID in
   them, a message another server published in the next few milliseconds was lost. The welcome now
   waits until those streams' pub/sub subscriptions are active, at most 1 s, as a subscription's
   confirmation does (D-105).
+- A broker that stops answering (`--broker=redis`, `nats` or `postgres`) no longer delays every
+  session's pings and writes when sessions are disconnected by a timer (no pong, the handshake
+  deadline) or a failed write. Their detaching from the node, which writes the session cache
+  entry and waits for the broker, ran on the threads that run every session's timers and write
+  drains; with 512 of them waiting at once, pings stalled and further clients were disconnected
+  for missing pongs. It now runs on the command pool and gives its seat up while it waits
+  (D-036).
 
 ### Fixed (new defaults)
 
