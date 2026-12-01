@@ -14,10 +14,12 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use crate::loopback_server::LoopbackServer;
 
 type Writer = Arc<Mutex<TcpStream>>;
 
@@ -39,8 +41,9 @@ struct State {
     commands: Vec<String>,
 }
 
+/// A running fake node; stops (and closes its connections) when dropped.
 pub struct FakeRedisCluster {
-    addr: SocketAddr,
+    server: LoopbackServer,
     state: Arc<Mutex<State>>,
 }
 
@@ -100,24 +103,20 @@ impl FakeRedisCluster {
     }
 
     fn start_with(publish_delay: Duration, slots: Slots) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("binding the fake cluster");
-        let addr = listener.local_addr().expect("fake cluster address");
         let state: Arc<Mutex<State>> = Arc::default();
         let st = Arc::clone(&state);
-        std::thread::spawn(move || {
-            static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-            for conn in listener.incoming() {
-                let Ok(conn) = conn else { continue };
-                let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-                let st = Arc::clone(&st);
-                std::thread::spawn(move || serve(id, conn, addr, slots, &st, publish_delay));
-            }
+        let next_id = AtomicU64::new(1);
+        let server = LoopbackServer::start("the fake cluster", move |conn| {
+            let id = next_id.fetch_add(1, Ordering::SeqCst);
+            // The node's own address, for CLUSTER SLOTS.
+            let Ok(addr) = conn.local_addr() else { return };
+            serve(id, conn, addr, slots, &st, publish_delay);
         });
-        Self { addr, state }
+        Self { server, state }
     }
 
     pub fn addr(&self) -> SocketAddr {
-        self.addr
+        self.server.addr()
     }
 
     /// The channels of every `PUBLISH` received, in arrival order.
@@ -264,5 +263,30 @@ fn serve(id: u64, conn: TcpStream, addr: SocketAddr, slots: Slots, state: &Mutex
     st.clients.remove(&id);
     for ids in st.subscribers.values_mut() {
         ids.retain(|i| *i != id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use super::*;
+
+    /// Dropping the fake closes its connections.
+    #[test]
+    fn a_dropped_cluster_stops() {
+        let cluster = FakeRedisCluster::start(Duration::ZERO);
+        let addr = cluster.addr();
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        client.write_all(b"PING\r\n").expect("write");
+        let mut reply = [0; 7];
+        client.read_exact(&mut reply).expect("reply");
+        assert_eq!(b"+PONG\r\n", &reply);
+        assert_eq!(vec!["PING".to_owned()], cluster.commands());
+
+        drop(cluster);
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).expect("closed, not timed out");
     }
 }

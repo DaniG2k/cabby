@@ -63,6 +63,7 @@ pub fn workspace_root() -> std::path::PathBuf {
 }
 pub mod clock;
 pub mod jwt;
+mod loopback_server;
 pub mod nats;
 
 // added for pusher/sse

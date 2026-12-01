@@ -7,8 +7,9 @@
 //! [`rust_only`] first.
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 
+use crate::loopback_server::LoopbackServer;
 use crate::services::RedisScope;
 use crate::{Backend, backend};
 
@@ -24,8 +25,9 @@ pub fn rust_only() {
     }
 }
 
+/// A running fake Sentinel; stops (and closes its connections) when dropped.
 pub struct FakeSentinel {
-    addr: SocketAddr,
+    server: LoopbackServer,
 }
 
 fn bulk(s: &str) -> String {
@@ -70,23 +72,45 @@ fn serve(conn: TcpStream, master: SocketAddr) -> Option<()> {
 
 impl FakeSentinel {
     pub fn start(master: SocketAddr) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("binding the fake Sentinel");
-        let addr = listener.local_addr().expect("fake Sentinel address");
-        std::thread::spawn(move || {
-            for conn in listener.incoming().flatten() {
-                std::thread::spawn(move || serve(conn, master));
-            }
-        });
-        Self { addr }
+        Self {
+            server: LoopbackServer::start("the fake Sentinel", move |conn| {
+                let _ = serve(conn, master);
+            }),
+        }
     }
 
     pub fn addr(&self) -> SocketAddr {
-        self.addr
+        self.server.addr()
     }
 
     /// `redis://<user>:<password>@<this Sentinel>?master_set=mymaster`: the
     /// implicit form, with the credentials of the scope's user on the master.
     pub fn implicit_url(&self, scope: &RedisScope) -> String {
-        format!("{}?master_set={MASTER_SET}", scope.url_via(self.addr).trim_end_matches('/'))
+        format!("{}?master_set={MASTER_SET}", scope.url_via(self.addr()).trim_end_matches('/'))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::time::Duration;
+
+    use super::*;
+
+    /// Dropping the fake closes its connections.
+    #[test]
+    fn a_dropped_sentinel_stops() {
+        let sentinel = FakeSentinel::start("127.0.0.1:6379".parse().expect("address"));
+        let addr = sentinel.addr();
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        client.write_all(b"*1\r\n$4\r\nROLE\r\n").expect("write");
+        let mut reply = [0; 4];
+        client.read_exact(&mut reply).expect("reply");
+        assert_eq!(b"*2\r\n", &reply);
+
+        drop(sentinel);
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).expect("closed, not timed out");
     }
 }
