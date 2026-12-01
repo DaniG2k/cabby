@@ -64,11 +64,13 @@ and logged, `WRN the node is not keeping up with NATS messages; dropped messages
 With NATS pub/sub, a stream's name is its NATS subject, and dots are fine (`chat.42`). A name that
 NATS would take as a pattern, `*` or `>` as a whole dot-separated token (`chat.>`, `*.updates`), is
 not used, and neither is one that starts with `$` (the subjects NATS reserves: JetStream's API,
-key-value buckets, the system account) or with `_ac_` (the NATS broker's stream history): a
-subscription to such a stream is logged, `ERR failed to subscribe` with the reason, its clients get
-no broadcasts, and broadcasts to it are not published (deviation D-NEW). Inside a token, `*` and `>`
-are ordinary characters (`a*`, `b>`). The internal channel (`__anycable_internal__`) stays
-subscribed whatever streams clients use (deviation D-NEW).
+key-value buckets, the system account) or with `_ac_` (the NATS broker's stream history), nor one
+that is no subject at all (a blank, an empty token: `a..b`, `a.`): a subscription to such a stream
+is logged, `ERR failed to subscribe` with the reason, its clients get no broadcasts, and broadcasts
+to it are not published (deviation D-NEW). Inside a token, `*` and `>` are ordinary characters
+(`a*`, `b>`). The internal channel (`__anycable_internal__`) stays subscribed whatever streams
+clients use (deviation D-NEW). A publication NATS refuses (larger than the server's
+`max_payload`, 1 MB by default) is logged, `ERR failed to publish message` with the error.
 
 The NATS broker keeps a stream's history in the JetStream stream `_ac_<stream>`, and JetStream
 refuses names with dots, `*`, `>` or blanks: with `--broker=nats`, broadcasts to such a stream answer

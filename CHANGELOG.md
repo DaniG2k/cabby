@@ -296,7 +296,8 @@ Differences from the AnyCable Go server are listed by ID in
   subjects NATS reserves) or `_ac_` (the NATS broker's stream history). A subscription to such a
   stream is logged as `ERR failed to subscribe` with the reason, and its clients get no broadcasts
   (D-NEW, [`docs/nats.md`](docs/nats.md#stream-names-and-nats-subjects)). Names with dots, and with
-  `*` or `>` inside a token, work as before.
+  `*` or `>` inside a token, work as before; names with a blank or an empty token, which NATS
+  refuses, are refused the same way.
 
 ### Fixed
 
@@ -566,6 +567,9 @@ Differences from the AnyCable Go server are listed by ID in
 - Redis and NATS pub/sub keep their internal channel, which carries remote commands, subscribed
   while the server runs, also when a stream of the same name loses its last client on the server
   (D-NEW).
+- NATS pub/sub logs a publication that the NATS client refuses, such as a broadcast larger than the
+  NATS server's `max_payload` (1 MB by default): `ERR failed to publish message` with the error.
+  Before, it was dropped without a word.
 - With the NATS broker, a stream position request for the pub/sub catch-up that NATS did not
   answer (or refused) is made again after 1, 2, 4 and 8 seconds, as with the other brokers (D-146).
   Before, the position was taken as unknown, so the stream was not caught up after an outage, and
