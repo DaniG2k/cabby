@@ -1061,6 +1061,11 @@ impl Inner {
             self.consumer_retries.forget(&stream);
         } else if self.tracker.has(&stream) {
             self.consumer_retries.failed(&stream);
+            // The last subscriber may have left (and forgotten the stream)
+            // since the check: its entry would stay.
+            if !self.tracker.has(&stream) {
+                self.consumer_retries.forget(&stream);
+            }
         }
     }
 
