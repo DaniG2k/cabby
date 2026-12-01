@@ -158,7 +158,13 @@ pub(crate) struct WriteQueue {
     capacity: usize,
     max_bytes: usize,
     batch: usize,
+    /// Runs as each op arrives, before it is queued (tests hold one back).
+    #[cfg(test)]
+    pub(crate) before_push: std::sync::OnceLock<PushHook>,
 }
+
+#[cfg(test)]
+pub(crate) type PushHook = Box<dyn Fn(&WriteOp) + Send + Sync>;
 
 impl WriteQueue {
     /// At most `capacity` ops (and [`super::QUEUE_MAX_BYTES`] payload bytes); a
@@ -171,13 +177,25 @@ impl WriteQueue {
     /// At most `capacity` ops and `max_bytes` payload bytes; a waiting taker
     /// wakes once `batch` are queued.
     pub(crate) fn with_max_bytes(capacity: usize, max_bytes: usize, batch: usize) -> Self {
-        Self { lanes: Mutex::new(Lanes::default()), ready: Condvar::new(), capacity, max_bytes, batch: batch.max(1) }
+        Self {
+            lanes: Mutex::new(Lanes::default()),
+            ready: Condvar::new(),
+            capacity,
+            max_bytes,
+            batch: batch.max(1),
+            #[cfg(test)]
+            before_push: std::sync::OnceLock::new(),
+        }
     }
 
     /// Adds `op` without blocking, calling `on_drop` for every op dropped to
     /// stay within `capacity` and `max_bytes` (or for `op` itself once closed
     /// or when a single op exceeds `max_bytes`).
     pub(crate) fn push_with_drops(&self, op: WriteOp, mut on_drop: impl FnMut(OpKind)) {
+        #[cfg(test)]
+        if let Some(hook) = self.before_push.get() {
+            hook(&op);
+        }
         let op_bytes = op.approx_bytes();
         let mut dropped = [0usize; 3];
         let mut late_kind = None;

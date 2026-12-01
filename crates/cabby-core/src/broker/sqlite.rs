@@ -578,6 +578,48 @@ mod tests {
         assert!(broker.shutdown_within(Duration::from_secs(5)));
     }
 
+    /// Session changes reach the file in the order they changed memory: a
+    /// delete made while a commit of the same session is on its way to the
+    /// write queue is written after the commit, so a restart does not bring
+    /// the deleted session back.
+    #[test]
+    fn session_changes_reach_the_file_in_the_order_memory_had_them() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = TempDir::new();
+        let clock = TestClock::new();
+        let broker = open(&dir, &clock);
+        broker.start().unwrap();
+        // The commit's write waits on its way to the queue until released.
+        let (held, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let (h, r, first) = (held.clone(), release.clone(), AtomicBool::new(true));
+        let hook = move |op: &WriteOp| {
+            if matches!(op, WriteOp::SessionCommit { .. }) && first.swap(false, Ordering::SeqCst) {
+                h.wait();
+                r.wait();
+            }
+        };
+        assert!(broker.queue.before_push.set(Box::new(hook)).is_ok());
+
+        std::thread::scope(|t| {
+            let commit = t.spawn(|| broker.commit_session("sid", &Bytes(b"state".to_vec())).unwrap());
+            held.wait();
+            let delete = t.spawn(|| broker.delete_session("sid").unwrap());
+            // The delete goes as far as it can meanwhile.
+            std::thread::sleep(Duration::from_millis(100));
+            release.wait();
+            commit.join().unwrap();
+            delete.join().unwrap();
+        });
+        assert_eq!(None, broker.restore_session("sid").unwrap());
+        assert!(broker.shutdown_within(Duration::from_secs(5)));
+        drop(broker);
+
+        let broker = open(&dir, &clock);
+        assert_eq!(None, broker.restore_session("sid").unwrap(), "the deleted session is back");
+    }
+
     #[test]
     fn a_session_touch_reaches_the_file_with_its_new_expiry() {
         let dir = TempDir::new();
