@@ -16,7 +16,7 @@ use sha2::{Sha256, Sha384, Sha512};
 use crate::common::{
     CommandResult, ConnectResult, Controller, ControllerError, Outcome, SessionEnv, Status, StringMap,
 };
-use crate::logger::url::{GoUrl, query_unescape};
+use crate::gourl::{self, GoUrl};
 use crate::logger::{self, LogValuer, Logger};
 use crate::toml_config::{self, DeValue, DecodeError, Decoder, FromToml};
 
@@ -551,31 +551,13 @@ fn url_raw_query(url: &str) -> Result<String, ControllerError> {
     GoUrl::parse(url).map(|u| u.raw_query).map_err(|e| ControllerError::new(e.to_string()))
 }
 
-/// Go `url.ParseQuery`, in document order. Parsing continues past bad pairs and
-/// the first error is returned (a semicolon error overrides earlier ones, as
-/// upstream).
+/// Go `url.ParseQuery`, in document order, or its first error. Keys and values
+/// are strings, with bytes that are not UTF-8 replaced.
 fn parse_query(query: &str) -> Result<Vec<(String, String)>, String> {
-    let mut params = Vec::new();
-    let mut err: Option<String> = None;
-    for pair in query.split('&') {
-        if pair.contains(';') {
-            err = Some("invalid semicolon separator in query".to_owned());
-            continue;
-        }
-        if pair.is_empty() {
-            continue;
-        }
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        match (query_unescape(key), query_unescape(value)) {
-            (Ok(k), Ok(v)) => params.push((k, v)),
-            (Err(e), _) | (_, Err(e)) => {
-                err.get_or_insert(e.to_string());
-            }
-        }
-    }
-    match err {
-        Some(e) => Err(e),
-        None => Ok(params),
+    let lossy = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    match gourl::parse_query(query) {
+        (_, Some(e)) => Err(e.to_string()),
+        (pairs, None) => Ok(pairs.iter().map(|(k, v)| (lossy(k), lossy(v))).collect()),
     }
 }
 

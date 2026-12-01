@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use cabby_core::gourl;
 use cabby_core::utils::redact_refused_url;
 
 use crate::cli::{go_atoi, go_parse_bool};
@@ -70,67 +71,23 @@ pub(crate) fn join_host_port(host: &str, port: &str) -> String {
     if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
 }
 
-fn unhex(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
+fn lossy(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// An invalid percent escape (Go `url.EscapeError`).
-struct EscapeError(String);
-
-impl EscapeError {
-    /// Go's text, or without the escape.
-    fn reason(&self, quote: bool) -> String {
-        if quote { format!("invalid URL escape {:?}", self.0) } else { "invalid URL escape".to_owned() }
+/// Go `url.PathUnescape` (as `url.Parse` decodes the user, host and path
+/// here). The error is Go's text when `quote`, else without the escape.
+fn unescape(s: &str, quote: bool) -> Result<String, String> {
+    match gourl::path_unescape(s) {
+        Ok(bytes) => Ok(lossy(&bytes)),
+        Err(e) if quote => Err(e.to_string()),
+        Err(_) => Err("invalid URL escape".to_owned()),
     }
-}
-
-/// Go `url.unescape` (percent-decoding; `+` becomes a space in query components).
-fn unescape(s: &str, query: bool) -> Result<String, EscapeError> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'%' => {
-                let hex = b.get(i + 1).copied().and_then(unhex).zip(b.get(i + 2).copied().and_then(unhex));
-                let Some((h, l)) = hex else {
-                    let end = (i + 3).min(b.len());
-                    return Err(EscapeError(String::from_utf8_lossy(&b[i..end]).into_owned()));
-                };
-                out.push(h << 4 | l);
-                i += 3;
-            }
-            b'+' if query => {
-                out.push(b' ');
-                i += 1;
-            }
-            c => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Go `url.ParseQuery` as read through `u.Query()` (malformed pairs are skipped).
 fn parse_query(raw: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for pair in raw.split('&') {
-        if pair.is_empty() || pair.contains(';') {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if let (Ok(k), Ok(v)) = (unescape(k, true), unescape(v, true)) {
-            out.push((k, v));
-        }
-    }
-    out
+    gourl::parse_query(raw).0.iter().map(|(k, v)| (lossy(k), lossy(v))).collect()
 }
 
 /// Go `getScheme`: `(scheme, rest)`.
@@ -175,7 +132,7 @@ fn parse_host(host: &str, quote: bool) -> Result<String, String> {
             return invalid_port(colon_port);
         }
     }
-    unescape(host, false).map_err(|e| e.reason(quote))
+    unescape(host, quote)
 }
 
 /// Whether errors may quote what comes after the user and password of `raw`.
@@ -221,7 +178,7 @@ fn parse_listed(raw: &str, shown: Option<&str>) -> Result<GoUrl, String> {
         let host_part = match authority.rfind('@') {
             Some(i) => {
                 let userinfo = &authority[..i];
-                let decode = |s: &str| unescape(s, false).map_err(|e| wrap(e.reason(false)));
+                let decode = |s: &str| unescape(s, false).map_err(wrap);
                 url.user = Some(match userinfo.split_once(':') {
                     Some((u, p)) => (decode(u)?, Some(decode(p)?)),
                     None => (decode(userinfo)?, None),
@@ -238,7 +195,7 @@ fn parse_listed(raw: &str, shown: Option<&str>) -> Result<GoUrl, String> {
         }
         rest
     };
-    url.path = unescape(path_part, false).map_err(|e| wrap(e.reason(quote)))?;
+    url.path = unescape(path_part, quote).map_err(wrap)?;
     Ok(url)
 }
 

@@ -367,23 +367,9 @@ fn query_param(url: &str, key: &str) -> Option<String> {
     })
 }
 
+/// Go `url.QueryUnescape`, when the result is UTF-8.
 fn percent_decode(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => out.push(b' '),
-            b'%' => {
-                let hex = s.get(i + 1..i + 3)?;
-                out.push(u8::from_str_radix(hex, 16).ok()?);
-                i += 2;
-            }
-            b => out.push(b),
-        }
-        i += 1;
-    }
-    String::from_utf8(out).ok()
+    String::from_utf8(cabby_core::gourl::query_unescape(s).ok()?).ok()
 }
 
 #[cfg(test)]

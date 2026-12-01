@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use super::gofmt::write_plus_v;
-use super::url::GoUrl;
 use super::{LogFilter, LogValue, LogValuer, MAX_VALUE_LENGTH};
+use crate::gourl::GoUrl;
 
 /// Truncates `val` to [`MAX_VALUE_LENGTH`] bytes plus a `...(N)` suffix with the
 /// number of dropped bytes (upstream `compactValue.String`).

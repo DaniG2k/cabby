@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cabby_core::gourl;
 use cabby_core::logger::LogFilter;
 use cabby_core::utils::nanoid;
 
@@ -305,7 +306,7 @@ fn url_scheme(raw: &str) -> Option<&str> {
 /// are skipped. Keys and values that are not valid UTF-8 once decoded are
 /// converted lossily (D-122; Go keeps the bytes).
 fn parse_query(target: &str) -> HashMap<String, String> {
-    query_pairs(target_query(target)).map(|(key, value)| (lossy(key), lossy(value))).collect()
+    gourl::parse_query(target_query(target)).0.into_iter().map(|(key, value)| (lossy(key), lossy(value))).collect()
 }
 
 /// The first value of a query parameter of a request target, `""` when missing
@@ -340,16 +341,7 @@ fn target_query(target: &str) -> &str {
 /// The decoded first value of `key` in a query (Go `url.ParseQuery(query).Get(key)`),
 /// as bytes, which need not be UTF-8.
 pub(crate) fn query_get(query: &str, key: &str) -> Option<Vec<u8>> {
-    query_pairs(query).find(|(k, _)| k == key.as_bytes()).map(|(_, v)| v)
-}
-
-/// The decoded pairs of a query in order, skipping those Go's `url.ParseQuery`
-/// rejects (a `;`, an invalid escape).
-fn query_pairs(query: &str) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + '_ {
-    query.split('&').filter(|pair| !pair.is_empty() && !pair.contains(';')).filter_map(|pair| {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        Some((unescape(key, true)?, unescape(value, true)?))
-    })
+    gourl::parse_query(query).0.into_iter().find(|(k, _)| k == key.as_bytes()).map(|(_, v)| v)
 }
 
 fn lossy(bytes: Vec<u8>) -> String {
@@ -361,36 +353,7 @@ fn lossy(bytes: Vec<u8>) -> String {
 /// escape is kept as written: Go's server answers a request path with one
 /// `400` before any handler sees it, and so does this server.
 pub(crate) fn percent_decode(s: &str) -> Vec<u8> {
-    unescape(s, false).unwrap_or_else(|| s.as_bytes().to_vec())
-}
-
-/// Go's `unescape`: `%XX` escapes (two hex digits, no sign) and, in a query
-/// component (`url.QueryUnescape`), `+` as a space; `None` on an invalid escape.
-fn unescape(s: &str, plus: bool) -> Option<Vec<u8>> {
-    if !s.contains('%') && !(plus && s.contains('+')) {
-        return Some(s.as_bytes().to_vec());
-    }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                let hex = |at: usize| bytes.get(at).and_then(|&c| char::from(c).to_digit(16));
-                out.push((hex(i + 1)? << 4 | hex(i + 2)?) as u8);
-                i += 3;
-            }
-            b'+' if plus => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    Some(out)
+    gourl::path_unescape(s).unwrap_or_else(|_| s.as_bytes().to_vec())
 }
 
 /// Upstream `maxRequestIDLength`.

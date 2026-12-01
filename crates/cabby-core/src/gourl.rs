@@ -1,8 +1,8 @@
-//! A port of the parts of Go's `net/url` that `FilteredURL` and the JWT
-//! identifier rely on: `url.Parse` (which inputs are rejected, with Go's error
-//! texts, and how the URL is split), `url.QueryUnescape`, and `URL.String()` (how
-//! it is reassembled). Kept faithful so filtered URLs read exactly as upstream
-//! logs them.
+//! A port of the parts of Go's `net/url` that Cabby relies on: `url.Parse`
+//! (which inputs are rejected, with Go's error texts, and how the URL is
+//! split), `URL.String()` (how it is reassembled), `url.QueryUnescape`,
+//! `url.PathUnescape` and `url.ParseQuery`. Kept faithful so filtered URLs read
+//! exactly as upstream logs them, and requests decode as upstream decodes them.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
@@ -71,15 +71,18 @@ fn unhex(c: u8) -> u8 {
 }
 
 /// Why a URL or one of its parts did not parse (Go's `EscapeError`,
-/// `InvalidHostError` and the other texts `url.Parse` wraps).
+/// `InvalidHostError` and the other texts `url.Parse` and `url.ParseQuery`
+/// return).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParseError(String);
+pub struct ParseError(String);
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
+
+impl std::error::Error for ParseError {}
 
 /// A `url.Parse` failure, as Go's `*url.Error` prints it: `parse "<url>": <reason>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,9 +145,45 @@ fn unescape_str(s: &str, mode: Mode) -> Result<String, ParseError> {
     unescape(s, mode).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
-/// Go `url.QueryUnescape`: percent-decoding, with `+` as a space.
-pub(crate) fn query_unescape(s: &str) -> Result<String, ParseError> {
-    unescape_str(s, Mode::QueryComponent)
+/// Go `url.QueryUnescape`: `%XX` escapes decoded, and `+` as a space. The
+/// bytes need not be UTF-8 (a Go string holds them as they are).
+pub fn query_unescape(s: &str) -> Result<Vec<u8>, ParseError> {
+    unescape(s, Mode::QueryComponent)
+}
+
+/// Go `url.PathUnescape`: `%XX` escapes decoded; `+` stays. The bytes need
+/// not be UTF-8.
+pub fn path_unescape(s: &str) -> Result<Vec<u8>, ParseError> {
+    unescape(s, Mode::Path)
+}
+
+/// A decoded query: its `key=value` pairs in order, as bytes.
+pub type QueryPairs = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Go `url.ParseQuery`: the pairs of `query` (separated by `&`) decoded with
+/// [`query_unescape`], and the first error. Empty pairs, pairs with a `;` and
+/// pairs with an invalid escape are left out; a `;` error replaces an earlier
+/// escape error, as in Go. `u.Query()` is the pairs without the error.
+pub fn parse_query(query: &str) -> (QueryPairs, Option<ParseError>) {
+    let mut pairs = Vec::new();
+    let mut error = None;
+    for pair in query.split('&') {
+        if pair.contains(';') {
+            error = Some(ParseError("invalid semicolon separator in query".to_owned()));
+            continue;
+        }
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match query_unescape(key).and_then(|k| Ok((k, query_unescape(value)?))) {
+            Ok(decoded) => pairs.push(decoded),
+            Err(e) => {
+                error.get_or_insert(e);
+            }
+        }
+    }
+    (pairs, error)
 }
 
 /// Go `escape`.
@@ -506,5 +545,34 @@ mod tests {
         assert_eq!("/a%2Fb", roundtrip("/a%2Fb"));
         assert_eq!("http://u:p%40@h", roundtrip("http://u:p@@h"));
         assert_eq!("error: missing protocol scheme", roundtrip(":x"));
+    }
+
+    #[test]
+    fn unescapes_like_go() {
+        assert_eq!(Ok(b"a b".to_vec()), query_unescape("a+b"));
+        assert_eq!(Ok(b"a+b".to_vec()), path_unescape("a+b"));
+        assert_eq!(Ok(b"/a b/\xff/A".to_vec()), path_unescape("/a%20b/%FF/%41"));
+        assert_eq!(Ok(b"\xe2\x82\xac!".to_vec()), query_unescape("%e2%82%ac%21"));
+        let error = |s: &str| query_unescape(s).unwrap_err().to_string();
+        assert_eq!("invalid URL escape \"%zz\"", error("a%zz"));
+        assert_eq!("invalid URL escape \"%+1\"", error("%+1"));
+        assert_eq!("invalid URL escape \"%4\"", error("%4"));
+        assert_eq!("invalid URL escape \"%\"", path_unescape("a%").unwrap_err().to_string());
+    }
+
+    #[test]
+    fn parses_queries_like_go() {
+        let pair = |k: &str, v: &str| (k.as_bytes().to_vec(), v.as_bytes().to_vec());
+        assert_eq!(
+            (vec![pair("a", "1"), pair("b", "x y!"), pair("c", ""), pair("a", "2")], None),
+            parse_query("a=1&b=x+y%21&&c&a=2")
+        );
+        assert_eq!((Vec::new(), None), parse_query(""));
+        let (pairs, error) = parse_query("a=%zz&b=1&c=%yy");
+        assert_eq!(vec![pair("b", "1")], pairs);
+        assert_eq!("invalid URL escape \"%zz\"", error.unwrap().to_string());
+        let (pairs, error) = parse_query("a=%zz&b=1;2&c=3");
+        assert_eq!(vec![pair("c", "3")], pairs);
+        assert_eq!("invalid semicolon separator in query", error.unwrap().to_string());
     }
 }
