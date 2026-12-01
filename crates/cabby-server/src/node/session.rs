@@ -1917,18 +1917,10 @@ impl SessionReader {
             }
             state.running = true;
         }
+        let _running = Running(&self.inner);
         let session = &self.inner.session;
         let done = !session.is_closed() && session.try_read_inline(msg);
-
-        let mut state = lock(&self.inner.state);
-        if state.events.is_empty() {
-            state.running = false;
-            return done;
-        }
-        // Messages arrived meanwhile: hand them to the command pool (still `running`).
-        drop(state);
-        let inner = self.inner.clone();
-        super::tasks::execute(Box::new(move || inner.drain()));
+        self.inner.stop_or_resume();
         done
     }
 
@@ -1955,14 +1947,43 @@ impl SessionReader {
     }
 }
 
+/// Held while a message runs: a message whose execution panics (the
+/// command pool catches the panic) does not leave the reader `running` with
+/// nothing to run it, so the next message and the end of the connection are
+/// still executed.
+struct Running<'a>(&'a Arc<ReaderInner>);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.stop_or_resume();
+        }
+    }
+}
+
 impl ReaderInner {
+    /// Ends a run of the reader (which is `running`): it stops, or hands the
+    /// events that arrived meanwhile to the command pool.
+    fn stop_or_resume(self: &Arc<Self>) {
+        let mut state = lock(&self.state);
+        if state.events.is_empty() {
+            state.running = false;
+            return;
+        }
+        drop(state);
+        let inner = Arc::clone(self);
+        super::tasks::execute(Box::new(move || inner.drain()));
+    }
+
     fn drain(self: Arc<Self>) {
+        let _running = Running(&self);
         loop {
             if super::tasks::should_yield() {
                 // Back from an RPC call with the command pool over its seat limit:
                 // the rest of this session's messages wait for a seat (in order,
                 // as the reader stays `running`).
-                super::tasks::execute(Box::new(move || self.drain()));
+                let inner = Arc::clone(&self);
+                super::tasks::execute(Box::new(move || inner.drain()));
                 return;
             }
             let (event, discarding) = {
@@ -2878,6 +2899,44 @@ mod tests {
         // Nothing is executed after the end.
         reader.message(Bytes::from_static(br#"{"command":"message","identifier":"late"}"#), Box::new(()));
         assert!(commands.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
+    /// Panics on the message for `panic`, records the others.
+    struct Panicking(Mutex<Sender<String>>);
+
+    impl Executor for Panicking {
+        fn handle_command(&self, _session: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
+            assert_ne!("panic", msg.identifier, "a command that panics");
+            let _ = lock(&self.0).send(msg.identifier.clone());
+            Ok(())
+        }
+        fn disconnect(&self, _session: &Arc<Session>) -> Result<(), NodeError> {
+            Ok(())
+        }
+    }
+
+    /// A message whose execution panics (the command pool catches the panic)
+    /// does not stop the reader: the next message and the end of the
+    /// connection are still executed.
+    #[test]
+    fn reader_goes_on_after_a_message_that_panics() {
+        let clock = TestClock::new();
+        let (s, _frames) = session(&clock, vec![]);
+        let (tx, commands) = channel();
+        s.set_executor(Arc::new(Panicking(Mutex::new(tx))));
+        s.set_connected(true);
+        let (done_tx, done) = channel();
+        let reader = s.reader(Box::new(move || done_tx.send(()).unwrap()));
+
+        for id in ["panic", "after"] {
+            let msg = format!(r#"{{"command":"message","identifier":"{id}","data":"{{}}"}}"#);
+            reader.message(Bytes::from(msg), Box::new(()));
+        }
+        reader.end(ConnectionError("websocket: close 1000 (normal)".into()));
+
+        assert_eq!("after", next(&commands));
+        done.recv_timeout(Duration::from_secs(5)).expect("the callback runs when reading ends");
+        assert!(s.is_closed());
     }
 
     /// Deviation D-074: after an undecodable message later ones are read and
