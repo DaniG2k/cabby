@@ -176,7 +176,7 @@ long after the raise), which is why scripts must be trusted operator input.
 #### Checking memory safety
 
 `crates/cabby-mruby-sys/tests/probes.rs` holds one regression test per crash the
-November 2026 review found from safe Rust, plus the metrics
+November and December 2026 reviews found from safe Rust, plus the metrics
 printer's calls with a formatter that raises on every call. Their assertions catch most
 of the bugs on their own; under AddressSanitizer any read of freed memory fails the run:
 
@@ -262,7 +262,8 @@ Rust invariant written in its doc comment:
 
 Smaller API adaptations: Go `(value, error)` pairs are `Result`s, so "result was not cleared"
 in TestMrbStackedException holds by construction. A nil `*MrbValue` from `Array.Get` or
-`Hash.Delete` is `None`. `Class`/`Module` return `Option` where Go aborts the process.
+`Hash.Delete` is `None`, and so is an `Array::get` index beyond mruby's 32-bit `mrb_int`
+(go-mruby cuts it to 32 bits). `Class`/`Module` return `Option` where Go aborts the process.
 `CallBlock` takes the block as its own parameter. `Class.New` is `new_instance`.
 
 ### Verification against Go

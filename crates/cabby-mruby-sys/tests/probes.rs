@@ -1,6 +1,6 @@
 //! Memory-safety regression tests of the safe API: the probes of the November
-//! 2026 review, each of which crashed or
-//! read freed memory from safe Rust. Every probe must now work or fail
+//! and December 2026 reviews, each of which crashed or read freed memory from
+//! safe Rust. Every probe must now work or fail
 //! cleanly (an error or a panic). They are most useful under AddressSanitizer
 //! (`cargo xtask asan`), where a use-after-free fails the run even when it
 //! happens to read plausible data; the assertions below catch most of them
