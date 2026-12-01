@@ -34,6 +34,7 @@
 //! delivered (D-146).
 
 use std::collections::{BTreeSet, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -144,6 +145,8 @@ struct Running {
     /// Asks the publisher to send what is queued, then stop.
     drain: CancellationToken,
     publisher: tokio::task::JoinHandle<()>,
+    /// What the publisher left unsent when it was stopped ([`Unsent`]).
+    unsent: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -376,6 +379,42 @@ impl Dispatcher {
     }
 }
 
+/// The publisher's queue, and the size of the batch it is sending (0
+/// between batches). When the publisher is stopped before it is done (at
+/// the shutdown's deadline), dropping it records in `count` what is left
+/// unsent: that batch, counted whole as a batch that times out is, and what
+/// is still queued.
+struct Unsent {
+    rx: mpsc::Receiver<(String, String)>,
+    batch: usize,
+    count: Arc<AtomicUsize>,
+}
+
+impl Unsent {
+    fn new(rx: mpsc::Receiver<(String, String)>, count: Arc<AtomicUsize>) -> Self {
+        Self { rx, batch: 0, count }
+    }
+}
+
+impl Drop for Unsent {
+    fn drop(&mut self) {
+        self.count.store(self.batch + self.rx.len(), Ordering::Relaxed);
+    }
+}
+
+/// Waits up to [`DRAIN_TIMEOUT`] for `publisher` to send what is queued and
+/// end, then stops it; returns how many publications it left unsent
+/// (recorded in `unsent` as it is dropped, see [`Unsent`]).
+async fn finish_publishing(mut publisher: tokio::task::JoinHandle<()>, unsent: &AtomicUsize) -> usize {
+    if tokio::time::timeout(DRAIN_TIMEOUT, &mut publisher).await.is_ok() {
+        return 0;
+    }
+    publisher.abort();
+    // Resolves once the task is dropped.
+    let _ = publisher.await;
+    unsent.load(Ordering::Relaxed)
+}
+
 /// Sends queued publications: pipelined `pg_notify` calls, or an overflow
 /// insert plus notification for large envelopes, in queue order.
 ///
@@ -389,25 +428,28 @@ async fn publish_loop(
     pool: Arc<Pool>,
     notify_sql: String,
     spill_sql: String,
-    mut rx: mpsc::Receiver<(String, String)>,
+    mut queue: Unsent,
     metrics: Metrics,
     log: Logger,
     drain: CancellationToken,
 ) {
     loop {
+        // The previous batch is counted (published or not).
+        queue.batch = 0;
         let first = tokio::select! {
             biased;
-            m = rx.recv() => match m { Some(m) => m, None => return },
+            m = queue.rx.recv() => match m { Some(m) => m, None => return },
             // Reached only while nothing is queued.
             () = drain.cancelled() => return,
         };
         let mut batch = vec![first];
         while batch.len() < MAX_BATCH {
-            match rx.try_recv() {
+            match queue.rx.try_recv() {
                 Ok(m) => batch.push(m),
                 Err(_) => break,
             }
         }
+        queue.batch = batch.len();
         let deadline = tokio::time::Instant::now() + connect::QUERY_TIMEOUT;
         let conn = match pool.get(deadline).await {
             Ok(c) => c,
@@ -606,11 +648,12 @@ impl Subscriber for PostgresSubscriber {
 
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
         let drain = CancellationToken::new();
+        let unsent = Arc::new(AtomicUsize::new(0));
         let publisher = connect::runtime().spawn(publish_loop(
             pool.clone(),
             notify_sql,
             spill_sql,
-            rx,
+            Unsent::new(rx, unsent.clone()),
             self.metrics.clone(),
             self.log.clone(),
             drain.clone(),
@@ -654,7 +697,7 @@ impl Subscriber for PostgresSubscriber {
             self.log.clone(),
         );
         let waiter = listener.waiter();
-        *running = Some(Running { listener, tx, stop, drain, publisher });
+        *running = Some(Running { listener, tx, stop, drain, publisher, unsent });
         drop(running);
         drop(subs);
         if !waiter.wait_ready(START_WAIT) {
@@ -676,17 +719,11 @@ impl Subscriber for PostgresSubscriber {
         };
         log_debug!(self.log, "shutting down Postgres pub/sub");
         // The publications queued so far go out first; a publisher still busy
-        // after DRAIN_TIMEOUT is aborted, and what it leaves queued is counted.
+        // after DRAIN_TIMEOUT is aborted, and what it leaves (its batch and
+        // the queue) is counted.
         running.drain.cancel();
-        let (mut publisher, tx) = (running.publisher, running.tx.clone());
-        let left = connect::block_on(async move {
-            if tokio::time::timeout(DRAIN_TIMEOUT, &mut publisher).await.is_ok() {
-                return 0;
-            }
-            let left = tx.max_capacity() - tx.capacity();
-            publisher.abort();
-            left
-        });
+        let (publisher, unsent) = (running.publisher, running.unsent);
+        let left = connect::block_on(async move { finish_publishing(publisher, &unsent).await });
         if left > 0 {
             self.metrics.unpublished(left);
             log_warn!(self.log, "publications dropped at shutdown", "count" => left);
@@ -812,7 +849,7 @@ mod tests {
             pool,
             "SELECT 1".into(),
             "SELECT 1".into(),
-            rx,
+            Unsent::new(rx, Arc::default()),
             metrics,
             log,
             drain.clone(),
@@ -825,6 +862,43 @@ mod tests {
         drain.cancel();
         assert_eq!(5, unpublished());
         assert!(registry.counter(super::super::ERRORS).unwrap().value() >= 1);
+    }
+
+    /// A publisher still busy at the shutdown's deadline is stopped, and what
+    /// it leaves unsent counts the batch it was sending (here, waiting for a
+    /// connection to a server that never answers) as well as the queue.
+    /// Before, only the queue was counted.
+    #[test]
+    fn a_publisher_stopped_mid_batch_counts_its_batch_and_the_queue() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = PostgresConfig {
+            url: format!("postgres://u@{}/db?sslmode=disable", silent.local_addr().unwrap()),
+            ..PostgresConfig::new()
+        };
+        let spec = Arc::new(ConnectSpec::from_config(&config, "--pubsub=postgres").unwrap());
+        let metrics = Metrics::register(Arc::new(crate::metrics::Metrics::new(Vec::new(), 0)));
+        let pool = Pool::new(spec, "test", 1, metrics.clone());
+        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+        for i in 0..MAX_BATCH + 3 {
+            tx.try_send(("c".to_owned(), format!("m{i}"))).unwrap();
+        }
+        let (drain, unsent) = (CancellationToken::new(), Arc::new(AtomicUsize::new(0)));
+        let log = super::super::logger("pubsub");
+        let publisher = connect::runtime().spawn(publish_loop(
+            pool,
+            "SELECT 1".into(),
+            "SELECT 1".into(),
+            Unsent::new(rx, unsent.clone()),
+            metrics,
+            log,
+            drain.clone(),
+        ));
+        drain.cancel();
+
+        let left = connect::block_on(async move { finish_publishing(publisher, &unsent).await });
+
+        assert_eq!(MAX_BATCH + 3, left);
+        drop(silent);
     }
 
     /// What reaches the node: messages and whispers by stream (a whisper
