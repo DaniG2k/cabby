@@ -370,30 +370,8 @@ impl Server {
                 cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
             }
         }
-        let mut child =
-            cmd.spawn().map_err(|e| BenchError(format!("starting server {}: {e}", cfg.binary.display())))?;
-        let captured = Arc::new(Mutex::new(Captured::default()));
-        let mut readers = Vec::new();
-        if let Some(out) = child.stdout.take() {
-            readers.push(capture(out, Arc::clone(&captured), forward));
-        }
-        if let Some(err) = child.stderr.take() {
-            readers.push(capture(err, Arc::clone(&captured), forward));
-        }
-        let server = Server {
-            pid: child.id(),
-            child: Mutex::new(child),
-            port,
-            metrics_port: port,
-            captured,
-            readers: Mutex::new(readers),
-            grace: cfg.shutdown_grace,
-            stopped: Mutex::new(false),
-            metrics_served: OnceLock::new(),
-            pusher: cfg.pusher.clone(),
-            lease: None,
-            exit: Mutex::new(None),
-        };
+        let child = cmd.spawn().map_err(|e| BenchError(format!("starting server {}: {e}", cfg.binary.display())))?;
+        let server = Self::supervise(child, port, cfg, forward);
         let deadline = Instant::now() + cfg.start_timeout;
         loop {
             if ports::listening(server.pid, port) {
@@ -418,6 +396,33 @@ impl Server {
                 )));
             }
             std::thread::sleep(PROBE_INTERVAL);
+        }
+    }
+
+    /// Takes charge of a started server process: captures its output (forwarded to
+    /// the harness's stderr with `forward`).
+    fn supervise(mut child: Child, port: u16, cfg: &ServerConfig, forward: bool) -> Server {
+        let captured = Arc::new(Mutex::new(Captured::default()));
+        let mut readers = Vec::new();
+        if let Some(out) = child.stdout.take() {
+            readers.push(capture(out, Arc::clone(&captured), forward));
+        }
+        if let Some(err) = child.stderr.take() {
+            readers.push(capture(err, Arc::clone(&captured), forward));
+        }
+        Server {
+            pid: child.id(),
+            child: Mutex::new(child),
+            port,
+            metrics_port: port,
+            captured,
+            readers: Mutex::new(readers),
+            grace: cfg.shutdown_grace,
+            stopped: Mutex::new(false),
+            metrics_served: OnceLock::new(),
+            pusher: cfg.pusher.clone(),
+            lease: None,
+            exit: Mutex::new(None),
         }
     }
 
@@ -471,6 +476,14 @@ impl Server {
 
     fn try_wait(&self) -> Option<ExitStatus> {
         self.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait().ok().flatten()
+    }
+
+    /// Whether the server process has exited (a crash, an abort, the OOM killer,
+    /// or the harness's own [`Server::shutdown`]). An exited process the harness has
+    /// not reaped yet still reads in procfs, so [`Server::resources`] is no sign that
+    /// it runs. How it ended is kept for [`Server::shutdown`].
+    pub fn has_exited(&self) -> bool {
+        self.try_wait().is_some()
     }
 
     fn kill(&self) -> std::io::Result<ExitStatus> {
@@ -638,7 +651,39 @@ fn fetch_metrics(port: u16) -> Result<String, MetricsError> {
 }
 
 #[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// A process supervised as a server, for tests of what the harness does when
+    /// the server is gone.
+    pub(crate) fn supervised(program: &str, args: &[&str]) -> Server {
+        let child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("starting {program}: {e}"));
+        let cfg = ServerConfig { shutdown_grace: Duration::from_secs(2), ..ServerConfig::new(program) };
+        Server::supervise(child, 0, &cfg, false)
+    }
+
+    /// Polls [`Server::has_exited`] for up to 5 s.
+    pub(crate) fn wait_exited(server: &Server) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !server.has_exited() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::testing::{supervised, wait_exited};
     use super::*;
 
     /// Pins D-064: a benchmarked server inherits no server configuration from
@@ -682,6 +727,22 @@ mod tests {
         assert!(!port_taken(
             "server cabby exited (exit status: 1) before listening on port 50695. Output:\nunknown flag"
         ));
+    }
+
+    /// A server that exited by itself is seen as gone before the harness stops it,
+    /// and the harness's shutdown then reports how it ended.
+    #[test]
+    fn an_exited_server_is_seen_as_gone() {
+        let running = supervised("sleep", &["5"]);
+        assert!(!running.has_exited());
+        assert!(running.shutdown().is_ok());
+        assert!(matches!(running.exit(), Some(ServerExit::Stopped(_))), "{:?}", running.exit());
+
+        let crashed = supervised("sh", &["-c", "exit 3"]);
+        assert!(wait_exited(&crashed), "the exited process is seen as gone");
+        assert!(crashed.shutdown().is_err());
+        let Some(ServerExit::ExitedEarly(status)) = crashed.exit() else { panic!("{:?}", crashed.exit()) };
+        assert_eq!(Some(3), status.code());
     }
 
     /// A scenario summary says how the server ended: stopped by the harness, killed

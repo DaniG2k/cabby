@@ -949,7 +949,7 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
     while !interrupt.is_cancelled() && Instant::now() < load_end {
         let step = load_end.saturating_duration_since(Instant::now()).min(Duration::from_secs(1));
         interrupt.sleep(step);
-        if server.resources().is_err() {
+        if server.has_exited() {
             server_died = true;
             break;
         }
@@ -977,6 +977,8 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
         interrupt.sleep(cfg.settle);
     }
     let residual = sampler.take("residual");
+    // Also after the load window: gone during the drain or the settle.
+    let server_died = server_died || server.has_exited();
 
     let samples = sampler.all();
     let summary = Summary::build(
