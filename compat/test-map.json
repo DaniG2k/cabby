@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 402
+      "cases": 403
     },
     "translation": {
       "reviewed": 919,
@@ -27553,6 +27553,15 @@
     },
     {
       "rust_case": "broadcast::postgres_test::deviation_d070_postgres_a_held_claim_lock_does_not_stall_the_claimer",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broadcast/redis_test.go#TestRedisBroadcaster/Handles_broadcasts"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broadcast::postgres_test::deviation_d070_postgres_a_node_that_finds_the_claim_lock_taken_waits_for_the_busy_retry",
       "relation": "regression",
       "links": [
         "ef995afb:broadcast/redis_test.go#TestRedisBroadcaster/Handles_broadcasts"

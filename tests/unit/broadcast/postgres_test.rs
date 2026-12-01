@@ -222,6 +222,35 @@ fn deviation_d070_postgres_a_held_claim_lock_does_not_stall_the_claimer() {
 }
 
 /// regression-for: broadcast/redis_test.go#TestRedisBroadcaster/Handles_broadcasts
+/// note: Deviation D-070: a node that finds the claim lock taken tries again after the busy retry, not at the next notification: a row inserted once the lock is free (its insert notifies) waits for the retry, and both rows are delivered then. The retry is 1 s; here 2 s (ClaimTiming::busy_retry), with the poll every 30 s.
+#[test]
+fn deviation_d070_postgres_a_node_that_finds_the_claim_lock_taken_waits_for_the_busy_retry() {
+    let scope = scope();
+    scope.migrate();
+    let names = cabby_server::postgres::Names::from_config(&scope.config()).unwrap();
+    let key = cabby_server::postgres::broadcast::claim_lock_key(&names);
+    let holder = scope.other_session();
+    holder.execute(&format!("BEGIN; SELECT pg_advisory_xact_lock({key});"));
+
+    let handler = MockHandler::new();
+    let timing = ClaimTiming {
+        busy_retry: Duration::from_secs(2),
+        poll_interval: Duration::from_secs(30),
+        ..ClaimTiming::default()
+    };
+    let _b = start_with(&scope, &handler, Metrics::none(), timing);
+    scope.insert_broadcast(&payload("s", "first"));
+    // The claimer finds the lock taken, once connected or at this insert.
+    std::thread::sleep(Duration::from_millis(500));
+    holder.execute("ROLLBACK;");
+    scope.insert_broadcast(&payload("s", "second"));
+    assert!(handler.drain(Duration::from_millis(800)).is_empty(), "claimed at a notification before the busy retry");
+
+    let calls = handler.drain(Duration::from_secs(3));
+    assert_eq!(vec![payload("s", "first"), payload("s", "second")], payloads(&calls, "HandleBroadcast"));
+}
+
+/// regression-for: broadcast/redis_test.go#TestRedisBroadcaster/Handles_broadcasts
 /// note: Deviation D-070: a row that is not JSON is deleted and logged without reaching the node; the rows after it are delivered.
 #[test]
 fn deviation_d070_postgres_invalid_rows_are_dropped() {
