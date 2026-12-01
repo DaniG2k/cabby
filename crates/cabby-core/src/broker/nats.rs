@@ -1705,7 +1705,10 @@ impl Broker for Nats {
     /// The last sequence of each stream's JetStream stream (one `STREAM.INFO`
     /// request per stream, one at a time) with the shared epoch. Reads no
     /// message and creates no consumer; a stream without a JetStream stream
-    /// is empty.
+    /// is empty, and one whose name JetStream refuses unknown. A request that
+    /// fails otherwise (not answered in time, refused) fails the call there,
+    /// without waiting for the next streams' requests: the catch-up asks for
+    /// them again later.
     fn stream_positions(&self, streams: &[&str]) -> Result<Vec<StreamPosition>, BrokerError> {
         let js = self.inner.js_ready()?;
         let epoch = self.epoch();
@@ -1716,17 +1719,14 @@ impl Broker for Nats {
                 last.push(match js.js.get_stream(&name).await {
                     Ok(stream) => Some(stream.cached_info().state.last_sequence),
                     Err(e) => match e.kind() {
-                        jetstream::context::GetStreamErrorKind::JetStream(js)
-                            if js.error_code() == ErrorCode::STREAM_NOT_FOUND =>
-                        {
-                            Some(0)
-                        }
-                        _ => None,
+                        GetStreamErrorKind::JetStream(js) if js.error_code() == ErrorCode::STREAM_NOT_FOUND => Some(0),
+                        GetStreamErrorKind::EmptyName | GetStreamErrorKind::InvalidStreamName => None,
+                        _ => return Err(decorate("failed to read stream positions from JetStream", e)),
                     },
                 });
             }
-            last
-        });
+            Ok(last)
+        })?;
         Ok(last
             .into_iter()
             .map(|seq| match seq {
