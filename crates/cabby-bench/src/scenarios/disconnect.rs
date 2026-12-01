@@ -18,8 +18,9 @@
 //! return within `--drain-timeout`), the readers' close latency
 //! (`close_latency_*`, from the moment of the disconnect) and how many readers
 //! saw their connection end (`delivered` of `expected`). Exit codes: 0 every
-//! reader saw the end and (`--by server`) the server stopped by itself within
-//! `--shutdown-grace`, 1 otherwise, 2 flag error.
+//! reader saw the end and the server ran until the harness stopped it (`--by
+//! client`: its descriptors returned while it ran; `--by server`: it stopped by
+//! itself within `--shutdown-grace`), 1 otherwise, 2 flag error.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -30,7 +31,7 @@ use std::time::{Duration, Instant};
 use super::slow::{self, ReaderStats, Transport};
 use super::timers::write_latency;
 use super::{FlagDef, FlagError, Kind, SUT_FLAGS, Ui, mib};
-use crate::resources::ResourceMonitor;
+use crate::resources::{ProcessResources, ResourceMonitor};
 use crate::runtime::{block_on, now_ns, rt};
 use crate::server::{Server, ServerConfig, ServerExit, ServerTuning};
 
@@ -217,20 +218,12 @@ fn run_with_config(cfg: &RunConfig, stdout: &mut dyn Write, stderr: &mut dyn Wri
             for raw in &reader_raw {
                 let _ = raw.shutdown(std::net::Shutdown::Both);
             }
-            let mut returned = -1.0;
-            while start.elapsed() < cfg.drain_timeout {
-                let r = server.resources().unwrap_or_default();
-                after = Some(r);
-                if r.open_fds <= baseline.open_fds + 2 {
-                    returned = slow::secs(start);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            if returned < 0.0 {
+            let (returned, last) = wait_fds_returned(&server, baseline.open_fds, start, cfg.drain_timeout);
+            after = last;
+            returned.unwrap_or_else(|| {
                 ok = false;
-            }
-            returned
+                -1.0
+            })
         }
     };
     let peaks = monitor.stop();
@@ -281,8 +274,10 @@ fn run_with_config(cfg: &RunConfig, stdout: &mut dyn Write, stderr: &mut dyn Wri
     if cfg.by == By::Client {
         let _ = server.shutdown();
     }
-    super::write_server_exit(stdout, &server);
-    if cfg.by == By::Server && !matches!(server.exit(), Some(ServerExit::Stopped(_))) {
+    // `--by server`: it must also have stopped by itself within the grace period.
+    if !super::write_server_exit(stdout, &server)
+        || (cfg.by == By::Server && !matches!(server.exit(), Some(ServerExit::Stopped(_))))
+    {
         ok = false;
     }
     block_on(async move {
@@ -293,9 +288,33 @@ fn run_with_config(cfg: &RunConfig, stdout: &mut dyn Write, stderr: &mut dyn Wri
     if ok && closed as usize == readers_connected { 0 } else { 1 }
 }
 
+/// `--by client`: polls the server's descriptors until they are back to
+/// `baseline_fds` (within 2), the server exits, or `timeout` passes since `start`.
+/// Returns the seconds from `start` to their return (`None`: they did not return
+/// while the server ran) and the last sample. An exited server's descriptors read
+/// as none (procfs keeps no fds for an exited process), which is no return.
+fn wait_fds_returned(
+    server: &Server,
+    baseline_fds: u64,
+    start: Instant,
+    timeout: Duration,
+) -> (Option<f64>, Option<ProcessResources>) {
+    let mut last = None;
+    while start.elapsed() < timeout && !server.has_exited() {
+        let r = server.resources().unwrap_or_default();
+        last = Some(r);
+        if r.open_fds <= baseline_fds + 2 {
+            return (Some(slow::secs(start)), last);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (None, last)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::testing::{supervised, wait_exited};
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
@@ -310,5 +329,15 @@ mod tests {
         assert_eq!(("ws", By::Client), (c.transport, c.by));
         assert!(parse_flags(&args(&["--by", "both"]), &mut Vec::new()).is_err());
         assert!(parse_flags(&args(&["--transport", "tcp"]), &mut Vec::new()).is_err());
+    }
+
+    /// A server that crashed while its clients closed has no descriptors left:
+    /// that is not their return.
+    #[test]
+    fn an_exited_server_does_not_count_as_returned() {
+        let server = supervised("sh", &["-c", "exit 0"]);
+        assert!(wait_exited(&server));
+        let (returned, _) = wait_fds_returned(&server, 100, Instant::now(), Duration::from_secs(1));
+        assert_eq!(None, returned);
     }
 }

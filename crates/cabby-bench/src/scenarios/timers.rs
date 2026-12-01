@@ -220,13 +220,13 @@ fn run_with_config(cfg: &RunConfig, stdout: &mut dyn Write, stderr: &mut dyn Wri
 
     drop(stalled);
     let _ = server.shutdown();
-    super::write_server_exit(stdout, &server);
+    let server_ok = super::write_server_exit(stdout, &server);
     block_on(async move {
         for t in reader_tasks {
             let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
         }
     });
-    if !ok || delivered < expected { 1 } else { 0 }
+    if !ok || !server_ok || delivered < expected { 1 } else { 0 }
 }
 
 /// `<name>_count`, `<name>_p50_ms`, `_p95_ms`, `_p99_ms`, `_max_ms`.

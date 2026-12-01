@@ -710,13 +710,13 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
     // After a storm, thousands of closed sessions can wait in the disconnect queue;
     // the run is over, so the shutdown is bounded (SIGKILL after the grace period).
     let _ = server.shutdown();
-    super::write_server_exit(stdout, &server);
+    let server_ok = super::write_server_exit(stdout, &server);
     rpc.close();
 
     if interrupted {
         return super::EXIT_INTERRUPTED;
     }
-    if !setup_ok || !recovered {
+    if !setup_ok || !recovered || !server_ok {
         return 1;
     }
     0

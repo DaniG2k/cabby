@@ -492,9 +492,10 @@ pub fn run_with_config(cfg: RunConfig, opts: RunOpts, stdout: &mut dyn Write, st
     ui.log(stderr, "summary:");
     print_summary(stdout, &s);
     let _ = server.shutdown();
-    super::write_server_exit(stdout, &server);
+    let server_ok = super::write_server_exit(stdout, &server);
 
-    if s.clients_short > 0
+    if !server_ok
+        || s.clients_short > 0
         || s.publications_dropped > 0
         || s.duplicates > 0
         || s.ordering_violations > 0

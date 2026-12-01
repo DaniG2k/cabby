@@ -12,6 +12,10 @@
 //! `soak` is a Cabby addition without an upstream counterpart (memory stability,
 //! [`soak`]).
 //!
+//! In every scenario, a server that exits before the harness stops it
+//! (`server_exit=exited_early`, `server_died=true` in `soak`) fails the run (exit
+//! code 1).
+//!
 //! `--protocol=pusher` (both upstream scenarios) switches clients, publisher and server to the
 //! Pusher protocol ([`crate::pusher`]).
 //!
@@ -537,12 +541,17 @@ impl Drop for GeneratorMonitor {
     }
 }
 
-/// After [`crate::server::Server::shutdown`]: how the server ended, as the
-/// `server_exit` and `server_exit_status` summary lines.
-pub(crate) fn write_server_exit(w: &mut dyn Write, server: &crate::server::Server) {
-    if let Some(exit) = server.exit() {
+/// After [`crate::server::Server::shutdown`]: writes how the server ended, as the
+/// `server_exit` and `server_exit_status` summary lines, and returns whether it
+/// ran until the harness stopped it. A server that exited by itself (a crash, an
+/// abort, the OOM killer) fails the run in every scenario.
+#[must_use]
+pub(crate) fn write_server_exit(w: &mut dyn Write, server: &crate::server::Server) -> bool {
+    let exit = server.exit();
+    if let Some(exit) = exit {
         let _ = w.write_all(exit.summary_lines().as_bytes());
     }
+    !matches!(exit, Some(crate::server::ServerExit::ExitedEarly(_)))
 }
 
 /// `value` as `MiB` with one decimal.
@@ -593,5 +602,23 @@ mod tests {
         let bad: Vec<String> = ["-nope"].iter().map(|s| s.to_string()).collect();
         assert!(matches!(parse("t", &defs, &bad, &mut err), Err(FlagError::Invalid(_))));
         assert!(String::from_utf8_lossy(&err).contains("Usage of t:"));
+    }
+
+    /// A server that exited before the harness stopped it fails the run.
+    #[test]
+    fn a_server_that_exited_early_fails_the_run() {
+        use crate::server::testing::{supervised, wait_exited};
+        let stopped = supervised("sleep", &["5"]);
+        let _ = stopped.shutdown();
+        let mut out = Vec::new();
+        assert!(write_server_exit(&mut out, &stopped));
+        assert!(String::from_utf8_lossy(&out).starts_with("server_exit=stopped\n"));
+
+        let crashed = supervised("sh", &["-c", "exit 1"]);
+        assert!(wait_exited(&crashed));
+        let _ = crashed.shutdown();
+        let mut out = Vec::new();
+        assert!(!write_server_exit(&mut out, &crashed));
+        assert_eq!("server_exit=exited_early\nserver_exit_status=1\n", String::from_utf8_lossy(&out));
     }
 }

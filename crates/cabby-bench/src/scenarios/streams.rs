@@ -411,9 +411,9 @@ fn run_with_config(cfg: &RunConfig, stdout: &mut dyn Write, stderr: &mut dyn Wri
     });
     drop(presence);
     let _ = server.shutdown();
-    super::write_server_exit(stdout, &server);
+    let server_ok = super::write_server_exit(stdout, &server);
     let history_ok = history.sent.load(Ordering::Relaxed) == history.confirmed.load(Ordering::Relaxed);
-    if !ok || delivered < published.expected || published.failed > 0 || !history_ok { 1 } else { 0 }
+    if !ok || !server_ok || delivered < published.expected || published.failed > 0 || !history_ok { 1 } else { 0 }
 }
 
 #[cfg(test)]

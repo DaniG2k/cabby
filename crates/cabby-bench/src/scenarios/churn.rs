@@ -382,8 +382,8 @@ fn run_with_config(cfg: &RunConfig, stdout: &mut dyn Write, stderr: &mut dyn Wri
         }
     });
     let _ = server.shutdown();
-    super::write_server_exit(stdout, &server);
-    if !ok || delivered < published.expected || published.failed > 0 || failed > 0 { 1 } else { 0 }
+    let server_ok = super::write_server_exit(stdout, &server);
+    if !ok || !server_ok || delivered < published.expected || published.failed > 0 || failed > 0 { 1 } else { 0 }
 }
 
 #[cfg(test)]
