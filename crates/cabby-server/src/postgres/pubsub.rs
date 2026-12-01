@@ -746,15 +746,20 @@ impl cabby_core::broker::Broadcaster for PostgresSubscriber {
 mod tests {
     use super::*;
 
+    /// Connections to a port nothing listens on.
+    fn unreachable_spec() -> Arc<ConnectSpec> {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let config =
+            PostgresConfig { url: format!("postgres://u@{closed}/db?sslmode=disable"), ..PostgresConfig::new() };
+        Arc::new(ConnectSpec::from_config(&config, "--pubsub=postgres").unwrap())
+    }
+
     /// Every message of a batch that can't be published is counted in
     /// `postgres_unpublished_total`; `postgres_errors_total` counts the
     /// failed operation.
     #[test]
     fn unpublished_messages_are_counted() {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        let config =
-            PostgresConfig { url: format!("postgres://u@{closed}/db?sslmode=disable"), ..PostgresConfig::new() };
-        let spec = Arc::new(ConnectSpec::from_config(&config, "--pubsub=postgres").unwrap());
+        let spec = unreachable_spec();
         let registry = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
         let metrics = Metrics::register(registry.clone());
         let pool = Pool::new(spec, "test", 1, metrics.clone());
@@ -781,6 +786,81 @@ mod tests {
         stop.cancel();
         assert_eq!(5, unpublished());
         assert!(registry.counter(super::super::ERRORS).unwrap().value() >= 1);
+    }
+
+    /// What reaches the node: messages and whispers by stream (a whisper
+    /// command as the whisper it carries, as the catch-up hands it on), and
+    /// other commands by name.
+    #[derive(Default)]
+    struct Delivered(Mutex<Vec<String>>);
+
+    impl Handler for Delivered {
+        fn broadcast(&self, msg: &StreamMessage) {
+            let kind = if msg.meta.as_ref().is_some_and(|m| m.whisper) { "whisper" } else { "message" };
+            self.0.lock().unwrap().push(format!("{kind} {}", msg.stream));
+        }
+
+        fn execute_remote_command(&self, cmd: &RemoteCommandMessage) {
+            match cmd.to_whisper_message() {
+                Ok(whisper) if cmd.command == cabby_core::common::WHISPER_COMMAND => self.broadcast(&whisper),
+                _ => self.0.lock().unwrap().push(format!("command {}", cmd.command)),
+            }
+        }
+    }
+
+    /// A dispatcher whose node is `delivered`, with `streams` subscribed;
+    /// its pool never connects.
+    fn dispatcher(delivered: Arc<Delivered>, streams: &[&str]) -> Dispatcher {
+        let spec = unreachable_spec();
+        let metrics = Metrics::register(Arc::new(crate::metrics::Metrics::new(Vec::new(), 0)));
+        let subscriptions =
+            Subscriptions { streams: streams.iter().map(|s| (*s).to_owned()).collect(), ..Default::default() };
+        Dispatcher {
+            node: delivered,
+            pool: Pool::new(spec, "test", 1, metrics),
+            subscriptions: Arc::new(Mutex::new(subscriptions)),
+            overflow_select: String::new(),
+            log: super::super::logger("pubsub"),
+        }
+    }
+
+    /// The pub/sub JSON a server publishes for `msg`.
+    fn published(msg: &StreamMessage) -> Vec<u8> {
+        cabby_core::pubsub::stream_publication(msg, |_, json| json)
+    }
+
+    /// A whisper travels as a command on its stream's shard channel, which
+    /// other streams share: like a stream message, it reaches the node only
+    /// when its stream is subscribed here. Other commands reach the node as
+    /// before, and so does a whisper command that does not decode (the node
+    /// reports it).
+    #[test]
+    fn a_whisper_reaches_the_node_only_for_a_stream_subscribed_here() {
+        let delivered = Arc::new(Delivered::default());
+        let dispatcher = dispatcher(Arc::clone(&delivered), &["chat"]);
+        let whisper = |stream: &str| {
+            let meta = cabby_core::common::StreamMessageMetadata { whisper: true, ..Default::default() };
+            published(&StreamMessage {
+                stream: stream.into(),
+                data: "{}".into(),
+                meta: Some(meta),
+                ..Default::default()
+            })
+        };
+        let message =
+            |stream: &str| published(&StreamMessage { stream: stream.into(), data: "{}".into(), ..Default::default() });
+
+        for stream in ["other", "chat"] {
+            dispatcher.deliver("cabby_0", &message(stream));
+            dispatcher.deliver("cabby_0", &whisper(stream));
+        }
+        dispatcher.deliver("cabby_cmd", br#"{"command":"disconnect","payload":"{\"identifier\":\"x\"}"}"#);
+        dispatcher.deliver("cabby_0", br#"{"command":"whisper","payload":"not a message"}"#);
+
+        assert_eq!(
+            vec!["message chat", "whisper chat", "command disconnect", "command whisper"],
+            *delivered.0.lock().unwrap()
+        );
     }
 
     #[test]
