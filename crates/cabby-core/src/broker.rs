@@ -229,14 +229,17 @@ pub trait Broker: Send + Sync {
     /// the stream under another ID, in the same step: that one is removed
     /// first, as [`Broker::presence_remove`] removes it (its leave is
     /// announced when the session was its last), then the session joins as
-    /// `pid`. Returns the join, as `presence_add` does.
+    /// `pid`. Returns the join, as `presence_add` does. A broker without
+    /// presence keeps the default: `presence not supported`.
     fn presence_replace(
         &self,
-        stream: &str,
-        sid: &str,
-        pid: &str,
-        info: Value,
-    ) -> Result<Option<PresenceEvent>, BrokerError>;
+        _stream: &str,
+        _sid: &str,
+        _pid: &str,
+        _info: Value,
+    ) -> Result<Option<PresenceEvent>, BrokerError> {
+        Err(unsupported("presence"))
+    }
     fn presence_remove(&self, stream: &str, sid: &str) -> Result<Option<PresenceEvent>, BrokerError>;
     fn presence_info(&self, stream: &str, opts: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError>;
     fn touch_presence(&self, sid: &str) -> Result<(), BrokerError>;
@@ -1523,15 +1526,6 @@ impl Broker for Legacy {
     ) -> Result<Option<PresenceEvent>, BrokerError> {
         Err(unsupported("presence"))
     }
-    fn presence_replace(
-        &self,
-        _stream: &str,
-        _sid: &str,
-        _pid: &str,
-        _info: Value,
-    ) -> Result<Option<PresenceEvent>, BrokerError> {
-        Err(unsupported("presence"))
-    }
     fn presence_remove(&self, _stream: &str, _sid: &str) -> Result<Option<PresenceEvent>, BrokerError> {
         Err(unsupported("presence"))
     }
@@ -2070,6 +2064,7 @@ mod tests {
         assert_eq!(*lock(&rec.0), ["subscribe s", "broadcast s 0 ", "unsubscribe s"]);
         assert_eq!("history not supported", broker.history_from("s", "", 0).unwrap_err().message);
         assert_eq!("presence not supported", broker.presence_info("s", None).unwrap_err().message);
+        assert_eq!("presence not supported", broker.presence_replace("s", "x", "u", Value::Null).unwrap_err().message);
         assert!(!broker.supports_presence());
         assert_eq!(None, broker.restore_session("x").unwrap());
     }

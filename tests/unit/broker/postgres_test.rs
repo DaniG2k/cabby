@@ -419,6 +419,10 @@ fn deviation_d071_postgres_transient_messages_and_presence() {
 
     assert!(!broker.supports_presence());
     assert_eq!("presence not supported", broker.presence_info("t", None).unwrap_err().message);
+    assert_eq!(
+        "presence not supported",
+        broker.presence_replace("t", "s", "u", serde_json::Value::Null).unwrap_err().message
+    );
 }
 
 /// regression-for: broker/nats_test.go#TestNATSBroker_Sessions
