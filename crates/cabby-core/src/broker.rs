@@ -202,7 +202,9 @@ pub trait Broker: Send + Sync {
     /// one gets it. `take` is shown the state and says whether to take it;
     /// when it says no (the session is still connected, say), the state stays
     /// and `Ok(None)` is returned, as when nothing is cached. `take` is shown
-    /// the state again when it changed meanwhile, and must not call the broker.
+    /// the state again when it changed meanwhile, and must not call the broker;
+    /// a broker that gives up on a state that keeps changing returns the
+    /// error [`SESSION_KEPT_CHANGING`].
     fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError>;
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError>;
     /// [`Broker::touch_session`] for several sessions, in one request where
@@ -276,7 +278,8 @@ pub const SESSION_KEPT_CHANGING: &str = "session entry changed on every attempt 
 /// still is what was read: `read` returns the entry and its version (`None`
 /// when there is none), `delete` deletes it if it still has that version and
 /// says whether it did. An entry written again meanwhile is read and shown to
-/// `take` again, [`TAKE_ATTEMPTS`] times at most; then nothing is taken.
+/// `take` again, [`TAKE_ATTEMPTS`] times at most; then nothing is taken, and
+/// the error is [`SESSION_KEPT_CHANGING`].
 pub fn take_by_compare<V>(
     take: &mut dyn FnMut(&[u8]) -> bool,
     mut read: impl FnMut() -> Result<Option<(Vec<u8>, V)>, BrokerError>,
@@ -291,7 +294,7 @@ pub fn take_by_compare<V>(
             return Ok(Some(data));
         }
     }
-    Ok(None)
+    Err(BrokerError { message: SESSION_KEPT_CHANGING.to_owned() })
 }
 
 /// Where a stream is ([`Broker::stream_positions`]).

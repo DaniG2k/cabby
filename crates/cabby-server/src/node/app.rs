@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cabby_core::broker::{Broker, BrokerError, Cacheable, DeliveredPresence, PresenceInfoOptions, Presenter};
+use cabby_core::broker::{
+    Broker, BrokerError, Cacheable, DeliveredPresence, PresenceInfoOptions, Presenter, SESSION_KEPT_CHANGING,
+};
 use cabby_core::common::{
     CommandResult, ConnectResult, ControllerError, DisconnectMessage, ERROR_TYPE, HISTORY_CONFIRMED_TYPE,
     HISTORY_REJECTED_TYPE, HistoryRequest, Message, MessageData, Outcome, PRESENCE_JOIN_TYPE, PRESENCE_LEAVE_TYPE,
@@ -115,6 +117,8 @@ enum Unrestored {
     Revoked,
     /// It is still connected.
     Connected,
+    /// Its entry was written again on every attempt to take it.
+    KeptChanging,
 }
 
 impl Unrestored {
@@ -134,6 +138,9 @@ impl Unrestored {
             }
             Unrestored::Connected => {
                 log_debug!(s.logger(), "session not restored: still connected", "old_sid" => prev_sid);
+            }
+            Unrestored::KeptChanging => {
+                log_debug!(s.logger(), "session not restored: its cache entry kept changing", "old_sid" => prev_sid);
             }
         }
     }
@@ -1104,7 +1111,10 @@ impl Node {
                 verdict = Some(checked);
                 take
             })
-            .map_err(|e| Unrestored::FetchFailed(e.message))?;
+            .map_err(|e| match e.message.as_str() {
+                SESSION_KEPT_CHANGING => Unrestored::KeptChanging,
+                _ => Unrestored::FetchFailed(e.message),
+            })?;
         match (taken, verdict) {
             (Some(data), Some(checked)) => checked.map(|entry| (entry, data)),
             (None, Some(Err(refusal))) => Err(refusal),
