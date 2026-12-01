@@ -1563,6 +1563,11 @@ mod presence_edges {
     pub(super) struct Events(Mutex<Vec<(String, PresenceEvent)>>);
 
     impl Events {
+        /// Forgets what was recorded so far (a test's own setup).
+        pub(super) fn clear(&self) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+
         pub(super) fn all(&self) -> Vec<(String, String, String)> {
             let calls = self.0.lock().unwrap_or_else(|e| e.into_inner());
             calls.iter().map(|(s, e)| (e.kind.clone(), s.clone(), e.id.clone())).collect()
@@ -1734,7 +1739,7 @@ mod presence_followups {
     use super::presence_edges::{Events, ids, key, through, touching};
     use super::*;
 
-    fn holds(scope: &RedisScope, stream: &str, sid: &str) -> bool {
+    pub(super) fn holds(scope: &RedisScope, stream: &str, sid: &str) -> bool {
         scope.command(&["HEXISTS", &key(scope, stream, "psids"), sid]).ok().and_then(|r| r.as_int()) == Some(1)
     }
 
@@ -1897,5 +1902,128 @@ mod presence_followups {
         assert_eq!(carol[0], carol[1], "the copy has the same number");
         let node = DeliveredPresence::default();
         assert_eq!(1, carol.iter().filter(|(_, n)| node.admit("room", "carol", *n)).count(), "a node delivers it once");
+    }
+}
+
+/// Deviation D-143, a session restored on another server: the server that
+/// held the previous session no longer brings it back with a late touch.
+mod presence_moves {
+    use cabby_core::common::{PRESENCE_JOIN_TYPE, PRESENCE_LEAVE_TYPE};
+    use cabby_testkit::fault_proxy::FaultProxy;
+    use serde_json::json;
+
+    use super::presence_edges::{Events, ids, key, through};
+    use super::presence_followups::holds;
+    use super::*;
+
+    /// How long a test leaves a broker's touch thread to send what it was given.
+    const SENT: Duration = Duration::from_millis(400);
+
+    /// Two brokers on their own proxies, `old` joined as alice on the first.
+    fn alice_on_a(scope: &RedisScope, events: &Arc<Events>) -> (RedisBroker, RedisBroker, [FaultProxy; 2]) {
+        let proxies = [FaultProxy::start(services::redis().addr()), FaultProxy::start(services::redis().addr())];
+        let a = through(scope, &proxies[0], 3, events.clone());
+        let b = through(scope, &proxies[1], 3, events.clone());
+        a.presence_add("room", "old", "alice", json!("a")).expect("add");
+        // Alice's own join is the setup's: the tests count what comes after it.
+        services::wait_until("alice's join is announced", Duration::from_secs(5), || {
+            (!events.all().is_empty()).then_some(())
+        })
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        events.clear();
+        (a, b, proxies)
+    }
+
+    fn restore_on_b(scope: &RedisScope, b: &RedisBroker) {
+        b.restore_presence("old", "new", &["room".to_owned()]).expect("restore");
+        assert!(!holds(scope, "room", "old") && holds(scope, "room", "new"), "moved to the restored session");
+    }
+
+    fn count(events: &Events, kind: &str) -> usize {
+        events.all().iter().filter(|(k, ..)| k == kind).count()
+    }
+
+    /// regression-for: node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state
+    /// note: Deviation D-143: the server that held a session touches its presence after another server restored it (the touch on disconnect races the restore): the previous session is not put back and no join is announced; that server no longer touches it, so when the restored session leaves, the leave is announced once and nobody comes back. Before, the touch found the session gone, took it for presence Redis lost and joined it again. not_observable on Go: AnyCable rejects --broker=redis.
+    #[test]
+    fn a_touch_after_a_restore_on_another_server_does_not_bring_the_previous_session_back() {
+        rb::rust_only();
+        let scope = scope();
+        let events = Arc::new(Events::default());
+        let (a, b, _proxies) = alice_on_a(&scope, &events);
+        restore_on_b(&scope, &b);
+
+        a.touch_presence("old").expect("touch");
+        thread::sleep(SENT);
+        assert!(!holds(&scope, "room", "old"), "the previous session was put back: {:?}", events.all());
+        assert!(holds(&scope, "room", "new"));
+        assert_eq!(0, count(&events, PRESENCE_JOIN_TYPE), "{:?}", events.all());
+        assert_eq!(vec!["alice"], ids(&a, "room"));
+
+        let left = b.presence_remove("room", "new").expect("leave").map(|e| e.kind);
+        assert_eq!(Some(PRESENCE_LEAVE_TYPE.to_owned()), left);
+        a.touch_presence("old").expect("touch");
+        thread::sleep(SENT);
+        assert!(ids(&a, "room").is_empty(), "{:?}", events.all());
+        assert_eq!(0, count(&events, PRESENCE_JOIN_TYPE), "{:?}", events.all());
+    }
+
+    /// regression-for: node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state
+    /// note: Deviation D-143: a touch the server holding the session sent before the restore elsewhere, but which reaches Redis after it (held in the network), puts nothing back either. not_observable on Go: AnyCable rejects --broker=redis.
+    #[test]
+    fn a_touch_that_reaches_redis_after_a_restore_on_another_server_puts_nothing_back() {
+        rb::rust_only();
+        let scope = scope();
+        let events = Arc::new(Events::default());
+        let (a, b, proxies) = alice_on_a(&scope, &events);
+        proxies[0].freeze();
+        a.touch_presence("old").expect("touch");
+        thread::sleep(Duration::from_millis(100));
+        restore_on_b(&scope, &b);
+        proxies[0].thaw();
+        thread::sleep(SENT);
+
+        assert!(!holds(&scope, "room", "old"), "the previous session was put back: {:?}", events.all());
+        assert!(holds(&scope, "room", "new"));
+        assert_eq!(0, count(&events, PRESENCE_JOIN_TYPE), "{:?}", events.all());
+    }
+
+    /// regression-for: node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state
+    /// note: Deviation D-143: a touch before the restore elsewhere changes nothing: the presence moves to the restored session, as before. not_observable on Go: AnyCable rejects --broker=redis.
+    #[test]
+    fn a_touch_before_a_restore_on_another_server_changes_nothing() {
+        rb::rust_only();
+        let scope = scope();
+        let events = Arc::new(Events::default());
+        let (a, b, _proxies) = alice_on_a(&scope, &events);
+        a.touch_presence("old").expect("touch");
+        thread::sleep(SENT);
+        assert!(holds(&scope, "room", "old"));
+        restore_on_b(&scope, &b);
+        assert_eq!(vec!["alice"], ids(&b, "room"));
+        assert!(events.all().is_empty(), "{:?}", events.all());
+    }
+
+    /// regression-for: broker/memory_test.go#TestMemory_expirePresence
+    /// note: Deviation D-143: a session whose presence Redis lost is still added back at its touch, while one that a restore on another server moved is not, on the same server and in the same batch. not_observable on Go: AnyCable rejects --broker=redis.
+    #[test]
+    fn presence_lost_in_redis_comes_back_and_presence_moved_elsewhere_does_not() {
+        rb::rust_only();
+        let scope = scope();
+        let events = Arc::new(Events::default());
+        let (a, b, _proxies) = alice_on_a(&scope, &events);
+        a.presence_add("room", "lost", "bob", json!("b")).expect("add");
+        restore_on_b(&scope, &b);
+        // Redis loses bob's session entry (as an eviction of fields would).
+        scope.command(&["HDEL", &key(&scope, "room", "psids"), "lost"]).expect("HDEL");
+        scope.command(&["ZREM", &key(&scope, "room", "pdl"), "lost"]).expect("ZREM");
+
+        a.touch_presence("old").expect("touch");
+        a.touch_presence("lost").expect("touch");
+        thread::sleep(SENT);
+
+        assert!(holds(&scope, "room", "lost"), "presence Redis lost comes back: {:?}", events.all());
+        assert!(!holds(&scope, "room", "old"), "presence moved elsewhere does not: {:?}", events.all());
+        assert_eq!(vec!["alice", "bob"], ids(&a, "room"));
     }
 }
