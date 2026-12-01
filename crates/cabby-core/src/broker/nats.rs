@@ -767,15 +767,16 @@ impl Inner {
     /// messages of the old one, which their streams may no longer have
     /// (offsets start again at 1 in a store that was lost): every consumer
     /// not being made again already is made again, which checks its stream
-    /// ([`Inner::open_consumer`]); meanwhile the copies serve no history.
+    /// ([`Inner::open_consumer`]); meanwhile the copies serve no history,
+    /// from before the new epoch is taken.
     fn adopt_epoch(&self, epoch: &str) {
         log_warn!(log(), "epoch updated", "epoch" => epoch);
-        self.write_epoch(epoch);
         for handle in self.jconsumers.values() {
-            if !handle.state.stale.load(Ordering::SeqCst) {
+            if !handle.state.stale.swap(true, Ordering::SeqCst) {
                 handle.state.lost.notify_one();
             }
         }
+        self.write_epoch(epoch);
     }
 
     /// Keeps `task` for [`Inner::close`] to abort; aborts it if the broker is
@@ -1086,10 +1087,23 @@ impl Inner {
         }
     }
 
-    /// A later subscriber of `stream`, which has no consumer: as the first
-    /// subscriber, it makes the consumer or waits for the attempt under way,
-    /// unless an attempt failed; then it starts the next one in the
-    /// background if it is due ([`ConsumerRetries`]), and waits for none.
+    /// Makes the consumer that `stream`, subscribed here, lacks (its first
+    /// attempt failed, or JetStream was not ready then): a lookup in memory,
+    /// and no wait while JetStream is not ready.
+    fn add_consumer_if_missing(self: &Arc<Self>, stream: &str) {
+        if self.ready.state() == ReadyState::Ready
+            && self.jconsumers.peek(stream).is_none()
+            && let Some(js) = self.js()
+        {
+            self.add_missing_consumer(js, stream);
+        }
+    }
+
+    /// A later subscriber of `stream`, or a history read, finds no consumer:
+    /// as the first subscriber, it makes the consumer or waits for the
+    /// attempt under way, unless an attempt failed; then it starts the next
+    /// one in the background if it is due ([`ConsumerRetries`]), and waits
+    /// for none.
     fn add_missing_consumer(self: &Arc<Self>, js: Js, stream: &str) {
         match self.consumer_retries.next(stream) {
             Attempt::Wait => block_on(self.clone().add_stream_consumer(js, stream.to_owned())),
@@ -1294,19 +1308,34 @@ impl Inner {
     }
 
     /// Fails while the consumer of `stream` is made again, and while a copy
-    /// of `stream` has no consumer (dropped unused, or not made): the copy
-    /// may lack the latest messages. A copy goes on only with a consumer
-    /// ([`Inner::open_consumer`]).
+    /// of `stream` has no consumer (dropped unused, or not made), or the
+    /// stream is subscribed here without one (its copy may be empty for
+    /// want of it): the copy may lack the latest messages. A copy goes on
+    /// only with a consumer ([`Inner::open_consumer`]).
     fn copy_is_current(&self, stream: &str) -> Result<(), BrokerError> {
         match self.jconsumers.peek(stream) {
             Some(handle) if handle.state.stale.load(Ordering::SeqCst) => {
                 Err(err(format!("the history of {stream} is being copied from JetStream again")))
             }
-            None if self.local.last_offset(stream) > 0 => {
+            None if self.local.last_offset(stream) > 0 || self.tracker.has(stream) => {
                 Err(err(format!("the history of {stream} is not being copied from JetStream")))
             }
             _ => Ok(()),
         }
+    }
+
+    /// Readies the copy of `stream` for a history read: makes the consumer
+    /// that a stream subscribed here lacks ([`Inner::add_consumer_if_missing`]),
+    /// waits while the copy is busy ([`StreamsSynchronizer::sync`]), and
+    /// fails, before and after that wait, while the copy may lack messages
+    /// ([`Inner::copy_is_current`]).
+    fn ready_for_history(self: &Arc<Self>, stream: &str) -> Result<(), BrokerError> {
+        if self.tracker.has(stream) {
+            self.add_consumer_if_missing(stream);
+        }
+        self.copy_is_current(stream)?;
+        self.stream_sync.sync(stream);
+        self.copy_is_current(stream)
     }
 
     /// Stops background work and closes the connection (idempotent).
@@ -1572,14 +1601,8 @@ impl Broker for Nats {
             if let Ok(js) = self.inner.js_ready() {
                 block_on(self.inner.clone().add_stream_consumer(js, stream.to_owned()));
             }
-        } else if self.inner.ready.state() == ReadyState::Ready
-            && self.inner.jconsumers.peek(stream).is_none()
-            && let Some(js) = self.inner.js()
-        {
-            // A later subscriber makes the consumer that a failed first try
-            // left missing (a lookup in memory; no wait while JetStream is not
-            // ready).
-            self.inner.add_missing_consumer(js, stream);
+        } else {
+            self.inner.add_consumer_if_missing(stream);
         }
         stream.to_owned()
     }
@@ -1599,15 +1622,13 @@ impl Broker for Nats {
 
     fn history_from(&self, stream: &str, epoch: &str, offset: u64) -> Result<Vec<StreamMessage>, BrokerError> {
         self.inner.ready.wait(JETSTREAM_READY_TIMEOUT)?;
-        self.inner.copy_is_current(stream)?;
-        self.inner.stream_sync.sync(stream);
+        self.inner.ready_for_history(stream)?;
         self.inner.local.history_from(stream, epoch, offset)
     }
 
     fn history_since(&self, stream: &str, ts: i64) -> Result<Option<Vec<StreamMessage>>, BrokerError> {
         self.inner.ready.wait(JETSTREAM_READY_TIMEOUT)?;
-        self.inner.copy_is_current(stream)?;
-        self.inner.stream_sync.sync(stream);
+        self.inner.ready_for_history(stream)?;
         self.inner.local.history_since(stream, ts)
     }
 
