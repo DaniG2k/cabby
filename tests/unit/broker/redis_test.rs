@@ -1798,6 +1798,63 @@ mod presence_edges {
         assert_eq!(vec!["alice", "bob"], ids(&a, "room"));
     }
 
+    /// Waits until the broker answers again (after a timeout it fails at
+    /// once for a second).
+    fn answering(b: &RedisBroker) {
+        let deadline = Instant::now() + EXPIRY_DEADLINE;
+        while b.presence_info("room", None).is_err() {
+            assert!(Instant::now() < deadline, "the broker answers within {EXPIRY_DEADLINE:?}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// regression-for: broker/memory_test.go#TestMemory_Presence
+    /// note: Deviation D-157: a replace whose answer is lost (Redis ran it, the reply never came back) keeps the application's ID for the session on its broker, as Redis does: when Redis loses the session map, the session's next touch adds the application's ID back, not the client's, and a later application join with that ID is taken. not_observable on Go: Cabby only (the Redis broker's presence, D-143).
+    #[test]
+    fn a_replace_whose_answer_is_lost_keeps_the_applications_id() {
+        rb::rust_only();
+        let scope = scope();
+        let proxy = FaultProxy::start(services::redis().addr());
+        let b = through(&scope, &proxy, 3, Arc::new(Events::default()));
+        b.presence_add("room", "s1", "client-id", json!("c")).expect("add");
+        proxy.cut_after(b"app-id");
+        assert!(b.presence_replace("room", "s1", "app-id", json!("a")).is_err(), "the answer is lost");
+        answering(&b);
+        assert_eq!(vec!["app-id"], ids(&b, "room"), "Redis ran the replace");
+
+        scope.command(&["DEL", &key(&scope, "room", "psids")]).expect("DEL");
+        touching(&b, &["s1"], Duration::from_secs(2));
+        assert_eq!(vec!["app-id"], ids(&b, "room"), "the touch adds back the ID Redis had");
+        assert_eq!(Ok(None), b.presence_add("room", "s1", "app-id", json!("a2")));
+        assert_eq!(vec!["app-id"], ids(&b, "room"));
+    }
+
+    /// regression-for: broker/memory_test.go#TestMemory_Presence
+    /// note: Deviation D-157: a replace that never reached Redis (its connection was cut before Redis got it) is made at a later touch of the session (the broker touches its sessions after a failed call): the client's ID leaves and the application's joins, announced in that order, and a later application join with that ID is taken. not_observable on Go: Cabby only (the Redis broker's presence, D-143).
+    #[test]
+    fn a_replace_that_never_reached_redis_is_made_by_a_later_touch() {
+        rb::rust_only();
+        let scope = scope();
+        let proxy = FaultProxy::start(services::redis().addr());
+        let events = Arc::new(Events::default());
+        let b = through(&scope, &proxy, 3, events.clone());
+        b.presence_add("room", "s1", "client-id", json!("c")).expect("add");
+        events.clear();
+        proxy.sever_on(b"app-id");
+        assert!(b.presence_replace("room", "s1", "app-id", json!("a")).is_err(), "Redis did not answer");
+        answering(&b);
+
+        touching(&b, &["s1"], Duration::from_secs(2));
+        assert_eq!(vec!["app-id"], ids(&b, "room"), "a touch makes the replace");
+        let announced: Vec<(String, String)> = events.all().into_iter().map(|(kind, _, id)| (kind, id)).collect();
+        assert_eq!(
+            vec![("leave".to_owned(), "client-id".to_owned()), ("join".to_owned(), "app-id".to_owned())],
+            announced
+        );
+        assert_eq!(Ok(None), b.presence_add("room", "s1", "app-id", json!("a2")));
+        assert_eq!(vec!["app-id"], ids(&b, "room"));
+    }
+
     /// regression-for: node/node_test.go#TestUnsubscribe
     /// note: Deviation D-143: removing presence a session never joined in that stream on its broker needs no round trip: it answers at once, here while Redis does not answer at all. not_observable on Go: AnyCable rejects --broker=redis.
     #[test]
