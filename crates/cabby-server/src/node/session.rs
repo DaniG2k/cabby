@@ -1310,6 +1310,11 @@ impl Session {
         lock(&self.registration)
     }
 
+    /// The node of [`Session::new`].
+    pub(super) fn node(&self) -> Weak<Node> {
+        self.settings().node.clone()
+    }
+
     /// Holds the lock of the session's cache entry writes, waiting for a
     /// write in progress (a command's commit waiting for the broker) with
     /// its command pool seat given up (D-036). The guard says whether the

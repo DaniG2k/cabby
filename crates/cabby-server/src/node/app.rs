@@ -144,6 +144,12 @@ impl Unrestored {
 /// its entry again within a broker round trip. 100 ms in all.
 const RELEASE_WAITS: [Duration; 3] = [Duration::from_millis(10), Duration::from_millis(30), Duration::from_millis(60)];
 
+/// How long after a failed write of a disconnected session's entry (the
+/// write that releases it for a restore) the node writes it again; the
+/// delay doubles after each failure, while the next try falls within the
+/// sessions TTL of the disconnect (the entry has expired by then).
+const RELEASE_RETRY: Duration = Duration::from_secs(1);
+
 /// Characters of [`Node::instance`]: 96 random bits.
 const INSTANCE_LENGTH: usize = 16;
 
@@ -1673,10 +1679,11 @@ impl Node {
             if s.non_recoverable() {
                 // Closed by a remote disconnect: the entry must not be restored.
                 let _ = broker.delete_session(&sid);
-            } else {
+            } else if !self.write_entry(s) {
                 // Written again rather than touched: the entry no longer says
-                // that the session is connected, so it can be restored.
-                self.write_entry(s);
+                // that the session is connected, so it can be restored. A
+                // failed write would leave it saying so until it expires.
+                self.release_later(s, RELEASE_RETRY, self.clock.now() + self.sessions_ttl());
             }
         }
         let _ = broker.touch_presence(&sid);
@@ -1689,6 +1696,47 @@ impl Node {
         } else {
             // Upstream has no disconnector until `SetDisconnector` (a nil field).
             read(&self.disconnector).map_or(Ok(()), |d| d.enqueue(s.clone()))
+        }
+    }
+
+    /// Writes the entry of `s`, a disconnected session whose write of it
+    /// failed, again in `delay`, unless that is after `until` (the sessions
+    /// TTL after the disconnect). The timer hands the write to the command
+    /// pool, where its broker calls give the seat up (D-036).
+    fn release_later(&self, s: &Arc<Session>, delay: Duration, until: Instant) {
+        if self.clock.now() + delay > until {
+            return;
+        }
+        let (node, s) = (s.node(), s.clone());
+        self.clock.after(
+            delay,
+            Box::new(move || {
+                super::tasks::execute(Box::new(move || {
+                    if let Some(node) = node.upgrade() {
+                        node.release(&s, delay, until);
+                    }
+                }));
+            }),
+        );
+    }
+
+    /// [`Node::release_later`]'s write: only while the entry still says
+    /// that the session is connected (a failed write that did reach the
+    /// broker, its answer lost, left an entry that a restore may have taken
+    /// since); tried again after twice `delay` when the read or the write
+    /// fails.
+    fn release(&self, s: &Arc<Session>, delay: Duration, until: Instant) {
+        let _released = s.cache_entry();
+        let written = match self.broker().restore_session(&s.get_id()) {
+            Ok(Some(data)) if decode_cache_entry(&data).is_ok_and(|entry| entry.live.is_some()) => self.write_entry(s),
+            Ok(_) => true,
+            Err(e) => {
+                log_error!(s.logger(), "failed to read session from cache", "error" => e.message);
+                false
+            }
+        };
+        if !written {
+            self.release_later(s, delay * 2, until);
         }
     }
 
