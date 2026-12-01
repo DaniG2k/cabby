@@ -332,16 +332,16 @@ fn a_whisper_travels_between_servers_as_a_command_older_servers_ignore() {
     assert_eq!("whisper", cmd.command);
     let payload: Value = serde_json::from_str(&cmd.payload).expect("a JSON payload");
     assert_eq!(
-        json!({"stream": STREAM, "data": "\"psst\"", "meta": {"exclude_socket": "sender", "transient": true}}),
+        json!({"stream": STREAM, "data": "\"psst\"", "meta": {"exclude_socket": "sender", "transient": true, "whisper": true}}),
         payload
     );
 }
 
-/// A server that publishes a whisper as a broadcast to its stream (Cabby
-/// 0.5, or a server with `whisper_compat_0_5`) sends what a broadcast
-/// with `exclude_socket` and `transient` is: every subscriber of the stream
-/// gets it, the excluded session aside. While such a server is in the
-/// cluster its whispers reach every subscriber, on every server.
+/// A Cabby 0.5 server publishes a whisper as a broadcast to its stream, with
+/// `exclude_socket` and `transient` and nothing that tells it from such a
+/// broadcast by the application: every subscriber of the stream gets it, the
+/// excluded session aside. While such a server is in the cluster its
+/// whispers reach every subscriber, on every server.
 #[test]
 fn a_whisper_published_as_a_broadcast_reaches_every_subscriber() {
     let cluster = Cluster::new(1);

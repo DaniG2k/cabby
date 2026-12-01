@@ -37,10 +37,12 @@ pub struct Config {
     pub shutdown_timeout: i64,
     /// `shutdown_delay` (seconds).
     pub shutdown_delay: i64,
-    /// `whisper_compat_0_5` (Cabby only): this node publishes a
-    /// whisper as a broadcast to its stream, so it reaches every subscriber of
-    /// the stream (the excluded sender aside), as Cabby 0.5 did. Off: a whisper
-    /// reaches only the subscriptions that take whispers on the stream.
+    /// `whisper_compat_0_5` (Cabby only, for upgrading from Cabby 0.5): this
+    /// node publishes a whisper in the form Cabby 0.5 servers deliver (a
+    /// broadcast to its stream, which they hand to every subscriber but the
+    /// sender), marked as a whisper, so newer servers still deliver it only to
+    /// the subscriptions that take whispers on the stream. Off: a whisper
+    /// travels as the `whisper` command, which Cabby 0.5 servers ignore.
     pub whisper_compat_0_5: bool,
 }
 

@@ -49,10 +49,17 @@ pub struct StreamMessageMetadata {
     pub broadcast_type: String,
     pub transient: bool,
     /// The message is a whisper (Cabby): the hub delivers it only to the
-    /// subscriptions that take whispers on its stream. Not a JSON field:
-    /// between servers a whisper is the [`WHISPER_COMMAND`] carrying the
-    /// message ([`crate::pubsub::stream_publication`]).
+    /// subscriptions that take whispers on its stream. Between servers a
+    /// whisper is the [`WHISPER_COMMAND`] carrying the message, or the
+    /// message itself with [`StreamMessageMetadata::whisper_compat_0_5`]
+    /// ([`crate::pubsub::stream_publication`]); its JSON has `"whisper": true`
+    /// in the metadata, a key Cabby 0.5 servers ignore.
     pub whisper: bool,
+    /// A whisper to publish between servers as the message itself, the form
+    /// Cabby 0.5 servers deliver (to every subscriber of the stream), rather
+    /// than as the [`WHISPER_COMMAND`] (`--whisper_compat_0_5`). Not a JSON
+    /// field.
+    pub whisper_compat_0_5: bool,
     /// The sequence number of a presence announcement recorded by a broker
     /// shared by several nodes (D-143, [`crate::broker::DeliveredPresence`]);
     /// 0 for none.

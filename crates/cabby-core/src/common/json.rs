@@ -112,11 +112,12 @@ impl EncodedMessage {
 
 impl Serialize for StreamMessageMetadata {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut st = s.serialize_struct("StreamMessageMetadata", 4)?;
+        let mut st = s.serialize_struct("StreamMessageMetadata", 5)?;
         field(&mut st, !self.exclude_socket.is_empty(), "exclude_socket", &self.exclude_socket)?;
         field(&mut st, !self.broadcast_type.is_empty(), "broadcast_type", &self.broadcast_type)?;
         field(&mut st, self.transient, "transient", &self.transient)?;
         field(&mut st, self.presence_seq != 0, "presence_seq", &self.presence_seq)?;
+        field(&mut st, self.whisper, "whisper", &self.whisper)?;
         st.end()
     }
 }
@@ -457,14 +458,16 @@ impl GoStruct for StreamMessage {
 }
 
 impl GoStruct for StreamMessageMetadata {
-    const FIELDS: &'static [&'static str] = &["exclude_socket", "broadcast_type", "transient", "presence_seq"];
+    const FIELDS: &'static [&'static str] =
+        &["exclude_socket", "broadcast_type", "transient", "presence_seq", "whisper"];
 
     fn field<'de, A: MapAccess<'de>>(&mut self, idx: usize, map: &mut A) -> Result<(), A::Error> {
         match idx {
             0 => scalar(map, &mut self.exclude_socket),
             1 => scalar(map, &mut self.broadcast_type),
             2 => scalar(map, &mut self.transient),
-            _ => scalar(map, &mut self.presence_seq),
+            3 => scalar(map, &mut self.presence_seq),
+            _ => scalar(map, &mut self.whisper),
         }
     }
 }

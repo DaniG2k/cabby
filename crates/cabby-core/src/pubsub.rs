@@ -46,9 +46,12 @@ impl Published<'_> {
 /// and its JSON: the message, or for a whisper (`meta.whisper`) the
 /// [`crate::common::WHISPER_COMMAND`] carrying it. On the stream's channel a whisper stays
 /// in order with the stream's other messages from the same server; a server
-/// that does not know the command delivers it to nobody.
+/// that does not know the command delivers it to nobody. A whisper with
+/// `meta.whisper_compat_0_5` is published as the message itself: Cabby 0.5
+/// servers deliver it to every subscriber of the stream, and newer ones read
+/// `"whisper": true` in its metadata and deliver it as a whisper.
 pub fn stream_publication<R>(msg: &StreamMessage, publish: impl FnOnce(Published<'_>, Vec<u8>) -> R) -> R {
-    if msg.meta.as_ref().is_some_and(|m| m.whisper) {
+    if msg.meta.as_ref().is_some_and(|m| m.whisper && !m.whisper_compat_0_5) {
         let cmd = RemoteCommandMessage::whisper(msg);
         let json = crate::gojson::to_vec(&cmd);
         publish(Published::Command(&cmd), json)
@@ -157,7 +160,8 @@ mod tests {
     use crate::common::{PubSubMessage, StreamMessageMetadata, pub_sub_message_from_json};
 
     /// A stream message is published as itself; a whisper as the `whisper`
-    /// command carrying it, which decodes back to the whisper.
+    /// command carrying it, which decodes back to the whisper; with
+    /// `whisper_compat_0_5`, as itself, its metadata saying it is a whisper.
     #[test]
     fn a_whisper_is_published_as_the_whisper_command() {
         let meta = StreamMessageMetadata { exclude_socket: "a".into(), transient: true, ..Default::default() };
@@ -178,10 +182,22 @@ mod tests {
             json
         });
         assert_eq!(
-            r#"{"command":"whisper","payload":{"stream":"s","data":"1","meta":{"exclude_socket":"a","transient":true}}}"#,
+            r#"{"command":"whisper","payload":{"stream":"s","data":"1","meta":{"exclude_socket":"a","transient":true,"whisper":true}}}"#,
             String::from_utf8(json.clone()).unwrap()
         );
         let Ok(PubSubMessage::RemoteCommand(cmd)) = pub_sub_message_from_json(&json) else { panic!("a command") };
-        assert_eq!(Ok(whisper), cmd.to_whisper_message());
+        assert_eq!(Ok(whisper.clone()), cmd.to_whisper_message());
+
+        let mut compat = whisper.clone();
+        compat.meta.as_mut().unwrap().whisper_compat_0_5 = true;
+        let json = stream_publication(&compat, |p, json| {
+            assert!(matches!(p, Published::Stream(_)));
+            json
+        });
+        assert_eq!(
+            r#"{"stream":"s","data":"1","meta":{"exclude_socket":"a","transient":true,"whisper":true}}"#,
+            String::from_utf8(json.clone()).unwrap()
+        );
+        assert_eq!(Ok(PubSubMessage::Stream(whisper)), pub_sub_message_from_json(&json));
     }
 }

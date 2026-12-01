@@ -360,11 +360,15 @@ server reach every subscriber of the stream on every server, because a 0.5 serve
 whisper as a transient broadcast that skips the sender's socket, which no server can tell from
 such a broadcast by the application.
 
-`--whisper_compat_0_5` (`CABBY_WHISPER_COMPAT_0_5=true`, or
-`whisper_compat_0_5 = true` under `[app]`) makes a server publish whispers as Cabby 0.5
-did: as a broadcast to the stream, which every subscriber of the stream receives, on every server,
-the sender aside. Set it on every server, or on the newer servers while 0.5 servers are still
-running. It is a Cabby-only setting, off by default, and has no `ANYCABLE_*` name.
+`--whisper_compat_0_5` (`CABBY_WHISPER_COMPAT_0_5=true`, or `whisper_compat_0_5 = true` under
+`[app]`) is for upgrading from Cabby 0.5. A server with it publishes a whisper in the form 0.5
+servers deliver, a broadcast to the stream that skips the sender's socket, so the clients of 0.5
+servers receive it (there, every subscriber of the stream does). The broadcast carries
+`"whisper": true` in its metadata, which 0.5 servers ignore and newer servers read: with or
+without the setting, a newer server delivers it as any whisper, only to the subscriptions that
+take whispers, never to a Turbo Streams or CableReady subscriber. Set it on the newer servers
+while 0.5 servers are still running, and remove it once the last one is replaced. It is a
+Cabby-only setting, off by default, and has no `ANYCABLE_*` name.
 
 ## Redis TLS
 
