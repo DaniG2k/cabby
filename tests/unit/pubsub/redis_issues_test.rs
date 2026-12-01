@@ -11,10 +11,11 @@
 
 use std::time::{Duration, Instant};
 
+use cabby_core::common::StreamMessage;
 use cabby_testkit::fault_proxy::FaultProxy;
 use cabby_testkit::reference::pubsub::{Subscriber, TestHandler, new_redis_config};
 use cabby_testkit::reference::redis::Config as RedisClientConfig;
-use cabby_testkit::services::{self, RedisScope};
+use cabby_testkit::services::{self, RedisScope, Resp};
 use serde_json::json;
 
 use super::subscriber_test::ShutdownGuard;
@@ -188,4 +189,42 @@ fn deviation_d105_a_stream_subscribed_again_at_once_is_not_left_pending() {
     let payload = json!({"stream": stream, "data": "still live"}).to_string();
     s.scope.publish(&stream, &payload).expect("PUBLISH");
     assert_eq!("still live", s.handler.receive().expect("message").data);
+}
+
+/// regression-for: pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast
+/// note: Broadcasts made before the subscriber shuts down reach Redis: the shutdown sends the publications still queued before it closes the publishing connection. Here the connection to Redis is held (fault proxy frozen) while the broadcasts are made and the shutdown starts, and released 300 ms later.
+#[test]
+fn broadcasts_made_before_shutdown_reach_redis() {
+    let s = setup("pubdrain");
+    let stream = s.scope.name("orders");
+    let mut observer = s.scope.subscriber(&stream).expect("observer subscribed");
+    let sent = ["first", "second", "third"];
+
+    s.proxy.freeze();
+    std::thread::scope(|t| {
+        t.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            s.proxy.thaw();
+        });
+        for data in sent {
+            s.subscriber.0.broadcast(&StreamMessage {
+                stream: stream.clone(),
+                data: data.into(),
+                ..Default::default()
+            });
+        }
+        s.subscriber.0.shutdown().expect("Shutdown");
+    });
+
+    for data in sent {
+        let payload = match observer.read().unwrap_or_else(|e| panic!("{data}: {e:#}")) {
+            Resp::Array(Some(push)) => match push.as_slice() {
+                [_, _, Resp::Bulk(Some(payload))] => payload.clone(),
+                other => panic!("unexpected push {other:?}"),
+            },
+            other => panic!("unexpected reply {other:?}"),
+        };
+        let message: serde_json::Value = serde_json::from_slice(&payload).expect("JSON payload");
+        assert_eq!(data, message["data"], "{message}");
+    }
 }

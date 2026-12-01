@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 401
+      "cases": 402
     },
     "translation": {
       "reviewed": 919,
@@ -30851,6 +30851,15 @@
         "ef995afb:pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast_-_Unsubscribe_-_Broadcast"
       ],
       "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "pubsub::redis_issues_test::broadcasts_made_before_shutdown_reach_redis",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast"
+      ],
+      "reference_status": "unverified",
       "rust_status": "pass"
     },
     {
