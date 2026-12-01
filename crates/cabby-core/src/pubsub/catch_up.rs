@@ -726,14 +726,22 @@ impl Shared {
         self.seeding.notify_all();
     }
 
-    /// Puts `seed` in the queue in the order of their due times, unless the
-    /// queue is full; true when it is the first one due.
+    /// Puts `seed` in the queue in the order of their due times, unless its
+    /// stream waits there already (queued again by a restore while a request
+    /// for it was out) or the queue is full; true when it is the first one
+    /// due.
     fn enqueue(seeds: &mut Seeds, seed: Seed) -> bool {
-        if seeds.waiting.len() >= SEED_QUEUE_LIMIT {
-            seeds.turned_away.count += 1;
-            return false;
+        {
+            let mut st = seed.lane.state();
+            if st.seed_queued {
+                return false;
+            }
+            if seeds.waiting.len() >= SEED_QUEUE_LIMIT {
+                seeds.turned_away.count += 1;
+                return false;
+            }
+            st.seed_queued = true;
         }
-        seed.lane.state().seed_queued = true;
         let at = seeds.waiting.partition_point(|s| s.due <= seed.due);
         seeds.waiting.insert(at, seed);
         at == 0
