@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 398
+      "cases": 400
     },
     "translation": {
       "reviewed": 919,
@@ -27812,6 +27812,15 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::nats_test::a_batch_of_touches_touches_every_session",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/nats_test.go#TestNATSBroker_Sessions"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::nats_test::a_session_state_is_taken_once",
       "relation": "regression",
       "links": [
@@ -28125,6 +28134,15 @@
       "relation": "regression",
       "links": [
         "ef995afb:broker/memory_test.go#TestMemory_FromOffset/With_current_epoch"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::postgres_test::postgres_a_batch_of_touches_touches_every_session",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/nats_test.go#TestNATSBroker_Sessions"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
