@@ -318,6 +318,10 @@ Differences from the AnyCable Go server are listed by ID in
 - A NATS server list without a URL (`--nats_servers=""`, or only blanks and commas) connects to
   `nats://127.0.0.1:4222`, the default. Before, the NATS broker, NATS pub/sub or the NATS
   broadcaster never connected and kept a CPU core busy.
+- NATS pub/sub and the legacy NATS broadcaster kept every message they received while the node
+  was busy, so a node that fell behind used memory without bound. Up to 65,536 messages now wait
+  per connection; further ones are dropped and logged as
+  `the node is not keeping up with NATS messages; dropped messages` (D-NEW).
 
 ### Fixed (new defaults)
 

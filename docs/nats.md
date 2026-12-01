@@ -52,6 +52,13 @@ attempts: a supervisor (systemd, Docker, Kubernetes) then starts it again. `0` a
 holds `max_reconnect_attempts = 5`: with it, a server exits once 5 attempts in a row have failed,
 15 to 30 seconds after it lost NATS. Remove the line, or set it to `-1`, to keep trying.
 
+## A node that falls behind
+
+NATS pub/sub and the legacy NATS broadcaster hand the messages they receive to the node from one
+thread per connection. Up to 65,536 of them wait while the node is busy; further ones are dropped
+and logged, `WRN the node is not keeping up with NATS messages; dropped messages` with
+`dropped=<count>`, at the 1st, 2nd, 4th, 8th, ... drop (deviation D-NEW).
+
 ## The NATS broker's copy of the history
 
 The NATS broker keeps the history of each stream in a JetStream stream. Every server copies the

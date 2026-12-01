@@ -28,13 +28,15 @@
 //! * Incoming messages that reach node code (pub/sub handlers, broadcast
 //!   handlers) are delivered from a dedicated dispatcher thread per client,
 //!   never from a runtime worker, so a slow handler cannot stall NATS I/O and
-//!   handlers may call back into synchronous NATS APIs.
+//!   handlers may call back into synchronous NATS APIs. Behind a slow
+//!   handler, at most [`DISPATCH_QUEUE_CAPACITY`] messages wait; further ones
+//!   are dropped (and logged), as nats.go drops a slow consumer's messages.
 //!
 //! No lock is held across an `.await` or a blocking wait.
 
 use std::borrow::Cow;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -346,36 +348,55 @@ pub(crate) fn next_retry(step: u32) -> Duration {
     Duration::from_secs((left + left * r) as u64)
 }
 
+/// Received messages that may wait for their handler, per connection: a
+/// message that finds the queue full is dropped.
+pub const DISPATCH_QUEUE_CAPACITY: usize = 65_536;
+
 /// A thread delivering incoming messages to synchronous handlers in arrival
-/// order. Dropping the sender (or the dispatcher) stops the thread once the
-/// queue is drained.
+/// order, through a queue of [`DISPATCH_QUEUE_CAPACITY`]: a message that
+/// finds it full is dropped and counted, and the drops are logged (at the
+/// 1st, 2nd, 4th, 8th, ... one). Dropping the sender (or the dispatcher)
+/// stops the thread once the queue is drained.
 pub struct Dispatcher<T: Send + 'static> {
-    tx: mpsc::Sender<T>,
+    tx: tokio::sync::mpsc::Sender<T>,
+    dropped: Arc<AtomicUsize>,
+    log: Logger,
 }
 
 impl<T: Send + 'static> Clone for Dispatcher<T> {
     fn clone(&self) -> Self {
-        Self { tx: self.tx.clone() }
+        Self { tx: self.tx.clone(), dropped: Arc::clone(&self.dropped), log: self.log.clone() }
     }
 }
 
 impl<T: Send + 'static> Dispatcher<T> {
-    pub fn spawn(name: &str, mut handle: impl FnMut(T) + Send + 'static) -> Self {
-        let (tx, rx) = mpsc::channel::<T>();
+    pub fn spawn(name: &str, log: Logger, handle: impl FnMut(T) + Send + 'static) -> Self {
+        Self::with_capacity(name, DISPATCH_QUEUE_CAPACITY, log, handle)
+    }
+
+    fn with_capacity(name: &str, capacity: usize, log: Logger, mut handle: impl FnMut(T) + Send + 'static) -> Self {
+        // Tokio's channel takes memory as messages come, not for its capacity up front.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<T>(capacity);
         std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
-                while let Ok(item) = rx.recv() {
+                while let Some(item) = rx.blocking_recv() {
                     // A panicking handler must not stop delivery.
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(item)));
                 }
             })
             .expect("spawn a NATS dispatcher thread");
-        Self { tx }
+        Self { tx, dropped: Arc::new(AtomicUsize::new(0)), log }
     }
 
+    /// Queues `item` for the handler, without waiting: a full queue drops it.
     pub fn send(&self, item: T) {
-        let _ = self.tx.send(item);
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = self.tx.try_send(item) {
+            let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped.is_power_of_two() {
+                log_warn!(self.log, "the node is not keeping up with NATS messages; dropped messages", "dropped" => dropped);
+            }
+        }
     }
 }
 
@@ -458,7 +479,7 @@ impl Connection {
         let config = config.clone();
         let conn_log = log.clone();
         let client = block_on(async move { connect_watched(&config, conn_log, catch_up, gave_up).await })?;
-        let dispatcher = Dispatcher::spawn(name, on_message);
+        let dispatcher = Dispatcher::spawn(name, log.clone(), on_message);
         let (publications, publications_rx) = tokio::sync::mpsc::channel(PUBLISH_QUEUE_CAPACITY);
         let (control, control_rx) = tokio::sync::mpsc::unbounded_channel();
         runtime().spawn(run_connection(client, control_rx, publications_rx, dispatcher, log));
@@ -756,6 +777,36 @@ mod tests {
             let d = next_retry(step).as_secs();
             assert!((1 << step..1 << (step + 1)).contains(&d), "{step}: {d}");
         }
+    }
+
+    /// While the handler is busy, received messages wait in a queue of
+    /// bounded size: the ones that find it full are dropped and counted, the
+    /// queued ones are handled in order. The queue used to grow without
+    /// bound behind a slow handler.
+    #[test]
+    fn a_dispatcher_drops_messages_past_its_capacity() {
+        let (started_tx, started) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let (handled_tx, handled) = mpsc::channel();
+        let dispatcher = Dispatcher::with_capacity("cabby-test-dispatch", 4, Logger::root(), move |n: u32| {
+            if n == 0 {
+                let _ = started_tx.send(());
+                let _ = released.recv();
+            }
+            let _ = handled_tx.send(n);
+        });
+        dispatcher.send(0);
+        started.recv_timeout(Duration::from_secs(10)).expect("the handler takes the first message");
+
+        for n in 1..=10 {
+            dispatcher.clone().send(n);
+        }
+        let dropped = dispatcher.dropped.load(Ordering::Relaxed);
+        release.send(()).unwrap();
+        drop(dispatcher);
+
+        assert_eq!(vec![0, 1, 2, 3, 4], handled.iter().collect::<Vec<_>>());
+        assert_eq!(6, dropped);
     }
 
     #[test]
