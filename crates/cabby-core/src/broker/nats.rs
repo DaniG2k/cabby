@@ -1074,9 +1074,7 @@ impl Inner {
         loop {
             let in_use = |s: &str| self.tracker.has(s);
             let (res, evicted) = self.jconsumers.fetch(stream, in_use, || self.create_consumer(js, stream)).await;
-            for handle in evicted {
-                self.drop_consumer(js, handle).await;
-            }
+            self.drop_in_background(js, evicted);
             match res {
                 Ok(_) => {
                     self.jconsumers.touch(stream);
@@ -1259,6 +1257,25 @@ impl Inner {
             tokio::time::sleep(Duration::from_millis(100 << attempt.min(6)).min(CONSUMER_RETRY_MAX)).await;
         }
         None
+    }
+
+    /// Drops consumers evicted from the cache: their copies stop now, and
+    /// NATS deletes them in the background, so that no subscriber waits for
+    /// it (one request each).
+    fn drop_in_background(self: &Arc<Self>, js: &Js, evicted: Vec<ConsumerHandle>) {
+        if evicted.is_empty() {
+            return;
+        }
+        for handle in &evicted {
+            handle.task.abort();
+        }
+        let (inner, js) = (Arc::clone(self), js.clone());
+        let task = runtime().spawn(async move {
+            for handle in evicted {
+                inner.drop_consumer(&js, handle).await;
+            }
+        });
+        self.track(task.abort_handle());
     }
 
     async fn drop_consumer(&self, js: &Js, handle: ConsumerHandle) {
