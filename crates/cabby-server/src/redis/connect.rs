@@ -416,6 +416,9 @@ fn cluster_masters(slots: &Value) -> Vec<(String, u16)> {
     masters
 }
 
+/// How many nodes [`NodeCheck::refusals`] probes at a time.
+const PROBES_AT_ONCE: usize = 16;
+
 /// Checks the certificates of a cluster's masters with the rule the `redis`
 /// crate applies; a refused node is reported once per spec
 /// ([`NodeReports`]).
@@ -435,16 +438,22 @@ impl NodeCheck {
         Ok(Some(Arc::new(NodeCheck { spec: spec.clone(), tls, running: AtomicBool::new(false) })))
     }
 
-    /// The first refused node among `nodes`.
-    async fn first_refusal(&self, nodes: &[(String, u16)], name: NodeName) -> Option<Refusal> {
-        for (host, port) in nodes {
-            if let Err(e) = self.spec.tls_handshake(&self.tls, host, *port).await
-                && let Some(r) = refusal(host, *port, name, &e)
-            {
-                return Some(r);
-            }
+    /// The refusal of `host:port`'s certificate, if it is refused.
+    async fn probe(&self, host: &str, port: u16, name: NodeName) -> Option<Refusal> {
+        let e = self.spec.tls_handshake(&self.tls, host, port).await.err()?;
+        refusal(host, port, name, &e)
+    }
+
+    /// The refused nodes among `nodes`, in their order. They are probed
+    /// [`PROBES_AT_ONCE`] at a time, each within the dial timeout, so nodes
+    /// that don't answer delay the check by one timeout, not one each.
+    async fn refusals(&self, nodes: &[(String, u16)], name: NodeName) -> Vec<Refusal> {
+        let mut refused = Vec::new();
+        for batch in nodes.chunks(PROBES_AT_ONCE) {
+            let probes = batch.iter().map(|(host, port)| self.probe(host, *port, name));
+            refused.extend(futures_util::future::join_all(probes).await.into_iter().flatten());
         }
-        None
+        refused
     }
 
     /// The refused masters of the cluster, as a node given in the URL lists
@@ -455,11 +464,7 @@ impl NodeCheck {
         let Ok(slots) = redis::cmd("CLUSTER").arg("SLOTS").query_async::<Value>(&mut conn).await else {
             return Vec::new();
         };
-        let mut refused = Vec::new();
-        for node in cluster_masters(&slots) {
-            refused.extend(self.first_refusal(std::slice::from_ref(&node), NodeName::Announced).await);
-        }
-        refused
+        self.refusals(&cluster_masters(&slots), NodeName::Announced).await
     }
 
     /// Starts a check in the background (one at a time) that logs each
@@ -880,20 +885,22 @@ impl ConnectSpec {
                     })
                     .collect();
                 let refused = match &check {
-                    Some(check) => check.first_refusal(&given, NodeName::Url).await,
+                    Some(check) => check.refusals(&given, NodeName::Url).await.into_iter().next(),
                     None => None,
                 };
                 return Err(refused.map_or(e, RedisError::from));
             }
         };
         if let Some(check) = &check {
-            let refused = check.refused_masters().await;
-            // Before the first connection (at startup) a refused master fails
-            // the connection; afterwards (the cluster changed meanwhile) it is
-            // reported, and the other masters keep serving.
-            match refused.first() {
-                Some(first) if !self.reports.0.connected.load(Ordering::SeqCst) => return Err(first.clone().into()),
-                _ => self.reports.report(refused),
+            if self.reports.0.connected.load(Ordering::SeqCst) {
+                // A reconnect (the cluster may have changed meanwhile): a
+                // refused master is reported from the background, and the
+                // connection serves the other masters without waiting.
+                check.start();
+            } else if let Some(first) = check.refused_masters().await.into_iter().next() {
+                // Before the first connection (at startup) a refused master
+                // fails the connection.
+                return Err(first.into());
             }
         }
         // The `redis` crate sends `CLIENT SETNAME` to every node it is
@@ -1106,6 +1113,29 @@ mod tests {
         assert_eq!("Redis Cluster node h:1: invalid peer certificate: UnknownIssuer", r.unwrap().to_string());
         assert_eq!(None, refusal("h", 1, NodeName::Url, &std::io::ErrorKind::ConnectionRefused.into()));
         assert_eq!(None, refusal("h", 1, NodeName::Url, &io(rustls::Error::HandshakeNotComplete)));
+    }
+
+    /// Nodes that never answer the TLS handshake are probed at once: the
+    /// check takes about one dial timeout, not one per node. Before, they
+    /// were probed one after the other, and every reconnect to a Redis
+    /// Cluster waited for that.
+    #[test]
+    fn nodes_are_probed_at_once() {
+        let mut config = super::super::RedisConfig::new();
+        config.url = "rediss://127.0.0.1:1?dial_timeout=300ms".into();
+        let check = NodeCheck::new(&config.connect_spec().unwrap()).unwrap().expect("TLS is verified");
+        // Each accepts connections (the system does) and never answers.
+        let silent: Vec<std::net::TcpListener> =
+            (0..4).map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+        let nodes: Vec<(String, u16)> =
+            silent.iter().map(|l| ("127.0.0.1".to_owned(), l.local_addr().unwrap().port())).collect();
+
+        let started = std::time::Instant::now();
+        let refused =
+            wait_on(Duration::from_secs(10), async move { check.refusals(&nodes, NodeName::Announced).await });
+
+        assert_eq!(Some(0), refused.map(|r| r.len()), "a timeout is not a refusal");
+        assert!(started.elapsed() < Duration::from_millis(900), "{:?}", started.elapsed());
     }
 
     #[test]
