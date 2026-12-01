@@ -676,13 +676,8 @@ fn subscribe_command_from_get_request(req: &Request) -> Result<Option<Message>, 
         let delimiter = LAST_ID_DELIMITER.as_bytes()[0];
         let parts: Vec<&[u8]> = last_id.splitn(3, |b| *b == delimiter).collect();
         if let [offset, epoch, stream] = parts[..] {
-            let offset = String::from_utf8_lossy(offset);
-            let offset: u64 = offset.parse().map_err(|e: std::num::ParseIntError| {
-                Error(format!(
-                    "failed to parse last event id: {}, cause: {}",
-                    String::from_utf8_lossy(last_id),
-                    go_parse_error("ParseUint", &offset, &e)
-                ))
+            let offset = parse_uint(&String::from_utf8_lossy(offset)).map_err(|cause| {
+                Error(format!("failed to parse last event id: {}, cause: {cause}", String::from_utf8_lossy(last_id)))
             })?;
             let stream = std::str::from_utf8(stream)
                 .map_err(|_| Error("header \"Last-Event-ID\" names a stream that is not valid UTF-8".to_owned()))?;
@@ -705,6 +700,15 @@ fn subscribe_command_from_get_request(req: &Request) -> Result<Option<Message>, 
     }
 
     Ok(Some(msg))
+}
+
+/// Go `strconv.ParseUint(s, 10, 64)`, with Go's error text: digits only (no
+/// sign, which Rust's integer parsing takes).
+pub(crate) fn parse_uint(s: &str) -> Result<u64, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("strconv.ParseUint: parsing {s:?}: invalid syntax"));
+    }
+    s.parse().map_err(|e: std::num::ParseIntError| go_parse_error("ParseUint", s, &e))
 }
 
 /// Go's `strconv` error text for a failed integer parse.
@@ -1451,6 +1455,23 @@ mod tests {
         let cmd = subscribe_command_from_get_request(&req).unwrap().unwrap();
         let pos = &cmd.history.streams["café"];
         assert_eq!((1, "EPOCH"), (pos.offset, pos.epoch.as_str()));
+    }
+
+    /// The offset of a `Last-Event-ID` is digits only (Go `strconv.ParseUint`):
+    /// a sign is invalid syntax.
+    #[test]
+    fn last_event_id_offset_is_digits_only() {
+        for offset in ["+5", "-5", " 5", ""] {
+            let mut req = get("/?stream=s", &[]);
+            let id = format!("{offset}/EPOCH/s");
+            req.headers_mut().insert("last-event-id", http::HeaderValue::from_str(&id).unwrap());
+            assert_eq!(
+                format!(
+                    "failed to parse last event id: {id}, cause: strconv.ParseUint: parsing {offset:?}: invalid syntax"
+                ),
+                subscribe_command_from_get_request(&req).unwrap_err().0
+            );
+        }
     }
 
     /// Pins D-149: a `Last-Event-ID` whose stream part is not valid UTF-8

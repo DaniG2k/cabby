@@ -203,15 +203,6 @@ pub fn encode_offset(offset: u64, epoch: &str) -> String {
     format!("{offset}{OFFSET_SEPARATOR}{epoch}")
 }
 
-/// Go `strconv.ParseUint(s, 10, 64)` with its error text.
-fn parse_uint(s: &str) -> Result<u64, DsError> {
-    let syntax = || DsError(format!("strconv.ParseUint: parsing {s:?}: invalid syntax"));
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(syntax());
-    }
-    s.parse().map_err(|_| DsError(format!("strconv.ParseUint: parsing {s:?}: value out of range")))
-}
-
 /// Decodes an opaque offset into `(offset, epoch)`; the reserved offsets `""`, `"0"`,
 /// `"-1"` and `"now"` decode as `(0, "")`.
 pub fn decode_offset(offset: &str) -> Result<(u64, String), DsError> {
@@ -220,7 +211,7 @@ pub fn decode_offset(offset: &str) -> Result<(u64, String), DsError> {
     }
 
     let mut parts = offset.split(OFFSET_SEPARATOR);
-    let number = parse_uint(parts.next().unwrap_or_default())?;
+    let number = sse::parse_uint(parts.next().unwrap_or_default()).map_err(DsError)?;
     let epoch = parts.next().unwrap_or_default().to_owned();
     Ok((number, epoch))
 }
