@@ -613,3 +613,57 @@ impl Session {
         self.sync(engine, all).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::redis::RedisConfig;
+
+    struct Ignore;
+
+    impl Sink for Ignore {
+        fn message(&self, _channel: &str, _payload: &[u8]) {}
+    }
+
+    fn settings() -> Settings {
+        Settings {
+            primary: "primary".into(),
+            max_reconnect_attempts: i64::MAX,
+            connected_msg: "connected",
+            reconnected_msg: "reconnected",
+            exhausted_error: "attempts exceeded",
+            subscribe_failed: "failed to subscribe",
+            lost: &[],
+            log: Logger::default(),
+            activations: None,
+            prefix: ChannelPrefix::default(),
+            catch_up: None,
+        }
+    }
+
+    /// Connections to a port nothing listens on: every attempt fails at once.
+    fn unreachable() -> ConnectSpec {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        RedisConfig { url: format!("redis://{closed}"), ..RedisConfig::new() }.connect_spec().unwrap()
+    }
+
+    /// An owner dropped without `shutdown` (a server whose start fails after
+    /// pub/sub started, say) stops its engine: the engine lets go of the sink
+    /// (and the node behind it) and makes no more connection attempts.
+    #[test]
+    fn dropping_the_handle_stops_the_engine() {
+        let subscriptions = Subscriptions::new(settings());
+        subscriptions.subscribe("primary");
+        let sink: Arc<dyn Sink> = Arc::new(Ignore);
+        let held = Arc::downgrade(&sink);
+        subscriptions.start(unreachable(), sink, Box::new(|_| {}));
+        drop(subscriptions);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while held.strong_count() > 0 {
+            assert!(Instant::now() < deadline, "the engine still runs");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
