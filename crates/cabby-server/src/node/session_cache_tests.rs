@@ -1113,3 +1113,25 @@ fn a_session_disconnecting_meanwhile_is_restored() {
     assert_eq!(ALICE, restored.session.get_identifiers());
     assert_eq!([1, 0], rig.restore_counters());
 }
+
+/// A client whose connection drops while its session is being restored,
+/// before it was welcomed under a new id, comes back with the same id: the
+/// restore puts the entry it took back, and the next connection restores it.
+#[test]
+fn a_restore_whose_client_leaves_before_its_welcome_leaves_the_session_restorable() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+    rig.drop_connection(&alice);
+
+    let leaving = rig.client("alice-2", None, Some("alice-1"));
+    let session = leaving.session.clone();
+    // Runs once the entry is taken.
+    *lock(&rig.broker.on_restore) = Some(Box::new(move || session.disconnect("", CLOSE_ABNORMAL_CLOSURE)));
+    assert_eq!(None, rig.node.authenticate(&leaving.session, &[]).expect("authenticate"));
+    assert_eq!(1, rig.app.authentications(), "alice's own only: the client has gone");
+
+    let (restored, first) = rig.connect("alice-3", None, Some("alice-1"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-3","restored":true,"restored_ids":["chat"]}"#, first);
+    assert_eq!(ALICE, restored.session.get_identifiers());
+    assert_eq!([1, 0], rig.restore_counters());
+}
