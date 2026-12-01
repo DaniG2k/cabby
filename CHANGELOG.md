@@ -343,6 +343,10 @@ Differences from the AnyCable Go server are listed by ID in
   active again: every subscription to it on that server waited 1 second and logged `pub/sub
   subscription is not active yet`, until the stream lost its last client again or the connection to
   Redis was lost. Such a stream is now active at once (D-105).
+- A Redis pub/sub subscriber or `redis` broadcaster dropped without being shut down, as when an
+  embedded server's start fails after pub/sub started, now closes its connection to Redis. Before,
+  the connection stayed open, was made again whenever it was lost, and kept the node in memory for
+  the life of the process.
 
 ### Fixed (new defaults)
 

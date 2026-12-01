@@ -96,8 +96,13 @@ pub(crate) struct Settings {
     pub catch_up: Option<Arc<CatchUp>>,
 }
 
-/// A handle to a subscription engine.
+/// A handle to a subscription engine; dropping it stops the engine.
 pub(crate) struct Subscriptions {
+    shared: Arc<Shared>,
+}
+
+/// What the handle and the engine share.
+struct Shared {
     settings: Settings,
     desired: Mutex<HashSet<String>>,
     /// A connection is up and subscribes new desired channels; written with
@@ -114,7 +119,7 @@ type Fatal = Box<dyn Fn(String) + Send + Sync>;
 impl Subscriptions {
     pub(crate) fn new(settings: Settings) -> Arc<Self> {
         let (tx, rx) = unbounded_channel();
-        Arc::new(Self {
+        let shared = Arc::new(Shared {
             settings,
             desired: Mutex::new(HashSet::new()),
             live: AtomicBool::new(false),
@@ -122,40 +127,64 @@ impl Subscriptions {
             rx: Mutex::new(Some(rx)),
             stop: CancellationToken::new(),
             finished: Signal::default(),
-        })
-    }
-
-    fn desired(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
-        self.desired.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn is_desired(&self, channel: &str) -> bool {
-        self.desired().contains(channel)
+        });
+        Arc::new(Self { shared })
     }
 
     /// Wants `channel` subscribed (idempotent); false if it already was.
     pub(crate) fn subscribe(&self, channel: &str) -> bool {
-        let mut desired = self.desired();
+        let mut desired = self.shared.desired();
         let added = desired.insert(channel.to_owned());
         if added {
             // Without a connection nothing is coming soon: the channel is
             // subscribed with every other one once connected.
-            if self.live.load(Ordering::Acquire) {
-                self.requested(channel);
+            if self.shared.live.load(Ordering::Acquire) {
+                self.shared.requested(channel);
             }
-            let _ = self.tx.send(channel.to_owned());
+            let _ = self.shared.tx.send(channel.to_owned());
         }
         added
     }
 
     /// Wants `channel` released (idempotent); false if it was not wanted.
     pub(crate) fn unsubscribe(&self, channel: &str) -> bool {
-        let removed = self.desired().remove(channel);
+        let removed = self.shared.desired().remove(channel);
         if removed {
-            self.settled(channel);
-            let _ = self.tx.send(channel.to_owned());
+            self.shared.settled(channel);
+            let _ = self.shared.tx.send(channel.to_owned());
         }
         removed
+    }
+
+    /// Starts the engine (once); `on_fatal` gets the error that stops it.
+    pub(crate) fn start(&self, spec: ConnectSpec, sink: Arc<dyn Sink>, on_fatal: Fatal) {
+        let Some(rx) = self.shared.rx.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let engine = Engine { shared: Arc::clone(&self.shared), spec, sink, on_fatal, rx, attempt: 0 };
+        connect::runtime().spawn(engine.run());
+    }
+
+    /// Stops the engine and waits (up to `timeout`) until its connection is closed.
+    pub(crate) fn shutdown(&self, timeout: Duration) {
+        self.shared.stop.cancel();
+        if self.shared.rx.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            self.shared.finished.wait(timeout);
+        }
+    }
+}
+
+impl Drop for Subscriptions {
+    fn drop(&mut self) {
+        self.shared.stop.cancel();
+    }
+}
+
+impl Shared {
+    fn desired(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.desired.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_desired(&self, channel: &str) -> bool {
+        self.desired().contains(channel)
     }
 
     fn requested(&self, channel: &str) {
@@ -188,21 +217,6 @@ impl Subscriptions {
         }
     }
 
-    /// Starts the engine (once); `on_fatal` gets the error that stops it.
-    pub(crate) fn start(self: &Arc<Self>, spec: ConnectSpec, sink: Arc<dyn Sink>, on_fatal: Fatal) {
-        let Some(rx) = self.rx.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-        let engine = Engine { shared: Arc::clone(self), spec, sink, on_fatal, rx, attempt: 0 };
-        connect::runtime().spawn(engine.run());
-    }
-
-    /// Stops the engine and waits (up to `timeout`) until its connection is closed.
-    pub(crate) fn shutdown(&self, timeout: Duration) {
-        self.stop.cancel();
-        if self.rx.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            self.finished.wait(timeout);
-        }
-    }
-
     fn log(&self, level: Level, msg: &str, channel: Option<&str>) {
         if !cabby_core::logger::enabled(level) {
             return;
@@ -219,14 +233,8 @@ impl Subscriptions {
     }
 }
 
-impl Drop for Subscriptions {
-    fn drop(&mut self) {
-        self.stop.cancel();
-    }
-}
-
 struct Engine {
-    shared: Arc<Subscriptions>,
+    shared: Arc<Shared>,
     spec: ConnectSpec,
     sink: Arc<dyn Sink>,
     on_fatal: Fatal,
