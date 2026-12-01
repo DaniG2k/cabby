@@ -69,10 +69,11 @@ struct Scanner {
 }
 
 impl Scanner {
-    fn push(&mut self, p: Parse) -> Result<(), String> {
+    /// Go `pushParseState`: `c` is the bracket that opens the new level.
+    fn push(&mut self, c: u8, p: Parse) -> Result<(), String> {
         self.stack.push(p);
         if self.stack.len() > MAX_DEPTH {
-            return Err("exceeded max depth".to_owned());
+            return Err(invalid(c, "exceeded max depth"));
         }
         Ok(())
     }
@@ -86,11 +87,11 @@ impl Scanner {
         self.state = match c {
             c if is_space(c) => return Ok(()),
             b'{' => {
-                self.push(Parse::ObjectKey)?;
+                self.push(c, Parse::ObjectKey)?;
                 State::BeginStringOrEmpty
             }
             b'[' => {
-                self.push(Parse::ArrayValue)?;
+                self.push(c, Parse::ArrayValue)?;
                 State::BeginValueOrEmpty
             }
             b'"' => State::InString,
@@ -278,7 +279,21 @@ pub fn syntax_error(raw: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::syntax_error;
+    use super::{MAX_DEPTH, syntax_error};
+
+    /// Nesting past Go's limit fails with the scanner's text, which names the
+    /// bracket that went one level too deep. Before, the text lacked its
+    /// `invalid character '['` part.
+    #[test]
+    fn nesting_past_the_limit_names_the_character() {
+        let arrays = "[".repeat(MAX_DEPTH + 1);
+        let objects = "{\"a\":".repeat(MAX_DEPTH + 1);
+        let at_the_limit = format!("{}{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+
+        assert_eq!(Some("invalid character '[' exceeded max depth".to_owned()), syntax_error(arrays.as_bytes()));
+        assert_eq!(Some("invalid character '{' exceeded max depth".to_owned()), syntax_error(objects.as_bytes()));
+        assert_eq!(None, syntax_error(at_the_limit.as_bytes()));
+    }
 
     #[test]
     fn reports_go_scanner_errors() {
