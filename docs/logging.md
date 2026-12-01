@@ -69,6 +69,9 @@ client path adds one.
 | D-056 | `failed to handle incoming message` with `error="too many deeply nested messages in progress"` for a deep message dropped at the cap |
 | D-137 | a session's lines name a valid `X-Request-ID` as `request_id=` after `sid=`, which the server generated (with `--request_id_as_session_id`, the header is the `sid` and nothing is added) |
 | D-140 | an unsubscribe with no presence to remove logs `DBG no presence to remove`, not `ERR failed to remove presence` |
+| D-161 | `no subprotocol negotiated` masks the token of a `cabby-token.` or `anycable-token.` entry in `client=` |
+| D-162 | with every origin allowed, a startup warning outside the public mode, and a longer public mode warning |
+| D-163 | without authorization, the broadcast endpoint and the API are announced at warn level, with what they accept |
 
 Lines Cabby logs that Go does not, all recorded: the D-003 Redis resubscription warnings,
 D-044's `embedded NATS server exited unexpectedly`, D-052's publishing failures and
@@ -79,7 +82,7 @@ panic message; a Go process ends at the panic), and D-151's
 that fails, and D-152's
 `JetStream consumer failed, creating it again`, `JetStream stream is gone, creating it again`,
 `JetStream stream was made again, copying it from its start`, the warning about messages NATS
-no longer has, and `failed to add message to JetStream stream` (error), and the startup warning
+no longer has, and `failed to add message to JetStream stream` (error), and D-162's startup warning
 `allowed_origins allows every origin: ...` (`context=config`) when the WebSocket endpoint accepts
 every origin outside the public mode.
 
@@ -118,7 +121,7 @@ call sites are found by the message text (`grep -rn '"<message>"' crates`).
 
 | Go call site | Level | Message | Cabby call site | Status | Note |
 |---|---|---|---|---|---|
-| `api/server.go:114` | INF | `Handle API requests at %s%s (%s)` | `crates/cabby-server/src/cli/runner.rs` (`api_announcement`) | matched (level and text differ without authorization) | without authorization: WRN, followed by `: anyone who can reach it can broadcast to any stream, disconnect clients and read presence; set --api_secret or --secret to require authorization` |
+| `api/server.go:114` | INF | `Handle API requests at %s%s (%s)` | `crates/cabby-server/src/cli/runner.rs` (`api_announcement`) | matched (D-163; level and text differ without authorization) | without authorization: WRN, followed by `: anyone who can reach it can broadcast to any stream, disconnect clients and read presence; set --api_secret or --secret to require authorization` |
 | `api/server.go:168` | DBG | `invalid request method` | `crates/cabby-server/src/api.rs:317`, `crates/cabby-server/src/api.rs:352`, `crates/cabby-server/src/pusher.rs:1209` | matched |  |
 | `api/server.go:186` | DBG | `request body is too large` | `crates/cabby-server/src/api.rs:334`, `crates/cabby-server/src/pusher.rs:1274`, `crates/cabby-server/src/broadcast.rs:202`, `crates/cabby-server/src/broadcast.rs:230` | matched |  |
 | `api/server.go:191` | ERR | `failed to read request body` | `crates/cabby-server/src/pusher.rs:1278`, `crates/cabby-server/src/server/mounts.rs:61`, `crates/cabby-server/src/broadcast.rs:236` | matched |  |
@@ -127,7 +130,7 @@ call sites are found by the message text (`grep -rn '"<message>"' crates`).
 | `api/server.go:222` | DBG | `invalid path for get users` | `crates/cabby-server/src/api.rs:361`, `crates/cabby-server/src/pusher.rs:1395` | matched |  |
 | `api/server.go:238` | DBG | `failed to get presence info` | `crates/cabby-server/src/api.rs:369`, `crates/cabby-server/src/api.rs:375`, `crates/cabby-server/src/pusher.rs:1417` | matched |  |
 | `broadcast/http.go:130` | INF | `auto-generated authorization secret from the application secret` | `crates/cabby-server/src/rpc/mod.rs:415`, `crates/cabby-server/src/broadcast.rs:175` | matched |  |
-| `broadcast/http.go:180` | INF | `Accept broadcast requests at %s%s (%s)` | `crates/cabby-server/src/broadcast.rs` (`announcement`) | matched (level and text differ without authorization) | without authorization: WRN, followed by `: anyone who can reach it can broadcast to any stream and disconnect clients; set --broadcast_key or --secret to require authorization` |
+| `broadcast/http.go:180` | INF | `Accept broadcast requests at %s%s (%s)` | `crates/cabby-server/src/broadcast.rs` (`announcement`) | matched (D-163; level and text differ without authorization) | without authorization: WRN, followed by `: anyone who can reach it can broadcast to any stream and disconnect clients; set --broadcast_key or --secret to require authorization` |
 | `broadcast/http.go:216` | DBG | `invalid request method` | `crates/cabby-server/src/api.rs:317`, `crates/cabby-server/src/api.rs:352`, `crates/cabby-server/src/pusher.rs:1209` | matched |  |
 | `broadcast/http.go:237` | DBG | `request body is too large` | `crates/cabby-server/src/api.rs:334`, `crates/cabby-server/src/pusher.rs:1274`, `crates/cabby-server/src/broadcast.rs:202`, `crates/cabby-server/src/broadcast.rs:230` | matched |  |
 | `broadcast/http.go:242` | ERR | `failed to read request body` | `crates/cabby-server/src/pusher.rs:1278`, `crates/cabby-server/src/server/mounts.rs:61`, `crates/cabby-server/src/broadcast.rs:236` | matched |  |
@@ -177,7 +180,7 @@ call sites are found by the message text (`grep -rn '"<message>"' crates`).
 | `cli/cli.go:170` | INF | `Starting %s %s%s (pid: %d, open file limit: %s, gomaxprocs: %d)` | `crates/cabby-server/src/cli/runner.rs:304` | matched (D-035) | the start line names Cabby |
 | `cli/cli.go:173` | INF | `Using configuration from file: %s` | `crates/cabby-server/src/cli/runner.rs:313` | matched |  |
 | `cli/cli.go:176` | WRN | `Unknown keys in configuration file (ignored): %s` | `crates/cabby-server/src/cli/runner.rs:318` | matched |  |
-| `cli/cli.go:181` | WRN | `Server is running in the public mode` | `crates/cabby-server/src/cli/runner.rs` (`PUBLIC_MODE_WARNING`) | matched (text differs) | when every origin is allowed, the line adds `; allowed_origins allows every origin, so pages on any site can open WebSocket connections too (set allowed_origins to limit them)` |
+| `cli/cli.go:181` | WRN | `Server is running in the public mode` | `crates/cabby-server/src/cli/runner.rs` (`PUBLIC_MODE_WARNING`) | matched (D-162; text differs) | when every origin is allowed, the line adds `; allowed_origins allows every origin, so pages on any site can open WebSocket connections too (set allowed_origins to limit them)` |
 | `cli/cli.go:185` | WRN | `Redis server TLS certificate is not verified; set --redis_tls_verify=true to enable ver...` | `crates/cabby-server/src/cli/runner.rs:961` | matched (D-081, D-138) | only with `--redis_tls_verify=false`: Cabby verifies by default |
 | `cli/cli.go:206` | INF | `Handle WebSocket connections at %s%s` | `crates/cabby-server/src/cli/runner.rs:360` | matched |  |
 | `cli/cli.go:227` | INF | `Handle Pusher WebSocket connections at %s%s` | `crates/cabby-server/src/cli/runner.rs:823` | matched |  |
@@ -423,7 +426,7 @@ call sites are found by the message text (`grep -rn '"<message>"' crates`).
 | `telemetry/telemetry.go:175` | DBG | `telemetry authenticated failed` | — | n/a | removed with telemetry (D-058) |
 | `telemetry/telemetry.go:180` | DBG | `telemetry request failed` | — | n/a | removed with telemetry (D-058) |
 | `ws/handler.go:31` | DBG | `WebSocket connection upgrade failed` | `crates/cabby-server/src/ws/handler.rs:125`, `crates/cabby-server/src/ws/handler.rs:192` | matched |  |
-| `ws/handler.go:52` | DBG | `no subprotocol negotiated` | `crates/cabby-server/src/ws/handler.rs:216` | matched (value differs) | `client=` masks the token of a `cabby-token.`/`anycable-token.` entry (`cabby-token.ey***Iz`) |
+| `ws/handler.go:52` | DBG | `no subprotocol negotiated` | `crates/cabby-server/src/ws/handler.rs:216` | matched (D-161; value differs) | `client=` masks the token of a `cabby-token.`/`anycable-token.` entry (`cabby-token.ey***Iz`) |
 | `ws/handler.go:57` | DBG | `WebSocket session established` | `crates/cabby-server/src/ws/handler.rs:214` | matched |  |
 | `ws/handler.go:59` | DBG | `WebSocket session completed` | `crates/cabby-server/src/ws/handler.rs:217` | matched |  |
 | `ws/handler.go:63` | ERR | `WebSocket session failed` | `crates/cabby-server/src/ws/handler.rs:220` | matched |  |

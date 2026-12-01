@@ -2566,7 +2566,8 @@ mod tests {
     }
 
     /// Pins D-061: the help footer names every Cabby-only variable, the flags
-    /// that have no `ANYCABLE_*` name (D-065, D-069, D-115, D-133, D-137).
+    /// that have no `ANYCABLE_*` name (D-065, D-069, D-115, D-133, D-137, D-154,
+    /// D-155, D-160).
     #[test]
     fn deviation_d061_cabby_only_variables_are_named_in_help() {
         let cabby_only: Vec<String> = definitions(&Config::new())

@@ -20,8 +20,8 @@
       "pass": 934
     },
     "rust": {
-      "pass": 964,
-      "retired": 1
+      "pass": 963,
+      "retired": 2
     },
     "rust_only": {
       "cases": 396
@@ -9302,7 +9302,7 @@
       ],
       "translation_status": "reviewed",
       "reference_status": "pass",
-      "rust_status": "pass",
+      "rust_status": "retired",
       "evidence": [
         "compat/baseline/conformance/test-conformance-broker-redis.log (pass)"
       ]
@@ -16740,9 +16740,9 @@
       "description": "",
       "notes": [
         "[src] on Go, subscribeSessionToStream uses node.Authenticated (hub.AddSession; both backends mark the session connected), RestoreFromCache (subscriptions), hub.SubscribeSession is the upstream call on node.hub (read by reflection), and the node's legacy broker kept by the bridge (node.broker.Subscribe).",
+        "[src] the receiving subscription's whisper stream is set, as Cabby delivers a whisper only to subscriptions that take whispers on its stream.",
         "[src] configures the whisper stream first, as the preceding upstream subtest leaves it, so RemoveChannelState removes a real stream.",
-        "[src] on Go, subscribeSessionToStream uses node.Authenticated, RestoreFromCache, hub.SubscribeSession is the upstream call on node.hub (read by reflection), and the node's legacy broker kept by the bridge.",
-        "[src] the receiving subscription's whisper stream is set, as Cabby delivers a whisper only to subscriptions that take whispers on its stream."
+        "[src] on Go, subscribeSessionToStream uses node.Authenticated, RestoreFromCache, hub.SubscribeSession is the upstream call on node.hub (read by reflection), and the node's legacy broker kept by the bridge."
       ],
       "rust_cases": [
         "node::node_test::test_whisper::when_whispering_stream_is_configured_for_sending_subscription",

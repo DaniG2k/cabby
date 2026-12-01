@@ -107,7 +107,8 @@ Differences from the AnyCable Go server are listed by ID in
   responses, long polls and requests being read or answered are not. With `--max-conn`, idle
   connections no longer hold every slot until their clients go away. 620 s is above the idle
   timeout load balancers use for backend connections (60 s for AWS ALB and nginx, 600 s for Google
-  Cloud), so they close an idle connection first. The dedicated metrics server keeps its 60 s.
+  Cloud), so they close an idle connection first. The dedicated metrics server keeps its 60 s
+  (D-160).
 
   Who is affected: clients or load balancers that keep a connection to Cabby idle for more than
   620 s and then send another request on it without handling a closed connection, and load
@@ -144,8 +145,7 @@ Differences from the AnyCable Go server are listed by ID in
   subscription of the same name, or an application channel streaming from the stream without
   whispers, received it as if the server had broadcast it. Between servers a whisper now travels
   as the remote command `whisper` on the stream's channel, and every server delivers it by the
-  same rule
-  ([`docs/configuration.md`](docs/configuration.md#whispers)).
+  same rule (D-155, [`docs/configuration.md`](docs/configuration.md#whispers)).
 
   Who is affected: applications whose clients read whispers through a subscription that does not
   take whispers itself, such as a channel that streams from a stream other clients whisper to
@@ -172,9 +172,9 @@ Differences from the AnyCable Go server are listed by ID in
   the streams secret or `--secret`; before, `none` was the key itself, so names signed with the
   string `none` were accepted. `--api_secret=none` (`CABBY_API_SECRET`, `secret` under `[api]`)
   stops the server at startup naming the flag; before, `POST /api/publish` took
-  `Authorization: Bearer none`. Who is affected: setups that signed names or API requests with
-  the literal key `none`; give those a real key. `docs/configuration.md` lists every setting
-  `none` applies to ([Secrets and `none`](docs/configuration.md#secrets-and-none)).
+  `Authorization: Bearer none` (D-158). Who is affected: setups that signed names or API
+  requests with the literal key `none`; give those a real key. `docs/configuration.md` lists every
+  setting `none` applies to ([Secrets and `none`](docs/configuration.md#secrets-and-none)).
 - The Postgres broker (`--broker=postgres`) gives each stream an epoch of its own, stored in a new
   `epoch` column of `cabby_streams`. The first upgraded server to start adds the column; with
   `--postgres_auto_migrate=false`, run the statement in
@@ -186,14 +186,14 @@ Differences from the AnyCable Go server are listed by ID in
   `anycable-token.<jwt>` entry in the client's `Sec-WebSocket-Protocol` header, as the log filter
   masks other secrets (`client="actioncable-v1-json, cabby-token.ey***Iz"`); before, the whole
   header was written, token included. The protocol names and the other entries are logged as
-  sent. With `CABBY_FILTER_LOGS=false` the header is logged unmasked.
+  sent. With `CABBY_FILTER_LOGS=false` the header is logged unmasked (D-161).
 - When the WebSocket endpoint accepts every origin (`allowed_origins` empty, the default, or with a
   `*` entry), startup logs a warning that pages on any site can open WebSocket connections in a
   user's browser, with the user's cookies, naming the setting: `WRN allowed_origins allows every
   origin: ... Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your application's
   origins to silence this warning context=config`. With `--public`, the public mode warning says
   it instead of a second line. No default changes
-  ([`docs/configuration.md`](docs/configuration.md#allowed-origins)).
+  (D-162, [`docs/configuration.md`](docs/configuration.md#allowed-origins)).
 - Without a secret, the HTTP broadcast endpoint and the API are announced at warn level, with what
   they accept: `WRN Accept broadcast requests at http://0.0.0.0:8090/_broadcast (no authorization):
   anyone who can reach it can broadcast to any stream and disconnect clients; set --broadcast_key
@@ -201,7 +201,7 @@ Differences from the AnyCable Go server are listed by ID in
   anyone who can reach it can broadcast to any stream, disconnect clients and read presence; set
   --api_secret or --secret to require authorization`. Before, both were info lines ending in
   `(no authorization)`. With authorization the lines are unchanged. No default changes
-  ([`docs/configuration.md`](docs/configuration.md#endpoints-without-a-secret)).
+  (D-163, [`docs/configuration.md`](docs/configuration.md#endpoints-without-a-secret)).
 - A session is restored once, and only after it has gone. With the extended protocol and a
   broker that keeps sessions, a restore (`?sid=`, `X-Cabby-Restore-Sid`,
   `X-AnyCable-Restore-Sid`) now takes the session's state from the cache: a later connection with
@@ -213,7 +213,7 @@ Differences from the AnyCable Go server are listed by ID in
   restore as before, since a server disconnects its sessions when it stops. A server killed
   without disconnecting its sessions leaves them unrestorable until `--sessions_ttl` passes: their
   clients get new sessions, and history requests still bring back what they missed
-  ([`docs/configuration.md`](docs/configuration.md#session-restore)).
+  (D-156, [`docs/configuration.md`](docs/configuration.md#session-restore)).
 - The application's first join on a subscription replaces presence the client set there. A
   client that joined a stream's presence with its own `join`, on a channel that enables presence,
   before the application joined it, kept the id it chose: the application's join failed (`WRN
@@ -222,7 +222,7 @@ Differences from the AnyCable Go server are listed by ID in
   application's join removes the client's presence (members get its `leave` when the session was
   its user's last) and adds the application's (members get its `join`), in that order, with the
   memory, SQLite and Redis brokers (across servers with Redis). A later application join with
-  another id is refused as before.
+  another id is refused as before (D-157).
 
 ### Fixed
 
@@ -278,7 +278,8 @@ Differences from the AnyCable Go server are listed by ID in
   that start with `private-` (including `private-encrypted-`) or `presence-` are refused on
   WebSocket and SSE `$pubsub` subscriptions and Durable Streams reads; before, a client could
   subscribe to `private-orders` without a signature, receive that Pusher private channel's events
-  and whisper into it. Signed names of that form are accepted as before. `docs/configuration.md`
+  and whisper into it. Signed names of that form are accepted as before (D-159).
+  `docs/configuration.md`
   says what public streams allow ([Public streams](docs/configuration.md#public-streams)).
 
 ### Fixed (new defaults)
