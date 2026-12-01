@@ -1045,7 +1045,7 @@ mod tests {
 
     use super::*;
     use crate::broker::{Cacheable, Config, Memory, PresenceInfoOptions, SystemClock};
-    use crate::common::{PresenceEvent, PresenceInfo};
+    use crate::common::{PresenceEvent, PresenceInfo, StreamMessageMetadata, WHISPER_COMMAND};
 
     fn msg(epoch: &str, offset: u64) -> StreamMessage {
         StreamMessage { stream: "s".into(), epoch: epoch.into(), offset, ..Default::default() }
@@ -1319,7 +1319,8 @@ mod tests {
         }
     }
 
-    /// The node: records what it is handed, as (stream, data).
+    /// The node: records what it is handed, as (stream, data), a whisper's
+    /// data marked as such.
     struct Node {
         broker: Option<Arc<SharedBroker>>,
         handed: Mutex<Vec<(String, String)>>,
@@ -1327,9 +1328,18 @@ mod tests {
 
     impl Handler for Node {
         fn broadcast(&self, msg: &StreamMessage) {
-            lock(&self.handed).push((msg.stream.clone(), msg.data.clone()));
+            let whisper = msg.meta.as_ref().is_some_and(|m| m.whisper);
+            let data = if whisper { format!("{} (whisper)", msg.data) } else { msg.data.clone() };
+            lock(&self.handed).push((msg.stream.clone(), data));
         }
-        fn execute_remote_command(&self, _cmd: &RemoteCommandMessage) {}
+        /// Delivers the whisper of a whisper command, as the node does.
+        fn execute_remote_command(&self, cmd: &RemoteCommandMessage) {
+            if cmd.command == WHISPER_COMMAND
+                && let Ok(msg) = cmd.to_whisper_message()
+            {
+                self.broadcast(&msg);
+            }
+        }
         fn shared_history(&self) -> Option<Arc<dyn Broker>> {
             self.broker.clone().map(|b| b as Arc<dyn Broker>)
         }
@@ -1587,6 +1597,36 @@ mod tests {
         f.wait_handed("s", &["1", "1", "2"]);
         f.live("s", "3");
         f.wait_handed("s", &["1", "1", "2", "3"]);
+    }
+
+    /// A whisper from another server arrives as the `whisper` command on its
+    /// stream's channel (D-155): while the stream is caught up it is held
+    /// with the stream's messages and handed over in the order they arrived,
+    /// still a whisper; afterwards it goes straight on. It used to reach the
+    /// node at once, ahead of the messages held before it. (A whisper has no
+    /// offset: messages the read delivers come before every held one.)
+    #[test]
+    fn a_whisper_command_keeps_its_place_among_the_held_messages() {
+        let f = Fixture::manual();
+        f.follow("s");
+        f.catch_up.lost();
+        f.restore();
+        let mut reader = f.start_read().expect("the stream is read");
+        reader.read_history();
+        let whisper = |data: &str| {
+            let meta = StreamMessageMetadata { exclude_socket: "sender".into(), transient: true, ..Default::default() };
+            let msg = StreamMessage { stream: "s".into(), data: data.into(), meta: Some(meta), ..Default::default() };
+            RemoteCommandMessage::whisper(&msg)
+        };
+        f.live("s", "2");
+        f.catch_up.execute_remote_command(&whisper("w"));
+        f.live("s", "3");
+        assert_eq!(vec!["1"], f.handed("s"), "held while the read is in flight");
+        assert_eq!(Some(3), f.held("s"));
+        assert!(f.finish_read(reader, true).is_none());
+        assert_eq!(vec!["1", "2", "w (whisper)", "3"], f.handed("s"));
+        f.catch_up.execute_remote_command(&whisper("later"));
+        assert_eq!(vec!["1", "2", "w (whisper)", "3", "later (whisper)"], f.handed("s"));
     }
 
     #[test]
