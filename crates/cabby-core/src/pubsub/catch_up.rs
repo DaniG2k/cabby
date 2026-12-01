@@ -420,7 +420,14 @@ struct Shared {
     /// [`CATCH_UP_DEADLINE`] and [`SEED_DELAY`] (shorter in tests).
     deadline: Duration,
     seed_delay: Duration,
+    /// Runs as the seeder is about to wait without a deadline, under the
+    /// seeds' lock (tests stop it there).
+    #[cfg(test)]
+    before_park: OnceLock<ParkHook>,
 }
+
+#[cfg(test)]
+type ParkHook = Box<dyn Fn(&Seeds) + Send + Sync>;
 
 /// A connection that came up, for [`CatchUp::restored`]: taken with
 /// [`CatchUp::generation`] when it comes up, it no longer counts once that
@@ -459,6 +466,8 @@ impl CatchUp {
                 rounds: AtomicU64::new(0),
                 deadline,
                 seed_delay,
+                #[cfg(test)]
+                before_park: OnceLock::new(),
             }),
         })
     }
@@ -879,7 +888,13 @@ impl Shared {
             };
             seeds = match wait {
                 Some(wait) => self.seeding.wait_timeout(seeds, wait).unwrap_or_else(PoisonError::into_inner).0,
-                None => self.seeding.wait(seeds).unwrap_or_else(PoisonError::into_inner),
+                None => {
+                    #[cfg(test)]
+                    if let Some(hook) = self.before_park.get() {
+                        hook(&seeds);
+                    }
+                    self.seeding.wait(seeds).unwrap_or_else(PoisonError::into_inner)
+                }
             };
         }
         if let Some(n) = seeds.turned_away.unlogged() {
@@ -1872,6 +1887,34 @@ mod tests {
         assert_eq!(vec![1], f.broker.position_requests(), "nothing asked while down");
         f.restore();
         wait_until("the new stream is asked for", || f.broker.position_requests().len() == 2);
+    }
+
+    /// The connection comes back as the seeder, which saw it down, goes to
+    /// wait, with a stream queued already (so the restore queues none): the
+    /// seeder still wakes and asks for the stream.
+    #[test]
+    fn the_seeder_wakes_for_a_restore_made_as_it_goes_to_wait() {
+        let f = Fixture::new();
+        let (parked_tx, parked) = mpsc::channel();
+        let (restored, restored_rx) = mpsc::channel::<()>();
+        let restored_rx = Mutex::new(restored_rx);
+        let armed = AtomicBool::new(true);
+        let hook = move |seeds: &Seeds| {
+            if !seeds.waiting.is_empty() && armed.swap(false, Ordering::SeqCst) {
+                parked_tx.send(()).expect("the test waits");
+                // The restore runs meanwhile, unless it waits for the seeds'
+                // lock, held here.
+                let _ = lock(&restored_rx).recv_timeout(Duration::from_millis(200));
+            }
+        };
+        assert!(f.catch_up.shared.before_park.set(Box::new(hook)).is_ok());
+        f.catch_up.lost();
+        f.catch_up.subscribed("s");
+        parked.recv_timeout(WAIT).expect("the seeder waits while the connection is down");
+        f.restore();
+        let _ = restored.send(());
+        let lane = f.catch_up.shared.lane("s").expect("a lane");
+        wait_until("the position is known", || lock(&lane.0).position != StreamPosition::Unknown);
     }
 
     #[test]
