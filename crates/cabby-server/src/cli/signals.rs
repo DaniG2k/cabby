@@ -15,13 +15,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::Instant;
 
 use cabby_core::logger::{Attr, Level, LogValue};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
-use super::adapters::{Events, ShutdownContext};
+use super::adapters::{Events, ShutdownContext, deadline_after};
 use super::{CliError, Shutdownable};
 use crate::rpc::Context;
 
@@ -65,11 +64,7 @@ async fn handle(
     }
 
     let cancel = CancellationToken::new();
-    shutdown_ctx.set(Context {
-        cancel: cancel.clone(),
-        deadline: Some(Instant::now() + timeout),
-        ..Context::default()
-    });
+    shutdown_ctx.set(Context { cancel: cancel.clone(), deadline: Some(deadline_after(timeout)), ..Context::default() });
 
     let (done_tx, mut done) = oneshot::channel();
     let spawned = std::thread::Builder::new().name("cabby-shutdown".into()).spawn(move || {
@@ -138,6 +133,7 @@ mod tests {
         CommandResult, ConnectResult, Controller, ControllerError, Outcome, RemoteCommandMessage, SessionEnv,
         StreamMessage,
     };
+    use tokio::time::Instant;
 
     use super::super::{Broker, LogSink, Runner, RunnerOption, Subscriber};
     use super::*;
@@ -181,10 +177,14 @@ mod tests {
 
     impl Harness {
         fn start(steps: Vec<Arc<dyn Shutdownable>>, ctx: ShutdownContext) -> Self {
+            Self::with_timeout(steps, ctx, Duration::from_secs(30))
+        }
+
+        fn with_timeout(steps: Vec<Arc<dyn Shutdownable>>, ctx: ShutdownContext, timeout: Duration) -> Self {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
             let (signals, rx) = mpsc::unbounded_channel();
             let (events_tx, events) = std_mpsc::channel();
-            runtime.spawn(handle(rx, steps, ctx, Duration::from_secs(30), events_tx.clone()));
+            runtime.spawn(handle(rx, steps, ctx, timeout, events_tx.clone()));
             Self { _runtime: runtime, signals, events, _runner_events: events_tx }
         }
 
@@ -224,6 +224,37 @@ mod tests {
 
         assert_eq!(Ok(()), harness.result());
         assert_eq!(vec!["first", "second"], *ran.lock().unwrap());
+    }
+
+    /// The longest `--shutdown_timeout` (`i64::MAX` seconds), far past what the
+    /// clock can represent.
+    const LONGEST_TIMEOUT: Duration = Duration::from_secs(i64::MAX as u64);
+
+    /// A shutdown timeout too long for the clock still lets a signal shut the
+    /// server down, with a deadline that is never reached in practice. Before,
+    /// adding the timeout to the current instant panicked in the signal
+    /// handler, so no signal could stop the process any more.
+    #[test]
+    fn a_shutdown_timeout_too_long_for_the_clock_still_shuts_down() {
+        let ran = Ran::default();
+        let ctx = ShutdownContext::new(LONGEST_TIMEOUT);
+        let harness = Harness::with_timeout(vec![step("only", &ran, false)], ctx.clone(), LONGEST_TIMEOUT);
+
+        harness.signal();
+
+        assert_eq!(Ok(()), harness.result());
+        assert_eq!(vec!["only"], *ran.lock().unwrap());
+        let deadline = ctx.get().deadline.expect("a deadline");
+        assert!(deadline > Instant::now() + Duration::from_secs(100 * 365 * 24 * 60 * 60), "{deadline:?}");
+    }
+
+    /// Before a shutdown starts, steps get a fresh context with the shutdown
+    /// timeout; one too long for the clock gives a far deadline, not a panic.
+    #[test]
+    fn a_fresh_shutdown_context_with_a_timeout_too_long_for_the_clock_has_a_far_deadline() {
+        let deadline = ShutdownContext::new(LONGEST_TIMEOUT).get().deadline.expect("a deadline");
+
+        assert!(deadline > Instant::now() + Duration::from_secs(100 * 365 * 24 * 60 * 60), "{deadline:?}");
     }
 
     /// A step that waits for the shutdown context to be cancelled.

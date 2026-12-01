@@ -370,6 +370,10 @@ Differences from the AnyCable Go server are listed by ID in
   down, waiting at most 2 seconds; the ones left then are logged (`publications dropped at
   shutdown`) and counted in `postgres_unpublished_total`. Before, the queue was dropped without
   a word (D-070).
+- A `--shutdown_timeout` too long for the clock (up to its largest value, `9223372036854775807`
+  seconds) no longer leaves the server unable to stop on a signal: the first `SIGTERM` or `SIGINT`
+  made the signal handler panic, and later ones were ignored. Such a timeout now gives the shutdown
+  a deadline about 136 years away (D-NEW).
 
 ### Fixed (new defaults)
 

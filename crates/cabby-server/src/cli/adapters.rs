@@ -93,8 +93,15 @@ impl ShutdownContext {
 
     pub(super) fn get(&self) -> Context {
         let current = self.current.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        current.unwrap_or_else(|| Context { deadline: Some(Instant::now() + self.timeout), ..Context::default() })
+        current.unwrap_or_else(|| Context { deadline: Some(deadline_after(self.timeout)), ..Context::default() })
     }
+}
+
+/// The shutdown deadline `timeout` from now. A timeout too long for the clock
+/// (`--shutdown_timeout` can be `i64::MAX` seconds) is never reached in
+/// practice: the deadline is about 136 years away.
+pub(super) fn deadline_after(timeout: Duration) -> Instant {
+    Instant::from_std(crate::node::deadline_after(timeout))
 }
 
 /// Time left until the context's deadline (zero when done).
