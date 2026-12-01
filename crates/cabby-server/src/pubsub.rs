@@ -302,9 +302,30 @@ impl cabby_core::broker::Broadcaster for RedisSubscriber {
     }
 }
 
+/// Why a stream name is not used as a NATS subject, if it is not: a `*` or
+/// `>` token makes the subject a pattern; NATS reserves the subjects that
+/// start with `$` (JetStream's API, key-value buckets, the system account),
+/// and the NATS broker keeps stream history in those that start with
+/// [`cabby_core::nats::HISTORY_STREAM_PREFIX`]. A name without `*` or `>`, the
+/// common case, takes one pass.
+fn refused_subject(stream: &str) -> Option<&'static str> {
+    if stream.contains(['*', '>']) && stream.split('.').any(|token| token == "*" || token == ">") {
+        Some("a stream name with a * or > token is a NATS subject pattern")
+    } else if stream.starts_with('$') {
+        Some("NATS reserves the subjects that start with $")
+    } else if stream.starts_with(cabby_core::nats::HISTORY_STREAM_PREFIX) {
+        Some("the NATS broker keeps stream history in the subjects that start with _ac_")
+    } else {
+        None
+    }
+}
+
 /// NATS subscriber (upstream `pubsub.NATSSubscriber`): streams are NATS
 /// subjects, remote commands go to the internal channel subject, which stays
-/// subscribed when a stream of its name loses its last subscriber.
+/// subscribed when a stream of its name loses its last subscriber. A stream
+/// whose name is not used as a subject ([`refused_subject`]) is neither
+/// subscribed to (logged as an error) nor published on (logged at debug
+/// level).
 ///
 /// Calls before `start` (and after `shutdown`) are ignored; upstream requires
 /// `Start` first.
@@ -372,6 +393,10 @@ impl Subscriber for NatsSubscriber {
     }
 
     fn broadcast(&self, msg: &StreamMessage) {
+        if let Some(reason) = refused_subject(&msg.stream) {
+            log_debug!(self.log, "failed to publish message", "channel" => &msg.stream, "error" => reason);
+            return;
+        }
         cabby_core::pubsub::stream_publication(msg, |published, json| self.publish(&msg.stream, published, json));
     }
 
@@ -381,6 +406,10 @@ impl Subscriber for NatsSubscriber {
 
     fn subscribe(&self, stream: &str) {
         if let Some(c) = self.conn() {
+            if let Some(reason) = refused_subject(stream) {
+                log_error!(self.log, "failed to subscribe", "stream" => stream, "error" => reason);
+                return;
+            }
             self.catch_up.subscribed(stream);
             c.subscribe(stream);
         }
@@ -626,6 +655,27 @@ mod stream_name_tests {
             "the internal channel is subscribed"
         );
         s.shutdown().unwrap();
+    }
+
+    /// The names NATS pub/sub uses as subjects, and the reasons it gives for
+    /// the others.
+    #[test]
+    fn stream_names_used_as_nats_subjects() {
+        let pattern = Some("a stream name with a * or > token is a NATS subject pattern");
+        for name in WILDCARD_NAMES.into_iter().chain(["a.>", "*.b", "a.*.*"]) {
+            assert_eq!(pattern, super::refused_subject(name), "{name}");
+        }
+        let reserved = Some("NATS reserves the subjects that start with $");
+        for name in ["$KV.bucket.key", "$JS.API.INFO", "$SYS", "$"] {
+            assert_eq!(reserved, super::refused_subject(name), "{name}");
+        }
+        let history = Some("the NATS broker keeps stream history in the subjects that start with _ac_");
+        assert_eq!(history, super::refused_subject("_ac_chat"));
+        for name in
+            ["chat", "chat.1", "a.b.c", "a*", "b>", "c.*d", "e>.f", "x$", "ac_chat", "_a_chat", INTERNAL_CHANNEL]
+        {
+            assert_eq!(None, super::refused_subject(name), "{name}");
+        }
     }
 
     /// Stream names with a `*` or `>` token, which NATS takes as wildcards.

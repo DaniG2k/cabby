@@ -38,6 +38,7 @@ use super::{
 };
 use crate::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use crate::logger::{Level, Logger};
+use crate::nats::HISTORY_STREAM_PREFIX as STREAM_PREFIX;
 use crate::nats::client::{self, block_on, runtime};
 use crate::utils::{blocking, go_duration, nanoid};
 use crate::{log_at, log_debug, log_error, log_info, log_warn};
@@ -46,7 +47,6 @@ const KV_BUCKET: &str = "_anycable_";
 const EPOCH_BUCKET: &str = "_anycable_epoch_";
 const EPOCH_KEY: &str = "_epoch_";
 const SESSIONS_PREFIX: &str = "";
-const STREAM_PREFIX: &str = "_ac_";
 
 /// How long operations wait for JetStream to be initialized (upstream
 /// `jetstreamReadyTimeout`).

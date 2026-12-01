@@ -50,6 +50,10 @@ pub(crate) fn logged_server_url(server: &str) -> String {
 /// The NATS client's default server URL (nats.go `DefaultURL`).
 pub const DEFAULT_URL: &str = "nats://127.0.0.1:4222";
 
+/// How the NATS broker names the JetStream stream that holds a stream's
+/// history, and that stream's subject: this prefix, then the stream's name.
+pub const HISTORY_STREAM_PREFIX: &str = "_ac_";
+
 crate::toml_section!(NatsConfig, "nats.NATSConfig" {
     "servers" => servers,
     "dont_randomize_servers" => dont_randomize_servers,
