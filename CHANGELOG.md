@@ -513,6 +513,10 @@ Differences from the AnyCable Go server are listed by ID in
   instead of waiting for messages until `poll_interval` or `sse_ttl` (D-NEW). In the Rust
   embedding API, `sse::Config` and `ds::Config` have a `pubsub_channel` field, and
   `ds::StreamParams::to_subscribe_command` takes the channel.
+- A Durable Streams read whose authentication fails because the RPC call fails is answered
+  `500`, every time. Before, the same failure was answered `401` or `500` depending on timing
+  (an SSE read always `401`), so clients could take a server-side failure for rejected
+  credentials (D-NEW).
 
 ### Fixed (new defaults)
 

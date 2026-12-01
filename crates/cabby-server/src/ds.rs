@@ -1402,7 +1402,13 @@ impl Handler {
             self.node.authenticated(&session, &format!("ds::{}", session.get_id()));
         } else {
             match self.node.authenticate(&session, &[]) {
-                Err(e) => return (poll, Err(DsError(e.0))),
+                Err(e) => {
+                    // The session closes the connection with an internal error
+                    // (`500`) from its writer; so does this, first, so that the
+                    // status does not depend on which runs first.
+                    poll.close(CLOSE_INTERNAL_SERVER_ERR, "Auth Error");
+                    return (poll, Err(DsError(e.0)));
+                }
                 Ok(Some(res)) if res.status == Status::Success => {}
                 // Rejected, or closed while authenticating (Go would get a nil result).
                 Ok(_) => return (poll, Err(DsError("authentication rejected".to_owned()))),
@@ -2118,13 +2124,18 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         assert_eq!([4, 1, 1], endpoint.history_counters(), "the long-poll found no history");
     }
 
-    /// Answers every connection with a status, and no error; keeps the
-    /// session ids it was asked for.
-    struct Answering(Status, std::sync::Mutex<Vec<String>>);
+    /// Answers every connection with a status, and no error (or with an
+    /// error only, as a failed RPC call does); keeps the session ids it was
+    /// asked for.
+    struct Answering(Status, std::sync::Mutex<Vec<String>>, bool);
 
     impl Answering {
         fn new(status: Status) -> Self {
-            Self(status, std::sync::Mutex::default())
+            Self(status, std::sync::Mutex::default(), false)
+        }
+
+        fn failing() -> Self {
+            Self(Status::Error, std::sync::Mutex::default(), true)
         }
     }
 
@@ -2141,6 +2152,9 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             _env: Option<&cabby_core::common::SessionEnv>,
         ) -> Outcome<cabby_core::common::ConnectResult> {
             self.1.lock().unwrap().push(sid.to_owned());
+            if self.2 {
+                return Outcome { result: None, error: Some(cabby_core::common::ControllerError::new("rpc failed")) };
+            }
             let result =
                 cabby_core::common::ConnectResult { status: self.0, identifier: "ids".into(), ..Default::default() };
             Outcome { result: Some(result), error: None }
@@ -2282,6 +2296,19 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         assert!(sse.starts_with("http/1.1 200") && sse.contains(r#"{"n":1}"#), "{sse}");
         assert!(started.elapsed() < Duration::from_secs(4), "answered before the poll interval");
         assert_eq!(0, endpoint.node.hub().streams_size());
+    }
+
+    /// A read whose authentication fails with an error (the RPC call failed)
+    /// is answered `500`, in every mode, every time.
+    #[test]
+    fn a_failed_authentication_is_answered_500() {
+        let endpoint = Served::new(Some(Arc::new(Answering::failing())));
+        for _ in 0..10 {
+            for target in ["/ds/s?offset=-1", "/ds/s?offset=-1&live=long-poll", "/ds/s?offset=-1&live=sse"] {
+                let got = request(endpoint.addr, "GET", target);
+                assert!(got.starts_with("http/1.1 500"), "{target}: {got}");
+            }
+        }
     }
 
     /// The session id the application signs in for a catch-up read, a
