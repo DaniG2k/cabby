@@ -105,6 +105,11 @@ pub struct Config {
     /// the TOML section; 0: unlimited).
     #[serde(skip, default = "crate::ws::default_max_pending_size")]
     pub max_pending_size: u64,
+    /// The channel of the streams a GET request names with `stream` or
+    /// `signed_stream` (`[streams] pubsub_channel`, not part of the TOML
+    /// section; empty: `$pubsub`).
+    #[serde(skip)]
+    pub pubsub_channel: String,
 }
 
 impl Config {
@@ -116,6 +121,11 @@ impl Config {
             max_pending_size: crate::ws::DEFAULT_MAX_PENDING_SIZE,
             ..Default::default()
         }
+    }
+
+    /// The channel of public and signed streams ([`Config::pubsub_channel`]).
+    fn streams_channel(&self) -> &str {
+        if self.pubsub_channel.is_empty() { SIGNED_STREAM_CHANNEL } else { &self.pubsub_channel }
     }
 
     /// Renders the settings as an annotated TOML section body (upstream `ToToml`).
@@ -636,9 +646,10 @@ fn identifier_json(pairs: &[(&str, &str)]) -> String {
 }
 
 /// The subscribe command a GET request names, if any (upstream
-/// `subscribeCommandFromGetRequest`). The parameter that names the subscription
-/// must be valid UTF-8 once decoded (D-120).
-fn subscribe_command_from_get_request(req: &Request) -> Result<Option<Message>, Error> {
+/// `subscribeCommandFromGetRequest`); public and signed streams are
+/// subscribed through `streams_channel`. The parameter that names the
+/// subscription must be valid UTF-8 once decoded (D-120).
+fn subscribe_command_from_get_request(req: &Request, streams_channel: &str) -> Result<Option<Message>, Error> {
     let mut identifier = name_param(req, "identifier")?;
 
     if identifier.is_empty() {
@@ -652,7 +663,7 @@ fn subscribe_command_from_get_request(req: &Request) -> Result<Option<Message>, 
     if identifier.is_empty() {
         let stream = name_param(req, PUBLIC_STREAM_PARAM)?;
         if !stream.is_empty() {
-            identifier = identifier_json(&[("channel", SIGNED_STREAM_CHANNEL), ("stream_name", &stream)]);
+            identifier = identifier_json(&[("channel", streams_channel), ("stream_name", &stream)]);
         }
     }
 
@@ -660,7 +671,7 @@ fn subscribe_command_from_get_request(req: &Request) -> Result<Option<Message>, 
     if identifier.is_empty() {
         let stream = name_param(req, SIGNED_STREAM_PARAM)?;
         if !stream.is_empty() {
-            identifier = identifier_json(&[("channel", SIGNED_STREAM_CHANNEL), ("signed_stream_name", &stream)]);
+            identifier = identifier_json(&[("channel", streams_channel), ("signed_stream_name", &stream)]);
         }
     }
 
@@ -756,9 +767,9 @@ fn subscribe_commands_from_post_body(body: &[u8]) -> Result<Vec<Message>, Error>
 /// `subscribeCommandsFromRequest` without the body): the command of a GET, and
 /// `None` for a POST, whose body has them. A POST whose `Content-Length` is over
 /// [`DEFAULT_MAX_BODY_SIZE`] fails as reading its body would (D-096).
-fn subscribe_commands_from_head(req: &Request) -> Result<Option<Vec<Message>>, Error> {
+fn subscribe_commands_from_head(req: &Request, streams_channel: &str) -> Result<Option<Vec<Message>>, Error> {
     if req.method() == http::Method::GET {
-        return match subscribe_command_from_get_request(req)? {
+        return match subscribe_command_from_get_request(req, streams_channel)? {
             Some(cmd) => Ok(Some(vec![cmd])),
             None => Err(Error("no channel provided".to_owned())),
         };
@@ -1094,7 +1105,7 @@ impl Handler {
         };
         let ids = LogIds { sid: info.uid.clone(), request_id: info.request_id.clone() };
 
-        let cmds = match subscribe_commands_from_head(req) {
+        let cmds = match subscribe_commands_from_head(req, self.config.streams_channel()) {
             Ok(cmds) => cmds,
             Err(e) => {
                 log(Level::Error, "failed to build subscribe command", &ids, &[error_attr(e)]);
@@ -1430,28 +1441,47 @@ mod tests {
         b.body(Vec::new()).unwrap()
     }
 
+    /// A GET request's public and signed streams are subscribed through the
+    /// configured streams channel (`[streams] pubsub_channel`), `$pubsub`
+    /// when it is empty; other subscriptions keep their channel.
+    #[test]
+    fn get_requests_subscribe_streams_through_the_configured_channel() {
+        let identifier = |target: &str, pubsub_channel: &str| {
+            let config = Config { pubsub_channel: pubsub_channel.to_owned(), ..Config::new() };
+            subscribe_command_from_get_request(&get(target, &[]), config.streams_channel()).unwrap().unwrap().identifier
+        };
+        assert_eq!(r#"{"channel":"streams","stream_name":"s1"}"#, identifier("/?stream=s1", "streams"));
+        assert_eq!(r#"{"channel":"streams","signed_stream_name":"x"}"#, identifier("/?signed_stream=x", "streams"));
+        assert_eq!(r#"{"channel":"$pubsub","stream_name":"s1"}"#, identifier("/?stream=s1", ""));
+        assert_eq!(
+            r#"{"channel":"Turbo::StreamsChannel","signed_stream_name":"t"}"#,
+            identifier("/?turbo_signed_stream_name=t", "streams")
+        );
+        assert_eq!(r#"{"channel":"room"}"#, identifier("/?channel=room", "streams"));
+    }
+
     #[test]
     fn last_event_id_and_history_since() {
         let req = get("/?channel=room_1&history_since=1700", &[("Last-Event-ID", "12/ep/stream/x")]);
-        let cmd = subscribe_command_from_get_request(&req).unwrap().unwrap();
+        let cmd = subscribe_command_from_get_request(&req, SIGNED_STREAM_CHANNEL).unwrap().unwrap();
         assert_eq!(r#"{"channel":"room_1"}"#, cmd.identifier);
         assert_eq!(1700, cmd.history.since);
         let pos = &cmd.history.streams["stream/x"];
         assert_eq!((12, "ep"), (pos.offset, pos.epoch.as_str()));
 
         let req = get("/?channel=room_1", &[("Last-Event-ID", "x/ep/stream")]);
-        assert!(subscribe_command_from_get_request(&req).is_err());
+        assert!(subscribe_command_from_get_request(&req, SIGNED_STREAM_CHANNEL).is_err());
 
         let req = get("/?channel=room_1", &[("Last-Event-ID", "2/ep")]);
-        let cmd = subscribe_command_from_get_request(&req).unwrap().unwrap();
+        let cmd = subscribe_command_from_get_request(&req, SIGNED_STREAM_CHANNEL).unwrap().unwrap();
         assert!(cmd.history.streams.is_empty());
 
         let req = get("/?channel=room_1&channel=room_2", &[]);
-        let cmd = subscribe_command_from_get_request(&req).unwrap().unwrap();
+        let cmd = subscribe_command_from_get_request(&req, SIGNED_STREAM_CHANNEL).unwrap().unwrap();
         assert_eq!(r#"{"channel":"room_1"}"#, cmd.identifier);
 
         let req = get("/", &[]);
-        assert!(subscribe_command_from_get_request(&req).unwrap().is_none());
+        assert!(subscribe_command_from_get_request(&req, SIGNED_STREAM_CHANNEL).unwrap().is_none());
     }
 
     /// M6 (independent review): an `EventSource` sends the last event id of a
@@ -1461,7 +1491,7 @@ mod tests {
     fn last_event_id_of_a_non_ascii_stream() {
         let mut req = get("/?stream=caf%C3%A9", &[]);
         req.headers_mut().insert("last-event-id", http::HeaderValue::from_bytes("1/EPOCH/café".as_bytes()).unwrap());
-        let cmd = subscribe_command_from_get_request(&req).unwrap().unwrap();
+        let cmd = subscribe_command_from_get_request(&req, SIGNED_STREAM_CHANNEL).unwrap().unwrap();
         let pos = &cmd.history.streams["café"];
         assert_eq!((1, "EPOCH"), (pos.offset, pos.epoch.as_str()));
     }
@@ -1478,7 +1508,7 @@ mod tests {
                 format!(
                     "failed to parse last event id: {id}, cause: strconv.ParseUint: parsing {offset:?}: invalid syntax"
                 ),
-                subscribe_command_from_get_request(&req).unwrap_err().0
+                subscribe_command_from_get_request(&req, SIGNED_STREAM_CHANNEL).unwrap_err().0
             );
         }
     }
@@ -1493,7 +1523,7 @@ mod tests {
         let with_last_id = |id: &[u8]| {
             let mut req = get("/?stream=s", &[]);
             req.headers_mut().insert("last-event-id", http::HeaderValue::from_bytes(id).unwrap());
-            subscribe_command_from_get_request(&req)
+            subscribe_command_from_get_request(&req, SIGNED_STREAM_CHANNEL)
         };
         assert_eq!(
             "header \"Last-Event-ID\" names a stream that is not valid UTF-8",
@@ -1523,12 +1553,18 @@ mod tests {
             ("signed_stream", "a%C3"),
             ("turbo_signed_stream_name", "%ff"),
         ] {
-            let err = subscribe_command_from_get_request(&get(&format!("/?{param}={value}"), &[])).unwrap_err();
+            let err =
+                subscribe_command_from_get_request(&get(&format!("/?{param}={value}"), &[]), SIGNED_STREAM_CHANNEL)
+                    .unwrap_err();
             assert_eq!(format!("query parameter \"{param}\" is not valid UTF-8"), err.0);
         }
-        let cmd = subscribe_command_from_get_request(&get("/?channel=room&stream=%ff", &[])).unwrap().unwrap();
+        let cmd = subscribe_command_from_get_request(&get("/?channel=room&stream=%ff", &[]), SIGNED_STREAM_CHANNEL)
+            .unwrap()
+            .unwrap();
         assert_eq!(r#"{"channel":"room"}"#, cmd.identifier);
-        let cmd = subscribe_command_from_get_request(&get("/?stream=%EF%BF%BD", &[])).unwrap().unwrap();
+        let cmd = subscribe_command_from_get_request(&get("/?stream=%EF%BF%BD", &[]), SIGNED_STREAM_CHANNEL)
+            .unwrap()
+            .unwrap();
         assert_eq!("{\"channel\":\"$pubsub\",\"stream_name\":\"\u{FFFD}\"}", cmd.identifier);
     }
 
@@ -1538,7 +1574,8 @@ mod tests {
     /// true value either way.
     #[test]
     fn deviation_d122_parsed_parameters_that_are_not_utf8_are_decoded_lossily() {
-        let err = subscribe_command_from_get_request(&get("/?stream=s&history_since=%ff", &[])).unwrap_err();
+        let err = subscribe_command_from_get_request(&get("/?stream=s&history_since=%ff", &[]), SIGNED_STREAM_CHANNEL)
+            .unwrap_err();
         assert_eq!(
             "failed to parse history since value: \u{FFFD}, cause: strconv.ParseInt: parsing \"\u{FFFD}\": invalid syntax",
             err.0

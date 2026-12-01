@@ -504,6 +504,15 @@ Differences from the AnyCable Go server are listed by ID in
   browsers send it (`theme=dark; _session_id=abc`) could be passed, so the application's session
   cookie was dropped whenever another cookie came first, and a cookie whose value holds `=` was
   always dropped (D-NEW).
+- With `pubsub_channel` set under `[streams]`, SSE requests for a stream (`?stream=`,
+  `?signed_stream=`) and Durable Streams reads subscribe through that channel. Before, they
+  subscribed through `$pubsub`, which only the default setting routes to the streams: the
+  application was asked for a channel named `$pubsub` and, without one, rejected the
+  subscription, so these clients got no live messages. A Durable Streams live read whose
+  subscription is rejected is now answered `500` (long-poll) or ends after the history (SSE),
+  instead of waiting for messages until `poll_interval` or `sse_ttl` (D-NEW). In the Rust
+  embedding API, `sse::Config` and `ds::Config` have a `pubsub_channel` field, and
+  `ds::StreamParams::to_subscribe_command` takes the channel.
 
 ### Fixed (new defaults)
 

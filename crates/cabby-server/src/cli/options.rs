@@ -491,6 +491,10 @@ fn finalize(state: State, emit: &mut dyn FnMut(&str)) -> Config {
     c.sse.max_pending_size = c.ws.max_pending_size;
     c.ds.max_pending_size = c.ws.max_pending_size;
 
+    // The channel SSE and Durable Streams subscribe to streams through.
+    c.sse.pubsub_channel = c.streams.pubsub_channel.clone();
+    c.ds.pubsub_channel = c.streams.pubsub_channel.clone();
+
     c.pusher.add_cors_headers = c.http_broadcast.add_cors_headers;
     c.pusher.cors_hosts = c.http_broadcast.cors_hosts.clone();
 
@@ -2449,6 +2453,17 @@ mod tests {
         assert_eq!([4096; 3], limits(run(&["--ws_max_pending_size=4096"], &[]).0.unwrap().0));
         let file = config_file("pending", "[ws]\nmax_pending_size = 0\n");
         assert_eq!([0; 3], limits(run_file(&file, &[], &[]).unwrap().0));
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// `[streams] pubsub_channel` is the channel SSE and Durable Streams
+    /// subscribe to streams through.
+    #[test]
+    fn the_streams_pubsub_channel_reaches_sse_and_durable_streams() {
+        let channels = |c: Config| [c.streams.pubsub_channel, c.sse.pubsub_channel, c.ds.pubsub_channel];
+        assert_eq!(["$pubsub"; 3].map(String::from), channels(run(&[], &[]).0.unwrap().0));
+        let file = config_file("streams-channel", "[streams]\npubsub_channel = \"streams\"\n");
+        assert_eq!(["streams"; 3].map(String::from), channels(run_file(&file, &[], &[]).unwrap().0));
         std::fs::remove_file(&file).unwrap();
     }
 

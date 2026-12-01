@@ -123,6 +123,10 @@ pub struct Config {
     /// the TOML section; 0: unlimited).
     #[serde(skip, default = "crate::ws::default_max_pending_size")]
     pub max_pending_size: u64,
+    /// The channel a stream is subscribed through (`[streams]
+    /// pubsub_channel`, not part of the TOML section; empty: `$pubsub`).
+    #[serde(skip)]
+    pub pubsub_channel: String,
 }
 
 cabby_core::toml_section!(Config, "ds.Config" {
@@ -145,6 +149,11 @@ impl Config {
             max_pending_size: crate::ws::DEFAULT_MAX_PENDING_SIZE,
             ..Default::default()
         }
+    }
+
+    /// The channel a stream is subscribed through ([`Config::pubsub_channel`]).
+    pub fn streams_channel(&self) -> &str {
+        if self.pubsub_channel.is_empty() { PUBSUB_CHANNEL } else { &self.pubsub_channel }
     }
 
     /// Renders the settings as an annotated TOML section body (upstream `ToToml`).
@@ -380,7 +389,7 @@ pub fn stream_params_from_req(req: &HttpRequest, c: &Config) -> Result<StreamPar
     })
 }
 
-/// The `$pubsub` subscription identifier of a stream (upstream unexported
+/// The subscription identifier of a stream (upstream unexported
 /// `subscribeIdentifier`).
 #[derive(Serialize)]
 struct SubscribeIdentifier<'a> {
@@ -394,13 +403,11 @@ struct SubscribeIdentifier<'a> {
 const PUBSUB_CHANNEL: &str = "$pubsub";
 
 impl StreamParams {
-    /// The `$pubsub` subscribe command authorizing and subscribing to the stream.
-    pub fn to_subscribe_command(&self) -> Message {
-        let identifier = SubscribeIdentifier {
-            channel: PUBSUB_CHANNEL,
-            stream_name: &self.name,
-            signed_stream_name: &self.signed_name,
-        };
+    /// The subscribe command authorizing and subscribing to the stream through
+    /// `channel` (the streams channel, [`Config::streams_channel`]).
+    pub fn to_subscribe_command(&self, channel: &str) -> Message {
+        let identifier =
+            SubscribeIdentifier { channel, stream_name: &self.name, signed_stream_name: &self.signed_name };
         Message {
             command: "subscribe".to_owned(),
             identifier: cabby_core::gojson::to_string(&identifier),
@@ -1408,6 +1415,18 @@ impl Handler {
         (poll.clone(), Ok(DsSession { stream, session, poll, sse: sse_conn }))
     }
 
+    /// Subscribes the session to its stream through the streams channel. A
+    /// subscription that is not confirmed (rejected, or the session closed
+    /// meanwhile) fails as an error does: no message would reach the session.
+    fn subscribe(&self, session: &Arc<Session>, params: &StreamParams) -> Result<(), String> {
+        match self.node.subscribe(session, &params.to_subscribe_command(self.config.streams_channel())) {
+            Ok(Some(res)) if res.status == Status::Success => Ok(()),
+            Ok(Some(_)) => Err("subscription rejected".to_owned()),
+            Ok(None) => Err("no subscription result".to_owned()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     /// Everything up to the live wait. `None` when the response is complete.
     fn prepare(&self, req: &HttpRequest, w: &SharedResponseWriter) -> Option<Active> {
         {
@@ -1465,7 +1484,7 @@ impl Handler {
 
         // Stream access check: the verified stream (e.g. of a signed stream name)
         // must be the requested one, since the data is read by the URL's name.
-        let identifier = sp.to_subscribe_command().identifier;
+        let identifier = sp.to_subscribe_command(self.config.streams_channel()).identifier;
         let verified = match self.streams.verified_stream(&identifier) {
             Ok((_, verified)) if verified == sp.name => Ok(()),
             Ok((_, verified)) => Err(format!("stream mismatch: requested {:?}, authorized {verified:?}", sp.name)),
@@ -1568,8 +1587,8 @@ impl Handler {
         // installed: what was published since the first read is in one or the
         // other (D-089).
         poll.hold();
-        if let Err(e) = self.node.subscribe(&guard.session, &s.params.to_subscribe_command()) {
-            log_error!(slog, "failed to subscribe", "err" => e.to_string());
+        if let Err(e) = self.subscribe(&guard.session, &s.params) {
+            log_error!(slog, "failed to subscribe", "err" => e);
             self.count_history(&s.params, Some(0));
             poll.close(500, "");
             return None;
@@ -1718,10 +1737,10 @@ impl Handler {
 
         // Subscribed before the history is read; the session's connection holds
         // live messages until the history is written (D-089).
-        let subscribed = match self.node.subscribe(session, &s.params.to_subscribe_command()) {
-            Ok(_) => true,
+        let subscribed = match self.subscribe(session, &s.params) {
+            Ok(()) => true,
             Err(e) => {
-                log_error!(slog, "failed to subscribe", "err" => e.to_string());
+                log_error!(slog, "failed to subscribe", "err" => e);
                 false
             }
         };
@@ -1890,11 +1909,11 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
     #[test]
     fn subscribe_identifier_omits_an_empty_signed_name() {
         let sp = StreamParams { name: "a/b".into(), ..Default::default() };
-        assert_eq!(r#"{"channel":"$pubsub","stream_name":"a/b"}"#, sp.to_subscribe_command().identifier);
+        assert_eq!(r#"{"channel":"$pubsub","stream_name":"a/b"}"#, sp.to_subscribe_command(PUBSUB_CHANNEL).identifier);
         let sp = StreamParams { name: "a".into(), signed_name: "s".into(), ..Default::default() };
         assert_eq!(
             r#"{"channel":"$pubsub","stream_name":"a","signed_stream_name":"s"}"#,
-            sp.to_subscribe_command().identifier
+            sp.to_subscribe_command(PUBSUB_CHANNEL).identifier
         );
     }
 
@@ -2216,6 +2235,53 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         let slow = endpoint.metrics.counter(node::METRICS_DISCONNECTED_SLOW_CLIENTS).expect("the counter");
         assert_eq!(1, slow.value(), "disconnected as too slow");
         drop(client);
+    }
+
+    /// The endpoint with streams routed through `routed` only (other channels
+    /// are rejected) and the endpoint's `pubsub_channel` set to `configured`.
+    fn served_with_streams_channel(routed: &str, configured: &str) -> Served {
+        let mut sconf = cabby_core::streams::Config::new();
+        sconf.public = true;
+        let mut router = cabby_core::router::RouterController::new(Arc::new(node::NullController));
+        router.route(routed, Arc::new(StreamsController::for_config(&sconf))).unwrap();
+        let configured = configured.to_owned();
+        Served::with_config(Some(Arc::new(router)), move |conf| {
+            conf.skip_auth = true;
+            conf.pubsub_channel = configured;
+        })
+    }
+
+    /// A live read subscribes to its stream through the configured streams
+    /// channel (`[streams] pubsub_channel`), and gets the messages published
+    /// to it.
+    #[test]
+    fn a_live_read_subscribes_through_the_configured_streams_channel() {
+        let endpoint = served_with_streams_channel("streams", "streams");
+        let (node, memory, addr) = (endpoint.node.clone(), endpoint.memory.clone(), endpoint.addr);
+        let pending = std::thread::spawn(move || request(addr, "GET", "/ds/s?offset=now&live=long-poll"));
+        let deadline = Instant::now() + WAIT;
+        while node.hub().streams_size() != 1 {
+            assert!(Instant::now() < deadline, "long-poll session not subscribed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        memory.handle_broadcast(&message(r#"{"n":2}"#)).unwrap();
+        let got = pending.join().unwrap();
+        assert!(got.starts_with("http/1.1 200") && got.contains(r#"[{"n":2}]"#), "{got}");
+    }
+
+    /// A live read whose subscription is rejected fails at once, as one whose
+    /// subscription fails with an error: a long-poll is answered `500`, an SSE
+    /// read ends after the history.
+    #[test]
+    fn a_live_read_whose_subscription_is_rejected_fails() {
+        let endpoint = served_with_streams_channel("streams", "");
+        let started = Instant::now();
+        let poll = request(endpoint.addr, "GET", "/ds/s?offset=now&live=long-poll");
+        assert!(poll.starts_with("http/1.1 500"), "{poll}");
+        let sse = request(endpoint.addr, "GET", "/ds/s?offset=-1&live=sse");
+        assert!(sse.starts_with("http/1.1 200") && sse.contains(r#"{"n":1}"#), "{sse}");
+        assert!(started.elapsed() < Duration::from_secs(4), "answered before the poll interval");
+        assert_eq!(0, endpoint.node.hub().streams_size());
     }
 
     /// The session id the application signs in for a catch-up read, a
