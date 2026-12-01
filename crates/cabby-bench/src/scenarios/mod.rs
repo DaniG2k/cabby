@@ -415,7 +415,8 @@ fn active_run() -> &'static Mutex<Option<CancelToken>> {
 
 /// Routes SIGINT/SIGTERM to `token` for the duration of a run: the first signal
 /// cancels the run (which then prints its summary); a signal while no run is
-/// active, or after the run was already cancelled, exits with 130.
+/// active, or after the run was already cancelled, kills the servers the harness
+/// started and exits with 130.
 pub(crate) struct SignalScope;
 
 impl SignalScope {
@@ -436,7 +437,11 @@ impl SignalScope {
                     let active = active_run().lock().unwrap_or_else(|e| e.into_inner()).clone();
                     match active {
                         Some(t) if !t.is_cancelled() => t.cancel(),
-                        _ => std::process::exit(EXIT_INTERRUPTED),
+                        _ => {
+                            // `exit` runs no destructor: a server would outlive the harness.
+                            crate::server::kill_running();
+                            std::process::exit(EXIT_INTERRUPTED)
+                        }
                     }
                 }
             });

@@ -188,6 +188,38 @@ impl ServerConfig {
     }
 }
 
+/// Pids of the servers this process started and has not reaped yet.
+static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn running() -> std::sync::MutexGuard<'static, Vec<u32>> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The servers this process started and has not reaped yet.
+pub(crate) fn running_pids() -> Vec<u32> {
+    running().clone()
+}
+
+/// Kills (SIGKILL) the processes `pids`.
+fn kill_pids(pids: &[u32]) {
+    if pids.is_empty() {
+        return;
+    }
+    let _ = Command::new("kill")
+        .arg("-KILL")
+        .args(pids.iter().map(u32::to_string))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Kills every server this process started and has not reaped: for an exit that
+/// runs no destructor (`std::process::exit`), which would leave them running.
+pub(crate) fn kill_running() {
+    kill_pids(&running_pids());
+}
+
 /// How many times [`Server::build`] starts a server whose port is taken.
 const ATTEMPTS: usize = 3;
 
@@ -410,6 +442,7 @@ impl Server {
         if let Some(err) = child.stderr.take() {
             readers.push(capture(err, Arc::clone(&captured), forward));
         }
+        running().push(child.id());
         Server {
             pid: child.id(),
             child: Mutex::new(child),
@@ -475,7 +508,16 @@ impl Server {
     }
 
     fn try_wait(&self) -> Option<ExitStatus> {
-        self.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait().ok().flatten()
+        let status = self.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait().ok().flatten();
+        if status.is_some() {
+            self.reaped();
+        }
+        status
+    }
+
+    /// The process is reaped: its pid may belong to another process from now on.
+    fn reaped(&self) {
+        running().retain(|p| *p != self.pid);
     }
 
     /// Whether the server process has exited (a crash, an abort, the OOM killer,
@@ -489,7 +531,9 @@ impl Server {
     fn kill(&self) -> std::io::Result<ExitStatus> {
         let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
         child.kill()?;
-        child.wait()
+        let status = child.wait()?;
+        self.reaped();
+        Ok(status)
     }
 
     fn join_readers(&self) {
@@ -736,6 +780,25 @@ mod tests {
         assert!(!port_taken(
             "server cabby exited (exit status: 1) before listening on port 50695. Output:\nunknown flag"
         ));
+    }
+
+    /// The servers that run are known until they are reaped, so an exit that runs
+    /// no destructor can kill them first.
+    #[test]
+    fn running_servers_are_known_until_reaped() {
+        let _alone = starting_processes();
+        let killed = supervised("sleep", &["30"]);
+        let stopped = supervised("sleep", &["30"]);
+        assert!(running_pids().contains(&killed.pid()) && running_pids().contains(&stopped.pid()));
+        kill_pids(&[killed.pid()]);
+        assert!(wait_exited(&killed));
+        assert!(!running_pids().contains(&killed.pid()));
+        let _ = killed.shutdown();
+        let Some(ServerExit::ExitedEarly(status)) = killed.exit() else { panic!("{:?}", killed.exit()) };
+        assert_eq!("signal 9", status_text(status));
+        assert!(running_pids().contains(&stopped.pid()));
+        assert!(stopped.shutdown().is_ok());
+        assert!(!running_pids().contains(&stopped.pid()));
     }
 
     /// A server that exited by itself is seen as gone before the harness stops it,
