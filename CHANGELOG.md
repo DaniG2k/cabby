@@ -212,7 +212,10 @@ Differences from the AnyCable Go server are listed by ID in
   connections for the whole `--sessions_ttl`, the connected one's included. Rolling restarts
   restore as before, since a server disconnects its sessions when it stops. A server killed
   without disconnecting its sessions leaves them unrestorable until `--sessions_ttl` passes: their
-  clients get new sessions, and history requests still bring back what they missed
+  clients get new sessions, and history requests still bring back what they missed. A client that
+  leaves during its restore, before it is welcomed under the new id, restores with the old id
+  again; when a disconnect cannot write the entry, the server writes it again after 1 s, 2 s,
+  4 s, ... within `--sessions_ttl`
   (D-156, [`docs/configuration.md`](docs/configuration.md#session-restore)).
 - The application's first join on a subscription replaces presence the client set there. A
   client that joined a stream's presence with its own `join`, on a channel that enables presence,
@@ -247,7 +250,8 @@ Differences from the AnyCable Go server are listed by ID in
   no longer has (history limit or TTL) make the copy start again after them, so older history is
   rejected. The consumer of a stream that clients on the server are still subscribed to is no
   longer dropped after `--history_ttl`, and a later subscriber makes a consumer that a failed
-  first attempt left missing (D-152).
+  first attempt left missing; while NATS keeps refusing it, a subscriber starts another attempt
+  at most every 5 seconds, in the background, and is confirmed without waiting for it (D-152).
 - After NATS lost its JetStream data (restarted without its store), every broadcast to a stream
   in use failed with `501`, logged at no level, for as long as the stream stayed in use. The
   stream is now made again and the broadcast sent once more; the session bucket is made again, the
@@ -279,43 +283,17 @@ Differences from the AnyCable Go server are listed by ID in
   WebSocket and SSE `$pubsub` subscriptions and Durable Streams reads; before, a client could
   subscribe to `private-orders` without a signature, receive that Pusher private channel's events
   and whisper into it. Signed names of that form are accepted as before (D-159).
-  `docs/configuration.md`
-  says what public streams allow ([Public streams](docs/configuration.md#public-streams)).
+  `docs/configuration.md` says what public streams allow
+  ([Public streams](docs/configuration.md#public-streams)).
 - An adapter's own NATS section in the configuration file (`[nats_pubsub.NATS]` for NATS pub/sub,
   `[nats_broadcast.nats]` for the NATS broadcaster) sets no limit on reconnect attempts unless it
   says `max_reconnect_attempts`, as `[nats]` does; before, such a section without the setting
   allowed a single reconnect attempt. A section without `servers` connects to
   `nats://127.0.0.1:4222`, the default (D-151).
-- While the NATS broker cannot make the JetStream consumer of a stream (NATS refuses it or does not
-  answer), a client that subscribes to the stream gets its confirmation without waiting for another
-  attempt: a subscriber starts one at most every 5 seconds, in the background, until the consumer
-  is made (D-152).
 - With the NATS broker, the history of a stream that no client on the server had subscribed to for
   `--history_ttl` could mix two streams when a client subscribed again: if NATS had deleted the
   stream and made it again meanwhile, the server's copy went on after its last offset with the
   new stream's messages. The copy is now made again from the stream's start (D-152).
-- A whisper another server sends while this server catches a stream up after a pub/sub outage
-  (D-146) is held with the stream's messages and reaches clients after the messages sent before
-  it, as a broadcast does (D-155).
-- A client whose connection dropped while its session was being restored, before the welcome with
-  its new session id reached it, could not restore the session again: the restore had taken the
-  session from the cache, and the client's next connection with the same id got a new session.
-  The restore now puts the session back under that id (D-156).
-- When a session's disconnect could not write its cache entry (the broker did not answer), the
-  entry kept saying that the session was connected, and its restores were refused until
-  `--sessions_ttl` passed. The server now writes the entry again after 1 s, then 2 s, 4 s, ...
-  while it fails, within `--sessions_ttl` of the disconnect (D-156).
-- A session that disconnected while one of its commands was still writing its cache entry (a pong
-  timeout, a failed write or a slow client during a long subscribe or perform) could leave the
-  entry saying that the session was connected, and its restores were refused until
-  `--sessions_ttl` passed. The disconnect's write of the entry now comes after any write still on
-  its way, and is the last (D-156).
-- With the Redis broker, when the application's first presence join on a subscription failed (a
-  lost reply or a cut connection), the server could keep the client's presence id for the session
-  while Redis held the application's: the application's later joins were refused with `presence
-  ID mismatch`, and the client's id could be added back after Redis lost the session. The server
-  now keeps the application's id and makes the replace again at the session's next touch or join
-  (D-157).
 
 ### Fixed (new defaults)
 

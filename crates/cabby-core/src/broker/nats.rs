@@ -1619,16 +1619,6 @@ impl Broker for Nats {
         Err(err("presence not supported"))
     }
 
-    fn presence_replace(
-        &self,
-        _stream: &str,
-        _sid: &str,
-        _pid: &str,
-        _info: Value,
-    ) -> Result<Option<PresenceEvent>, BrokerError> {
-        Err(err("presence not supported"))
-    }
-
     fn presence_info(&self, _stream: &str, _opts: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError> {
         Err(err("presence not supported"))
     }
