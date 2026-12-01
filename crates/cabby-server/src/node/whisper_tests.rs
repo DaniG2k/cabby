@@ -150,13 +150,15 @@ struct Cluster {
 
 impl Cluster {
     fn new(servers: usize) -> Self {
-        Self::with_config(servers, Config::new())
+        Self::with_configs(&vec![Config::new(); servers])
     }
 
-    fn with_config(servers: usize, config: Config) -> Self {
+    /// One server per config.
+    fn with_configs(configs: &[Config]) -> Self {
         let wire = Arc::new(Wire::default());
-        let nodes: Vec<Arc<Node>> = (0..servers)
-            .map(|_| {
+        let nodes: Vec<Arc<Node>> = configs
+            .iter()
+            .map(|config| {
                 let node = Node::new(config.clone(), vec![super::NodeOption::Controller(controller())]);
                 node.set_broker(Arc::new(Legacy::new(wire.clone())) as Arc<dyn Broker>);
                 lock(&wire.nodes).push(Arc::downgrade(&node));
@@ -357,23 +359,52 @@ fn a_whisper_published_as_a_broadcast_reaches_every_subscriber() {
     );
 }
 
-/// With `whisper_compat_0_5` a server publishes a whisper as a
-/// broadcast to its stream: every subscriber of the stream receives it, on
-/// every server, the sender aside.
+/// With `whisper_compat_0_5` a server publishes a whisper in the form Cabby
+/// 0.5 servers deliver: a broadcast to its stream with `exclude_socket` and
+/// `transient`, which a 0.5 server hands to every subscriber of the stream
+/// but the sender (it ignores the `whisper` key of the metadata, as any key it
+/// does not know). That key marks it as a whisper for newer servers, the
+/// sender's included, which deliver it once, and only to the subscriptions
+/// that take whispers: not to Turbo Streams subscribers.
 #[test]
-fn with_whisper_compat_0_5_a_whisper_reaches_every_subscriber() {
-    let config = Config { whisper_compat_0_5: true, ..Config::new() };
-    let cluster = Cluster::with_config(2, config);
+fn with_whisper_compat_0_5_newer_servers_deliver_a_whisper_only_to_subscriptions_that_take_whispers() {
+    let compat = Config { whisper_compat_0_5: true, ..Config::new() };
+    let cluster = Cluster::with_configs(&[compat, Config::new()]);
     let sender = cluster.client(0, "sender", &pubsub());
+    let local_peer = cluster.client(0, "local-peer", &pubsub());
+    let local_turbo = cluster.client(0, "local-turbo", &turbo());
+    let peer = cluster.client(1, "peer", &pubsub());
     let turbo = cluster.client(1, "turbo", &turbo());
+    let with = cluster.client(1, "app-with-whispers", &app(true));
     let without = cluster.client(1, "app-without-whispers", &app(false));
 
     sender.whisper("psst");
     cluster.marker();
 
     assert_eq!(
-        expected(&[("sender", &[]), ("turbo", &[WHISPERED]), ("app-without-whispers", &[WHISPERED])]),
-        received(&[("sender", &sender), ("turbo", &turbo), ("app-without-whispers", &without)])
+        expected(&[
+            ("sender", &[]),
+            ("local-peer", &[WHISPERED]),
+            ("local-turbo", &[]),
+            ("peer", &[WHISPERED]),
+            ("turbo", &[]),
+            ("app-with-whispers", &[WHISPERED]),
+            ("app-without-whispers", &[]),
+        ]),
+        received(&[
+            ("sender", &sender),
+            ("local-peer", &local_peer),
+            ("local-turbo", &local_turbo),
+            ("peer", &peer),
+            ("turbo", &turbo),
+            ("app-with-whispers", &with),
+            ("app-without-whispers", &without),
+        ])
     );
-    assert!(matches!(cluster.wire.published().first(), Some(PubSubMessage::Stream(_))), "published as a broadcast");
+    let whisper = lock(&cluster.wire.published).first().cloned().expect("the whisper is published");
+    assert_eq!(
+        json!({"stream": STREAM, "data": "\"psst\"", "meta": {"exclude_socket": "sender", "transient": true, "whisper": true}}),
+        serde_json::from_slice::<Value>(&whisper).expect("JSON"),
+        "the whisper is published once, in the form Cabby 0.5 servers deliver, marked"
+    );
 }
