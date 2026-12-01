@@ -204,6 +204,8 @@ secret = "pusher-secret"
 # api_port = 0
 # Maximum allowed size of the HTTP API request body (in bytes)
 max_body_size = 1048576
+# Public channels clients may subscribe to: names that start with this prefix (empty = any name) (Cabby only)
+# public_channel_prefix = ""
 
 # Durable Streams configuration
 [ds]

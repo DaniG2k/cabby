@@ -57,6 +57,10 @@ pub struct Config {
     #[serde(rename = "CORSHosts")]
     pub cors_hosts: String,
     pub max_body_size: i64,
+    /// Cabby only: a public channel (no `private-` or `presence-` prefix) is
+    /// subscribed to only when its name starts with this prefix; empty, the
+    /// default, allows every name (D-NEW).
+    pub public_channel_prefix: String,
 }
 
 impl Config {
@@ -104,6 +108,10 @@ impl Config {
         }
         out.push_str("# Maximum allowed size of the HTTP API request body (in bytes)\n");
         out.push_str(&format!("max_body_size = {}\n", self.max_body_size));
+        out.push_str(
+            "# Public channels clients may subscribe to: names that start with this prefix (empty = any name) (Cabby only)\n",
+        );
+        optional(&mut out, "public_channel_prefix", &self.public_channel_prefix);
         out.push('\n');
         out
     }
@@ -124,6 +132,7 @@ cabby_core::toml_section!(Config, "pusher.Config" {
     "AddCORSHeaders" => add_cors_headers,
     "CORSHosts" => cors_hosts,
     "max_body_size" => max_body_size,
+    "public_channel_prefix" => public_channel_prefix,
 });
 
 // --- Socket IDs (pusher.go) ---
@@ -828,13 +837,19 @@ fn error_outcome(message: String) -> Outcome<CommandResult> {
 /// (upstream `pusher.Controller`). Authorization happens in [`Executor`].
 pub struct Controller {
     broker: Option<Arc<dyn Broker>>,
-    _conf: Config,
+    conf: Config,
 }
 
 impl Controller {
     pub fn new(broker: Option<Arc<dyn Broker>>, conf: Config) -> Self {
-        Self { broker, _conf: conf }
+        Self { broker, conf }
     }
+}
+
+/// Logs a refused Pusher subscription at debug level, in the session's context.
+fn log_authorization_failed(sid: &str, err: &str) {
+    let session_log = cabby_core::logger::Logger::default().with("context", "node").with("sid", sid);
+    cabby_core::log_debug!(session_log, "pusher authorization failed", "err" => err);
 }
 
 impl NodeController for Controller {
@@ -850,7 +865,7 @@ impl NodeController for Controller {
         Outcome { result: None, error: None }
     }
 
-    fn subscribe(&self, _sid: &str, env: Option<&SessionEnv>, _ids: &str, identifier: &str) -> Outcome<CommandResult> {
+    fn subscribe(&self, sid: &str, env: Option<&SessionEnv>, _ids: &str, identifier: &str) -> Outcome<CommandResult> {
         let rejection = || CommandResult {
             status: Status::Failure,
             transmissions: vec![common::rejection_message(identifier)],
@@ -868,6 +883,13 @@ impl NodeController for Controller {
         };
 
         if stream.is_empty() {
+            return Outcome { result: Some(rejection()), error: None };
+        }
+
+        // With a public channel prefix, other public names are refused (D-NEW).
+        let prefix = &self.conf.public_channel_prefix;
+        if !requires_authorization(&stream) && !stream.starts_with(prefix.as_str()) {
+            log_authorization_failed(sid, &format!("public channel {stream:?} does not start with {prefix:?}"));
             return Outcome { result: Some(rejection()), error: None };
         }
 
@@ -1028,9 +1050,7 @@ impl NodeExecutor for Executor {
 
             if let Err(err) = self.verify_private_channel(session, msg) {
                 // Upstream logs through the session logger (`context=node sid=...`).
-                let session_log =
-                    cabby_core::logger::Logger::default().with("context", "node").with("sid", session.get_id());
-                cabby_core::log_debug!(session_log, "pusher authorization failed", "err" => err);
+                log_authorization_failed(&session.get_id(), &err);
                 subscribe.identifier = channel_to_identifier("");
             }
 

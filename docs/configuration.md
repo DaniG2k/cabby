@@ -74,6 +74,7 @@ means `false`.
 | `--metrics_namespace` | `CABBY_METRICS_NAMESPACE` only |
 | `--request_id_as_session_id` | `CABBY_REQUEST_ID_AS_SESSION_ID` only |
 | `--idle_timeout` | `CABBY_IDLE_TIMEOUT` only |
+| `--pusher_public_channel_prefix` | `CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX` only |
 | `--postgres_url`, `--postgres_*` | `CABBY_POSTGRES_URL`, `CABBY_POSTGRES_*` only |
 
 Two settings aren't flags and follow the same order: `CABBY_FILTER_LOGS` / `ANYCABLE_FILTER_LOGS`
@@ -102,7 +103,9 @@ see [Sentinel and TLS](redis-broker.md#sentinel-and-tls)), and for `--metrics_na
 [Session ids](#session-ids)), for `--idle_timeout` (`CABBY_IDLE_TIMEOUT`, `idle_timeout` in
 `[server]`; see [Idle keep-alive connections](#idle-keep-alive-connections)), and for
 `--whisper_to_all_subscribers` (`CABBY_WHISPER_TO_ALL_SUBSCRIBERS`, `whisper_to_all_subscribers`
-in `[app]`; see [Whispers](#whispers)).
+in `[app]`; see [Whispers](#whispers)), and for `--pusher_public_channel_prefix`
+(`CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX`, `public_channel_prefix` in `[pusher]`; see
+[Pusher public channels](#pusher-public-channels)).
 So do the `--postgres_*` settings of the PostgreSQL adapters (`CABBY_POSTGRES_URL` and
 the others, the `[postgres]` section, deviations D-070 and D-071; see
 [`postgres.md`](postgres.md)). In a configuration file, their keys work under any of the four file names.
@@ -300,6 +303,33 @@ channels Pusher subscribers need a signature for; the subscription is rejected (
 or answered `401` (Durable Streams). A signed name of that form is accepted, and without the
 Pusher endpoint such names are public streams like any other. Use public streams only for data
 every client may read and write; sign stream names otherwise.
+
+## Pusher public channels
+
+A Pusher public channel (a name without `private-` or `presence-`) is a stream. A client that
+knows the application key can subscribe to any public channel name, without a signature, and
+public channel names share the stream names that Action Cable channels, signed streams and Turbo
+Streams use. So a stream that an Action Cable channel protects (one it streams from only after
+checking who the user is, such as `user_1`) is readable as the public Pusher channel `user_1`:
+the Pusher client receives the stream's broadcasts that carry an `event` name, which is the form
+of a Pusher event, and the joins and leaves of the stream's presence.
+
+`--pusher_public_channel_prefix` (`CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX`, `public_channel_prefix`
+under `[pusher]`) keeps Pusher clients to the streams meant for them. With it set, a
+`pusher:subscribe` to a public channel whose name does not start with the prefix is refused as a
+private channel with a bad signature is, with
+`{"event":"pusher:error","data":{"message":"rejected","code":4009}}`, and logged at debug level:
+
+```text
+DBG pusher authorization failed context=node sid=... err="public channel \"user_1\" does not start with \"public-\""
+```
+
+For example, with `--pusher_public_channel_prefix=public-` the application broadcasts its Pusher
+events to `public-...` streams (`public-orders`), and a Pusher client can subscribe to
+`public-orders` but not to `user_1`. `private-` and `presence-` channels are unaffected (they need
+a signature), and so are broadcasts, the Pusher REST API and Action Cable clients. Empty, the
+default, allows every public channel name. It is a Cabby-only setting with no `ANYCABLE_*` name,
+and `--print-config` writes `# public_channel_prefix = ""` when it is empty.
 
 ## Whispers
 

@@ -48,21 +48,29 @@ struct GoConfig {
     max_body_size: i64,
 }
 
+impl From<GoConfig> for rs::Config {
+    /// Go's settings; Cabby-only settings keep their defaults.
+    fn from(g: GoConfig) -> Self {
+        rs::Config {
+            app_id: g.app_id,
+            app_key: g.app_key,
+            secret: g.secret,
+            api_port: g.api_port,
+            add_cors_headers: g.add_cors_headers,
+            cors_hosts: g.cors_hosts,
+            max_body_size: g.max_body_size,
+            ..rs::Config::default()
+        }
+    }
+}
+
 /// `pusher.NewConfig()`: Go's defaults against Go, the Rust constants against Rust.
 pub fn new_config() -> rs::Config {
     match backend() {
         Backend::Rust => rs::Config::new(),
         Backend::Go => {
             let g: GoConfig = bridge::call("pusher.NewConfig", json!({}));
-            rs::Config {
-                app_id: g.app_id,
-                app_key: g.app_key,
-                secret: g.secret,
-                api_port: g.api_port,
-                add_cors_headers: g.add_cors_headers,
-                cors_hosts: g.cors_hosts,
-                max_body_size: g.max_body_size,
-            }
+            g.into()
         }
     }
 }
@@ -95,16 +103,7 @@ pub fn decode_config_toml(s: &str) -> Result<rs::Config, String> {
             if let Some(e) = p.error {
                 return Err(e);
             }
-            let g = p.result.expect("decoded config");
-            Ok(rs::Config {
-                app_id: g.app_id,
-                app_key: g.app_key,
-                secret: g.secret,
-                api_port: g.api_port,
-                add_cors_headers: g.add_cors_headers,
-                cors_hosts: g.cors_hosts,
-                max_body_size: g.max_body_size,
-            })
+            Ok(p.result.expect("decoded config").into())
         }
     }
 }

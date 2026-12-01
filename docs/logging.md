@@ -84,7 +84,8 @@ that fails, and D-152's
 `JetStream stream was made again, copying it from its start`, the warning about messages NATS
 no longer has, and `failed to add message to JetStream stream` (error), and D-162's startup warning
 `allowed_origins allows every origin: ...` (`context=config`) when the WebSocket endpoint accepts
-every origin outside the public mode.
+every origin outside the public mode, and, with the Cabby-only `--pusher_public_channel_prefix`
+(D-NEW), `pusher authorization failed` (debug) for a public channel the prefix refuses.
 
 ## Coverage
 
@@ -363,7 +364,7 @@ call sites are found by the message text (`grep -rn '"<message>"' crates`).
 | `pubsub/redis.go:322` | INF | `reconnecting to Redis...` | `crates/cabby-server/src/redis/subscription.rs:284`, `crates/cabby-server/src/redis/streamer.rs:435` | matched |  |
 | `pubsub/redis.go:341` | ERR | `failed to resubscribe` | `crates/cabby-server/src/pubsub.rs:159` | matched |  |
 | `pubsub/redis.go:353` | ERR | `failed to resubscribe` | `crates/cabby-server/src/pubsub.rs:159` | matched |  |
-| `pusher/executor.go:33` | DBG | `pusher authorization failed` | `crates/cabby-server/src/pusher.rs:913` | matched |  |
+| `pusher/executor.go:33` | DBG | `pusher authorization failed` | `crates/cabby-server/src/pusher.rs:852` | matched |  |
 | `pusher/http.go:74` | INF | `Handle Pusher API requests at %s%s` | `crates/cabby-server/src/pusher.rs:1559`, `crates/cabby-server/src/cli/runner.rs:831` | matched |  |
 | `pusher/http.go:165` | DBG | `invalid request method` | `crates/cabby-server/src/api.rs:317`, `crates/cabby-server/src/api.rs:352`, `crates/cabby-server/src/pusher.rs:1209` | matched |  |
 | `pusher/http.go:180` | DBG | `invalid auth_timestamp` | `crates/cabby-server/src/pusher.rs:1227` | matched |  |

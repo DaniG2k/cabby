@@ -72,6 +72,36 @@ fn unverified_private_channels_are_rejected() {
     assert_eq!(Status::Success, ctrl.subscribe("1.1", Some(&env), "", &public).result.expect("result").status);
 }
 
+/// With `public_channel_prefix` set, a public channel is subscribed to only
+/// when its name starts with the prefix; any other public name is rejected as
+/// an unverified private channel is. `private-` and `presence-` channels are
+/// unaffected, and an empty prefix allows every public name.
+#[test]
+fn the_public_channel_prefix_limits_public_channels() {
+    let status = |prefix: &str, channel: &str, verified: bool| {
+        let ctrl = Controller::new(None, Config { public_channel_prefix: prefix.into(), ..Config::new() });
+        let identifier = channel_to_identifier(channel);
+        let mut env = SessionEnv::new("ws://example.com/app/key", None);
+        if verified {
+            env.merge_channel_state(&identifier, &StringMap::from([(VERIFIED_STATE_FIELD.to_owned(), "1".to_owned())]));
+        }
+        let res = ctrl.subscribe("1.1", Some(&env), "", &identifier).result.expect("result");
+        if res.status == Status::Failure {
+            assert_eq!(vec![common::rejection_message(&identifier)], res.transmissions, "{channel}");
+        }
+        res.status
+    };
+
+    assert_eq!(Status::Success, status("public-", "public-room", false));
+    assert_eq!(Status::Success, status("public-", "public-", false));
+    assert_eq!(Status::Failure, status("public-", "room", false));
+    assert_eq!(Status::Failure, status("public-", "Public-room", false));
+    assert_eq!(Status::Success, status("public-", "private-room", true));
+    assert_eq!(Status::Failure, status("public-", "private-room", false));
+    assert_eq!(Status::Success, status("public-", "presence-room", true));
+    assert_eq!(Status::Success, status("", "room", false));
+}
+
 /// D-030: a signed `POST .../events` with a `null` body is answered 422.
 #[test]
 fn deviation_d030_null_event_body_is_unprocessable() {
@@ -259,16 +289,22 @@ fn app() -> App {
 
 /// [`app`] with the given WebSocket settings.
 fn app_with(ws_config: &ws::Config) -> App {
-    build_app(ws_config, None)
+    build_app(ws_config, None, "")
+}
+
+/// [`app`] with `public_channel_prefix`.
+fn app_with_public_channel_prefix(prefix: &str) -> App {
+    build_app(&ws::Config { request_id_as_session_id: true, ..ws::Config::new() }, None, prefix)
 }
 
 /// [`app`] with `$pubsub` routed for the node's other sessions, as configured.
 fn app_with_pubsub(streams: &cabby_core::streams::Config) -> App {
-    build_app(&ws::Config { request_id_as_session_id: true, ..ws::Config::new() }, Some(streams))
+    build_app(&ws::Config { request_id_as_session_id: true, ..ws::Config::new() }, Some(streams), "")
 }
 
-fn build_app(ws_config: &ws::Config, pubsub: Option<&cabby_core::streams::Config>) -> App {
+fn build_app(ws_config: &ws::Config, pubsub: Option<&cabby_core::streams::Config>, public_channel_prefix: &str) -> App {
     let mut conf = Config::new();
+    conf.public_channel_prefix = public_channel_prefix.into();
     conf.app_id = "my-test-id".into();
     conf.app_key = "278d425bdf160c739803".into();
     conf.secret = "7ad3773142a6692b25b8".into();
@@ -475,6 +511,31 @@ fn serves_the_pusher_protocol_and_rest_api() {
     // Unauthenticated requests and unsupported methods.
     assert_eq!(401, app.api("POST", "/apps/my-test-id/events?auth_timestamp=1", body).0);
     assert_eq!(422, app.api("DELETE", "/apps/my-test-id/events", b"").0);
+}
+
+/// With `public_channel_prefix` set, a Pusher client subscribes to public
+/// channels whose names start with it and is refused any other public name
+/// (`pusher:error`, as for a private channel with a bad signature); private
+/// and presence channels with a valid signature are confirmed as before.
+#[test]
+fn the_public_channel_prefix_refuses_other_public_channels() {
+    let app = app_with_public_channel_prefix("public-");
+    let mut a = app.connect("1234.1234");
+    let rejected = r#"{"event":"pusher:error","data":{"message":"rejected","code":4009}}"#;
+    let succeeded = |channel: &str| {
+        format!(r#"{{"event":"pusher_internal:subscription_succeeded","data":"{{}}","channel":"{channel}"}}"#)
+    };
+
+    assert_eq!(succeeded("public-chat"), app.subscribe(&mut a, "1234.1234", "public-chat", None));
+    assert_eq!(rejected, app.subscribe(&mut a, "1234.1234", "user_1", None));
+    assert_eq!(succeeded("private-chat"), app.subscribe(&mut a, "1234.1234", "private-chat", None));
+    let confirmed = app.subscribe(&mut a, "1234.1234", "presence-room", Some(r#"{"user_id":"10"}"#));
+    assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
+
+    // Only the confirmed public channel gets broadcasts.
+    app.trigger("user_1", "missed");
+    app.trigger("public-chat", "delivered");
+    assert_eq!(r#"{"event":"delivered","data":"{}","channel":"public-chat"}"#, recv(&mut a));
 }
 
 /// Pins D-136: the socket whose subscription adds a user to a presence channel

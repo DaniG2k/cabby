@@ -137,6 +137,16 @@ Differences from the AnyCable Go server are listed by ID in
   with it. With a prefix, a Redis ACL user needs the channels `&<prefix>:*` instead of `&*`. It
   is a Cabby-only setting with no `ANYCABLE_*` name
   ([`docs/redis-broker.md`](docs/redis-broker.md#two-applications-on-one-redis)).
+- `--pusher_public_channel_prefix` (`CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX`, `public_channel_prefix`
+  under `[pusher]`) limits the public channels a Pusher client may subscribe to: with it set, a
+  `pusher:subscribe` to a public channel whose name does not start with the prefix is refused
+  with `pusher:error`, as for a private channel with a bad signature. A public Pusher channel is a
+  stream, and public channel names share the stream names of Action Cable channels, signed streams
+  and Turbo Streams; the setting keeps Pusher clients to the streams the application broadcasts
+  Pusher events to (for example `public-`). Empty, the default, changes nothing. It is a
+  Cabby-only setting with no `ANYCABLE_*` name, and the Rust embedding API's `pusher::Config` has
+  a `public_channel_prefix` field (D-NEW,
+  [`docs/configuration.md`](docs/configuration.md#pusher-public-channels)).
 - **Breaking:** a whisper reaches only the subscriptions that take whispers on its stream: those
   whose whisper stream is that stream (a `$pubsub` subscription with `--streams_whisper`, a public
   stream, an application channel that enables whispers on the stream, a Pusher private or presence

@@ -65,7 +65,7 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 
 /// The last line of `--help` (D-061). Cabby-only settings (D-065) have no
 /// `ANYCABLE_*` name; a test checks that each one is named here.
-const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_WHISPER_TO_ALL_SUBSCRIBERS, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE and CABBY_POSTGRES_*.";
+const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_WHISPER_TO_ALL_SUBSCRIBERS, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX and CABBY_POSTGRES_*.";
 
 const SERVER: &str = "SERVER:";
 const SSL: &str = "SSL:";
@@ -1564,6 +1564,16 @@ fn pusher_flags() -> Vec<Flag> {
             int_flag("pusher_api_port", 0, "Port for Pusher HTTP API (0 = use the main server port)", |s, v| {
                 s.c.pusher.api_port = v
             }),
+            // Cabby only (D-NEW): no `ANYCABLE_*` alias.
+            with_env(
+                str_flag(
+                    "pusher_public_channel_prefix",
+                    "",
+                    "Let Pusher clients subscribe only to the public channels whose names start with this prefix (empty: any name) (Cabby only)",
+                    |s, v| s.c.pusher.public_channel_prefix = v,
+                ),
+                &["CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX"],
+            ),
         ],
     )
 }
@@ -2528,6 +2538,41 @@ mod tests {
         );
     }
 
+    /// `--pusher_public_channel_prefix` is Cabby-only
+    /// (`CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX`, no `ANYCABLE_*` alias, `[pusher]`
+    /// `public_channel_prefix` in a configuration file) and empty by default.
+    #[test]
+    fn pusher_public_channel_prefix_flag_and_cabby_env() {
+        let prefix = |res: Result<(Config, bool), CliError>| res.unwrap().0.pusher.public_channel_prefix;
+        assert_eq!("", prefix(run(&[], &[]).0));
+        assert_eq!("public-", prefix(run(&["--pusher_public_channel_prefix=public-"], &[]).0));
+        assert_eq!("public-", prefix(run(&[], &[("CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX", "public-")]).0));
+        assert_eq!(
+            "cli-",
+            prefix(run(&["--pusher_public_channel_prefix=cli-"], &[("CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX", "env-")]).0),
+            "the command line wins"
+        );
+        assert_eq!(
+            "",
+            prefix(run(&[], &[("ANYCABLE_PUSHER_PUBLIC_CHANNEL_PREFIX", "public-")]).0),
+            "no ANYCABLE_* alias"
+        );
+
+        let file = config_file("pusher-prefix", "[pusher]\npublic_channel_prefix = \"file-\"\n");
+        assert_eq!("file-", prefix(run_file(&file, &[], &[])));
+        assert_eq!("cli-", prefix(run_file(&file, &["--pusher_public_channel_prefix=cli-"], &[])));
+        std::fs::remove_file(&file).unwrap();
+
+        let (_, out) = run(&["--help"], &[]);
+        assert!(
+            out.lines().any(|l| l.trim_start().starts_with("--pusher_public_channel_prefix value ")
+                && l.ends_with(
+                    "Let Pusher clients subscribe only to the public channels whose names start with this prefix (empty: any name) (Cabby only) [$CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX]"
+                )),
+            "{out}"
+        );
+    }
+
     #[test]
     fn redis_broker_flags_show_in_help() {
         let (_, out) = run(&["--help"], &[]);
@@ -2600,6 +2645,7 @@ mod tests {
             "CABBY_REDIS_SENTINEL_TLS",
             "CABBY_METRICS_NAMESPACE",
             "CABBY_WHISPER_TO_ALL_SUBSCRIBERS",
+            "CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX",
         ])
         .collect();
         assert_eq!(cabby_only, expected);
