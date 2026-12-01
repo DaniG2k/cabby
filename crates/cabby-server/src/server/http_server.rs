@@ -748,8 +748,7 @@ where
         async move {
             let mut response = response.await;
             if response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
-                // The socket is taken over (WebSocket): no more HTTP heads.
-                conn_state.phase.store(PHASE_UPGRADED, Ordering::Release);
+                conn_state.upgraded();
                 return Ok::<_, Infallible>(response);
             }
             let chunked = go_framing(&mut response, http10_keep_alive);
@@ -839,6 +838,20 @@ impl ConnState {
     /// The response is done: the connection is between requests.
     fn response_done(&self) {
         let _ = self.phase.compare_exchange(PHASE_REQUEST, PHASE_IDLE, Ordering::AcqRel, Ordering::Acquire);
+        self.wake_reader();
+    }
+
+    /// The socket is taken over (WebSocket): no more HTTP heads. The reader's
+    /// waker goes too: the upgraded stream keeps this state for the life of
+    /// the WebSocket, and a waker kept here would keep the finished
+    /// connection task's memory with it.
+    fn upgraded(&self) {
+        self.phase.store(PHASE_UPGRADED, Ordering::Release);
+        self.wake_reader();
+    }
+
+    /// Wakes (and forgets) the reader waiting for the response to end.
+    fn wake_reader(&self) {
         if let Some(waker) = self.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
             waker.wake();
         }
@@ -1284,6 +1297,35 @@ pub(crate) fn socket_options_handler() -> impl Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counts its wakes; its `Arc` count shows whether a waker is still kept.
+    struct CountingWaker(AtomicUsize);
+
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// An upgraded connection keeps its `ConnState` for the life of the
+    /// WebSocket (the upgraded stream holds it), so the upgrade wakes and
+    /// drops a reader's waker: a waker kept there would keep the finished
+    /// connection task's memory (about 5 KB) for as long as the WebSocket
+    /// lives.
+    #[test]
+    fn an_upgrade_keeps_no_reader_waker() {
+        let state = ConnState::default();
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        *state.reader.lock().unwrap() = Some(std::task::Waker::from(Arc::clone(&counter)));
+        assert_eq!(2, Arc::strong_count(&counter));
+
+        state.upgraded();
+
+        assert!(state.reader.lock().unwrap().is_none(), "the waker is not kept");
+        assert_eq!(1, counter.0.load(Ordering::SeqCst), "the reader is woken once");
+        assert_eq!(1, Arc::strong_count(&counter), "nothing holds the waker any more");
+        assert_eq!(PHASE_UPGRADED, state.phase.load(Ordering::Acquire));
+    }
 
     /// The listener's queue takes as many connections as the system allows
     /// before the server accepts them, more than 128 where the system allows
