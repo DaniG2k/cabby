@@ -167,7 +167,8 @@ impl PostgresBroadcaster {
     }
 }
 
-/// Routes notifications: row IDs wake the claimer, JSON goes to the node.
+/// Routes notifications: the trigger's (an empty payload), or any other
+/// payload that is not JSON, wakes the claimer; JSON goes to the node.
 struct Sink {
     wake: Arc<Notify>,
     direct: connect::Inbox<String>,

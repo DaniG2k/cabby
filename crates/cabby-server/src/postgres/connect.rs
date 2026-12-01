@@ -409,7 +409,6 @@ pub(crate) fn verification(mode: SslMode, tls_verify: bool) -> Verify {
     }
 }
 
-/// Builds the rustls client configuration (ring, TLS 1.2+).
 /// The CA file to verify with and the setting it came from: the flag first,
 /// else `sslrootcert` from the URL; `None` for the system roots
 /// (`sslrootcert=system` means them too, as in libpq).
@@ -420,6 +419,7 @@ pub(crate) fn ca_file(c: &PostgresConfig, sslrootcert: Option<&str>) -> Option<(
     sslrootcert.filter(|p| !p.is_empty() && *p != "system").map(|p| (p.to_owned(), "sslrootcert in --postgres_url"))
 }
 
+/// Builds the rustls client configuration (ring, TLS 1.2+).
 pub(crate) fn tls_config(verify: Verify, ca: Option<(String, &'static str)>) -> Result<ClientConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
@@ -1049,7 +1049,9 @@ impl Listener {
         }
     }
 
-    /// Stops listening to `channel`; waits for it to be listened to end.
+    /// Stops listening to `channel`: the connection's next round sends the
+    /// `UNLISTEN` (this does not wait for it), and waits for the channel
+    /// ([`ListenWaiter::wait_listening`]) end at once.
     pub fn unlisten(&self, channel: &str) {
         if self.shared.lock().desired.remove(channel) {
             self.shared.changed.notify_all();
