@@ -20,7 +20,7 @@ use cabby_core::common::StreamMessage;
 use cabby_testkit::jwt::unix_from_now;
 use cabby_testkit::nats::NatsServer;
 use cabby_testkit::reference::broker::*;
-use cabby_testkit::session_take;
+use cabby_testkit::{session_take, session_touch};
 
 /// Upstream `jetstreamReadyTimeout` (unexported, broker/nats.go).
 const JETSTREAM_READY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -252,6 +252,25 @@ fn a_session_state_is_taken_once() {
     session_take::taken_once_at_the_same_moment(&a, &b, "take", 8);
     a.shutdown().expect("shutdown");
     b.shutdown().expect("shutdown");
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_Sessions
+/// note: A batch of session touches (a server's keepalive touches) touches every session it names: a session without an entry, first in the batch, does not stop the touches of the others, and is not created. not_observable on Go: Cabby only (`Broker::touch_sessions`).
+#[test]
+fn a_batch_of_touches_touches_every_session() {
+    if cabby_testkit::backend() == cabby_testkit::Backend::Go {
+        unimplemented!("not_observable: Broker::touch_sessions is Cabby's");
+    }
+    let _serial = serial();
+    let server = NatsServer::start();
+    let mut config = new_config();
+    config.sessions_ttl = 4;
+    let broker = Nats::new(None, &config, &nats_config(&server));
+    broker.start().expect("start");
+    broker.ready(JETSTREAM_READY_TIMEOUT).expect("ready");
+
+    session_touch::a_batch_touches_every_entry(&broker, Duration::from_secs(4), "touch");
+    broker.shutdown().expect("shutdown");
 }
 
 /// upstream: broker/nats_test.go#TestNATSBroker_Sessions
