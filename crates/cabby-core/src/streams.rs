@@ -71,6 +71,37 @@ impl Config {
         signed_key(&self.cable_ready_secret, &self.secret)
     }
 
+    /// The startup warning, one line, when Turbo Streams or CableReady names
+    /// are verified with the `$pubsub` key while signed `$pubsub` streams
+    /// give presence or whispers: one of those names is then also a `$pubsub`
+    /// signed name, which gives them on its stream. `None` otherwise.
+    pub fn shared_key_warning(&self) -> Option<String> {
+        if self.pubsub_channel.is_empty() || self.secret.is_empty() || !(self.presence || self.whisper) {
+            return None;
+        }
+        let shared = |on: bool, key: Option<&str>| on && key == Some(self.secret.as_str());
+        let (names, settings, own) =
+            match (shared(self.turbo, self.turbo_key()), shared(self.cable_ready, self.cable_ready_key())) {
+                (false, false) => return None,
+                (true, false) => ("Turbo Streams", "--turbo_streams_secret", "a key of its own"),
+                (false, true) => ("CableReady", "--cable_ready_secret", "a key of its own"),
+                (true, true) => (
+                    "Turbo Streams and CableReady",
+                    "--turbo_streams_secret and --cable_ready_secret",
+                    "keys of their own",
+                ),
+            };
+        let gives = match (self.presence, self.whisper) {
+            (true, true) => "presence and whispers",
+            (true, false) => "presence",
+            _ => "whispers",
+        };
+        Some(format!(
+            "{names} signed names are also accepted by {} (the same key verifies them), where they give {gives} on their stream; set {settings} to {own}",
+            self.pubsub_channel
+        ))
+    }
+
     pub fn to_toml(&self) -> String {
         fn flag(out: &mut String, comment: &str, key: &str, on: bool) {
             out.push_str(comment);
@@ -370,6 +401,55 @@ mod tests {
         ] {
             let c = conf(secret, own);
             assert_eq!((want, want), (c.turbo_key(), c.cable_ready_key()), "secret {secret:?}, own {own:?}");
+        }
+    }
+
+    /// One warning line when the Turbo Streams or CableReady key, after its
+    /// fallback, is the `$pubsub` key and signed `$pubsub` streams give
+    /// presence or whispers; none with keys of their own, with those channels
+    /// off, without a `$pubsub` key, or without presence and whispers.
+    #[test]
+    fn a_turbo_streams_or_cable_ready_key_shared_with_pubsub_is_warned_about() {
+        let conf = |turbo: Option<&str>, cable_ready: Option<&str>| Config {
+            secret: "s".to_owned(),
+            turbo: turbo.is_some(),
+            turbo_secret: turbo.unwrap_or_default().to_owned(),
+            cable_ready: cable_ready.is_some(),
+            cable_ready_secret: cable_ready.unwrap_or_default().to_owned(),
+            ..Config::new()
+        };
+        assert_eq!(
+            Some(
+                "Turbo Streams signed names are also accepted by $pubsub (the same key verifies them), where they give presence on their stream; set --turbo_streams_secret to a key of its own"
+                    .to_owned()
+            ),
+            conf(Some(""), None).shared_key_warning()
+        );
+        assert_eq!(
+            Some(
+                "Turbo Streams and CableReady signed names are also accepted by $pubsub (the same key verifies them), where they give presence and whispers on their stream; set --turbo_streams_secret and --cable_ready_secret to keys of their own"
+                    .to_owned()
+            ),
+            Config { whisper: true, ..conf(Some(""), Some("s")) }.shared_key_warning(),
+            "a key of its own that is the same counts too"
+        );
+        let cable_ready_whispers = Config { presence: false, whisper: true, ..conf(Some("t"), Some("")) };
+        assert_eq!(
+            Some(
+                "CableReady signed names are also accepted by $pubsub (the same key verifies them), where they give whispers on their stream; set --cable_ready_secret to a key of its own"
+                    .to_owned()
+            ),
+            cable_ready_whispers.shared_key_warning()
+        );
+        for (quiet, why) in [
+            (conf(Some("t"), Some("u")), "keys of their own"),
+            (conf(Some(KEY_OFF), None), "the Turbo Streams key turned off"),
+            (conf(None, None), "Turbo Streams and CableReady off"),
+            (Config { presence: false, ..conf(Some(""), None) }, "no presence and no whispers"),
+            (Config { secret: String::new(), ..conf(Some("s"), None) }, "no $pubsub key"),
+            (Config { pubsub_channel: String::new(), ..conf(Some(""), None) }, "no $pubsub channel"),
+        ] {
+            assert_eq!(None, quiet.shared_key_warning(), "{why}");
         }
     }
 

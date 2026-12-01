@@ -147,6 +147,14 @@ Differences from the AnyCable Go server are listed by ID in
   Cabby-only setting with no `ANYCABLE_*` name, and the Rust embedding API's `pusher::Config` has
   a `public_channel_prefix` field (D-168,
   [`docs/configuration.md`](docs/configuration.md#pusher-public-channels)).
+- A startup warning when the Turbo Streams or CableReady key is the `$pubsub` key (no
+  `--turbo_streams_secret` or `--cable_ready_secret` of its own, or the same value) while signed
+  `$pubsub` streams have presence (on by default) or whispers (`--streams_whisper`): with one key,
+  a Turbo Streams or CableReady signed name is also a `$pubsub` signed name, so a page that renders
+  it lets its viewer join that stream's presence, read its members and, with whispers, whisper to
+  its subscriptions that take whispers. The warning names the setting that gives the channel a key
+  of its own
+  ([`docs/configuration.md`](docs/configuration.md#one-key-for-pubsub-turbo-streams-and-cableready)).
 - **Breaking:** a whisper reaches only the subscriptions that take whispers on its stream: those
   whose whisper stream is that stream (a `$pubsub` subscription with `--streams_whisper`, a public
   stream, an application channel that enables whispers on the stream, a Pusher private or presence

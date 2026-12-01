@@ -356,6 +356,9 @@ impl Runner {
         if let Some(warning) = redis_channel_prefix_warning(&self.config) {
             crate::metrics::log(Level::Warn, warning, &context());
         }
+        if let Some(warning) = self.config.streams.shared_key_warning() {
+            crate::metrics::log(Level::Warn, &warning, &context());
+        }
 
         if let Some((warning, config_context)) = access_warning(&self.config) {
             let attrs = if config_context { context().to_vec() } else { Vec::new() };
@@ -1397,6 +1400,22 @@ mod tests {
         let c = cli_config(&["cabby", "--config-path", file.to_str().unwrap(), "--secret=s3cr3t", "--cable_ready"]);
         std::fs::remove_file(&file).unwrap();
         assert_eq!(Status::Failure, subscription_status(c, &cable_ready("s3cr3t")));
+    }
+
+    /// With one key (`--secret`), Turbo Streams and CableReady names are also
+    /// `$pubsub` signed names, and signed `$pubsub` streams give presence by
+    /// default: the startup warning says so. A key of their own, or neither
+    /// presence nor whispers, leaves it out.
+    #[test]
+    fn one_key_for_turbo_streams_or_cable_ready_and_pubsub_is_warned_about() {
+        let warning = |args: &[&str]| cli_config(args).streams.shared_key_warning();
+        let names = |args: &[&str], setting: &str| warning(args).is_some_and(|w| w.contains(setting));
+        assert!(names(&["cabby", "--secret=s3cr3t", "--turbo_streams"], "set --turbo_streams_secret"));
+        assert!(names(&["cabby", "--secret=s3cr3t", "--cable_ready"], "set --cable_ready_secret"));
+        assert!(names(&["cabby", "--streams_secret=s3cr3t", "--turbo_streams", "--streams_whisper"], "whispers"));
+        assert_eq!(None, warning(&["cabby", "--secret=s3cr3t", "--turbo_streams", "--turbo_streams_secret=t"]));
+        assert_eq!(None, warning(&["cabby", "--secret=s3cr3t", "--turbo_streams", "--streams_presence=false"]));
+        assert_eq!(None, warning(&["cabby", "--secret=s3cr3t"]));
     }
 
     /// With the Pusher endpoint configured, the public path refuses the names

@@ -306,6 +306,33 @@ or answered `401` (Durable Streams). A signed name of that form is accepted, and
 Pusher endpoint such names are public streams like any other. Use public streams only for data
 every client may read and write; sign stream names otherwise.
 
+## One key for `$pubsub`, Turbo Streams and CableReady
+
+Turbo Streams names are verified with `--turbo_streams_secret` and CableReady names with
+`--cable_ready_secret`; without them, with the `$pubsub` key (`--streams_secret`, or `--secret`).
+With one key for all three, a Turbo Streams or CableReady signed name is also a `$pubsub` signed
+name: a client that has one can subscribe to the same stream through `$pubsub`, and gets what a
+signed `$pubsub` subscription gets. So a page that renders such a name (`turbo_stream_from`, a
+CableReady stream) lets its viewer:
+
+- join the stream's `$pubsub` presence under any id and info it chooses, and read the stream's
+  members (presence is on for signed `$pubsub` streams by default; `--streams_presence=false`
+  turns it off);
+- with `--streams_whisper`, whisper to the stream's subscriptions that take whispers, and receive
+  their whispers.
+
+The Turbo Streams and CableReady subscribers of the stream still receive no whispers (see
+[Whispers](#whispers)). When the application uses `$pubsub` presence or whispers, give Turbo
+Streams and CableReady keys of their own, `--turbo_streams_secret` (`CABBY_TURBO_STREAMS_SECRET`,
+`turbo_secret` under `[streams]`) and `--cable_ready_secret` (`CABBY_CABLE_READY_SECRET`,
+`cable_ready_secret` under `[streams]`), and have the application sign those names with them.
+At startup, Cabby warns when one of these keys is the `$pubsub` key while signed `$pubsub`
+streams have presence or whispers:
+
+```text
+WRN Turbo Streams signed names are also accepted by $pubsub (the same key verifies them), where they give presence on their stream; set --turbo_streams_secret to a key of its own context=config
+```
+
 ## Pusher public channels
 
 A Pusher public channel (a name without `private-` or `presence-`) is a stream. A client that
