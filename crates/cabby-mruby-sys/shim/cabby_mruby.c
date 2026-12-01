@@ -63,6 +63,7 @@ mrb_value cabby_run_nested(mrb_state *mrb, struct RProc *p, mrb_value self);
  * - a proc without an environment (what mrb_generate_code returns) never
  *   becomes a Ruby-visible value: mruby reads proc->env without checking when
  *   such a proc is yielded to, called or used as a block. It can only be run.
+ *   (The trampoline below keeps the same promise for Rust methods' results.)
  *
  * Cleanup after a raise runs with no jump buffer, so a raise there (out of
  * memory only) aborts the process instead of jumping past the shim.
@@ -158,11 +159,19 @@ static void root_value(mrb_state *mrb, const mrb_value *v) {
   }
 }
 
+/* Raises TypeError for a proc without an environment, which Ruby code must
+ * never see. */
+static void refuse_envless_proc(mrb_state *mrb, mrb_value v) {
+  if (mrb_type(v) == MRB_TT_PROC && mrb_proc_ptr(v)->env == NULL) {
+    mrb_raise(mrb, E_TYPE_ERROR, "a proc without an environment can only be run");
+  }
+}
+
 /* A value Ruby code may see: refuses a proc without an environment, then
  * roots it. */
 static void value_arg(mrb_state *mrb, const mrb_value *v) {
-  if (v != NULL && mrb_type(*v) == MRB_TT_PROC && mrb_proc_ptr(*v)->env == NULL) {
-    mrb_raise(mrb, E_TYPE_ERROR, "a proc without an environment can only be run");
+  if (v != NULL) {
+    refuse_envless_proc(mrb, *v);
   }
   root_value(mrb, v);
 }
@@ -589,7 +598,8 @@ int cabby_define_const(mrb_state *mrb, const mrb_value *cls, const char *name, c
 
 /* Every Rust-defined method is this C function; it asks Rust which closure
  * belongs to the running method (go-mruby goMRBFuncCall). Rust has returned
- * before anything here raises, so no longjmp crosses Rust frames. */
+ * before anything here raises, so no longjmp crosses Rust frames. The result
+ * goes to Ruby code, so a proc without an environment is refused there too. */
 static mrb_value cabby_trampoline(mrb_state *mrb, mrb_value self) {
   mrb_value result = mrb_nil_value();
   mrb_value exc = mrb_nil_value();
@@ -597,6 +607,7 @@ static mrb_value cabby_trampoline(mrb_state *mrb, mrb_value self) {
 
   switch (status) {
   case 0:
+    refuse_envless_proc(mrb, result);
     return result;
   case 1:
     /* go-mruby sets mrb->exc and returns nil; the VM raises it. Only an

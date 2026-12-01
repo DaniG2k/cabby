@@ -33,7 +33,9 @@ use std::sync::Once;
 use crate::ffi::{self, mrb_parser_state, mrb_state, mrb_value, mrbc_context};
 
 /// A method implemented in Rust: receives the VM and `self`; returns the
-/// result (`None` is nil) or an exception value to raise.
+/// result (`None` is nil) or an exception value to raise. A result that is a
+/// proc without an environment (from [`Parser::generate_code`]) raises
+/// `TypeError` instead: Ruby code must not see it.
 pub type Method = Rc<dyn Fn(&Vm, &Val) -> Result<Option<Val>, Val>>;
 
 /// `mrb_value` type tag of nil as go-mruby reports it.

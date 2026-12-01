@@ -136,8 +136,8 @@ let safe Rust cause undefined behavior, so `cabby-mruby-sys` keeps these invaria
 - **Procs without an environment can only be run.** `Parser::generate_code` returns a
   proc with no environment, and mruby reads `proc->env` without checking when a proc is
   yielded to, called or used as a block. Such a proc is refused (`TypeError`) wherever
-  Ruby code could see it (receiver, argument, block, yield target, stored value); `run`
-  and `context_run` accept it.
+  Ruby code could see it (receiver, argument, block, yield target, stored value, result of
+  a Rust method); `run` and `context_run` accept it.
 - **Backtraces read live frames only.** mruby rebuilds an exception's backtrace from the
   call frames still in memory when it is read; by then they have been popped and their
   procs (and ireps) may be collected. The shim's version of `mrb_exc_backtrace` uses a
