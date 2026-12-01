@@ -9,7 +9,14 @@
 
 /* Whether `p` is a live object of type `tt` in one of this VM's heap pages.
  * Only pages still linked into the heap are searched, so a pointer to a freed
- * page or a swept slot reports dead without being dereferenced. */
+ * page or a swept slot reports dead without being dereferenced.
+ *
+ * While a collection marks, an object it has not reached yet has the color
+ * that the sweep frees, yet nothing is freed before marking ends and the
+ * object may still be referenced. It is marked here, as mruby's write barrier
+ * marks a value stored during marking, and reported live: it survives this
+ * cycle. Leaving it unmarked would not do, even when a call then roots it:
+ * the arena is scanned only when marking starts. */
 int cabby_heap_object_live(mrb_state *mrb, const struct RBasic *p, enum mrb_vtype tt);
 
 int cabby_heap_object_live(mrb_state *mrb, const struct RBasic *p, enum mrb_vtype tt) {
@@ -27,6 +34,10 @@ int cabby_heap_object_live(mrb_state *mrb, const struct RBasic *p, enum mrb_vtyp
     }
     if (p->tt != tt) {
       return 0;
+    }
+    if (mrb->gc.state == MRB_GC_STATE_MARK && is_dead(&mrb->gc, p)) {
+      mrb_gc_mark(mrb, (struct RBasic *)p);
+      return 1;
     }
     return !is_dead(&mrb->gc, p);
   }

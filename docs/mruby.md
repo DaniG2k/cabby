@@ -124,7 +124,9 @@ let safe Rust cause undefined behavior, so `cabby-mruby-sys` keeps these invaria
   live object of its recorded type in one of the VM's live heap pages (values are
   arena-protected exactly as in go-mruby, so they can be collected; TestMrbFullGC relies
   on that). A slot reused by a new object of the same type passes the check: that is
-  memory-safe, merely a different object.
+  memory-safe, merely a different object. While a collection marks, an object it has not
+  reached yet is not garbage yet (nothing is freed before marking ends): the check marks it,
+  as mruby's write barrier marks a stored value, so it survives the cycle and reports live.
 - **Values stay alive during a call.** A live value need not be rooted (the caller may
   have restored the arena), and the first allocation inside the call could collect it.
   Every protected call pushes its values on the arena before anything allocates and
