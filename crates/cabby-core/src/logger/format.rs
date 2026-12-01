@@ -5,8 +5,8 @@
 //! slog marshals the unresolved Go value, which shows wrappers such as `CompactValues`
 //! as `{}` (see `compat/deviations.md`, D-008).
 
-use super::gofmt::{is_print, quote};
 use super::{Attr, Level, LogValue};
+use crate::toml_config::{is_go_printable, push_go_quote};
 use crate::utils::LocalTime;
 use std::fmt::Write as _;
 
@@ -74,13 +74,13 @@ fn needs_quoting(s: &str) -> bool {
             if c.is_ascii() {
                 c != '\\' && (c == ' ' || c == '=' || c == '"' || c.is_ascii_control())
             } else {
-                c.is_whitespace() || !is_print(c)
+                c.is_whitespace() || !is_go_printable(c)
             }
         })
 }
 
 fn text_string(out: &mut String, s: &str) {
-    if needs_quoting(s) { quote(out, s) } else { out.push_str(s) }
+    if needs_quoting(s) { push_go_quote(out, s) } else { out.push_str(s) }
 }
 
 fn json_attr(out: &mut String, a: &Attr) {
@@ -229,6 +229,30 @@ mod tests {
             r#"level=INFO msg=result s="a b" res.istate=[user_email] res.n=3 e="""#,
             strip_time(&format_text(Level::Info, "result", &attrs()))
         );
+    }
+
+    /// Text values that Go does not print are quoted with `strconv.Quote`'s
+    /// escapes, as `unicode.IsPrint` decides: private use characters (U+E000),
+    /// format characters (U+0600, U+2066, U+FFF9) and noncharacters (U+FDD0)
+    /// included.
+    /// Before, the text handler had its own approximation, which printed those
+    /// as they are, unquoted.
+    #[test]
+    fn text_values_go_does_not_print_are_quoted_with_go_escapes() {
+        for (value, written) in [
+            ("a\u{e000}", r#""a\ue000""#),
+            ("\u{600}1", r#""\u06001""#),
+            ("a\u{2066}b", r#""a\u2066b""#),
+            ("x\u{fff9}", r#""x\ufff9""#),
+            ("\u{fdd0}", r#""\ufdd0""#),
+            ("\u{f0000}", r#""\U000f0000""#),
+            ("caf\u{e9}", "caf\u{e9}"),
+            ("a\u{a0}b", r#""a\u00a0b""#),
+        ] {
+            let mut out = String::new();
+            text_string(&mut out, value);
+            assert_eq!(written, out, "{value:?}");
+        }
     }
 
     #[test]

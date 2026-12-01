@@ -378,6 +378,11 @@ Differences from the AnyCable Go server are listed by ID in
   seconds) no longer leaves the server unable to stop on a signal: the first `SIGTERM` or `SIGINT`
   made the signal handler panic, and later ones were ignored. Such a timeout now gives the shutdown
   a deadline about 136 years away (D-NEW).
+- Text-format log lines (`--log_format=text`, the default) quote values that hold characters
+  that are not printed, and escape those characters: format characters such as the bidirectional
+  isolates U+2066 to U+2069, private use characters and noncharacters are written as `\u2066` and
+  the like. Before, they were written unquoted, as they are, so a terminal could display the line
+  out of order.
 
 ### Fixed (new defaults)
 

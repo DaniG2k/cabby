@@ -338,6 +338,11 @@ pub fn go_quote(s: &str) -> String {
     quote(s, Escapes::Go)
 }
 
+/// [`go_quote`], appended to `out`.
+pub(crate) fn push_go_quote(out: &mut String, s: &str) {
+    quote_into(out, s, Escapes::Go);
+}
+
 /// A TOML basic string holding `s`. Wherever Go's `%q` is valid TOML the text is
 /// the same: `"` and `\` are escaped, `\b \t \n \f \r` are used for those
 /// characters, and characters Go does not print (see [`is_go_printable`]) become
@@ -360,9 +365,14 @@ enum Escapes {
 }
 
 fn quote(s: &str, escapes: Escapes) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    quote_into(&mut out, s, escapes);
+    out
+}
+
+fn quote_into(out: &mut String, s: &str, escapes: Escapes) {
     use std::fmt::Write as _;
 
-    let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
         match c {
@@ -385,7 +395,6 @@ fn quote(s: &str, escapes: Escapes) -> String {
         }
     }
     out.push('"');
-    out
 }
 
 /// Go's `strconv.IsPrint` for every assigned character: letters, marks, numbers,
@@ -394,7 +403,7 @@ fn quote(s: &str, escapes: Escapes) -> String {
 /// is those and U+0085), format characters (Cf, [`FORMAT_CHARACTERS`]), private
 /// use characters (Co) and noncharacters. Other unassigned code points count as
 /// printable here, where Go does not print them.
-fn is_go_printable(c: char) -> bool {
+pub(crate) fn is_go_printable(c: char) -> bool {
     if c.is_ascii() {
         return matches!(c, ' '..='~');
     }

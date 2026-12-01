@@ -1,4 +1,5 @@
-//! The bits of Go's `fmt` and `strconv` formatting that log values depend on.
+//! The bits of Go's `fmt` formatting that log values depend on (quoting is
+//! [`crate::toml_config::go_quote`]).
 
 use std::fmt::Write as _;
 
@@ -86,43 +87,6 @@ fn write_float_v(out: &mut String, f: f64) {
     }
 }
 
-/// Go `unicode.IsPrint`, approximated with the character classes Rust exposes.
-pub(super) fn is_print(c: char) -> bool {
-    c == ' '
-        || !(c.is_control()
-            || c.is_whitespace()
-            || matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
-}
-
-/// Go `strconv.Quote`.
-pub(super) fn quote(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{7}' => out.push_str("\\a"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{b}' => out.push_str("\\v"),
-            c if is_print(c) => out.push(c),
-            c if (c as u32) < 0x80 => {
-                let _ = write!(out, "\\x{:02x}", c as u32);
-            }
-            c if (c as u32) < 0x10000 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => {
-                let _ = write!(out, "\\U{:08x}", c as u32);
-            }
-        }
-    }
-    out.push('"');
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,8 +105,5 @@ mod tests {
         assert_eq!("123456", v(json!(123456)));
         assert_eq!("1.5e-05", v(json!(0.000015)));
         assert_eq!("0.0001", v(json!(0.0001)));
-        let mut q = String::new();
-        quote(&mut q, "a\"b\n\u{1}é");
-        assert_eq!(r#""a\"b\n\x01é""#, q);
     }
 }
