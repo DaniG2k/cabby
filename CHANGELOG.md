@@ -310,6 +310,11 @@ Differences from the AnyCable Go server are listed by ID in
   drains; with 512 of them waiting at once, pings stalled and further clients were disconnected
   for missing pongs. It now runs on the command pool and gives its seat up while it waits
   (D-036).
+- Action Cable subscriptions with `history`: the live messages held while the history is read
+  (D-106) now count toward `--ws_max_pending_size`, as queued messages do. Before, a hold kept
+  every message of the subscription until the history was sent, however long the broker took to
+  answer. A message that finds the hold at the limit now disconnects the session as too slow
+  (`too_slow`), as an overflowing queue does.
 
 ### Fixed (new defaults)
 

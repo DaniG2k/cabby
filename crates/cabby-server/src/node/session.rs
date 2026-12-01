@@ -62,7 +62,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::live_hold::{HoldGuard, LiveHolds};
+use super::live_hold::{HoldGuard, Keep, LiveHolds};
 use super::{
     CLOSE_ABNORMAL_CLOSURE, CLOSE_GOING_AWAY, CLOSE_NORMAL_CLOSURE, Clock, METRICS_DATA_RECEIVED, METRICS_DATA_SENT,
     METRICS_DISCONNECTED_SLOW_CLIENTS, METRICS_FAILED_COMMAND_RECEIVED, METRICS_FAILED_SENT, METRICS_RECEIVED_MSG,
@@ -2094,8 +2094,13 @@ impl cabby_core::hub::HubSession for Session {
 
     fn send(&self, msg: &cabby_core::hub::EncodedMessage) {
         let hot = self.hot.load();
-        if self.holds.is_active() && self.holds.keep(msg, || msg.fetch_with(hot.encoder.as_ref()).ok()) {
-            return;
+        if self.holds.is_active() {
+            let limit = self.max_pending_size.load(Ordering::Acquire);
+            match self.holds.keep(msg, limit, || msg.fetch_with(hot.encoder.as_ref()).ok()) {
+                Keep::Deliver => {}
+                Keep::Held => return,
+                Keep::Full => return self.disconnect_slow_client(limit),
+            }
         }
         if let Ok(frame) = msg.fetch_with(hot.encoder.as_ref()) {
             self.push_frame_hot(frame, &hot);

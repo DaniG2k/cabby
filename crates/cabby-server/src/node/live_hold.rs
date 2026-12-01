@@ -10,6 +10,11 @@
 //! those the history did not contain (another epoch, or an offset past the
 //! last one it delivered for the stream), in arrival order.
 //!
+//! Held messages count toward the session's pending size limit
+//! (`max_pending_size`), as queued ones do: a message that finds a hold at
+//! the limit disconnects the session as too slow, and what was held is
+//! dropped, as an overflowing queue is.
+//!
 //! Only sessions with a hold in progress look further than one atomic load
 //! when a message is delivered.
 
@@ -29,6 +34,20 @@ type Held = (Option<(String, String, u64)>, Arc<SentFrame>);
 struct Hold {
     identifier: String,
     held: Vec<Held>,
+    /// Bytes of the held frames.
+    bytes: u64,
+}
+
+/// What [`LiveHolds::keep`] did with a message.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Keep {
+    /// Its subscription is not held: it is to be delivered now.
+    Deliver,
+    /// Held until the history is sent.
+    Held,
+    /// Its hold had reached the pending size limit: the hold is over and
+    /// what it held is dropped; the session is too slow.
+    Full,
 }
 
 /// The holds of one session.
@@ -51,22 +70,34 @@ impl LiveHolds {
     /// Starts holding the live messages of the subscription `identifier`.
     pub fn start(&self, identifier: &str) {
         let mut holds = self.lock();
-        holds.push(Hold { identifier: identifier.to_owned(), held: Vec::new() });
+        holds.push(Hold { identifier: identifier.to_owned(), held: Vec::new(), bytes: 0 });
         self.active.store(holds.len(), Ordering::Release);
     }
 
-    /// Keeps `msg` if its subscription is held (`frame` encodes it); false
-    /// when it is to be delivered now.
-    pub fn keep(&self, msg: &dyn EncodedMessageJson, frame: impl FnOnce() -> Option<Arc<SentFrame>>) -> bool {
-        let Some(reply) = msg.as_reply() else { return false };
+    /// Keeps `msg` if its subscription is held (`frame` encodes it), unless
+    /// the hold has `limit` bytes already (0: no limit), as a session's queue
+    /// takes no frame once it has `max_pending_size` bytes.
+    pub fn keep(
+        &self,
+        msg: &dyn EncodedMessageJson,
+        limit: u64,
+        frame: impl FnOnce() -> Option<Arc<SentFrame>>,
+    ) -> Keep {
+        let Some(reply) = msg.as_reply() else { return Keep::Deliver };
         let mut holds = self.lock();
-        let Some(hold) = holds.iter_mut().find(|h| h.identifier == reply.identifier) else { return false };
+        let Some(i) = holds.iter().position(|h| h.identifier == reply.identifier) else { return Keep::Deliver };
+        if limit > 0 && holds[i].bytes >= limit {
+            self.end(&mut holds, i, drop);
+            return Keep::Full;
+        }
+        let hold = &mut holds[i];
         let position = (reply.offset > 0 && !reply.epoch.is_empty())
             .then(|| (reply.stream_id.clone(), reply.epoch.clone(), reply.offset));
         if let Some(frame) = frame() {
+            hold.bytes += frame.payload.len() as u64;
             hold.held.push((position, frame));
         }
-        true
+        Keep::Held
     }
 
     /// How many messages are held (tests).
@@ -84,20 +115,26 @@ impl LiveHolds {
         }
         let mut holds = self.lock();
         let Some(i) = holds.iter().position(|h| h.identifier == identifier) else { return };
-        let hold = holds.swap_remove(i);
         let mut last: HashMap<(&str, &str), u64> = HashMap::new();
         for m in history {
             let offset = last.entry((m.stream.as_str(), m.epoch.as_str())).or_default();
             *offset = (*offset).max(m.offset);
         }
-        for (position, frame) in hold.held {
+        self.end(&mut holds, i, |(position, frame)| {
             let covered = position.is_some_and(|(stream, epoch, offset)| {
                 last.get(&(stream.as_str(), epoch.as_str())).is_some_and(|last| offset <= *last)
             });
             if !covered {
                 deliver(frame);
             }
-        }
+        });
+    }
+
+    /// Ends the hold at `i`, handing its messages to `each` in arrival order
+    /// before the hold stops counting as active (a message delivered
+    /// meanwhile waits for the lock, and comes after them).
+    fn end(&self, holds: &mut Vec<Hold>, i: usize, each: impl FnMut(Held)) {
+        holds.swap_remove(i).held.into_iter().for_each(each);
         self.active.store(holds.len(), Ordering::Release);
     }
 }
@@ -127,6 +164,7 @@ mod tests {
     use cabby_core::encoders::CachedEncodedMessage;
 
     use super::super::test_support::{Fixture, wait_until};
+    use super::super::{METRICS_DISCONNECTED_SLOW_CLIENTS, SessionOption};
     use super::*;
 
     /// D-106: a message published after the subscription is installed and
@@ -168,6 +206,40 @@ mod tests {
         );
     }
 
+    /// D-106: held messages count toward the session's pending size limit,
+    /// as queued ones do: a message that finds the hold at the limit
+    /// disconnects the session as too slow, and what was held is dropped.
+    /// Before, a hold kept every message until the history was sent.
+    #[test]
+    fn deviation_d106_held_messages_up_to_the_pending_limit() {
+        let f = Fixture::with_history();
+        let s = f.client("a", vec![SessionOption::MaxPendingSize(500)]);
+        f.node.authenticated(&s, "a");
+        let history = HistoryRequest { since: 1, ..Default::default() };
+        let subscribe = f.spawn_subscribe(&s, "chat", Some(history));
+        f.pubsub.wait_requested("chat");
+        wait_until("the command waits", || f.activations().waiting() > 0 || subscribe.is_finished());
+        f.pubsub.deliver("chat");
+
+        // Over 300 bytes each: two fit under the limit, the third finds it reached.
+        let text = "x".repeat(300);
+        for _ in 0..2 {
+            f.pubsub.publish("chat", &text);
+        }
+        wait_until("two messages are held", || s.held_live() == 2 || s.is_closed());
+        assert!(!s.is_closed());
+        f.pubsub.publish("chat", &text);
+        wait_until("the session is disconnected as too slow", || s.is_closed());
+        assert_eq!(0, s.held_live(), "the held messages are dropped");
+
+        assert_eq!(1, f.counter(METRICS_DISCONNECTED_SLOW_CLIENTS));
+        f.conn("a").wait_frames(1);
+        assert_eq!(vec!["disconnect:"], f.conn("a").frames(), "the disconnect message, and no held message");
+
+        f.pubsub.activate("chat");
+        subscribe.join().unwrap();
+    }
+
     fn live(identifier: &str, stream: &str, epoch: &str, offset: u64) -> CachedEncodedMessage {
         CachedEncodedMessage::new(EncodedMessage::Reply(Reply {
             identifier: identifier.into(),
@@ -192,12 +264,12 @@ mod tests {
         assert!(!holds.is_active());
         holds.start("chat");
         assert!(holds.is_active());
-        assert!(!holds.keep(&live("other", "a", "e", 1), || frame(0)), "another subscription is not held");
-        assert!(holds.keep(&live("chat", "a", "e", 2), || frame(1)));
-        assert!(holds.keep(&live("chat", "a", "e", 3), || frame(2)));
-        assert!(holds.keep(&live("chat", "a", "f", 1), || frame(3)), "another epoch");
-        assert!(holds.keep(&live("chat", "b", "e", 2), || frame(4)), "a stream without history");
-        assert!(holds.keep(&live("chat", "a", "", 0), || frame(5)), "no position");
+        assert_eq!(Keep::Deliver, holds.keep(&live("other", "a", "e", 1), 0, || frame(0)), "another subscription");
+        assert_eq!(Keep::Held, holds.keep(&live("chat", "a", "e", 2), 0, || frame(1)));
+        assert_eq!(Keep::Held, holds.keep(&live("chat", "a", "e", 3), 0, || frame(2)));
+        assert_eq!(Keep::Held, holds.keep(&live("chat", "a", "f", 1), 0, || frame(3)), "another epoch");
+        assert_eq!(Keep::Held, holds.keep(&live("chat", "b", "e", 2), 0, || frame(4)), "a stream without history");
+        assert_eq!(Keep::Held, holds.keep(&live("chat", "a", "", 0), 0, || frame(5)), "no position");
         let history: Vec<StreamMessage> = [("a", "e", 1), ("a", "e", 2), ("c", "e", 9)]
             .iter()
             .map(|(stream, epoch, offset)| StreamMessage {
@@ -211,7 +283,22 @@ mod tests {
         holds.release("chat", &history, |f| delivered.push(f.payload[0]));
         assert_eq!(vec![2, 3, 4, 5], delivered);
         assert!(!holds.is_active());
-        assert!(!holds.keep(&live("chat", "a", "e", 4), || frame(6)), "the hold is over");
+        assert_eq!(Keep::Deliver, holds.keep(&live("chat", "a", "e", 4), 0, || frame(6)), "the hold is over");
+        holds.release("chat", &[], |_| panic!("nothing is held"));
+    }
+
+    /// D-106: a hold takes messages while it has fewer bytes than the limit;
+    /// the next message ends it, and what it held is dropped.
+    #[test]
+    fn deviation_d106_a_hold_takes_no_message_once_it_has_the_limit() {
+        let holds = LiveHolds::default();
+        holds.start("chat");
+        assert_eq!(Keep::Held, holds.keep(&live("chat", "a", "e", 1), 2, || frame(1)));
+        assert_eq!(Keep::Held, holds.keep(&live("chat", "a", "e", 2), 2, || frame(2)));
+        assert_eq!(2, holds.held());
+        assert_eq!(Keep::Full, holds.keep(&live("chat", "a", "e", 3), 2, || frame(3)));
+        assert!(!holds.is_active());
+        assert_eq!(0, holds.held());
         holds.release("chat", &[], |_| panic!("nothing is held"));
     }
 }
