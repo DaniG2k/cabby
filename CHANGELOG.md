@@ -449,6 +449,12 @@ Differences from the AnyCable Go server are listed by ID in
   streams subscribed meanwhile had no known position, so the next catch-up skipped those that got
   no message in between, and the messages they missed were not delivered (the warning
   `streams without a known position were not caught up ...` counted them).
+- When the system cannot start another thread (at a container's process limit, for example), the
+  worker pools that run remote disconnects and the shutdown's session disconnects log
+  `failed to start a pool worker thread` and run the task on a running worker or on the next one
+  they start. Before, the remote disconnect or session disconnect was dropped with a panic, and the
+  pool went on counting a worker it did not have: after enough such failures it ran fewer tasks at
+  once, or none.
 
 ### Fixed (new defaults)
 

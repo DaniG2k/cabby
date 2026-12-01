@@ -30,6 +30,9 @@
 //! * After [`WORKER_RESPAWN_THRESHOLD`] tasks a worker hands over to a fresh thread
 //!   (new [`WorkerId`]) and exits, like upstream's goroutine restart; this releases
 //!   whatever per-thread state the tasks accumulated.
+//! * A worker thread the system cannot start (no thread to give) is logged. A new
+//!   worker's slot is given back, and its task stays queued for a running worker or
+//!   the one a later task starts; a worker due for replacement keeps working.
 //! * [`GoPool::schedule`] blocks the calling thread while the pool is saturated, which
 //!   is the upstream back-pressure contract. On an async runtime's worker it waits
 //!   through [`blocking::wait`], so the runtime's other tasks move to another thread
@@ -45,6 +48,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use super::blocking;
+use crate::log_error;
+use crate::logger::Logger;
 
 /// Tasks a worker runs before it is replaced by a fresh one (upstream
 /// `workerRespawnThreshold`).
@@ -145,7 +150,8 @@ pub struct GoPool {
 /// What a scheduling attempt did with the task.
 enum Placement {
     Done,
-    Spawn(Option<Task>),
+    /// Queued, with a new worker counted in `State::workers`: start it.
+    Spawn,
     Full(Task),
 }
 
@@ -219,9 +225,9 @@ impl GoPool {
         loop {
             match self.place(&mut st, task) {
                 Placement::Done => return Ok(()),
-                Placement::Spawn(first) => {
+                Placement::Spawn => {
                     drop(st);
-                    spawn_worker(&self.shared, first, 0);
+                    start_worker(&self.shared);
                     return Ok(());
                 }
                 Placement::Full(t) => {
@@ -249,9 +255,9 @@ impl GoPool {
         let mut st = lock(&self.shared.state);
         match self.place(&mut st, task) {
             Placement::Done => Ok(()),
-            Placement::Spawn(first) => {
+            Placement::Spawn => {
                 drop(st);
-                spawn_worker(&self.shared, first, 0);
+                start_worker(&self.shared);
                 Ok(())
             }
             Placement::Full(t) => Err(t),
@@ -267,13 +273,11 @@ impl GoPool {
             return Placement::Done;
         }
         if st.workers < self.shared.size {
+            // Keep FIFO order: the new worker starts from the front of the
+            // queue (and the task stays there if no worker can be started).
             st.workers += 1;
-            if st.queue.is_empty() {
-                return Placement::Spawn(Some(task));
-            }
-            // Keep FIFO order: the new worker starts from the front of the queue.
             st.queue.push_back(task);
-            return Placement::Spawn(None);
+            return Placement::Spawn;
         }
         if st.queue.len() < self.shared.queue_cap {
             st.queue.push_back(task);
@@ -305,13 +309,31 @@ impl std::fmt::Debug for GoPool {
     }
 }
 
-/// Starts a worker thread. The caller has already counted it in `State::workers`.
-fn spawn_worker(shared: &Arc<Shared>, first: Option<Task>, counter: usize) {
+/// Starts a worker for a slot already counted in `State::workers`. When the
+/// system has no thread to give, the slot is given back and the task queued
+/// for the worker stays queued: a running worker takes it, or the one a later
+/// task starts.
+fn start_worker(shared: &Arc<Shared>) {
+    if !spawn_worker(shared) {
+        lock(&shared.state).workers -= 1;
+        // A scheduler waiting for room may start a worker in its place.
+        shared.space.notify_all();
+    }
+}
+
+/// Starts a worker thread; false (and logged) when the system has no thread
+/// to give.
+fn spawn_worker(shared: &Arc<Shared>) -> bool {
     let id = WorkerId(NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed));
     let worker_shared = Arc::clone(shared);
-    shared
-        .spawn(format!("pool-{}", id.0), move || worker(worker_shared, id, first, counter))
-        .expect("failed to spawn a pool worker thread");
+    match shared.spawn(format!("pool-{}", id.0), move || worker(worker_shared, id)) {
+        Ok(()) => true,
+        Err(e) => {
+            log_error!(Logger::default(), "failed to start a pool worker thread",
+                "pool" => shared.name.as_str(), "error" => e.to_string());
+            false
+        }
+    }
 }
 
 fn run(task: Task) {
@@ -319,19 +341,18 @@ fn run(task: Task) {
     let _ = catch_unwind(AssertUnwindSafe(task));
 }
 
-fn worker(shared: Arc<Shared>, id: WorkerId, first: Option<Task>, mut counter: usize) {
+fn worker(shared: Arc<Shared>, id: WorkerId) {
     CURRENT_WORKER.with(|c| c.set(Some(id)));
 
-    if let Some(task) = first {
-        run(task);
-        counter += 1;
-    }
-
+    let mut counter = 0;
     loop {
         if counter >= WORKER_RESPAWN_THRESHOLD {
-            // Hand the pool slot over to a fresh worker.
-            spawn_worker(&shared, None, 0);
-            return;
+            // Hand the pool slot over to a fresh worker, or keep it when none
+            // can be started.
+            if spawn_worker(&shared) {
+                return;
+            }
+            counter = 0;
         }
 
         let mut st = lock(&shared.state);
