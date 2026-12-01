@@ -3,8 +3,9 @@
 //! `-d` on an absolute tick grid, drain, reconcile, print a key=value summary.
 //!
 //! Exit codes: 0 clean, 1 setup failure or `clients_short > 0` or
-//! `publications_dropped > 0` (Cabby: or duplicates, ordering violations or
-//! misrouted messages), 2 flag error (usage on stderr).
+//! `publications_dropped > 0` (Cabby: or ids missing, duplicates, ordering
+//! violations, misrouted or unparsable messages, or a server that exited early),
+//! 2 flag error (usage on stderr).
 //!
 //! # Accuracy
 //!
@@ -131,6 +132,8 @@ pub struct Summary {
     pub duplicates: u64,
     pub ordering_violations: u64,
     pub misrouted: u64,
+    /// Messages whose payload was not a ledger payload.
+    pub unparsable: u64,
     /// Delivery latency, POST sent → message received.
     pub latency: HistogramSnapshot,
     /// POST round trips of the publisher.
@@ -155,6 +158,21 @@ pub struct Summary {
     pub generator: GeneratorReport,
     /// [`GeneratorReport::starved`], or more than 1% of the publish ticks late.
     pub generator_saturated: bool,
+}
+
+impl Summary {
+    /// Whether the run fails (exit 1): a client short or a publication dropped, or
+    /// (Cabby) an id missing, a duplicate, an ordering violation, a misrouted or
+    /// an unparsable message.
+    pub fn failed(&self) -> bool {
+        self.clients_short > 0
+            || self.publications_dropped > 0
+            || self.messages_missing_ids > 0
+            || self.duplicates > 0
+            || self.ordering_violations > 0
+            || self.misrouted > 0
+            || self.unparsable > 0
+    }
 }
 
 const NAME: &str = "stress_publications";
@@ -473,6 +491,7 @@ pub fn run_with_config(cfg: RunConfig, opts: RunOpts, stdout: &mut dyn Write, st
         duplicates: seq.duplicates,
         ordering_violations: seq.ordering_violations,
         misrouted: seq.misrouted,
+        unparsable: seq.unparsable,
         latency: deliveries.latency(),
         post_round_trip: pub_counters.round_trip(),
         publications_failed_posts: pub_counters.failed_posts(),
@@ -494,16 +513,7 @@ pub fn run_with_config(cfg: RunConfig, opts: RunOpts, stdout: &mut dyn Write, st
     let _ = server.shutdown();
     let server_ok = super::write_server_exit(stdout, &server);
 
-    if !server_ok
-        || s.clients_short > 0
-        || s.publications_dropped > 0
-        || s.duplicates > 0
-        || s.ordering_violations > 0
-        || s.misrouted > 0
-    {
-        return 1;
-    }
-    0
+    if !server_ok || s.failed() { 1 } else { 0 }
 }
 
 /// `1s / r` (at least 1ns).
@@ -598,6 +608,7 @@ pub fn print_summary(w: &mut dyn Write, s: &Summary) {
         ("duplicates", s.duplicates),
         ("ordering_violations", s.ordering_violations),
         ("misrouted", s.misrouted),
+        ("unparsable", s.unparsable),
     ] {
         out.push_str(&format!("{k}={v}\n"));
     }
@@ -621,4 +632,36 @@ pub fn print_summary(w: &mut dyn Write, s: &Summary) {
     out.push_str(&format!("server_residual_threads={}\n", s.server_residual_threads));
     s.generator.write(&mut out, s.generator_saturated);
     let _ = w.write_all(out.as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every reconciliation count fails the run, the id reconciliation's too.
+    #[test]
+    fn reconciliation_counts_fail_the_run() {
+        assert!(!Summary::default().failed());
+        let failing: [fn(&mut Summary); 7] = [
+            |s| s.clients_short = 1,
+            |s| s.publications_dropped = 1,
+            |s| s.messages_missing_ids = 1,
+            |s| s.duplicates = 1,
+            |s| s.ordering_violations = 1,
+            |s| s.misrouted = 1,
+            |s| s.unparsable = 1,
+        ];
+        for (i, set) in failing.iter().enumerate() {
+            let mut s = Summary::default();
+            set(&mut s);
+            assert!(s.failed(), "count {i}");
+        }
+    }
+
+    #[test]
+    fn the_summary_prints_unparsable_messages() {
+        let mut out = Vec::new();
+        print_summary(&mut out, &Summary { unparsable: 3, ..Summary::default() });
+        assert!(String::from_utf8_lossy(&out).contains("\nmisrouted=0\nunparsable=3\n"));
+    }
 }
