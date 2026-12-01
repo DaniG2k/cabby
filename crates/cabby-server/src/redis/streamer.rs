@@ -27,6 +27,9 @@ pub struct StreamerOptions {
     pub handler: Option<StreamHandler>,
 }
 
+/// The read block time when none is given (ms).
+const DEFAULT_BLOCK_MS: i64 = 2000;
+
 /// The text of rueidis `ErrClosing`, returned by commands on a closed client.
 const CLIENT_CLOSED: &str = "rueidis client is closing or unable to connect redis";
 
@@ -121,7 +124,7 @@ impl Streamer {
                 stream: stream.to_owned(),
                 group: group.to_owned(),
                 consumer: options.consumer_name.unwrap_or_else(|| nanoid(6)),
-                block_ms: options.block_ms.unwrap_or(2000),
+                block_ms: options.block_ms.unwrap_or(DEFAULT_BLOCK_MS),
                 max_reconnect_attempts: config.max_reconnect_attempts,
                 handler,
                 config: config.clone(),
@@ -219,6 +222,15 @@ impl Inner {
         self.block_ms == 0
     }
 
+    /// How long an entry waits in a consumer's pending list before a claim
+    /// pass takes it, and how often claim passes run: the read block time,
+    /// or [`DEFAULT_BLOCK_MS`] for reads that block without a limit, where
+    /// an idle time of 0 would take the entries other consumers are handling
+    /// (D-147).
+    fn claim_idle_ms(&self) -> i64 {
+        if self.block_ms > 0 { self.block_ms } else { DEFAULT_BLOCK_MS }
+    }
+
     /// How long a reply on the streamer's connection may take: a blocking
     /// read takes up to `block_ms`, so a reply that takes much longer means
     /// the connection is dead. A read without a time limit has none (TCP
@@ -287,7 +299,7 @@ impl Inner {
                 }
             }
 
-            let block = self.block_ms;
+            let claim_every = self.claim_idle_ms();
             let mut last_claimed_at: i64 = 0;
             // Where the next claim pass starts in the group's pending list.
             let mut claim_from = String::from(SCAN_START);
@@ -301,7 +313,7 @@ impl Inner {
                     return;
                 }
 
-                if last_claimed_at + block < now_ms() {
+                if last_claimed_at + claim_every < now_ms() {
                     match self.autoclaim(&client, &claim_from).await {
                         Err(e) => {
                             log_error!(self.log, "failed to claim from Redis stream", "error" => e.to_string());
@@ -371,14 +383,17 @@ impl Inner {
     /// One claim pass from `start`; returns where the next pass starts and
     /// the entries claimed.
     async fn autoclaim(&self, client: &Client, start: &str) -> RedisResult<(String, Vec<Entry>)> {
-        let cmd = redis::cmd("XAUTOCLAIM")
+        claimed(client.query(&self.claim_command(start)).await?)
+    }
+
+    fn claim_command(&self, start: &str) -> Cmd {
+        redis::cmd("XAUTOCLAIM")
             .arg(&self.stream)
             .arg(&self.group)
             .arg(&self.consumer)
-            .arg(self.block_ms.to_string())
+            .arg(self.claim_idle_ms().to_string())
             .arg(start)
-            .to_owned();
-        claimed(client.query(&cmd).await?)
+            .to_owned()
     }
 
     async fn handle_range(&self, client: &Client, messages: Vec<Entry>) {
@@ -654,6 +669,24 @@ mod tests {
             ["XREADGROUP", "GROUP", "g", "c1", "COUNT", "1000", "BLOCK", "500", "STREAMS", "s", ">"],
             args(&streamer().inner.read_command()).as_slice()
         );
+    }
+
+    /// A claim pass takes entries idle for the read block time; with reads
+    /// that block without a limit (a block time of 0), entries idle for 2 s,
+    /// and passes run at most every 2 s. An idle time of 0 took the entries
+    /// other consumers were handling, before every read.
+    #[test]
+    fn claims_with_reads_without_a_time_limit_take_idle_entries_only() {
+        let with = |block_ms| {
+            let options =
+                StreamerOptions { block_ms: Some(block_ms), consumer_name: Some("c1".to_owned()), handler: None };
+            Streamer::new("s", "g", &RedisConfig::new(), options)
+        };
+        let claim = |block_ms| args(&with(block_ms).inner.claim_command("0-0"));
+        assert_eq!(["XAUTOCLAIM", "s", "g", "c1", "2000", "0-0"], claim(0).as_slice());
+        assert_eq!(2000, with(0).inner.claim_idle_ms());
+        assert_eq!(["XAUTOCLAIM", "s", "g", "c1", "500", "0-0"], claim(500).as_slice());
+        assert_eq!(500, with(500).inner.claim_idle_ms());
     }
 
     /// Pins D-110: the cursor of a claim pass is where the next one starts;

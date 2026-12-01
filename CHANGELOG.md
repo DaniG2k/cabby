@@ -527,6 +527,10 @@ Differences from the AnyCable Go server are listed by ID in
   (`--enats_server_name`) that is not a plain directory name (one with a `/`, or `.` or `..`)
   now stops the start with an error that names `--enats_store_dir`; before, it put the store
   directory outside `nats-data`.
+- With `redisx` broadcasts and a read block time of 0 (`--redisx_read_block_milliseconds=0`) on
+  several servers, the claim pass each server ran before every read took the entries other
+  servers were still handling, so those were broadcast twice. Claim passes now take entries idle
+  for 2 seconds, at most every 2 seconds (D-147).
 
 ### Fixed (new defaults)
 
