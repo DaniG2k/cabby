@@ -324,6 +324,27 @@ fn a_subscription_the_application_joins_ignores_the_presence_the_client_sends() 
     assert_eq!(vec![("1".to_owned(), Some(json!({"name": "one"})))], rig.members());
 }
 
+/// A session that closes while its subscription waits for its stream's
+/// pub/sub subscription (D-105) joins none of the presence the application's
+/// answer gives it: no member is added for a session that is gone.
+#[test]
+fn a_session_that_closes_while_its_subscription_waits_joins_no_presence() {
+    let rig = rig();
+    let (client, _rx) = rig.session("client");
+    let activations = cabby_core::pubsub::Handler::activations(rig.node.as_ref()).expect("activations");
+    activations.requested(STREAM);
+    let subscribing = {
+        let (node, client) = (rig.node.clone(), client.clone());
+        std::thread::spawn(move || node.subscribe(&client, &command("subscribe", "joined")).map(drop))
+    };
+    super::test_support::wait_until("the subscription waits", || activations.waiting() == 1);
+
+    client.disconnect("", super::CLOSE_ABNORMAL_CLOSURE);
+    activations.settled(STREAM);
+    subscribing.join().expect("subscribe").expect("subscribe");
+    assert_eq!(Vec::<(String, Option<Value>)>::new(), rig.members());
+}
+
 /// The application's answers still leave and join; after the application's
 /// leave the client's own commands stay refused.
 #[test]

@@ -1346,7 +1346,9 @@ impl Node {
                     "identifier" => filtered_identifier(id).log_value(), "error" => e.0);
             }
 
-            if let Some(presence) = &msg.presence
+            // A session that closed meanwhile (the commit and the history wait
+            // for the broker) joins no presence: no member for a session gone.
+            if let Some(presence) = msg.presence.as_ref().filter(|_| !s.is_closed())
                 && let Err(e) =
                     self.handle_presence_reply(s, id, PRESENCE_JOIN_TYPE, Some(presence), PresenceBy::Client)
             {
@@ -1938,7 +1940,9 @@ impl Node {
                 self.handle_call_reply(s, reply.cstate.as_ref(), &reply.broadcasts, &reply.transmissions);
             dirty = dirty || connection_dirty;
 
-            if let Some(presence) = &reply.presence {
+            // A session that closed meanwhile (the wait above) joins no
+            // presence: no member for a session gone. A leave still goes.
+            if let Some(presence) = reply.presence.as_ref().filter(|p| p.kind != PRESENCE_JOIN_TYPE || !s.is_closed()) {
                 // An answer's join, accepted by the broker or not, gives the
                 // subscription's presence to the application; the first one
                 // replaces what the client set.

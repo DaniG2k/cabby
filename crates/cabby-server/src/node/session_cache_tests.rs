@@ -1561,3 +1561,31 @@ fn a_disconnect_while_the_welcome_of_a_restore_is_queued_writes_the_entry_after_
     assert_eq!(r#"{"type":"welcome","sid":"alice-3","restored":true,"restored_ids":["chat"]}"#, first);
     assert_eq!(ALICE, restored.session.get_identifiers());
 }
+
+/// A session that closes while its subscription is written to the cache
+/// (before the presence its `subscribe` carries is joined) joins no presence:
+/// no member is added for a session that is gone.
+#[test]
+fn a_session_that_closes_while_it_subscribes_joins_no_presence() {
+    let rig = rig();
+    let (alice, _) = rig.connect("alice-1", Some("alice"), None);
+    let state = StringMap::from([(PRESENCE_STREAM_STATE.to_owned(), "stream:chat".to_owned())]);
+    alice.session.update_env(&mut |env| env.merge_channel_state("chat", &state));
+    let session = alice.session.clone();
+    // The subscription's commit, which comes before the presence join.
+    *lock(&rig.broker.on_commit) = Some(Box::new(move || {
+        let closing = session.clone();
+        std::thread::spawn(move || closing.disconnect("", CLOSE_ABNORMAL_CLOSURE));
+        eventually("the session closes", || session.is_closed());
+    }));
+
+    let msg = Message {
+        command: "subscribe".into(),
+        identifier: "chat".into(),
+        presence: Some(PresenceEvent { id: "alice".into(), ..Default::default() }),
+        ..Default::default()
+    };
+    rig.node.subscribe(&alice.session, &msg).expect("subscribe");
+    rig.await_teardown(&alice);
+    assert_eq!(0, rig.broker.presence_info("stream:chat", None).expect("presence info").total);
+}
