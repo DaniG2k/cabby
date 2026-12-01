@@ -21,7 +21,10 @@
 //!   channel: the call returns once the publication is queued and waits while
 //!   the queue is full, as Go's `Publish` blocks on a stalled connection.
 //!   Subscribe and unsubscribe go to the same actor over a separate channel
-//!   that it serves first, so they never wait behind queued publications.
+//!   that it serves first, so they don't wait behind the publication queue.
+//!   A stalled connection holds them back too: async-nats sends every
+//!   command over the one connection, in order, and the actor waits while
+//!   async-nats has no room for the publication it hands over.
 //! * Incoming messages that reach node code (pub/sub handlers, broadcast
 //!   handlers) are delivered from a dedicated dispatcher thread per client,
 //!   never from a runtime worker, so a slow handler cannot stall NATS I/O and
@@ -409,9 +412,9 @@ pub const PUBLISH_TIMEOUT: Duration = Duration::from_secs(60);
 /// finds it full waits (up to [`PUBLISH_TIMEOUT`]), as Go's `Publish` blocks
 /// on a stalled connection. Subscribe and unsubscribe return at once and are
 /// applied in call order by the same actor task, ahead of queued
-/// publications, so a publication backlog never delays them. Incoming
-/// messages of all subscriptions go to one handler, called from a dedicated
-/// thread in arrival order.
+/// publications; a stalled connection delays them as it delays publications
+/// (see the module documentation). Incoming messages of all subscriptions go
+/// to one handler, called from a dedicated thread in arrival order.
 pub struct Connection {
     publications: tokio::sync::mpsc::Sender<(String, Vec<u8>)>,
     control: tokio::sync::mpsc::UnboundedSender<Control>,
