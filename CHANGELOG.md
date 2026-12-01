@@ -553,6 +553,10 @@ Differences from the AnyCable Go server are listed by ID in
   example) could crash the server: reading the exception's backtrace could free that class while
   the backtrace line naming it was being written. The class now stays alive until the backtrace
   is complete.
+- mruby metrics formatter (`--metrics_log_formatter`, `mruby` builds): a formatter that returns a
+  string it made earlier (a constant, or a line kept from a previous call) no longer stops the
+  metrics output with a `mruby value was garbage collected` panic. While mruby's collector was
+  marking, such a string was taken for collected.
 
 ### Fixed (new defaults)
 
