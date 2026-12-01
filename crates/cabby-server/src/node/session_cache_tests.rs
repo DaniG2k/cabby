@@ -129,6 +129,8 @@ struct RecordingBroker {
     batches: Mutex<Vec<Vec<String>>>,
     /// The next batch of touches panics (before it is recorded).
     panic_next_batch: AtomicBool,
+    /// Batches of touches fail (after they are recorded).
+    fail_touches: AtomicBool,
     /// Whether calls wait, and how many are waiting.
     stall: Mutex<(bool, usize)>,
     stall_changed: Condvar,
@@ -154,6 +156,7 @@ impl RecordingBroker {
             on_presence_restore: Mutex::new(None),
             batches: Mutex::new(Vec::new()),
             panic_next_batch: AtomicBool::new(false),
+            fail_touches: AtomicBool::new(false),
             stall: Mutex::new((false, 0)),
             stall_changed: Condvar::new(),
             shared,
@@ -295,6 +298,9 @@ impl Broker for RecordingBroker {
         assert!(!self.panic_next_batch.swap(false, Ordering::SeqCst), "a broker call panicked");
         lock(&self.batches).push(sids.to_vec());
         lock(&self.writes).extend(sids.iter().map(|sid| format!("touch {sid}")));
+        if self.fail_touches.load(Ordering::SeqCst) {
+            return Err(TouchFailures::all(sids.len(), BrokerError { message: "no answer".into() }));
+        }
         self.memory.touch_sessions(sids)
     }
     fn delete_session(&self, sid: &str) -> Result<(), BrokerError> {
@@ -1017,6 +1023,18 @@ fn touches_go_on_after_a_broker_call_panics() {
     rig.clock.advance(SESSIONS_TTL / 2);
     rig.broker.wait_for_write("touch alice-1");
     assert_eq!(vec![vec!["alice-1".to_owned()]], *lock(&rig.broker.batches));
+}
+
+/// A batch of touches returns the broker's failures, which the sender logs.
+#[test]
+fn a_batch_of_touches_returns_the_failures() {
+    let rig = rig();
+    let (alice, _) = rig.connect("alice-1", Some("alice"), None);
+    rig.broker.fail_touches.store(true, Ordering::SeqCst);
+
+    let failures = rig.node.touch_sessions(&[Arc::clone(&alice.session)]).expect_err("the touch fails");
+
+    assert_eq!((1, "no answer"), (failures.failed, failures.first.message.as_str()));
 }
 
 /// Two cached sessions: alice, whose keepalive touch comes first, and bob,

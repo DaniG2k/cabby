@@ -12,13 +12,16 @@
 //! A touch only extends an entry's TTL, so one may be lost: the queue holds
 //! at most [`QUEUE_SIZE`] touches, and a touch that finds it full (the broker
 //! is not keeping up) is dropped and counted; the count is logged at most
-//! once per [`DROP_LOG_INTERVAL`]. A session whose touch still waits in the
+//! once per [`LOG_INTERVAL`]. A session whose touch still waits in the
 //! queue is not queued again, so a session that keeps ticking while the
 //! broker falls behind takes one place. A queued touch whose session closed
-//! meanwhile is not sent (its disconnect touches the entry itself). A batch
-//! whose broker call panics is given up, and the sender goes on with the
-//! next. A commit, which writes the entry, is never queued: it runs in the
-//! session's command and the next command waits for it.
+//! meanwhile is not sent (its disconnect touches the entry itself). A touch
+//! is not tried again: the touches the broker fails are counted and logged
+//! at most once per [`LOG_INTERVAL`], with the first failure of the batch
+//! that logs them. A batch whose broker call panics is given up, and the
+//! sender goes on with the next. A commit, which writes the entry, is never
+//! queued: it runs in the session's command and the next command waits for
+//! it.
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -26,6 +29,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use cabby_core::broker::TouchFailures;
 use cabby_core::log_warn;
 use cabby_core::logger::Logger;
 
@@ -35,8 +39,8 @@ use super::{Node, Session};
 pub(super) const QUEUE_SIZE: usize = 8192;
 /// The most touches sent in one batch.
 pub(super) const BATCH: usize = 512;
-/// How often dropped touches are logged at most.
-const DROP_LOG_INTERVAL: Duration = Duration::from_secs(10);
+/// How often dropped touches, and touches that failed, are logged at most.
+const LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// How long the sender thread waits for touches before it exits.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -44,24 +48,52 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Touches counted for a log line, which comes at most once per
+/// [`LOG_INTERVAL`].
+#[derive(Default)]
+struct Tally {
+    /// Counted since the last line.
+    count: usize,
+    /// When the last line was logged.
+    logged: Option<Instant>,
+}
+
+impl Tally {
+    /// Counts `n` more; when a line is due, the count for it (and the count
+    /// starts again).
+    fn add(&mut self, n: usize) -> Option<usize> {
+        self.count += n;
+        if self.logged.is_some_and(|at| at.elapsed() < LOG_INTERVAL) {
+            return None;
+        }
+        self.logged = Some(Instant::now());
+        Some(std::mem::take(&mut self.count))
+    }
+}
+
 #[derive(Default)]
 struct State {
     sessions: VecDeque<Arc<Session>>,
     /// A sender thread runs.
     sending: bool,
-    /// Touches dropped since the last log line.
-    dropped: u64,
-    /// When dropped touches were last logged.
-    logged: Option<Instant>,
+    /// Touches that found the queue full.
+    dropped: Tally,
+    /// Touches the broker failed.
+    failed: Tally,
 }
 
 struct Queue {
     capacity: usize,
     state: Mutex<State>,
     queued: Condvar,
+    log: Logger,
 }
 
 impl Queue {
+    fn new(capacity: usize, log: Logger) -> Self {
+        Self { capacity, state: Mutex::default(), queued: Condvar::new(), log }
+    }
+
     /// The next batch, waiting up to [`IDLE_TIMEOUT`] for one; `None` (and
     /// the sender is gone) when none came.
     fn next_batch(&self) -> Option<Vec<Arc<Session>>> {
@@ -79,13 +111,21 @@ impl Queue {
         batch.iter().for_each(|s| s.touch_queued.store(false, Ordering::Relaxed));
         Some(batch)
     }
+
+    /// Counts the touches of a batch that the broker failed, and logs them
+    /// with the batch's first failure when a line is due.
+    fn failed(&self, failures: &TouchFailures) {
+        let due = lock(&self.state).failed.add(failures.failed);
+        if let Some(failed) = due {
+            log_warn!(self.log, "session cache touches failed", "failed" => failed, "error" => &failures.first.message);
+        }
+    }
 }
 
 /// The node's queue of session cache touches and its sender thread (see the
 /// module docs).
 pub(super) struct Touches {
     queue: Arc<Queue>,
-    log: Logger,
 }
 
 impl Touches {
@@ -94,7 +134,7 @@ impl Touches {
     }
 
     fn with_capacity(capacity: usize, log: Logger) -> Self {
-        Self { queue: Arc::new(Queue { capacity, state: Mutex::default(), queued: Condvar::new() }), log }
+        Self { queue: Arc::new(Queue::new(capacity, log)) }
     }
 
     /// Queues `session`'s touch, sent on `node`'s behalf by the sender thread
@@ -106,12 +146,9 @@ impl Touches {
             return;
         }
         if st.sessions.len() >= self.queue.capacity {
-            st.dropped += 1;
-            if st.logged.is_none_or(|at| at.elapsed() >= DROP_LOG_INTERVAL) {
-                let dropped = std::mem::take(&mut st.dropped);
-                st.logged = Some(Instant::now());
+            if let Some(dropped) = st.dropped.add(1) {
                 drop(st);
-                log_warn!(self.log, "session cache touches dropped: the broker is not keeping up", "dropped" => dropped);
+                log_warn!(self.queue.log, "session cache touches dropped: the broker is not keeping up", "dropped" => dropped);
             }
             return;
         }
@@ -143,12 +180,16 @@ fn send(queue: &Queue, node: &Weak<Node>) {
         };
         // A batch whose broker call panics must not take the sender with it
         // (as a task must not take a pool's worker): the next batch is sent.
-        let _ = catch_unwind(AssertUnwindSafe(|| node.touch_sessions(&batch)));
+        if let Ok(Err(failures)) = catch_unwind(AssertUnwindSafe(|| node.touch_sessions(&batch))) {
+            queue.failed(&failures);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use cabby_core::broker::BrokerError;
+
     use super::*;
     use crate::node::{Config, Connection, ConnectionError};
 
@@ -193,8 +234,25 @@ mod tests {
         }
         let st = lock(&touches.queue.state);
         assert_eq!(2, st.sessions.len());
-        assert!(st.logged.is_some(), "the first drop is logged");
-        assert_eq!(2, st.dropped, "the drops after the logged one are counted for the next line");
+        assert!(st.dropped.logged.is_some(), "the first drop is logged");
+        assert_eq!(2, st.dropped.count, "the drops after the logged one are counted for the next line");
+    }
+
+    /// The touches the broker fails are logged with the first batch that
+    /// has some; the failures of the batches after it, within the interval,
+    /// are counted for the next line.
+    #[test]
+    fn failed_touches_are_logged_at_most_once_per_interval() {
+        let queue = Queue::new(QUEUE_SIZE, Logger::default());
+        let failures = |failed| TouchFailures::all(failed, BrokerError { message: "no answer".into() });
+
+        queue.failed(&failures(3));
+        queue.failed(&failures(2));
+        queue.failed(&failures(1));
+
+        let st = lock(&queue.state);
+        assert!(st.failed.logged.is_some(), "the first batch's failures are logged");
+        assert_eq!(3, st.failed.count, "the later failures are counted for the next line");
     }
 
     /// A session whose touch waits in the queue is not queued again, so it
@@ -211,7 +269,7 @@ mod tests {
         touches.push(&node, Arc::clone(&b));
         {
             let st = lock(&touches.queue.state);
-            assert_eq!((0, None), (st.dropped, st.logged), "nothing is dropped");
+            assert_eq!((0, None), (st.dropped.count, st.dropped.logged), "nothing is dropped");
         }
 
         let batch = touches.queue.next_batch().expect("a batch");
@@ -225,7 +283,7 @@ mod tests {
     #[test]
     fn batches_are_taken_in_order() {
         let node = Node::new(Config::new(), Vec::new());
-        let queue = Queue { capacity: QUEUE_SIZE, state: Mutex::default(), queued: Condvar::new() };
+        let queue = Queue::new(QUEUE_SIZE, Logger::default());
         let sessions: Vec<Arc<Session>> = (0..BATCH + 1).map(|i| session(&node, &i.to_string())).collect();
         lock(&queue.state).sessions.extend(sessions.iter().cloned());
         let first = queue.next_batch().expect("a batch");

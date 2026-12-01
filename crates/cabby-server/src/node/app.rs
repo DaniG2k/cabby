@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cabby_core::broker::{
     Broker, BrokerError, Cacheable, DeliveredPresence, PresenceInfoOptions, Presenter, SESSION_KEPT_CHANGING,
+    TouchFailures,
 };
 use cabby_core::common::{
     CommandResult, ConnectResult, ControllerError, DisconnectMessage, ERROR_TYPE, HISTORY_CONFIRMED_TYPE,
@@ -931,21 +932,22 @@ impl Node {
 
     /// Touches the cache entries of those of `sessions` that are still open
     /// and may write theirs ([`Node::write_session_cache`]), in one broker
-    /// call (the sender thread's batch). A session that closed since its
-    /// touch was queued is skipped: its disconnect touches the entry itself,
-    /// as a keepalive timer does nothing for a closed session. A failure is
-    /// the broker's to report; a touch is not tried again.
-    pub(super) fn touch_sessions(&self, sessions: &[Arc<Session>]) {
+    /// call (the sender thread's batch), and returns what the broker
+    /// answered. A session that closed since its touch was queued is
+    /// skipped: its disconnect touches the entry itself, as a keepalive timer
+    /// does nothing for a closed session.
+    pub(super) fn touch_sessions(&self, sessions: &[Arc<Session>]) -> Result<(), TouchFailures> {
         let (sids, caches): (Vec<String>, Vec<CacheWrite>) = sessions
             .iter()
             .filter(|s| !s.is_closed())
             .filter_map(|s| self.cache_write(s).map(|cache| (s.get_id(), cache)))
             .unzip();
         if sids.is_empty() {
-            return;
+            return Ok(());
         }
-        let _ = self.broker().touch_sessions(&sids);
+        let touched = self.broker().touch_sessions(&sids);
         caches.iter().for_each(|cache| self.cache_written(cache));
+        touched
     }
 
     /// Writes the session's cache entry, unless its disconnect has written
