@@ -548,6 +548,11 @@ Differences from the AnyCable Go server are listed by ID in
   600-second statement timeout was logged as having run into the startup's 30-second limit
   (`statement_timeout: Cabby's limit for one statement at startup, 30s`); the warning now names
   the limit of the build.
+- mruby metrics formatter (`--metrics_log_formatter`, `mruby` builds): an exception raised in a
+  method of a class the script no longer references (one removed with `remove_const`, for
+  example) could crash the server: reading the exception's backtrace could free that class while
+  the backtrace line naming it was being written. The class now stays alive until the backtrace
+  is complete.
 
 ### Fixed (new defaults)
 
