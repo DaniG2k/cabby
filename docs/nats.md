@@ -18,7 +18,8 @@ A connection that breaks is tried again in the background:
 | later ones | 16-30 s, then 30 s |
 
 The attempts go on until NATS answers: `max_reconnect_attempts` in `[nats]` is `-1` (no limit) by
-default. A connection made starts the count again. The setting exists in a configuration file
+default, and so it is in an adapter's own NATS section (`[nats_pubsub.NATS]`,
+`[nats_broadcast.nats]`) that leaves it out. A connection made starts the count again. The setting exists in a configuration file
 only: it has no flag and no environment variable.
 
 What the server says meanwhile:
