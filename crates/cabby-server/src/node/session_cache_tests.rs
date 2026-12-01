@@ -14,8 +14,9 @@ use cabby_core::broker::{
     Broker, BrokerError, Cacheable, Config as BrokerConfig, Memory, PresenceInfoOptions, SystemClock as BrokerClock,
 };
 use cabby_core::common::{
-    CommandResult, ConnectResult, ControllerError, Message, Outcome, PresenceEvent, PresenceInfo, RemoteCommandMessage,
-    RemoteDisconnectMessage, SessionEnv, Status, StreamMessage, UNAUTHORIZED_REASON, disconnection_message,
+    CommandResult, ConnectResult, ControllerError, Message, Outcome, PRESENCE_STREAM_STATE, PresenceEvent,
+    PresenceInfo, RemoteCommandMessage, RemoteDisconnectMessage, SessionEnv, Status, StreamMessage, StringMap,
+    UNAUTHORIZED_REASON, disconnection_message,
 };
 use serde_json::Value;
 
@@ -118,6 +119,11 @@ struct RecordingBroker {
     failing_commits: Mutex<VecDeque<bool>>,
     /// The sessions whose entries were read (`restore_session`), in order.
     reads: Mutex<Vec<String>>,
+    /// Each presence restore, as `<previous sid> -> <sid>`.
+    presence_moves: Mutex<Vec<String>>,
+    /// Runs once when the next presence restore has been made, before it
+    /// returns: a client that leaves while its presence moves.
+    on_presence_restore: Mutex<Option<Callback>>,
     /// The sessions of each batch of touches (the node's sender thread).
     batches: Mutex<Vec<Vec<String>>>,
     /// Whether calls wait, and how many are waiting.
@@ -141,6 +147,8 @@ impl RecordingBroker {
             on_commit: Mutex::new(None),
             failing_commits: Mutex::new(VecDeque::new()),
             reads: Mutex::new(Vec::new()),
+            presence_moves: Mutex::new(Vec::new()),
+            on_presence_restore: Mutex::new(None),
             batches: Mutex::new(Vec::new()),
             stall: Mutex::new((false, 0)),
             stall_changed: Condvar::new(),
@@ -317,6 +325,15 @@ impl Broker for RecordingBroker {
     }
     fn touch_presence(&self, sid: &str) -> Result<(), BrokerError> {
         self.memory.touch_presence(sid)
+    }
+    fn restore_presence(&self, prev_sid: &str, sid: &str, streams: &[String]) -> Result<(), BrokerError> {
+        let moved = self.memory.restore_presence(prev_sid, sid, streams);
+        lock(&self.presence_moves).push(format!("{prev_sid} -> {sid}"));
+        let on_presence_restore = lock(&self.on_presence_restore).take();
+        if let Some(f) = on_presence_restore {
+            f();
+        }
+        moved
     }
     fn peak(&self, stream: &str) -> Result<Option<StreamMessage>, BrokerError> {
         self.memory.peak(stream)
@@ -1304,4 +1321,95 @@ fn a_restore_whose_client_leaves_before_its_welcome_leaves_the_session_restorabl
     assert_eq!(r#"{"type":"welcome","sid":"alice-3","restored":true,"restored_ids":["chat"]}"#, first);
     assert_eq!(ALICE, restored.session.get_identifiers());
     assert_eq!([1, 0], rig.restore_counters());
+}
+
+/// Alice connects and subscribes to `chat`, where she holds presence in
+/// `stream:chat`, and her connection drops: her entry under `alice-1` keeps
+/// that presence stream.
+fn alice_present_and_gone(rig: &Rig) {
+    let alice = alice_subscribed(rig, "alice-1");
+    let state = StringMap::from([(PRESENCE_STREAM_STATE.to_owned(), "stream:chat".to_owned())]);
+    alice.session.update_env(&mut |env| env.merge_channel_state("chat", &state));
+    rig.drop_connection(&alice);
+}
+
+/// A client whose connection drops while its session's presence moves to
+/// the new id, before the welcome under that id, comes back with the same
+/// id: the restore gives back the entry it took and the presence it moved,
+/// and leaves nothing under the id the client never got.
+#[test]
+fn a_restore_whose_client_leaves_while_its_presence_moves_leaves_the_session_restorable() {
+    let rig = rig();
+    alice_present_and_gone(&rig);
+
+    let leaving = rig.client("alice-2", None, Some("alice-1"));
+    let session = leaving.session.clone();
+    *lock(&rig.broker.on_presence_restore) = Some(Box::new(move || session.disconnect("", CLOSE_ABNORMAL_CLOSURE)));
+    assert_eq!(None, rig.node.authenticate(&leaving.session, &[]).expect("authenticate"));
+    assert_eq!([0, 0], rig.restore_counters(), "a client that left is not counted");
+    assert_eq!(None, rig.broker.restore_session("alice-2").expect("a read"), "an entry under the unsent id");
+
+    let (restored, first) = rig.connect("alice-3", None, Some("alice-1"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-3","restored":true,"restored_ids":["chat"]}"#, first);
+    assert_eq!(ALICE, restored.session.get_identifiers());
+    assert_eq!(
+        vec!["alice-1 -> alice-2", "alice-2 -> alice-1", "alice-1 -> alice-3"],
+        *lock(&rig.broker.presence_moves),
+        "the presence went back with the entry, then to the restored session"
+    );
+    assert_eq!([1, 0], rig.restore_counters());
+}
+
+/// Deviation D-084: a restore whose client leaves before its welcome does
+/// not give back the entry of identifiers disconnected remotely meanwhile.
+#[test]
+fn deviation_d084_a_restore_left_after_a_remote_disconnect_does_not_give_the_entry_back() {
+    let rig = rig();
+    alice_present_and_gone(&rig);
+
+    let leaving = rig.client("alice-2", None, Some("alice-1"));
+    let (node, session) = (Arc::downgrade(&rig.node), leaving.session.clone());
+    *lock(&rig.broker.on_presence_restore) = Some(Box::new(move || {
+        node.upgrade()
+            .expect("the node")
+            .remote_disconnect(&RemoteDisconnectMessage { identifier: ALICE.into(), reconnect: true });
+        session.disconnect("", CLOSE_ABNORMAL_CLOSURE);
+    }));
+    assert_eq!(None, rig.node.authenticate(&leaving.session, &[]).expect("authenticate"));
+    assert_eq!(None, rig.broker.restore_session("alice-1").expect("a read"), "the entry was given back");
+
+    let (_, first) = rig.connect("alice-3", None, Some("alice-1"));
+    assert!(!is_restored(&first), "{first}");
+    assert_eq!(2, rig.app.authentications(), "the application authenticates the connection");
+}
+
+/// A client counts as welcomed once its welcome is queued on its connection,
+/// the last point the server knows of: a connection that drops right after
+/// (here while the restored session's entry is being written) has used the
+/// old id, and the new one restores the session.
+#[test]
+fn a_restore_whose_client_leaves_after_its_welcome_is_queued_restores_under_the_new_id() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+    rig.drop_connection(&alice);
+
+    let leaving = rig.client("alice-2", None, Some("alice-1"));
+    let session = leaving.session.clone();
+    // The restored session's commit, which follows its welcome.
+    *lock(&rig.broker.on_commit) = Some(Box::new(move || {
+        let closing = session.clone();
+        std::thread::spawn(move || closing.disconnect("", CLOSE_ABNORMAL_CLOSURE));
+        eventually("the session closes", || session.is_closed());
+    }));
+    let res = rig.node.authenticate(&leaving.session, &[]).expect("authenticate");
+    assert_eq!(Status::Success, res.expect("restored").status);
+    assert_eq!(r#"{"type":"welcome","sid":"alice-2","restored":true,"restored_ids":["chat"]}"#, leaving.next());
+    rig.await_teardown(&leaving);
+    assert_eq!([1, 0], rig.restore_counters());
+
+    let (_, first) = rig.connect("alice-3", None, Some("alice-1"));
+    assert!(!is_restored(&first), "the old id was used: {first}");
+    let (restored, first) = rig.connect("alice-4", None, Some("alice-2"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-4","restored":true,"restored_ids":["chat"]}"#, first);
+    assert_eq!(ALICE, restored.session.get_identifiers());
 }
