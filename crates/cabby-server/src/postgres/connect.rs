@@ -379,15 +379,18 @@ fn key_values(s: &str) -> Result<Vec<(String, String, String)>, String> {
     }
 }
 
+/// The `%XX` escapes of a URI parameter decoded, as tokio-postgres decodes
+/// the others: a `%` that two hex digits do not follow stays as written.
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
+    let hex = |at: usize| bytes.get(at).and_then(|&c| char::from(c).to_digit(16));
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
-            && let Some(h) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())
+            && let (Some(high), Some(low)) = (hex(i + 1), hex(i + 2))
         {
-            out.push(h);
+            out.push((high << 4 | low) as u8);
             i += 3;
             continue;
         }
