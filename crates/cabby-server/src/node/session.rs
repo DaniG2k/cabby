@@ -433,6 +433,9 @@ pub struct Session {
     writable: AtomicBool,
     /// Live messages held while a subscription's history is sent (D-106).
     holds: LiveHolds,
+    /// Its cache touch waits in the node's queue ([`super::touches`]), which
+    /// reads and writes the flag under the queue's lock.
+    pub(super) touch_queued: AtomicBool,
 }
 
 impl std::fmt::Debug for Session {
@@ -588,6 +591,7 @@ impl Session {
             timers: Mutex::new(Timers::default()),
             pusher: AtomicBool::new(false),
             holds: LiveHolds::default(),
+            touch_queued: AtomicBool::new(false),
         });
         if nonblocking {
             let me = Arc::downgrade(&session);

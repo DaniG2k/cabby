@@ -12,7 +12,9 @@
 //! A touch only extends an entry's TTL, so one may be lost: the queue holds
 //! at most [`QUEUE_SIZE`] touches, and a touch that finds it full (the broker
 //! is not keeping up) is dropped and counted; the count is logged at most
-//! once per [`DROP_LOG_INTERVAL`]. A queued touch whose session closed
+//! once per [`DROP_LOG_INTERVAL`]. A session whose touch still waits in the
+//! queue is not queued again, so a session that keeps ticking while the
+//! broker falls behind takes one place. A queued touch whose session closed
 //! meanwhile is not sent (its disconnect touches the entry itself). A batch
 //! whose broker call panics is given up, and the sender goes on with the
 //! next. A commit, which writes the entry, is never queued: it runs in the
@@ -20,6 +22,7 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -72,7 +75,9 @@ impl Queue {
             return None;
         }
         let n = st.sessions.len().min(BATCH);
-        Some(st.sessions.drain(..n).collect())
+        let batch: Vec<Arc<Session>> = st.sessions.drain(..n).collect();
+        batch.iter().for_each(|s| s.touch_queued.store(false, Ordering::Relaxed));
+        Some(batch)
     }
 }
 
@@ -93,9 +98,13 @@ impl Touches {
     }
 
     /// Queues `session`'s touch, sent on `node`'s behalf by the sender thread
-    /// (started when none runs); dropped when the queue is full.
+    /// (started when none runs); nothing to do when its touch is queued
+    /// already, dropped when the queue is full.
     pub(super) fn push(&self, node: &Arc<Node>, session: Arc<Session>) {
         let mut st = lock(&self.queue.state);
+        if session.touch_queued.load(Ordering::Relaxed) {
+            return;
+        }
         if st.sessions.len() >= self.queue.capacity {
             st.dropped += 1;
             if st.logged.is_none_or(|at| at.elapsed() >= DROP_LOG_INTERVAL) {
@@ -106,6 +115,7 @@ impl Touches {
             }
             return;
         }
+        session.touch_queued.store(true, Ordering::Relaxed);
         st.sessions.push_back(session);
         if st.sending {
             drop(st);
