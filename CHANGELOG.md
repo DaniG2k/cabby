@@ -257,6 +257,11 @@ Differences from the AnyCable Go server are listed by ID in
 - A Durable Streams long poll whose poll interval ran out while a message for it was being written
   is answered with that message. Before, it could be answered `200` with an empty body and without
   the `Stream-Next-Offset` header.
+- A generated Pusher socket id is two random 64-bit numbers, in the `<digits>.<digits>` format as
+  before, so connections made at the same time get different ids (D-NEW). Before, it was the
+  current second and a random number up to 1,000,000, so connections made in the same second
+  could get the same id, and a presence channel's members or the REST API's `socket_id`
+  exclusion could then mix them up.
 - With the Redis broker and several servers, a client that restored its session on another server
   could appear twice in a stream's presence: the server it left touched the previous session's
   presence at the disconnect, and when that touch reached Redis after the restore it added the

@@ -140,17 +140,17 @@ fn valid_socket_id(uid: &str) -> bool {
 }
 
 /// Returns `uid` if it is a valid Pusher socket ID (`<digits>.<digits>`), or a newly
-/// generated one: `<unix seconds>.<random fraction of 10^6>` (upstream `GenerateSocketID`).
+/// generated one (upstream `GenerateSocketID`): two random 64-bit numbers in
+/// that format, so ids generated at the same time differ (D-NEW).
 pub fn generate_socket_id(uid: &str) -> String {
     if valid_socket_id(uid) {
         return uid.to_owned();
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let mut bytes = [0u8; 4];
-    // Upstream ignores a failure of the random source too (the bytes stay zero).
+    let mut bytes = [0u8; 16];
+    // The OS generator does not fail in practice (the bytes would stay zero).
     let _ = getrandom::fill(&mut bytes);
-    let random = f64::from(u32::from_be_bytes(bytes)) / 4_294_967_296.0 * 1_000_000.0;
-    format!("{now}.{random:.0}")
+    let random = u128::from_ne_bytes(bytes);
+    format!("{}.{}", random >> 64, random as u64)
 }
 
 // --- Verifier (verifier.go) ---

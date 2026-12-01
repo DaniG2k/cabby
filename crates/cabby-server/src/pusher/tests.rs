@@ -188,10 +188,16 @@ fn keeps_valid_socket_ids_and_generates_others() {
     for uid in ["", "abc", "1234", "1234.", ".1234", "12.34.56", "1٣.2", "1234.5678\n"] {
         let id = generate_socket_id(uid);
         assert!(valid_socket_id(&id), "{uid:?} -> {id:?}");
-        let (secs, frac) = id.split_once('.').unwrap();
-        assert!(secs.parse::<u64>().unwrap() > 1_600_000_000, "{id}");
-        assert!(frac.parse::<u64>().unwrap() <= 1_000_000, "{id}");
     }
+}
+
+/// A generated socket id names one connection: ids generated at once (as
+/// for a burst of clients reconnecting in the same second) differ.
+#[test]
+fn generated_socket_ids_differ() {
+    const IDS: usize = 10_000;
+    let ids: std::collections::HashSet<String> = (0..IDS).map(|_| generate_socket_id("")).collect();
+    assert_eq!(IDS, ids.len());
 }
 
 // --- End to end ---
