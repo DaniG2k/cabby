@@ -1096,7 +1096,8 @@ impl Inner {
     /// consumer was dropped unused, or failed after copying) may come from a
     /// stream made again too, so it is copied again from the start. Copies
     /// the messages there are, and returns the consumer's later messages and
-    /// when NATS created the stream.
+    /// when NATS created the stream. A consumer made for an attempt that then
+    /// fails is deleted; `state` names the consumer once it works.
     async fn open_consumer(
         self: &Arc<Self>,
         js: &Js,
@@ -1141,10 +1142,29 @@ impl Inner {
         };
         let config = pull::Config { ack_policy: consumer::AckPolicy::None, deliver_policy, ..Default::default() };
         let cons = js.js.create_consumer_on_stream(config, &prefixed).await.map_err(ConsumerError::create)?;
-        log_debug!(log(), "created JetStream consumer", "consumer" => &cons.cached_info().name, "stream" => stream);
-        *lock(&state.name) = cons.cached_info().name.clone();
-        self.stream_sync.touch(stream);
+        let name = cons.cached_info().name.clone();
+        log_debug!(log(), "created JetStream consumer", "consumer" => &name, "stream" => stream);
+        match self.start_copy(stream, &cons).await {
+            Ok(messages) => {
+                *lock(&state.name) = name;
+                Ok((messages, created))
+            }
+            Err(e) => {
+                // Nothing reads it: NATS would keep it until it is inactive.
+                let _ = js.js.delete_consumer_from_stream(&name, &prefixed).await;
+                Err(e)
+            }
+        }
+    }
 
+    /// Copies the messages the new consumer `cons` of `stream` has now, and
+    /// returns its later ones.
+    async fn start_copy(
+        &self,
+        stream: &str,
+        cons: &consumer::Consumer<pull::Config>,
+    ) -> Result<pull::Stream, ConsumerError> {
+        self.stream_sync.touch(stream);
         #[cfg(test)]
         if self.failing_attempts.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
             return Err(ConsumerError::FirstMessages("a first fetch made to fail".into()));
@@ -1162,13 +1182,14 @@ impl Inner {
                 Err(_) => break,
             }
         }
-        Ok((cons.messages().await.map_err(ConsumerError::create)?, created))
+        cons.messages().await.map_err(ConsumerError::create)
     }
 
     /// Makes the consumer of `stream` again ([`Inner::open_consumer`]) until
     /// it works or the broker is gone. Each attempt waits for the connection;
     /// failed ones back off from 100 ms to at most 5 s, and the first is
-    /// logged. The old consumer is deleted if NATS still has it.
+    /// logged. The old consumer is deleted if NATS still has it (a failed
+    /// attempt deletes its own).
     async fn reopen(
         inner: &Weak<Self>,
         js: &Js,
