@@ -152,8 +152,12 @@ impl RecordingBroker {
         assert!(st.1 >= n, "{} calls wait for the broker, expected {n}", st.1);
     }
 
-    /// A session cache call: waits while stalled.
+    /// A session cache call: waits while stalled (only then through
+    /// `blocking::wait`, which gives a command pool seat up).
     fn call(&self) {
+        if !lock(&self.stall).0 {
+            return;
+        }
         cabby_core::utils::blocking::wait(|| {
             let mut st = lock(&self.stall);
             st.1 += 1;
@@ -855,6 +859,28 @@ fn deviation_d036_commits_waiting_for_the_broker_leave_their_seats_to_other_sess
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(0, rig.broker.commits_for("plain"));
+}
+
+/// D-036: a restore that finds the session still connected, and waits for
+/// its disconnect before it tries again, gives its seat up meanwhile: with
+/// one seat, another session's command runs while the restore waits.
+#[test]
+fn deviation_d036_a_restore_waiting_for_a_disconnect_leaves_its_seat_to_other_sessions() {
+    let rig = rig();
+    let _alice = alice_subscribed(&rig, "alice-1");
+    let pool = super::tasks::TestPool::new("test-restore-seat", 1);
+
+    // Finds alice connected on every try: waits 100 ms in all, then is
+    // authenticated by the application.
+    let other = rig.client("mallory-1", Some("mallory"), Some("alice-1"));
+    authenticate_on(&pool, &rig, &other);
+    let (ran, command) = channel();
+    let app = rig.app.clone();
+    pool.execute(Box::new(move || ran.send(app.authentications()).expect("the test waits")));
+
+    let authentications = command.recv_timeout(WAIT).expect("the other command runs");
+    assert_eq!(1, authentications, "the other command waited until the restore had given up");
+    assert_eq!(r#"{"type":"welcome","sid":"mallory-1"}"#, other.next());
 }
 
 /// A session's commands still run one at a time and in order while one of
