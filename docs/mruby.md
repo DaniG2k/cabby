@@ -157,7 +157,7 @@ let safe Rust cause undefined behavior, so `cabby-mruby-sys` keeps these invaria
   which use `[]=`) called `setenv` and `unsetenv`, which race with those reads. `cabby_open`
   removes them from `ENV`, so a script that writes to `ENV` gets a `NoMethodError`; reading
   (`ENV['NAME']`, `fetch`, `key?`, `keys`, `to_hash`, ...) works as before. The vendored gem
-  stays as published (deviation D-NEW).
+  stays as published (deviation D-166).
 - **No unwinding into C.** Rust methods run under `catch_unwind`. A panic becomes a
   `RuntimeError` inside the VM and is re-raised in Rust as soon as the VM call returns.
 - **Checked types.** The shim checks types where mruby casts without checking (procs for

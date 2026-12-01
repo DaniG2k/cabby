@@ -85,7 +85,7 @@ that fails, and D-152's
 no longer has, and `failed to add message to JetStream stream` (error), and D-162's startup warning
 `allowed_origins allows every origin: ...` (`context=config`) when the WebSocket endpoint accepts
 every origin outside the public mode, and, with the Cabby-only `--pusher_public_channel_prefix`
-(D-NEW), `pusher authorization failed` (debug) for a public channel the prefix refuses.
+(D-168), `pusher authorization failed` (debug) for a public channel the prefix refuses.
 
 ## Coverage
 

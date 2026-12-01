@@ -145,7 +145,7 @@ Differences from the AnyCable Go server are listed by ID in
   and Turbo Streams; the setting keeps Pusher clients to the streams the application broadcasts
   Pusher events to (for example `public-`). Empty, the default, changes nothing. It is a
   Cabby-only setting with no `ANYCABLE_*` name, and the Rust embedding API's `pusher::Config` has
-  a `public_channel_prefix` field (D-NEW,
+  a `public_channel_prefix` field (D-168,
   [`docs/configuration.md`](docs/configuration.md#pusher-public-channels)).
 - **Breaking:** a whisper reaches only the subscriptions that take whispers on its stream: those
   whose whisper stream is that stream (a `$pubsub` subscription with `--streams_whisper`, a public
@@ -239,7 +239,7 @@ Differences from the AnyCable Go server are listed by ID in
 - In builds with the `mruby` feature, `ENV` is read-only in scripts (`--metrics_log_formatter`):
   `ENV['NAME'] = value`, `ENV.store`, `ENV.delete` and `ENV.clear` raise `NoMethodError`. They
   changed the process environment while other threads of the server read it. Reading `ENV` works
-  as before (D-NEW, [`docs/mruby.md`](docs/mruby.md#memory-safety-model)).
+  as before (D-166, [`docs/mruby.md`](docs/mruby.md#memory-safety-model)).
 - With JWT identification (`--jwt_secret`) and the token in the query string (`?jid=`), the
   session URL (the request's scheme, `Host` header and target) must parse as a URL. A request with
   a malformed `Host`, such as `host:abc` (a port that is not a number) or `[::1` (no closing
@@ -268,7 +268,7 @@ Differences from the AnyCable Go server are listed by ID in
   is answered with that message. Before, it could be answered `200` with an empty body and without
   the `Stream-Next-Offset` header.
 - A generated Pusher socket id is two random 64-bit numbers, in the `<digits>.<digits>` format as
-  before (D-NEW): every connection gets an id of its own however many connect at once, which
+  before (D-167): every connection gets an id of its own however many connect at once, which
   presence channels and the REST API's `socket_id` exclusion rely on. Before, it was the current
   second and a number up to 1,000,000.
 - With the Redis broker and several servers, a client that restored its session on another server
@@ -366,7 +366,7 @@ Differences from the AnyCable Go server are listed by ID in
 - NATS pub/sub and the legacy NATS broadcaster kept every message they received while the node
   was busy, so a node that fell behind used memory without bound. Up to 65,536 messages now wait
   per connection; further ones are dropped and logged as
-  `the node is not keeping up with NATS messages; dropped messages` (D-NEW).
+  `the node is not keeping up with NATS messages; dropped messages` (D-164).
 - With the NATS broker, when making a stream's JetStream consumer failed while another client's
   subscription to the stream waited for it, the consumer that subscription then made was kept
   nowhere: it was never deleted, and the next subscription made another one, so every message
@@ -415,7 +415,7 @@ Differences from the AnyCable Go server are listed by ID in
 - A `--shutdown_timeout` too long for the clock (up to its largest value, `9223372036854775807`
   seconds) no longer leaves the server unable to stop on a signal: the first `SIGTERM` or `SIGINT`
   made the signal handler panic, and later ones were ignored. Such a timeout now gives the shutdown
-  a deadline about 136 years away (D-NEW).
+  a deadline about 136 years away (D-165).
 - Text-format log lines (`--log_format=text`, the default) quote values that hold characters
   that are not printed, and escape those characters: format characters such as the bidirectional
   isolates U+2066 to U+2069, private use characters and noncharacters are written as `\u2066` and

@@ -59,7 +59,7 @@ pub struct Config {
     pub max_body_size: i64,
     /// Cabby only: a public channel (no `private-` or `presence-` prefix) is
     /// subscribed to only when its name starts with this prefix; empty, the
-    /// default, allows every name (D-NEW).
+    /// default, allows every name (D-168).
     pub public_channel_prefix: String,
 }
 
@@ -150,7 +150,7 @@ fn valid_socket_id(uid: &str) -> bool {
 
 /// Returns `uid` if it is a valid Pusher socket ID (`<digits>.<digits>`), or a newly
 /// generated one (upstream `GenerateSocketID`): two random 64-bit numbers in
-/// that format, so ids generated at the same time differ (D-NEW).
+/// that format, so ids generated at the same time differ (D-167).
 pub fn generate_socket_id(uid: &str) -> String {
     if valid_socket_id(uid) {
         return uid.to_owned();
@@ -886,7 +886,7 @@ impl NodeController for Controller {
             return Outcome { result: Some(rejection()), error: None };
         }
 
-        // With a public channel prefix, other public names are refused (D-NEW).
+        // With a public channel prefix, other public names are refused (D-168).
         let prefix = &self.conf.public_channel_prefix;
         if !requires_authorization(&stream) && !stream.starts_with(prefix.as_str()) {
             log_authorization_failed(sid, &format!("public channel {stream:?} does not start with {prefix:?}"));

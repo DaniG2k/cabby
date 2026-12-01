@@ -57,7 +57,7 @@ holds `max_reconnect_attempts = 5`: with it, a server exits once 5 attempts in a
 NATS pub/sub and the legacy NATS broadcaster hand the messages they receive to the node from one
 thread per connection. Up to 65,536 of them wait while the node is busy; further ones are dropped
 and logged, `WRN the node is not keeping up with NATS messages; dropped messages` with
-`dropped=<count>`, at the 1st, 2nd, 4th, 8th, ... drop (deviation D-NEW).
+`dropped=<count>`, at the 1st, 2nd, 4th, 8th, ... drop (deviation D-164).
 
 ## The NATS broker's copy of the history
 

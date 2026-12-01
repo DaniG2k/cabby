@@ -1564,7 +1564,7 @@ fn pusher_flags() -> Vec<Flag> {
             int_flag("pusher_api_port", 0, "Port for Pusher HTTP API (0 = use the main server port)", |s, v| {
                 s.c.pusher.api_port = v
             }),
-            // Cabby only (D-NEW): no `ANYCABLE_*` alias.
+            // Cabby only (D-168): no `ANYCABLE_*` alias.
             with_env(
                 str_flag(
                     "pusher_public_channel_prefix",
