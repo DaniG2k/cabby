@@ -492,7 +492,10 @@ impl CatchUp {
             .name("cabby-catch-up-seed".to_owned())
             .spawn(move || seeder.seed_loop())
             .expect("failed to spawn a catch-up thread");
-        shared.enabled.store(true, Ordering::Release);
+        // Under the queue's lock, as `stop` turns tracking off: a stop made
+        // meanwhile keeps it off.
+        let queue = lock(&shared.queue);
+        shared.enabled.store(!queue.stopped, Ordering::Release);
     }
 
     /// Whether streams are tracked.
@@ -1026,9 +1029,9 @@ impl Shared {
 
     /// Stops the readers and hands every held message over.
     fn stop(&self) {
-        self.enabled.store(false, Ordering::Release);
         {
             let mut queue = lock(&self.queue);
+            self.enabled.store(false, Ordering::Release);
             if queue.stopped {
                 return;
             }
