@@ -340,6 +340,17 @@ fn text(v: &Value) -> Option<String> {
     }
 }
 
+/// Takes one of the confirmations still expected for `channel` (see
+/// [`Session::expected_unsub`]); true when one was expected.
+fn take_expected(expected: &mut HashMap<String, u32>, channel: &str) -> bool {
+    let Some(n) = expected.get_mut(channel) else { return false };
+    *n = n.saturating_sub(1);
+    if *n == 0 {
+        expected.remove(channel);
+    }
+    true
+}
+
 /// Server errors (e.g. `NOPERM`) leave the connection usable; anything else
 /// (I/O, timeout, closed connection) means it is gone.
 fn is_fatal(e: &redis::RedisError) -> bool {
@@ -467,16 +478,7 @@ impl Session {
             PushKind::Unsubscribe => {
                 let Some(channel) = push.data.first().and_then(text) else { return Ok(()) };
                 shared.log(Level::Debug, "unsubscribe", Some(&channel));
-                let solicited = match self.expected_unsub.get_mut(&channel) {
-                    Some(n) if *n > 0 => {
-                        *n -= 1;
-                        if *n == 0 {
-                            self.expected_unsub.remove(&channel);
-                        }
-                        true
-                    }
-                    _ => false,
-                };
+                let solicited = take_expected(&mut self.expected_unsub, &channel);
                 self.confirmed.remove(&channel);
                 self.check_count(&push.data);
                 if !solicited && shared.is_desired(&channel) {
@@ -586,6 +588,11 @@ impl Session {
                     return Err(End::Lost(e.to_string()));
                 }
                 engine.shared.log_error(Level::Error, "failed to unsubscribe", e);
+                // Refused (`NOPERM`, say): no confirmation is coming, and the
+                // channels stay subscribed.
+                batch.iter().for_each(|c| {
+                    take_expected(&mut self.expected_unsub, c);
+                });
             }
         }
         Ok(())
@@ -655,6 +662,20 @@ mod tests {
     fn unreachable() -> ConnectSpec {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         RedisConfig { url: format!("redis://{closed}"), ..RedisConfig::new() }.connect_spec().unwrap()
+    }
+
+    /// An unsubscribe confirmation counts against our own `UNSUBSCRIBE`s of
+    /// its channel; an `UNSUBSCRIBE` that Redis refused is taken back the
+    /// same way, so the channel's next confirmation (or Redis dropping it on
+    /// its own) is not taken for one of ours.
+    #[test]
+    fn expected_unsubscribe_confirmations_are_taken_one_at_a_time() {
+        let mut expected = HashMap::from([("a".to_owned(), 2)]);
+        assert!(take_expected(&mut expected, "a"));
+        assert!(take_expected(&mut expected, "a"));
+        assert!(expected.is_empty());
+        assert!(!take_expected(&mut expected, "a"), "an unsolicited one");
+        assert!(!take_expected(&mut expected, "b"));
     }
 
     /// An owner dropped without `shutdown` (a server whose start fails after
