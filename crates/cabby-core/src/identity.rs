@@ -682,6 +682,16 @@ mod tests {
         }
     }
 
+    /// An empty key verifies no token, not even one signed with an empty key.
+    #[test]
+    fn an_empty_key_verifies_no_token() {
+        let token = signed(HS256, &encode(br#"{"ext":"x"}"#), b"");
+        assert_eq!(
+            Err(JwtError::Invalid("token is unverifiable: error while executing keyfunc: key is invalid".into())),
+            verify_hmac_jwt(&token, b"", SystemTime::now())
+        );
+    }
+
     /// Pins D-079: the claims are decoded only when the signature is valid. A
     /// token whose only problem is its claims reads as golang-jwt's.
     #[test]
