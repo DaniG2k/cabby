@@ -1589,3 +1589,58 @@ fn a_session_that_closes_while_it_subscribes_joins_no_presence() {
     rig.await_teardown(&alice);
     assert_eq!(0, rig.broker.presence_info("stream:chat", None).expect("presence info").total);
 }
+
+/// A non-blocking transport that takes no frame (a client that reads
+/// nothing): the session's frames wait in its queue.
+struct Refusing;
+
+impl Connection for Refusing {
+    fn write(&self, _msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
+        Ok(())
+    }
+    fn write_binary(&self, _msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
+        Ok(())
+    }
+    fn write_ping(&self, _deadline: Instant) -> Result<(), ConnectionError> {
+        Ok(())
+    }
+    fn read(&self) -> Result<Vec<u8>, ConnectionError> {
+        Err(ConnectionError("websocket: close 1000 (normal)".into()))
+    }
+    fn close(&self, _code: i32, _reason: &str) {}
+    fn nonblocking(&self) -> bool {
+        true
+    }
+    fn try_write_frame(&self, _frame: &Arc<SentFrame>, _timeout: Duration) -> Result<bool, ConnectionError> {
+        Ok(false)
+    }
+}
+
+/// A restore whose welcome the session's queue refuses (the client is too
+/// slow: frames over `max_pending_size` wait ahead of it) does not count the
+/// client as welcomed: the client never gets the new id, so the restore
+/// gives the entry back and the client restores the session with its
+/// previous id.
+#[test]
+fn a_restore_whose_welcome_the_queue_refuses_leaves_the_session_restorable() {
+    let rig = rig();
+    alice_present_and_gone(&rig);
+
+    let mut opts = cached_opts(Some("alice-1"));
+    opts.push(SessionOption::MaxPendingSize(1));
+    let slow = Session::new(&rig.node, Arc::new(Refusing), "/cable", None, "alice-2", opts);
+    let session = slow.clone();
+    // Frames ahead of the welcome, while the presence moves: the transport
+    // keeps the first, the second waits in the queue.
+    *lock(&rig.broker.on_presence_restore) = Some(Box::new(move || {
+        session.send_json_transmission(r#"{"type":"first"}"#);
+        session.send_json_transmission(r#"{"type":"second"}"#);
+    }));
+    assert_eq!(None, rig.node.authenticate(&slow, &[]).expect("authenticate"));
+    assert!(slow.is_closed());
+    assert_eq!([0, 0], rig.restore_counters(), "a client that left is not counted");
+
+    let (restored, first) = rig.connect("alice-3", None, Some("alice-1"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-3","restored":true,"restored_ids":["chat"]}"#, first);
+    assert_eq!(ALICE, restored.session.get_identifiers());
+}

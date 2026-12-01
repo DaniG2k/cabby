@@ -1130,22 +1130,25 @@ impl Node {
     /// lock, so that its disconnect's write of the entry comes after a
     /// welcome, never instead of one. Nothing on a frame's way to the
     /// connection takes that lock again: a disconnect it starts (a slow
-    /// client, a failed write) runs on another thread. A session that closed
-    /// leaves no entry under its id, which its client never got: one its
-    /// disconnect wrote already is deleted, and a disconnect still to come
-    /// writes none.
+    /// client, a failed write) runs on another thread. A welcome its queue
+    /// refuses (a client too slow, a connection that failed) is not one: the
+    /// session closes. A session that closed leaves no entry under its id,
+    /// which its client never got: one its disconnect wrote already is
+    /// deleted, and a disconnect still to come writes none.
     fn welcomes(&self, s: &Session, broker: &dyn Broker) -> bool {
         let mut released = s.cache_entry();
-        if !s.is_closed() {
-            s.send(&Reply {
+        if !s.is_closed()
+            && s.send_taken(&Reply {
                 kind: WELCOME_TYPE.to_owned(),
                 sid: s.get_id(),
                 restored: true,
                 restored_ids: s.subscriptions().channels(),
                 ..Default::default()
-            });
+            })
+        {
             return true;
         }
+        s.close();
         if std::mem::replace(&mut *released, true)
             && let Err(e) = broker.delete_session(&s.get_id())
         {

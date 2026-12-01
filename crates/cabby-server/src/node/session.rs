@@ -1494,11 +1494,19 @@ impl Session {
 
     /// Encodes and queues a message (upstream `Send`).
     pub fn send(&self, msg: &dyn EncodedMessageJson) {
+        self.send_taken(msg);
+    }
+
+    /// [`Session::send`]; whether the message was taken: written, or queued
+    /// to be. A closed queue refuses it, and so does a queue at the pending
+    /// size limit (the session is then disconnected as too slow).
+    pub(super) fn send_taken(&self, msg: &dyn EncodedMessageJson) -> bool {
         match self.encoder().encode(msg) {
             Ok(frame) => self.push_frame(Arc::new(frame)),
             Err(e) => {
                 log_warn!(self.logger(), "failed to encode message",
                     "data" => encoded_log_value(msg), "type" => msg.get_type(), "error" => e.0);
+                false
             }
         }
     }
@@ -1506,7 +1514,9 @@ impl Session {
     /// Queues a raw transmission from an RPC result (upstream `SendJSONTransmission`).
     pub fn send_json_transmission(&self, msg: &str) {
         match self.encoder().encode_transmission(msg) {
-            Ok(frame) => self.push_frame(Arc::new(frame)),
+            Ok(frame) => {
+                self.push_frame(Arc::new(frame));
+            }
             Err(e) => {
                 log_warn!(self.logger(), "failed to encode transmission",
                     "data" => compact_value(msg).log_value(), "error" => e.0);
@@ -1520,12 +1530,15 @@ impl Session {
         self.push_frame(Arc::new(frame));
     }
 
-    fn push_frame(&self, frame: Arc<SentFrame>) {
+    /// Queues a frame (see [`Session::push_frame_hot`]).
+    fn push_frame(&self, frame: Arc<SentFrame>) -> bool {
         let hot = self.hot.load();
-        self.push_frame_hot(frame, &hot);
+        self.push_frame_hot(frame, &hot)
     }
 
-    fn push_frame_hot(&self, frame: Arc<SentFrame>, hot: &HotConfig) {
+    /// Writes or queues a frame; whether it was taken (a closed queue, or one
+    /// at the pending size limit, refuses it).
+    fn push_frame_hot(&self, frame: Arc<SentFrame>, hot: &HotConfig) -> bool {
         // Fast path for non-blocking transports (WebSocket): when the writer is
         // idle and nothing is queued, hand the frame straight to the transport
         // without touching `write_queue` or `refused`.
@@ -1535,13 +1548,14 @@ impl Session {
         {
             if self.write_queue.is_closed_atomic() {
                 self.writer.store(WRITER_DONE, Ordering::SeqCst);
-                return;
+                return false;
             }
             if !self.write_queue.is_empty_atomic() {
                 // Another thread enqueued before releasing the writer; preserve
                 // FIFO order by queuing behind it and draining while we hold
                 // `WRITER_BUSY`.
-                if self.enqueue_frame(frame) {
+                let taken = self.enqueue_frame(frame);
+                if taken {
                     self.drain_nonblocking();
                 } else {
                     self.writer.store(WRITER_IDLE, Ordering::SeqCst);
@@ -1549,14 +1563,14 @@ impl Session {
                         self.kick_writer();
                     }
                 }
-                return;
+                return taken;
             }
 
             match self.try_send_nonblocking(frame, hot) {
                 NonblockingSend::Sent => {
                     if !self.write_queue.is_empty_atomic() {
                         self.drain_nonblocking();
-                        return;
+                        return true;
                     }
                     self.writer.store(WRITER_IDLE, Ordering::SeqCst);
                     if !self.write_queue.is_empty_atomic() {
@@ -1566,12 +1580,14 @@ impl Session {
                 NonblockingSend::RetryNow => self.drain_nonblocking(),
                 NonblockingSend::HandedOff => {}
             }
-            return;
+            return true;
         }
 
-        if self.enqueue_frame(frame) {
+        let taken = self.enqueue_frame(frame);
+        if taken {
             self.kick_writer();
         }
+        taken
     }
 
     fn enqueue_frame(&self, frame: Arc<SentFrame>) -> bool {
@@ -1720,7 +1736,9 @@ impl Session {
         }
     }
 
-    fn close(&self) {
+    /// Closes the session (once): its timers stop and its close context is
+    /// cancelled.
+    pub(super) fn close(&self) {
         {
             let mut l = lock(&self.lifecycle);
             if l.closed {
@@ -2082,7 +2100,9 @@ impl Session {
     /// `history` (sent before) does not contain; nothing without a hold.
     pub(crate) fn release_live(&self, identifier: &str, history: &[cabby_core::common::StreamMessage]) {
         let hot = self.hot.load();
-        self.holds.release(identifier, history, |frame| self.push_frame_hot(frame, &hot));
+        self.holds.release(identifier, history, |frame| {
+            self.push_frame_hot(frame, &hot);
+        });
     }
 
     /// How many live messages are held (tests).

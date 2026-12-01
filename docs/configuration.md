@@ -265,7 +265,9 @@ that reconnects with its previous session id gets that session back without the 
   connection with the same id, or a second one at the same moment, gets an ordinary new session:
   the application's `connect` is called, and the client subscribes again and asks for history.
   The restored session has an id of its own, which the next reconnect uses. A client that leaves
-  during the restore, before it is welcomed under the new id, restores with the old id again.
+  during the restore, before it is welcomed under the new id, restores with the old id again; so
+  does one too slow to take its welcome (more than `--ws_max_pending_size` bytes wait ahead of it),
+  which is disconnected.
 - A session that is still connected is not restored: a connection that presents its id gets a
   new session too. While a session is connected, its cache entry names the server run it is
   connected to; its disconnect writes the entry again without that name (when the broker does not
