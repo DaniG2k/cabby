@@ -184,6 +184,37 @@ fn deviation_d130_cabby_token_subprotocol_upgrades_as_anycable_token() {
     server.shutdown();
 }
 
+/// Several `Sec-WebSocket-Protocol` lines count as one list (RFC 6455, section
+/// 11.3.4): the subprotocol and the token on later lines are taken as on one.
+#[test]
+fn subprotocols_on_several_header_lines_are_one_list() {
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let handler: SessionHandler = Arc::new(move |conn, info, _callback| {
+        tx.lock().unwrap().send(Event::Session(conn, info)).map_err(|e| e.to_string())
+    });
+    let protocols = vec!["actioncable-v1-json".to_owned()];
+    let extractor = crate::server::DefaultHeadersExtractor { auth_header: "x-jid".into(), ..Default::default() };
+    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+    server.setup_handler("/cable", websocket_handler(protocols, Some(Arc::new(extractor)), &Config::new(), handler));
+    let addr = start(&server);
+
+    let mut stream = connect(addr);
+    write!(
+        stream,
+        "GET /cable HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Protocol: graphql-ws\r\nSec-WebSocket-Protocol: actioncable-v1-json, cabby-token.t0k3n\r\n\r\n"
+    )
+    .unwrap();
+    let resp = read_response(&mut stream);
+    let (conn, info) = session(&rx);
+    assert_eq!((101, Some("actioncable-v1-json")), (resp.status, resp.header("sec-websocket-protocol")));
+    assert_eq!("actioncable-v1-json", conn.subprotocol());
+    assert_eq!(Some("t0k3n"), info.headers.unwrap_or_default().get("x-jid").map(String::as_str));
+    server.shutdown();
+}
+
 /// Pins D-131: the 101 response carries `x-cabby-version` (Cabby's version)
 /// next to `x-anycable-version`, which is unchanged.
 #[test]

@@ -111,13 +111,18 @@ fn valid_challenge_key(key: &str) -> bool {
     !key.is_empty() && base64::engine::general_purpose::STANDARD.decode(key).is_ok_and(|k| k.len() == 16)
 }
 
-/// The first server subprotocol the client offers (gorilla `selectSubprotocol`).
-fn select_subprotocol<'a>(server: &'a [String], client_header: &str) -> Option<&'a str> {
-    let client_header = client_header.trim();
-    if client_header.is_empty() {
-        return None;
-    }
-    server.iter().find(|s| client_header.split(',').any(|c| c.trim() == s.as_str())).map(String::as_str)
+/// The first server subprotocol the client offers (gorilla `selectSubprotocol`),
+/// its `Sec-WebSocket-Protocol` lines counting as one list (RFC 6455, section
+/// 11.3.4).
+fn select_subprotocol<'a>(server: &'a [String], headers: &http::HeaderMap) -> Option<&'a str> {
+    let offers = |protocol: &str| {
+        headers.get_all(http::header::SEC_WEBSOCKET_PROTOCOL).iter().any(|line| {
+            let line = String::from_utf8_lossy(line.as_bytes());
+            let line = line.trim();
+            !line.is_empty() && line.split(',').any(|c| c.trim() == protocol)
+        })
+    };
+    server.iter().map(String::as_str).find(|s| offers(s))
 }
 
 impl Inner {
@@ -131,9 +136,7 @@ impl Inner {
     }
 
     fn check_handshake(&self, req: &Request) -> Result<(String, String), (u16, &'static str)> {
-        use http::header::{
-            CONNECTION, ORIGIN, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
-        };
+        use http::header::{CONNECTION, ORIGIN, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE};
 
         let headers = req.headers();
         if !token_list_contains(headers, CONNECTION, "upgrade") {
@@ -175,9 +178,7 @@ impl Inner {
                 "websocket: not a websocket handshake: 'Sec-WebSocket-Key' header must be Base64 encoded value of 16-byte in length",
             ));
         }
-        let client_protocols =
-            headers.get(SEC_WEBSOCKET_PROTOCOL).map(|p| String::from_utf8_lossy(p.as_bytes())).unwrap_or_default();
-        let subprotocol = select_subprotocol(&self.subprotocols, &client_protocols).unwrap_or("").to_owned();
+        let subprotocol = select_subprotocol(&self.subprotocols, headers).unwrap_or("").to_owned();
         Ok((tungstenite::handshake::derive_accept_key(key.as_bytes()), subprotocol))
     }
 
@@ -211,10 +212,10 @@ impl Inner {
                 if !info.request_id.is_empty() {
                     session_log = session_log.with("request_id", info.request_id.as_str());
                 }
-                let client_protocols = request.header("Sec-Websocket-Protocol");
+                let client_protocols = request.header_list("Sec-Websocket-Protocol");
                 if conn.subprotocol().is_empty() && !client_protocols.is_empty() {
                     log_debug!(session_log, "no subprotocol negotiated",
-                        "client" => logged_protocols(client_protocols, LogFilter::global()),
+                        "client" => logged_protocols(&client_protocols, LogFilter::global()),
                         "server" => LogValue::List(self.subprotocols.iter().map(LogValue::from).collect()));
                 }
                 let handler = Arc::clone(&self.session_handler);
@@ -277,16 +278,42 @@ impl Handler for WebsocketHandler {
 mod tests {
     use super::*;
 
+    /// The `Sec-WebSocket-Protocol` lines of a request.
+    fn offered(lines: &[&'static str]) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        for line in lines {
+            headers.append(http::header::SEC_WEBSOCKET_PROTOCOL, http::HeaderValue::from_static(line));
+        }
+        headers
+    }
+
     #[test]
     fn selects_the_first_server_protocol_the_client_offers() {
         let server = vec!["actioncable-v1-json".to_owned(), "actioncable-v1-ext-json".to_owned()];
         assert_eq!(
             Some("actioncable-v1-json"),
-            select_subprotocol(&server, "actioncable-v1-ext-json, actioncable-v1-json")
+            select_subprotocol(&server, &offered(&["actioncable-v1-ext-json, actioncable-v1-json"]))
         );
-        assert_eq!(Some("actioncable-v1-ext-json"), select_subprotocol(&server, "actioncable-v1-ext-json"));
-        assert_eq!(None, select_subprotocol(&server, "other"));
-        assert_eq!(None, select_subprotocol(&[], "actioncable-v1-json"));
+        assert_eq!(
+            Some("actioncable-v1-ext-json"),
+            select_subprotocol(&server, &offered(&["actioncable-v1-ext-json"]))
+        );
+        assert_eq!(None, select_subprotocol(&server, &offered(&["other"])));
+        assert_eq!(None, select_subprotocol(&server, &offered(&[])));
+        assert_eq!(None, select_subprotocol(&[], &offered(&["actioncable-v1-json"])));
+    }
+
+    /// Several `Sec-WebSocket-Protocol` lines count as one list (RFC 6455,
+    /// section 11.3.4): the server's preference decides across them.
+    #[test]
+    fn subprotocols_on_several_lines_are_one_list() {
+        let server = vec!["actioncable-v1-json".to_owned(), "actioncable-v1-ext-json".to_owned()];
+        let lines = offered(&["cabby-token.t0k3n", " ", "actioncable-v1-ext-json", "graphql-ws, actioncable-v1-json"]);
+        assert_eq!(Some("actioncable-v1-json"), select_subprotocol(&server, &lines));
+        assert_eq!(
+            Some("actioncable-v1-ext-json"),
+            select_subprotocol(&server, &offered(&["a", "actioncable-v1-ext-json"]))
+        );
     }
 
     #[test]

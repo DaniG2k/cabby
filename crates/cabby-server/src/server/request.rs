@@ -1,6 +1,7 @@
 //! Request inspection: health, headers extraction, `RequestInfo`, `FetchUID` and
 //! CORS (upstream `server/{health_handler,headers_extractor,request_info,cors}.go`).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -59,6 +60,18 @@ impl HttpRequest {
     /// The first value of a header (Go `Header.Get`; `""` when missing).
     pub fn header(&self, name: &str) -> &str {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map_or("", |(_, v)| v.as_str())
+    }
+
+    /// Every line of a list header joined by `", "`, as one line means the same
+    /// (RFC 9110, section 5.3; `""` when missing). Borrowed unless the header
+    /// has several lines.
+    pub fn header_list(&self, name: &str) -> Cow<'_, str> {
+        let mut lines = self.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+        let first = lines.next().unwrap_or("");
+        match lines.next() {
+            None => Cow::Borrowed(first),
+            Some(second) => Cow::Owned([first, second].into_iter().chain(lines).collect::<Vec<_>>().join(", ")),
+        }
     }
 }
 
@@ -145,7 +158,7 @@ impl HeadersExtractor for DefaultHeadersExtractor {
             // A token passed as a WebSocket subprotocol: `cabby-token.<token>`
             // (D-130), else `anycable-token.<token>`; the first protocol with
             // the prefix gives the token, and an empty one is none.
-            let protocols = req.header("sec-websocket-protocol");
+            let protocols = req.header_list("sec-websocket-protocol");
             let token = [CABBY_TOKEN_PROTOCOL, ANYCABLE_TOKEN_PROTOCOL]
                 .into_iter()
                 .filter(|prefix| protocols.contains(prefix))
@@ -540,6 +553,22 @@ mod tests {
         assert_eq!(None, token("actioncable-v1-json,cabby-token."));
         assert_eq!(None, token("actioncable-v1-json, xcabby-token.c1"));
         assert_eq!(Some("hdr".into()), jwt_from_protocols("cabby-token.c1", "hdr"));
+    }
+
+    /// A token on another `Sec-WebSocket-Protocol` line than the first is read
+    /// as if the lines were one list (RFC 6455, section 11.3.4).
+    #[test]
+    fn a_token_subprotocol_on_a_later_line_carries_the_jwt() {
+        let lines = |lines: &[&str]| {
+            let headers = lines.iter().map(|l| ("Sec-WebSocket-Protocol".to_owned(), (*l).to_owned())).collect();
+            let req = HttpRequest { headers, remote_addr: "192.0.2.1:1234".into(), ..Default::default() };
+            let extractor = DefaultHeadersExtractor { auth_header: "x-jid".into(), ..Default::default() };
+            extractor.extract_headers(&req).remove("x-jid")
+        };
+        assert_eq!(Some("t1".into()), lines(&["actioncable-v1-json", "cabby-token.t1"]));
+        assert_eq!(Some("a1".into()), lines(&["anycable-token.a1", "cabby-token."]));
+        assert_eq!(Some("c1".into()), lines(&["anycable-token.a1", "cabby-token.c1"]));
+        assert_eq!(None, lines(&["actioncable-v1-json", "graphql-ws"]));
     }
 
     /// A token sent as a subprotocol is logged masked, as the log filter masks

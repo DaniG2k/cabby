@@ -586,6 +586,9 @@ Differences from the AnyCable Go server are listed by ID in
 - `[ws] paths` and `[rpc] proxy_headers` in the configuration file take effect; before, the
   defaults of `--path` and `--headers` replaced them, so the file could not change the WebSocket
   paths, and `proxy_headers = []` still sent the `Cookie` header to the RPC server (D-NEW).
+- A WebSocket client that sends its subprotocols on several `Sec-WebSocket-Protocol` header lines
+  is answered as if it had sent them on one: the subprotocol and a `cabby-token.` or
+  `anycable-token.` token on a later line are taken. Before, only the first line was read (D-NEW).
 
 ### Fixed (new defaults)
 
