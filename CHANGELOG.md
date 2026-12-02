@@ -624,6 +624,11 @@ Differences from the AnyCable Go server are listed by ID in
   shutdown) stopped waiting for it to drain. Before, it stayed connected for the life of the
   process. `cabby_core::nats::client::connect` returns the client in an `Arc` now (a breaking
   change).
+- With the NATS broker, a subscription no longer waits without end when NATS does not answer the
+  first fetch of a stream's new JetStream consumer (the answer lost with the connection, say): the
+  attempt fails once no message has come for 5 seconds, and is tried again as other failed
+  attempts are. So does an attempt whose first fetch fails; before, it went on with the messages
+  it had, and the stream's history could lack the others.
 
 ### Fixed (new defaults)
 

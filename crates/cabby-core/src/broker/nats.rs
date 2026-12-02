@@ -722,6 +722,10 @@ impl ConsumerError {
 /// not be made.
 const CONSUMER_RETRY_MAX: Duration = Duration::from_secs(5);
 
+/// How long a new consumer's first fetch waits for each message (as long as
+/// a JetStream request waits for its answer).
+const FIRST_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// When NATS created a stream (unix nanoseconds).
 fn created(info: &stream::Info) -> i128 {
     info.created.unix_timestamp_nanos()
@@ -1245,7 +1249,9 @@ impl Inner {
     }
 
     /// Copies the messages the new consumer `cons` of `stream` has now, and
-    /// returns its later ones.
+    /// returns its later ones. A first fetch that fails, or that waits
+    /// [`FIRST_FETCH_TIMEOUT`] for a message (its answer lost with the
+    /// connection, say), fails the attempt: the copy would lack messages.
     async fn start_copy(
         &self,
         stream: &str,
@@ -1263,10 +1269,16 @@ impl Inner {
             .messages()
             .await
             .map_err(|e| ConsumerError::FirstMessages(e.into()))?;
-        while let Some(msg) = batch.next().await {
-            match msg {
-                Ok(m) => self.consume_message(stream, &m),
-                Err(_) => break,
+        loop {
+            match tokio::time::timeout(FIRST_FETCH_TIMEOUT, batch.next()).await {
+                Ok(Some(Ok(m))) => self.consume_message(stream, &m),
+                Ok(Some(Err(e))) => return Err(ConsumerError::FirstMessages(e)),
+                Ok(None) => break,
+                Err(_) => {
+                    return Err(ConsumerError::FirstMessages(
+                        "timed out waiting for the consumer's first messages".into(),
+                    ));
+                }
             }
         }
         cons.messages().await.map_err(ConsumerError::create)
@@ -2788,6 +2800,39 @@ mod tests {
         assert_eq!(vec![("second", true), ("third", true)], made_again, "made again after each epoch");
         assert_eq!("third", epoch);
         assert_eq!(vec![("1".to_owned(), 1), ("2".to_owned(), 2)], got, "the history in the last epoch");
+    }
+
+    /// A first fetch that NATS does not answer (here the server stops once
+    /// it has made the consumer) fails the attempt to make the consumer once
+    /// no message has come for [`FIRST_FETCH_TIMEOUT`]. The attempt used to
+    /// wait for the answer without end: the subscriber with it, and every
+    /// later one of the stream.
+    #[test]
+    fn a_first_fetch_nats_does_not_answer_fails_the_attempt() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "unanswered-fetch");
+        let broker = ready_broker(&server.url());
+        broker.handle_broadcast(&message("s", "1")).unwrap();
+        let pid = server.child.id().to_string();
+        let signal = move |sig: &str| {
+            std::process::Command::new("kill").args([sig, &pid]).status().unwrap();
+        };
+        let stop = signal.clone();
+        *lock(&broker.inner.during_open) = Some(Box::new(move |_: &Inner, _: &str| stop("-STOP")));
+        let (inner, js) = (broker.inner.clone(), broker.inner.js_ready().unwrap());
+        let started = Instant::now();
+        let attempt = block_on(async move {
+            let made = tokio::time::timeout(Duration::from_secs(20), inner.create_consumer(&js, "s")).await;
+            made.map(|made| made.map(|_| ()).map_err(|e| e.to_string()))
+        });
+        let took = started.elapsed();
+        signal("-CONT");
+        broker.shutdown().unwrap();
+        drop(server);
+
+        let failed = Ok(Err("timed out waiting for the consumer's first messages".to_owned()));
+        assert_eq!(failed, attempt.map_err(|_| "still waiting after 20 s"));
+        assert!(took >= FIRST_FETCH_TIMEOUT, "{took:?}");
     }
 
     /// A second consumer made for a stream that has one (two subscribes at
