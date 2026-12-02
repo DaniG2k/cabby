@@ -450,7 +450,7 @@ static void backtrace_of(mrb_state *mrb, struct RObject *exc, mrb_value ary) {
   struct mrb_context *c = mrb->c;
   mrb_value v;
   mrb_int ciidx, frames;
-  mrb_code *pc0 = NULL;
+  uintptr_t pc0 = 0;
   mrb_int i;
 
   if (c->cibase == NULL) {
@@ -458,7 +458,7 @@ static void backtrace_of(mrb_state *mrb, struct RObject *exc, mrb_value ary) {
   }
   v = mrb_obj_iv_get(mrb, exc, mrb_intern_lit(mrb, "lastpc"));
   if (mrb_cptr_p(v)) {
-    pc0 = (mrb_code *)mrb_cptr(v);
+    pc0 = (uintptr_t)mrb_cptr(v);
   }
   v = mrb_obj_iv_get(mrb, exc, mrb_intern_lit(mrb, "ciidx"));
   if (!mrb_fixnum_p(v)) {
@@ -476,7 +476,7 @@ static void backtrace_of(mrb_state *mrb, struct RObject *exc, mrb_value ary) {
     mrb_callinfo *ci = &c->cibase[i];
     struct RProc *proc = ci->proc;
     mrb_irep *irep;
-    mrb_code *pc;
+    uintptr_t pc;
     uintptr_t index;
     const char *filename;
     int32_t lineno;
@@ -491,23 +491,25 @@ static void backtrace_of(mrb_state *mrb, struct RObject *exc, mrb_value ary) {
     if (irep == NULL) {
       continue;
     }
+    /* The pc is kept as an address: a stale frame's need not point into any
+     * iseq, so neither stepping back from it nor comparing it is pointer
+     * arithmetic. */
     if (ci->err) {
-      pc = ci->err;
+      pc = (uintptr_t)ci->err;
     } else if (i + 1 <= ciidx) {
-      pc = c->cibase[i + 1].pc;
-      if (pc != NULL) {
-        pc--;
+      pc = (uintptr_t)c->cibase[i + 1].pc;
+      if (pc != 0) {
+        pc -= sizeof(mrb_code);
       }
     } else {
       pc = pc0;
     }
     /* A pc outside the irep (a stale frame's) has no line. The index is
-     * computed on integers, so an unrelated pc stays well defined, and checked
-     * at full width before mruby's 32-bit lookups get it. */
-    if (pc == NULL || irep->iseq == NULL || (uintptr_t)pc < (uintptr_t)irep->iseq) {
+     * checked at full width before mruby's 32-bit lookups get it. */
+    if (pc == 0 || irep->iseq == NULL || pc < (uintptr_t)irep->iseq) {
       continue;
     }
-    index = ((uintptr_t)pc - (uintptr_t)irep->iseq) / sizeof(mrb_code);
+    index = (pc - (uintptr_t)irep->iseq) / sizeof(mrb_code);
     if (index >= irep->ilen) {
       continue;
     }
