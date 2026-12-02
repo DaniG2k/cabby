@@ -151,7 +151,11 @@ struct TickerState {
 #[derive(Default)]
 struct SystemTickerInner {
     state: Mutex<TickerState>,
-    changed: Condvar,
+    /// A tick was buffered: receivers wait for one.
+    ticked: Condvar,
+    /// The buffered tick was taken: the ticker thread waits for that while a
+    /// tick is buffered, and for the next tick otherwise.
+    taken: Condvar,
 }
 
 /// Upstream `time.NewTicker(period)`.
@@ -172,28 +176,42 @@ pub(super) fn ticker(period: Duration) -> Arc<dyn Ticker> {
 
 impl SystemTickerInner {
     /// The ticker thread: a tick every `period` of the clock `now` until the
-    /// ticker stops.
+    /// ticker stops. Each turn of its loop ends waiting, without the lock, so
+    /// however short the period, receivers take ticks and the ticker stops.
     fn run(&self, period: Duration, now: impl Fn() -> Instant) {
+        // The first tick due after `at`: `next`, or a whole number of periods
+        // later, in one step (a period of a few nanoseconds, a disconnect rate
+        // near its maximum, passes millions of ticks per millisecond).
+        let after = |next: Instant, at: Instant| {
+            if at < next {
+                return next;
+            }
+            let passed = (at - next).as_nanos() / period.as_nanos() + 1;
+            next + Duration::from_nanos(u64::try_from(passed * period.as_nanos()).unwrap_or(u64::MAX))
+        };
         let mut next = now() + period;
         let mut state = lock(&self.state);
         loop {
             if state.stopped {
                 return;
             }
-            let now = now();
-            if now >= next {
+            if state.buffered {
+                // Nobody has taken the last tick: the ticks due until a receiver
+                // takes it are dropped (Go adjusts too).
+                state = self.taken.wait(state).unwrap_or_else(PoisonError::into_inner);
+                next = after(next, now());
+                continue;
+            }
+            let at = now();
+            if at >= next {
                 // One tick is buffered: one receiver takes it (the
                 // others would wake to find nothing).
                 state.buffered = true;
-                self.changed.notify_one();
-                // Ticks missed while nobody received are dropped (Go adjusts too),
-                // skipped in one step: a period of a few nanoseconds (a disconnect
-                // rate near its maximum) misses millions of ticks per millisecond.
-                let missed = (now - next).as_nanos() / period.as_nanos() + 1;
-                next += Duration::from_nanos(u64::try_from(missed * period.as_nanos()).unwrap_or(u64::MAX));
+                self.ticked.notify_one();
+                next = after(next, at);
                 continue;
             }
-            state = self.changed.wait_timeout(state, next - now).unwrap_or_else(PoisonError::into_inner).0;
+            state = self.taken.wait_timeout(state, next - at).unwrap_or_else(PoisonError::into_inner).0;
         }
     }
 }
@@ -202,14 +220,17 @@ impl Ticker for SystemTicker {
     fn recv(&self) {
         let mut state = lock(&self.inner.state);
         while !state.buffered {
-            state = self.inner.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+            state = self.inner.ticked.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
         state.buffered = false;
+        drop(state);
+        self.inner.taken.notify_one();
     }
 
     fn stop(&self) {
         lock(&self.inner.state).stopped = true;
-        self.inner.changed.notify_all();
+        self.inner.ticked.notify_all();
+        self.inner.taken.notify_all();
     }
 }
 

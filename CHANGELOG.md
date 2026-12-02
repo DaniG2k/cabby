@@ -598,6 +598,9 @@ Differences from the AnyCable Go server are listed by ID in
   that response is (D-150). Before, the connection was kept, with the memory the head needed.
 - A WebSocket upgrade request over HTTP/1.0 is answered `400` (D-NEW). Before, it was answered
   `101` and the connection was closed at once.
+- A `--disconnect_rate` of a few million calls per second or more makes Disconnect calls. Before,
+  where one turn of the throttle's loop took longer than its period (on Linux), the throttle kept
+  its lock: no Disconnect call was made and the shutdown did not finish.
 
 ### Fixed (new defaults)
 
