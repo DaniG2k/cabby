@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use cabby_core::logger::{Level, Logger};
 use cabby_core::toml_config::{string_list, toml_quote};
-use cabby_core::utils::nanoid;
+use cabby_core::utils::{nanoid, redact_refused_url};
 use cabby_core::{log_at, log_debug, log_error};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,12 +161,14 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(20);
 
 /// `host` and `port` of a `scheme://[user@]host:port` address (upstream
 /// `url.Parse` + `Hostname()`/`Port()`). A missing port is reported as `None`.
+/// Errors name the address without its user and password (D-080).
 fn parse_host_port(addr: &str) -> Result<(String, Option<u16>), EnatsError> {
+    let invalid = |reason: &str| EnatsError(format!("{reason}: {}", redact_refused_url(addr)));
     let rest = addr.split_once("://").map_or(addr, |(_, r)| r);
     let rest = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let hostport = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
     let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
-        let (host, tail) = v6.split_once(']').ok_or_else(|| EnatsError(format!("invalid address: {addr}")))?;
+        let (host, tail) = v6.split_once(']').ok_or_else(|| invalid("invalid address"))?;
         (host, tail.strip_prefix(':'))
     } else {
         match hostport.rsplit_once(':') {
@@ -175,7 +177,7 @@ fn parse_host_port(addr: &str) -> Result<(String, Option<u16>), EnatsError> {
         }
     };
     let port = match port.filter(|p| !p.is_empty()) {
-        Some(p) => Some(p.parse::<u16>().map_err(|e| EnatsError(format!("port is not valid: {p}: {e}")))?),
+        Some(p) => Some(p.parse::<u16>().map_err(|e| invalid(&format!("port is not valid ({e})")))?),
         None => None,
     };
     Ok((host.to_owned(), port))
@@ -1121,6 +1123,17 @@ mod tests {
         assert_eq!(("::1".to_owned(), Some(4222)), parse_host_port("nats://[::1]:4222").unwrap());
         assert_eq!(("h".to_owned(), None), parse_host_port("nats://user:pw@h").unwrap());
         assert!(parse_host_port("nats://h:port").is_err());
+    }
+
+    /// Deviation D-080: errors about an address leave out its user and
+    /// password, also what may be part of a password (after the host's colon,
+    /// without an `@`).
+    #[test]
+    fn deviation_d080_address_errors_leave_out_credentials() {
+        for addr in ["nats://u:s3cret@[::1:4222", "nats://u:s3cret@h:42x", "nats://u:s3cret"] {
+            let e = parse_host_port(addr).expect_err(addr).0;
+            assert!(!e.contains("s3cret"), "{e}");
+        }
     }
 
     /// The server is found ready on any address its host resolves to:
