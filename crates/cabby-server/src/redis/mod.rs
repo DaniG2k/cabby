@@ -298,7 +298,7 @@ impl RedisConfig {
             n => Some(Duration::from_secs(n as u64)),
         };
         let write_timeout = if parsed.write_timeout.is_zero() {
-            keepalive.unwrap_or(DEFAULT_TCP_KEEPALIVE).max(DEFAULT_TCP_KEEPALIVE) * 10
+            keepalive.unwrap_or(DEFAULT_TCP_KEEPALIVE).max(DEFAULT_TCP_KEEPALIVE).saturating_mul(10)
         } else {
             parsed.write_timeout
         };
@@ -641,6 +641,26 @@ mod tls_warning_tests {
         let mut c = config("rediss://h", "");
         c.tls_ca_cert_path = "/nonexistent/ca.pem".to_owned();
         assert!(c.tls_verification_skipped() && !c.tls_request_unused());
+    }
+}
+
+#[cfg(test)]
+mod keepalive_tests {
+    use std::time::Duration;
+
+    use super::RedisConfig;
+
+    /// Replies wait ten keep-alive periods by default, and at most as long as
+    /// a `Duration` can be: a keep-alive period too long for ten of them
+    /// used to stop the server with an overflow.
+    #[test]
+    fn replies_wait_ten_keepalive_periods_at_most_as_long_as_a_duration_can_be() {
+        let spec = |keepalive| {
+            let c = RedisConfig { keepalive_ping_interval: keepalive, ..RedisConfig::new() };
+            c.connect_spec().expect("a valid configuration").write_timeout
+        };
+        assert_eq!(Duration::from_secs(300), spec(30));
+        assert_eq!(Duration::MAX, spec(i64::MAX));
     }
 }
 
