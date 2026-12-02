@@ -854,6 +854,65 @@ mod tests {
         assert_eq!(0, held.strong_count(), "the dispatcher thread still holds the handler");
     }
 
+    /// A stand-in NATS server for one client: it greets the client and
+    /// answers its pings. The first channel gets a message once the client
+    /// has connected, the second once the client has closed the connection
+    /// (nothing if it stays open for 30 s).
+    fn one_client_server() -> (u16, mpsc::Receiver<()>, mpsc::Receiver<()>) {
+        use std::io::{BufRead, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (connected_tx, connected) = mpsc::channel();
+        let (closed_tx, closed) = mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else { return };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let mut writer = stream.try_clone().unwrap();
+            let info = format!(r#"INFO {{"server_id":"test","host":"127.0.0.1","port":{port},"max_payload":1048576}}"#);
+            let _ = writer.write_all(format!("{info}\r\n").as_bytes());
+            let mut reader = std::io::BufReader::new(stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) if line.starts_with("PING") => {
+                        let _ = writer.write_all(b"PONG\r\n");
+                        let _ = connected_tx.send(());
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+                    Err(_) => return,
+                }
+            }
+            let _ = closed_tx.send(());
+        });
+        (port, connected, closed)
+    }
+
+    /// Dropping the last handle of a connected client, without draining it,
+    /// closes its connection: the client's tasks end. They used to stay,
+    /// connected, for as long as the process ran (the client's own event
+    /// handler held the client), as did those of a connection whose close
+    /// had to give up waiting.
+    #[test]
+    fn dropping_a_client_closes_its_connection() {
+        let (port, connected, closed) = one_client_server();
+        let config = NatsConfig { servers: format!("nats://127.0.0.1:{port}"), ..NatsConfig::new() };
+        let client = block_on(async move { connect(&config, Logger::root(), |_| {}).await }).unwrap();
+        connected.recv_timeout(Duration::from_secs(10)).expect("the client connects");
+        drop(client);
+        assert_eq!(Ok(()), closed.recv_timeout(Duration::from_secs(5)), "the connection is closed");
+
+        let (port, connected, closed) = one_client_server();
+        let config = NatsConfig { servers: format!("nats://127.0.0.1:{port}"), ..NatsConfig::new() };
+        let conn = Connection::open(&config, "cabby-test-dropped", Logger::root(), |_| {}, |_| {}).unwrap();
+        connected.recv_timeout(Duration::from_secs(10)).expect("the connection is made");
+        drop(conn);
+        assert_eq!(Ok(()), closed.recv_timeout(Duration::from_secs(5)), "the connection is closed");
+    }
+
     #[test]
     fn block_on_works_inside_other_runtimes() {
         assert_eq!(2, block_on(async { 1 + 1 }));
