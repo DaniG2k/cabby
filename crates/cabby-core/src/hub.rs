@@ -464,6 +464,8 @@ impl<S: ?Sized + HubSession> Gate<S> {
 struct SessionStreams {
     /// Set once the session is unregistered; later subscriptions are ignored.
     removed: bool,
+    /// Set when the session is registered again: the new entry took the list.
+    replaced: bool,
     /// Stream-identifier pairs, in subscription order (upstream `HubSessionInfo.streams`).
     list: Vec<(String, String)>,
 }
@@ -691,6 +693,7 @@ impl<S: ?Sized + HubSession> Hub<S> {
             // sees the new entry before the state's lock is released.
             let mut old = lock(&old.streams);
             old.removed = true;
+            old.replaced = true;
             lock(&new.streams).list = std::mem::take(&mut old.list);
         }
         drop(state);
@@ -721,20 +724,33 @@ impl<S: ?Sized + HubSession> Hub<S> {
         log_debug!(self.inner.log, "unregistered", "sid" => uid);
     }
 
+    /// Runs `f` on the stream list of the session's registered entry, under
+    /// the list's lock; `None` for a session not registered. An entry
+    /// replaced after the lookup (the session registered again) is looked up
+    /// again: the new entry took its list over.
+    fn with_streams<R>(&self, session: &Arc<S>, f: impl FnOnce(&mut SessionStreams) -> R) -> Option<R> {
+        loop {
+            let info = self.inner.info(session)?;
+            let mut streams = lock(&info.streams);
+            if !streams.replaced {
+                return Some(f(&mut streams));
+            }
+        }
+    }
+
     /// Upstream unexported `unsubscribeSessionFromAllChannels`: removes the gate
     /// subscriptions but keeps the session's bookkeeping, as upstream.
     pub fn unsubscribe_session_from_all_channels(&self, session: &Arc<S>) {
-        let Some(info) = self.inner.info(session) else { return };
-        let streams = lock(&info.streams);
-        for (stream, identifier) in &streams.list {
-            self.inner.gate(stream).unsubscribe(session, stream, identifier);
-        }
+        self.with_streams(session, |streams| {
+            for (stream, identifier) in &streams.list {
+                self.inner.gate(stream).unsubscribe(session, stream, identifier);
+            }
+        });
     }
 
     /// Removes every stream subscribed under the channel `identifier`.
     pub fn unsubscribe_session_from_channel(&self, session: &Arc<S>, identifier: &str) {
-        if let Some(info) = self.inner.info(session) {
-            let mut streams = lock(&info.streams);
+        self.with_streams(session, |streams| {
             streams.list.retain(|(stream, id)| {
                 if id != identifier {
                     return true;
@@ -742,7 +758,7 @@ impl<S: ?Sized + HubSession> Hub<S> {
                 self.inner.gate(stream).unsubscribe(session, stream, id);
                 false
             });
-        }
+        });
 
         log_debug!(self.inner.log, "unsubscribed",
             "sid" => session.get_id(), "identifier" => filtered_identifier(identifier).log_value());
@@ -752,15 +768,16 @@ impl<S: ?Sized + HubSession> Hub<S> {
     /// Unregistered sessions are ignored (upstream logs an error).
     pub fn subscribe_session(&self, session: &Arc<S>, stream: &str, identifier: &str) {
         let sid = session.get_id();
-        let registered = self.inner.info(session).is_some_and(|info| {
-            let mut streams = lock(&info.streams);
-            if streams.removed {
-                return false;
-            }
-            self.inner.gate(stream).subscribe_as(session, &sid, stream, identifier);
-            streams.list.push((stream.to_owned(), identifier.to_owned()));
-            true
-        });
+        let registered = self
+            .with_streams(session, |streams| {
+                if streams.removed {
+                    return false;
+                }
+                self.inner.gate(stream).subscribe_as(session, &sid, stream, identifier);
+                streams.list.push((stream.to_owned(), identifier.to_owned()));
+                true
+            })
+            .unwrap_or(false);
 
         if !registered {
             log_error!(self.inner.log, "attempted to subscribe a session without registration", "sid" => sid);
@@ -776,15 +793,14 @@ impl<S: ?Sized + HubSession> Hub<S> {
     /// the list's lock, as a subscription adds it), so a subscription made
     /// meanwhile is kept or removed in full.
     pub fn unsubscribe_session(&self, session: &Arc<S>, stream: &str, identifier: &str) {
-        match self.inner.info(session) {
-            Some(info) => {
-                let mut streams = lock(&info.streams);
-                self.inner.gate(stream).unsubscribe(session, stream, identifier);
-                if let Some(pos) = streams.list.iter().position(|(s, id)| s == stream && id == identifier) {
-                    streams.list.remove(pos);
-                }
+        let listed = self.with_streams(session, |streams| {
+            self.inner.gate(stream).unsubscribe(session, stream, identifier);
+            if let Some(pos) = streams.list.iter().position(|(s, id)| s == stream && id == identifier) {
+                streams.list.remove(pos);
             }
-            None => self.inner.gate(stream).unsubscribe(session, stream, identifier),
+        });
+        if listed.is_none() {
+            self.inner.gate(stream).unsubscribe(session, stream, identifier);
         }
 
         log_debug!(self.inner.log, "unsubscribed",
