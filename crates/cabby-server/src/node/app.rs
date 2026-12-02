@@ -1433,9 +1433,11 @@ impl Node {
             }
             (Some(_), Some(_)) => {}
             (None, res) => {
-                // Make sure to remove all streams subscriptions
+                // Make sure to remove all streams subscriptions; the answer
+                // starts none, as the channel ends with it (D-091).
                 if let Some(res) = res {
                     res.stop_all_streams = true;
+                    res.streams.clear();
                 }
                 s.update_env(&mut |env| {
                     presence_stream = env.get_channel_state_field(id, PRESENCE_STREAM_STATE);
