@@ -428,7 +428,7 @@ impl Runner {
         }
 
         self.start_api_server(&node)?;
-        self.start_metrics(metrics_server)?;
+        self.start_metrics(metrics_server, &ws_server)?;
 
         ws_server
             .start_and_announce("WebSocket server")
@@ -436,14 +436,8 @@ impl Runner {
 
         // We MUST first stop the server (stop accepting new connections), then
         // gracefully disconnect active clients.
-        let ctx = self.shutdown_ctx.clone();
-        let (srv, runtime) = (ws_server.clone(), self.runtime.clone());
-        self.shutdownables.insert(
-            0,
-            Arc::new(ShutdownFn(move || {
-                shut_down_server(&runtime, &ctx, |time_left| srv.shutdown_graceful(time_left))
-            })),
-        );
+        let step = self.server_shutdown(ws_server.clone());
+        self.shutdownables.insert(0, step);
 
         if c.app.shutdown_delay > 0 {
             let delay = Duration::from_secs(u64::try_from(c.app.shutdown_delay).unwrap_or(0));
@@ -948,6 +942,13 @@ impl Runner {
         Ok(())
     }
 
+    /// The shutdown step of `srv`: it stops accepting connections, then waits
+    /// for the open ones within the time left.
+    fn server_shutdown(&self, srv: Arc<HttpServer>) -> Arc<dyn Shutdownable> {
+        let (runtime, ctx) = (self.runtime.clone(), self.shutdown_ctx.clone());
+        Arc::new(ShutdownFn(move || shut_down_server(&runtime, &ctx, |time_left| srv.shutdown_graceful(time_left))))
+    }
+
     /// Mounts the Prometheus endpoint on the server for its port, unless a
     /// dedicated metrics server (run by `Metrics::run`) serves it. This happens
     /// before any other route, as upstream mounts it in `NewRunner`, so a route
@@ -963,7 +964,13 @@ impl Runner {
 
     /// Starts the server of the Prometheus endpoint mounted by
     /// [`Runner::mount_metrics`], if any, and the metrics task.
-    fn start_metrics(&mut self, mounted: Option<(Arc<HttpServer>, String)>) -> Result<(), CliError> {
+    /// A server for another port than the `main` one is shut down after the
+    /// other steps (as upstream's metrics shut theirs down).
+    fn start_metrics(
+        &mut self,
+        mounted: Option<(Arc<HttpServer>, String)>,
+        main: &Arc<HttpServer>,
+    ) -> Result<(), CliError> {
         if let Some((srv, path)) = mounted {
             crate::metrics::log(
                 Level::Info,
@@ -972,6 +979,10 @@ impl Runner {
             );
             srv.start_and_announce("Metrics server")
                 .map_err(|e| CliError(format!("metrics HTTP server at {} stopped: {e}", srv.address())))?;
+            if !Arc::ptr_eq(&srv, main) {
+                let step = self.server_shutdown(srv);
+                self.shutdownables.push(step);
+            }
         }
         let metrics = self.metrics.clone();
         let events = self.events.clone();
@@ -1500,6 +1511,36 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+    }
+
+    /// The Prometheus server of a `--metrics_port` other than the main port
+    /// (without `--metrics_host`) is one of the shutdown steps, as the main
+    /// server is. Before, it kept listening after the shutdown, until the
+    /// process ended.
+    #[test]
+    fn the_metrics_port_server_shuts_down_with_the_others() {
+        let free_port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+        let (main_port, metrics_port) = (free_port(), free_port());
+        let c = cli_config(&[
+            "cabby",
+            "--host=127.0.0.1",
+            &format!("--port={main_port}"),
+            &format!("--metrics_port={metrics_port}"),
+            "--metrics_http=/metrics",
+        ]);
+        let mut runner = Runner::new(c, super::super::default_runner_options()).expect("a runner");
+        let main = server::for_port(&main_port).expect("the main server");
+        let mounted = runner.mount_metrics().expect("mounted").expect("on a server for its port");
+        let metrics_server = Arc::clone(&mounted.0);
+        assert!(!Arc::ptr_eq(&metrics_server, &main));
+
+        runner.start_metrics(Some(mounted), &main).expect("started");
+        assert!(metrics_server.running());
+        for step in runner.shutdownables() {
+            step.shutdown().expect("a shutdown step");
+        }
+
+        assert!(metrics_server.stopped(), "the metrics server is shut down");
     }
 
     /// An embedded start that fails after the SQLite broker opened its file

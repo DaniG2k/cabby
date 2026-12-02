@@ -616,6 +616,9 @@ Differences from the AnyCable Go server are listed by ID in
 - A Postgres connection string in key/value form (`--postgres_url='host=db password=...'`) with
   `://` in a value, such as a password or an `application_name`, is accepted. Before, the server
   stopped at startup with `the scheme must be postgres:// or postgresql://`.
+- The Prometheus server of a `--metrics_port` other than the main port (without `--metrics_host`)
+  shuts down with the server. Before, it kept listening after the shutdown until the process
+  ended.
 
 ### Fixed (new defaults)
 
