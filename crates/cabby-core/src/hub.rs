@@ -203,8 +203,15 @@ impl GateContext {
         self.inner.cancelled.load(Ordering::SeqCst)
     }
 
+    /// Adds a gate's queue to those woken on cancel; on a cancelled context,
+    /// wakes it now (the flag is set before `cancel` takes the list).
     fn register(&self, gate: &Arc<GateSender>) {
         let mut gates = lock(&self.inner.gates);
+        if self.is_cancelled() {
+            drop(gates);
+            let _ = gate.try_send(GateCommand::Stop);
+            return;
+        }
         gates.retain(|g| g.strong_count() > 0);
         gates.push(Arc::downgrade(gate));
     }
