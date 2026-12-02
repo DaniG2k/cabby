@@ -249,13 +249,19 @@ fn read_command(r: &mut impl BufRead) -> Option<Vec<String>> {
 /// A plain RESP server answering what the `redis` crate sends a Sentinel
 /// (`master: Some(addr)`, naming `addr` as the master of [`MASTER_SET`]) or a
 /// master (`None`). Counts the commands it answered.
-struct Fake {
-    addr: SocketAddr,
+pub(super) struct Fake {
+    pub(super) addr: SocketAddr,
     commands: Arc<AtomicUsize>,
 }
 
 impl Fake {
     fn start(master: Option<SocketAddr>) -> Self {
+        Self::start_with(master, &[])
+    }
+
+    /// [`Fake::start`], leaving the commands named in `unanswered` without
+    /// an answer.
+    pub(super) fn start_with(master: Option<SocketAddr>, unanswered: &'static [&'static str]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let commands = Arc::new(AtomicUsize::new(0));
@@ -263,7 +269,7 @@ impl Fake {
         std::thread::spawn(move || {
             for conn in listener.incoming().flatten() {
                 let counter = counter.clone();
-                std::thread::spawn(move || serve(conn, master, &counter));
+                std::thread::spawn(move || serve(conn, master, unanswered, &counter));
             }
         });
         Fake { addr, commands }
@@ -274,13 +280,17 @@ impl Fake {
     }
 }
 
-fn serve(conn: TcpStream, master: Option<SocketAddr>, commands: &AtomicUsize) -> Option<()> {
+fn serve(conn: TcpStream, master: Option<SocketAddr>, unanswered: &[&str], commands: &AtomicUsize) -> Option<()> {
     let mut writer = conn.try_clone().ok()?;
     let mut reader = BufReader::new(conn);
     loop {
         let args = read_command(&mut reader)?;
+        let command = args.first()?.to_uppercase();
+        if unanswered.contains(&command.as_str()) {
+            continue;
+        }
         commands.fetch_add(1, Ordering::SeqCst);
-        let reply = match (args.first()?.to_uppercase().as_str(), master) {
+        let reply = match (command.as_str(), master) {
             ("ROLE", Some(_)) => format!("*2\r\n{}*1\r\n{}", bulk("sentinel"), bulk(MASTER_SET)),
             ("ROLE", None) => format!("*3\r\n{}:0\r\n*0\r\n", bulk("master")),
             ("SENTINEL", Some(m)) => {
@@ -436,4 +446,48 @@ fn deviation_d138_client_certificate_to_the_master_with_verification_off() {
     c.tls_verify = true;
     c.tls_ca_cert_path = format!("{SERVER_FIXTURES}/server.crt");
     assert_eq!(Ok("PONG".to_owned()), ping(&c), "verification on");
+}
+
+/// Opens a commands connection for `c` with `response_timeout`: `None` while
+/// it is still being made after 15 s.
+fn open(c: &RedisConfig, response_timeout: Option<Duration>) -> Option<Result<(), String>> {
+    let spec = c.connect_spec().unwrap();
+    connect::wait_on(Duration::from_secs(15), async move {
+        spec.commands(response_timeout).await.map(drop).map_err(|e| e.to_string())
+    })
+}
+
+/// A master reached over TLS that never answers the commands that open a
+/// connection (here `CLIENT SETINFO`) fails the connection after the dial
+/// timeout, as a master reached without TLS does. The connection used to
+/// wait for the answer without end.
+#[test]
+fn a_tls_master_that_does_not_answer_fails_the_connection_in_time() {
+    let tls_master = Terminator::start(Fake::start_with(None, &["CLIENT"]).addr, None);
+    let sentinel = Fake::start(Some(tls_master.addr));
+    let mut c = sentinel_config("rediss", sentinel.addr, false);
+    c.sentinels = format!("rediss://{}?dial_timeout=500ms", sentinel.addr);
+
+    let started = std::time::Instant::now();
+    let opened = open(&c, Some(Duration::from_secs(2)));
+    assert!(matches!(opened, Some(Err(_))), "{opened:?}");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(tls_master.handshakes() > 0);
+}
+
+/// A master that never answers `ROLE` fails the connection after the dial
+/// timeout, also on a connection that waits for replies without a time limit
+/// (the Redis broker's, or the Redis Streams reader's with a block time of
+/// 0). Such a connection used to wait for the answer without end.
+#[test]
+fn a_master_that_does_not_answer_role_fails_the_connection_in_time() {
+    let master = Fake::start_with(None, &["ROLE"]);
+    let sentinel = Fake::start(Some(master.addr));
+    let mut c = sentinel_config("redis", sentinel.addr, false);
+    c.sentinels = format!("redis://{}?dial_timeout=500ms", sentinel.addr);
+
+    let started = std::time::Instant::now();
+    let opened = open(&c, None);
+    assert!(matches!(opened, Some(Err(_))), "{opened:?}");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
 }

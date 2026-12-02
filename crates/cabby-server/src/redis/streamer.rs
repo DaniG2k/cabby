@@ -662,6 +662,22 @@ mod tests {
         Streamer::new("s", "g", &RedisConfig::new(), options)
     }
 
+    /// A reader shut down while it connects stops at once: here its server
+    /// never answers the cluster probe (`CLUSTER SLOTS`), on a connection
+    /// that waits for replies without a time limit (a block time of 0). It
+    /// used to go on waiting for the answer after the shutdown.
+    #[test]
+    fn a_reader_shut_down_while_it_connects_stops_at_once() {
+        let server = super::super::sentinel_tests::Fake::start_with(None, &["CLUSTER"]);
+        let config = RedisConfig { url: format!("redis://{}?dial_timeout=30s", server.addr), ..RedisConfig::new() };
+        let options = StreamerOptions { block_ms: Some(0), consumer_name: Some("c1".to_owned()), handler: None };
+        let streamer = Streamer::new("s", "g", &config, options);
+        streamer.start().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        streamer.shutdown().unwrap();
+        assert!(streamer.inner.finished.wait(Duration::from_secs(2)), "the reader is still connecting");
+    }
+
     /// Pins D-109: a read takes at most 1000 entries.
     #[test]
     fn deviation_d109_reads_are_bounded() {
