@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -199,6 +199,9 @@ struct CopyState {
     stale: AtomicBool,
     /// Tells the task that NATS lost the stream: the consumer went with it.
     lost: tokio::sync::Notify,
+    /// [`Inner::epochs`] when the attempt that made the consumer started:
+    /// the copy is behind once the broker has taken an epoch since.
+    epochs: AtomicU64,
 }
 
 /// The subscribed streams whose consumer could not be made, and when a
@@ -526,6 +529,9 @@ struct Inner {
     /// Serializes what follows the loss of a stream, and holds when it last
     /// ended ([`Inner::after_stream_loss`]).
     recovering: tokio::sync::Mutex<Option<Instant>>,
+    /// How many epochs the broker has taken from the epoch bucket
+    /// ([`Inner::adopt_epoch`]).
+    epochs: AtomicU64,
     closed: AtomicBool,
     /// Where a failed JetStream initialization is reported (upstream `done`).
     done: Mutex<Option<std::sync::mpsc::Sender<BrokerError>>>,
@@ -568,6 +574,7 @@ impl Nats {
                 tasks: Mutex::new(Vec::new()),
                 watcher: Mutex::new(None),
                 recovering: tokio::sync::Mutex::new(None),
+                epochs: AtomicU64::new(0),
                 closed: AtomicBool::new(false),
                 done: Mutex::new(None),
                 retry_delay: client::next_retry,
@@ -733,7 +740,8 @@ async fn publish_to(
 /// When its message stream fails or ends (NATS deleted the consumer, a pull
 /// was lost with the connection, ...), or the stream is lost, the failure is
 /// logged, the copy serves no history, and the consumer is made again
-/// ([`Inner::reopen`]).
+/// ([`Inner::reopen`]). So is a consumer made while the broker took an epoch
+/// (the attempt's check of the stream may come from before it).
 async fn copy_messages(
     inner: Weak<Inner>,
     js: Js,
@@ -742,18 +750,24 @@ async fn copy_messages(
     state: Arc<CopyState>,
     mut messages: pull::Stream,
 ) {
+    let behind = |state: &CopyState| inner.upgrade().is_some_and(|inner| inner.copy_behind(state));
+    let mut epoch_changed = behind(&state);
     loop {
-        let failure = loop {
-            tokio::select! {
-                msg = messages.next() => match msg {
-                    Some(Ok(m)) => match inner.upgrade() {
-                        Some(inner) => inner.consume_message(&stream, &m),
-                        None => return,
+        let failure = if epoch_changed {
+            "the epoch changed while the consumer was made".to_owned()
+        } else {
+            loop {
+                tokio::select! {
+                    msg = messages.next() => match msg {
+                        Some(Ok(m)) => match inner.upgrade() {
+                            Some(inner) => inner.consume_message(&stream, &m),
+                            None => return,
+                        },
+                        Some(Err(e)) => break e.to_string(),
+                        None => break "the consumer's messages ended".to_owned(),
                     },
-                    Some(Err(e)) => break e.to_string(),
-                    None => break "the consumer's messages ended".to_owned(),
-                },
-                () = state.lost.notified() => break "NATS lost the stream".to_owned(),
+                    () = state.lost.notified() => break "NATS lost the stream".to_owned(),
+                }
             }
         };
         state.stale.store(true, Ordering::SeqCst);
@@ -762,7 +776,10 @@ async fn copy_messages(
             "stream" => &stream, "consumer" => consumer, "error" => failure);
         let Some((next, now_created)) = Inner::reopen(&inner, &js, &stream, created, &state).await else { return };
         (messages, created) = (next, now_created);
+        // Cleared before the check, so that an epoch taken after the check
+        // finds the flag clear and tells the task.
         state.stale.store(false, Ordering::SeqCst);
+        epoch_changed = behind(&state);
     }
 }
 
@@ -781,11 +798,13 @@ impl Inner {
     /// or made again after NATS lost its JetStream data). The copies hold
     /// messages of the old one, which their streams may no longer have
     /// (offsets start again at 1 in a store that was lost): every consumer
-    /// not being made again already is made again, which checks its stream
-    /// ([`Inner::open_consumer`]); meanwhile the copies serve no history,
-    /// from before the new epoch is taken.
+    /// is made again, which checks its stream ([`Inner::open_consumer`]),
+    /// one being made now too once it is made ([`Inner::copy_behind`]);
+    /// meanwhile the copies serve no history, from before the new epoch is
+    /// taken.
     fn adopt_epoch(&self, epoch: &str) {
         log_warn!(log(), "epoch updated", "epoch" => epoch);
+        self.epochs.fetch_add(1, Ordering::SeqCst);
         for handle in self.jconsumers.values() {
             if !handle.state.stale.swap(true, Ordering::SeqCst) {
                 handle.state.lost.notify_one();
@@ -1163,6 +1182,7 @@ impl Inner {
         state: &CopyState,
     ) -> Result<(pull::Stream, i128), ConsumerError> {
         let prefixed = format!("{STREAM_PREFIX}{stream}");
+        let mut epochs = self.epochs.load(Ordering::SeqCst);
         let mut last = self.local.last_offset(stream);
         let created = if last == 0 && copied_from.is_none() {
             self.ensure_stream_exists(&js.js, stream).await.map_err(ConsumerError::create)?
@@ -1183,6 +1203,8 @@ impl Inner {
             if made_again {
                 log_warn!(log(), "JetStream stream was made again, copying it from its start", "stream" => stream);
                 self.after_stream_loss(js).await;
+                // The copy starts again from what NATS has now.
+                epochs = self.epochs.load(Ordering::SeqCst);
             } else if copied_from.is_none() {
                 log_debug!(log(), "copying JetStream stream from its start: nothing shows the copy comes from it",
                     "stream" => stream);
@@ -1211,6 +1233,7 @@ impl Inner {
         match self.start_copy(stream, &cons).await {
             Ok(messages) => {
                 *lock(&state.name) = name;
+                state.epochs.store(epochs, Ordering::SeqCst);
                 Ok((messages, created))
             }
             Err(e) => {
@@ -1353,21 +1376,37 @@ impl Inner {
         let _ = self.local.restore_stream(stream, offset, deadline, Vec::new());
     }
 
-    /// Fails while the consumer of `stream` is made again, and while a copy
-    /// of `stream` has no consumer (dropped unused, or not made), or the
-    /// stream is subscribed here without one (its copy may be empty for
-    /// want of it): the copy may lack the latest messages. A copy goes on
-    /// only with a consumer ([`Inner::open_consumer`]).
+    /// Fails while the consumer of `stream` is made again (or has to be: one
+    /// made while the broker took an epoch, [`Inner::copy_behind`], is made
+    /// again now), and while a copy of `stream` has no consumer (dropped
+    /// unused, or not made), or the stream is subscribed here without one
+    /// (its copy may be empty for want of it): the copy may lack the latest
+    /// messages. A copy goes on only with a consumer
+    /// ([`Inner::open_consumer`]).
     fn copy_is_current(&self, stream: &str) -> Result<(), BrokerError> {
+        let again = || Err(err(format!("the history of {stream} is being copied from JetStream again")));
         match self.jconsumers.peek(stream) {
-            Some(handle) if handle.state.stale.load(Ordering::SeqCst) => {
-                Err(err(format!("the history of {stream} is being copied from JetStream again")))
+            Some(handle) if self.copy_behind(&handle.state) => {
+                // Made while an epoch was taken, before the epoch could tell
+                // its task.
+                if !handle.state.stale.swap(true, Ordering::SeqCst) {
+                    handle.state.lost.notify_one();
+                }
+                again()
             }
+            Some(handle) if handle.state.stale.load(Ordering::SeqCst) => again(),
             None if self.local.last_offset(stream) > 0 || self.tracker.has(stream) => {
                 Err(err(format!("the history of {stream} is not being copied from JetStream")))
             }
             _ => Ok(()),
         }
+    }
+
+    /// Whether the broker has taken an epoch since the attempt that made the
+    /// consumer of a copy started: its check of the stream may come from
+    /// before the epoch, so it is made again.
+    fn copy_behind(&self, state: &CopyState) -> bool {
+        self.epochs.load(Ordering::SeqCst) != state.epochs.load(Ordering::SeqCst)
     }
 
     /// Readies the copy of `stream` for a history read: makes the consumer
