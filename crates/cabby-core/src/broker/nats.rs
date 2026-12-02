@@ -1103,6 +1103,9 @@ impl Inner {
     }
 
     /// [`Inner::add_stream_consumer`]'s work; true when the consumer is there.
+    /// A consumer made once the broker is shut down stops at once: the
+    /// shutdown stops those it finds, and it may have come while this one
+    /// was made.
     async fn make_stream_consumer(self: &Arc<Self>, js: &Js, stream: &str) -> bool {
         if let Err(e) = self.ensure_stream_exists(&js.js, stream).await {
             log_error!(log(), "failed to create JetStream stream", "stream" => stream, "error" => e.message);
@@ -1113,6 +1116,12 @@ impl Inner {
             let in_use = |s: &str| self.tracker.has(s);
             let (res, evicted) = self.jconsumers.fetch(stream, in_use, || self.create_consumer(js, stream)).await;
             self.drop_in_background(js, evicted);
+            if self.closed.load(Ordering::SeqCst) {
+                if let Ok(handle) = res {
+                    handle.task.abort();
+                }
+                return false;
+            }
             match res {
                 Ok(_) => {
                     self.jconsumers.touch(stream);
@@ -2833,6 +2842,36 @@ mod tests {
         let failed = Ok(Err("timed out waiting for the consumer's first messages".to_owned()));
         assert_eq!(failed, attempt.map_err(|_| "still waiting after 20 s"));
         assert!(took >= FIRST_FETCH_TIMEOUT, "{took:?}");
+    }
+
+    /// A consumer made once the broker is shut down copies nothing: its task
+    /// stops at once. Here it is made for a broker shut down already; a
+    /// shutdown that comes while it is made leaves it the same way (the
+    /// shutdown cannot see it yet). It used to copy on until its messages
+    /// failed.
+    #[test]
+    fn a_consumer_made_once_the_broker_is_shut_down_stops_at_once() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "made-after-shutdown");
+        let broker = ready_broker(&server.url());
+        let kv = broker.inner.js().unwrap().kv;
+        broker.shutdown().unwrap();
+        let (inner, config) = (broker.inner.clone(), nats_config(server.port));
+        let (made, task) = block_on(async move {
+            let client = client::connect(&config, Logger::root(), |_| {}).await.unwrap();
+            let js = Js { js: jetstream::new(Client::clone(&client)), kv };
+            let made = inner.make_stream_consumer(&js, "s").await;
+            (made, inner.jconsumers.peek("s").map(|handle| handle.task))
+        });
+        let stopped = eventually(Duration::from_secs(2), || task.as_ref()?.is_finished().then_some(()));
+        if let Some(task) = &task {
+            task.abort();
+        }
+        drop(server);
+
+        assert!(task.is_some(), "the consumer is kept");
+        assert!(stopped.is_some(), "the copy is still running");
+        assert!(!made, "no consumer is there");
     }
 
     /// A second consumer made for a stream that has one (two subscribes at
