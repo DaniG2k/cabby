@@ -1269,6 +1269,11 @@ impl Node {
         // used the old id.
         if !self.welcomes(s, broker.as_ref()) {
             self.put_back(s, broker.as_ref(), &prev_sid, cache, data, &presence);
+            // Registered above, then closed: its reader reads no more, so
+            // nothing else detaches it when its connection failed before it
+            // was registered (a failed write leaves an unregistered session
+            // open).
+            s.disconnect_from_node();
             return false;
         }
 

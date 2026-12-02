@@ -1718,7 +1718,7 @@ impl Session {
     /// waits give their seat up (D-036): a worker would keep its thread, and
     /// a broker that does not answer would hold back other sessions' timers
     /// and writes.
-    fn disconnect_from_node(self: &Arc<Self>) {
+    pub(super) fn disconnect_from_node(self: &Arc<Self>) {
         let was_connected = {
             let _reg = self.registration();
             self.connected.swap(false, Ordering::AcqRel)
