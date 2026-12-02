@@ -1256,3 +1256,51 @@ fn deviation_d046_unread_bodies_and_half_closed_posts() {
     assert!(rest.is_empty(), "{:?}", String::from_utf8_lossy(&rest));
     server.shutdown();
 }
+
+// --- Pipelined heads ------------------------------------------------------------
+
+/// A handler that answers once `release` is called, and reports when it starts.
+fn gated_handler() -> (impl Handler, std::sync::mpsc::Receiver<()>, Arc<tokio::sync::Notify>) {
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let entered_tx = std::sync::Mutex::new(entered_tx);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = release.clone();
+    let handler = move |_req: Request| {
+        let _ = entered_tx.lock().unwrap().send(());
+        let gate = gate.clone();
+        async move {
+            gate.notified().await;
+            status_response(200)
+        }
+    };
+    (handler, entered, release)
+}
+
+/// The head of a request that arrives while the previous request (without a
+/// body) is served counts toward the large head limit (D-150), as one sent
+/// after the response does.
+#[test]
+fn a_large_head_sent_while_the_previous_request_is_served_closes_the_connection() {
+    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+    let (handler, entered, release) = gated_handler();
+    server.setup_handler("/slow", handler);
+    server.setup_handler("/health", health_endpoint());
+    let addr = start(&server);
+
+    let mut stream = connect(addr);
+    write!(stream, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    entered.recv_timeout(IO_DEADLINE).expect("the first request is served");
+    let head = head_of_len("GET /health HTTP/1.1\r\nHost: x", LARGE_HEAD_BYTES + 1);
+    let (most, last) = head.split_at(head.len() - 2);
+    stream.write_all(most.as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    release.notify_one();
+    assert_eq!((200, None), {
+        let resp = read_response(&mut stream);
+        (resp.status, resp.header("connection").map(str::to_owned))
+    });
+    stream.write_all(last.as_bytes()).unwrap();
+    let resp = read_response(&mut stream);
+    assert_eq!((200, Some("close")), (resp.status, resp.header("connection")));
+    server.shutdown();
+}

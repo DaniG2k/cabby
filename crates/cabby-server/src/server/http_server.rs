@@ -815,9 +815,10 @@ const PHASE_UPGRADED: u8 = 3;
 /// What a connection's reader shares with its requests.
 struct ConnState {
     phase: AtomicU8,
-    /// Bytes read while waiting for or reading a request head, since the last
-    /// head was parsed: what hyper's read buffer had to hold for the head (it
-    /// may include bytes sent after the head in the same reads).
+    /// Bytes read while waiting for or reading a request head, or while a
+    /// request without a body is served, since the last head was parsed: what
+    /// hyper's read buffer had to hold for the next head (it may include bytes
+    /// sent after the head in the same reads).
     head_bytes: AtomicUsize,
     /// Cancelled when the client closes its side or the connection fails
     /// while the current request is served (Go cancels the request context
@@ -998,7 +999,11 @@ impl<I: AsyncRead + Unpin> AsyncRead for HeaderTimeout<I> {
         if eof || matches!(r, Poll::Ready(Err(_))) {
             this.conn.client_closed();
         }
-        if let (PHASE_HEAD | PHASE_IDLE, Poll::Ready(Ok(()))) = (phase, &r) {
+        // What is read while a request without a body is served belongs to
+        // the next request's head too (D-150).
+        let next_head = matches!(phase, PHASE_HEAD | PHASE_IDLE)
+            || (phase == PHASE_REQUEST && this.conn.hide_eof.load(Ordering::Acquire));
+        if next_head && matches!(r, Poll::Ready(Ok(()))) {
             this.conn.head_bytes.fetch_add(buf.filled().len() - before, Ordering::Relaxed);
         }
         if eof && phase == PHASE_REQUEST && this.conn.hide_eof.load(Ordering::Acquire) {

@@ -593,6 +593,9 @@ Differences from the AnyCable Go server are listed by ID in
   read (the API's disconnect, a shutdown) is answered with the disconnect's status alone. Before,
   that response could carry the data's headers, among them its `Cache-Control`, so a cache could
   keep the `410`, and the data as its body.
+- A request head over 64 KiB that arrives while the previous request on the connection (one
+  without a body) is still being answered is answered with `Connection: close`, as one sent after
+  that response is (D-150). Before, the connection was kept, with the memory the head needed.
 
 ### Fixed (new defaults)
 
