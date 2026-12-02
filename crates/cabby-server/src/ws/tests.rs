@@ -663,6 +663,21 @@ fn echoes_close_codes_without_the_reason() {
     server.shutdown();
 }
 
+/// The first close frame ends the reading: one that follows it in the same
+/// read is not looked at, so the first frame's code is reported and echoed,
+/// also when what follows would be a protocol error.
+#[test]
+fn the_first_close_frame_of_a_read_counts() {
+    let (server, addr, rx) = ws_server(&Config::new());
+    for second in [raw_frame(0x88, b"\x0f\xa1second", false), raw_frame(0x88, b"\x03\xed", false)] {
+        let (mut stream, conn) = raw_session(addr, &rx);
+        stream.write_all(&[raw_frame(0x88, b"\x0f\xa0first", false), second].concat()).unwrap();
+        assert_eq!(Err(ConnectionError("websocket: close 4000: first".into())), conn.read());
+        assert_eq!((8, b"\x0f\xa0".to_vec()), read_raw_frame(&mut stream));
+    }
+    server.shutdown();
+}
+
 /// Protocol errors close with 1002 and gorilla's texts. Before, the close
 /// reasons were tungstenite's error messages.
 #[test]

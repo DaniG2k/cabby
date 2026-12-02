@@ -997,7 +997,7 @@ pub(crate) struct GorillaFrames<S> {
     read_final: bool,
     /// A protocol error found (reads fail from then on).
     protocol_error: Option<String>,
-    /// The last close frame received: code (1005 without one) and text.
+    /// The close frame received: code (1005 without one) and text.
     close: Option<(u16, String)>,
 }
 
@@ -1078,12 +1078,13 @@ impl<S> GorillaFrames<S> {
     }
 
     /// Scans bytes read from the socket; on a protocol error, how many of
-    /// them precede the offending frame.
+    /// them precede the offending frame. Nothing after a close frame is
+    /// looked at: gorilla reads no further.
     fn scan(&mut self, data: &[u8]) -> Result<(), (usize, String)> {
         let mut i = 0;
         // Where the current frame starts in `data` (0 if it started earlier).
         let mut frame_start = 0;
-        while i < data.len() {
+        while i < data.len() && self.close.is_none() {
             if self.need > 0 {
                 if self.have == 0 {
                     frame_start = i;
