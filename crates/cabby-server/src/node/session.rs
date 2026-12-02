@@ -235,6 +235,12 @@ fn bounded(d: Duration) -> Duration {
     d.min(MAX_TIMER_INTERVAL)
 }
 
+/// The deadline of a timer `interval` after `now`; none for a zero interval,
+/// which turns the timer off.
+fn timer_deadline(now: Instant, interval: Duration) -> Option<Instant> {
+    (!interval.is_zero()).then(|| now + interval)
+}
+
 /// The longest ping interval (upstream `MaxPingInterval`, a day).
 pub const MAX_PING_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -929,12 +935,8 @@ impl Session {
                 t.pong = Some(now + pong_timeout + initial);
             }
         }
-        if !resume_interval.is_zero() {
-            t.resume = Some(now + resume_interval);
-        }
-        if !presence_interval.is_zero() {
-            t.presence = Some(now + presence_interval);
-        }
+        t.resume = timer_deadline(now, resume_interval);
+        t.presence = timer_deadline(now, presence_interval);
 
         t.started = true;
         self.arm(&mut t, &clock);
@@ -1015,12 +1017,7 @@ impl Session {
                     let _ = b.touch_presence(&self.get_id());
                 }
                 let now = self.clock_now();
-                {
-                    let mut t = lock(&self.timers);
-                    if !interval.is_zero() {
-                        t.presence = Some(now + interval);
-                    }
-                }
+                lock(&self.timers).presence = timer_deadline(now, interval);
                 self.schedule();
             }
             TimerEvent::Expire => {
@@ -1040,12 +1037,7 @@ impl Session {
                     }
                 }
                 let now = self.clock_now();
-                {
-                    let mut t = lock(&self.timers);
-                    if !interval.is_zero() {
-                        t.resume = Some(now + interval);
-                    }
-                }
+                lock(&self.timers).resume = timer_deadline(now, interval);
                 self.schedule();
             }
             TimerEvent::Ping => self.send_ping(),
@@ -1110,7 +1102,7 @@ impl Session {
             (s.ping_interval, s.pong_timeout, s.clock.clone())
         };
         let mut t = lock(&self.timers);
-        t.ping = Some(now + interval);
+        t.ping = timer_deadline(now, interval);
         if !pong_timeout.is_zero() && t.pong.is_none() {
             t.pong = Some(now + pong_timeout);
         }
