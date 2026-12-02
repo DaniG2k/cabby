@@ -191,27 +191,6 @@ Differences from the AnyCable Go server are listed by ID in
   publishes whispers in the form 0.5 servers deliver, with `"whisper": true` in the metadata, which
   0.5 servers ignore and upgraded servers read, so upgraded servers still deliver those whispers
   only to the subscriptions that take whispers.
-- **Breaking:** a whisper reaches only the subscriptions that take whispers on its stream: those
-  whose whisper stream is that stream (a `$pubsub` subscription with `--streams_whisper`, a public
-  stream, an application channel that enables whispers on the stream, a Pusher private or presence
-  channel), and never the sender. Before, a whisper went to every subscriber of the stream as an
-  ordinary message, whichever channel it subscribed through: a Turbo Streams or CableReady
-  subscription of the same name, or an application channel streaming from the stream without
-  whispers, received it as if the server had broadcast it. Between servers a whisper now travels
-  as the remote command `whisper` on the stream's channel, and every server delivers it by the
-  same rule (D-155, [`docs/configuration.md`](docs/configuration.md#whispers)).
-
-  Who is affected: applications whose clients read whispers through a subscription that does not
-  take whispers itself, such as a channel that streams from a stream other clients whisper to
-  through `$pubsub`. Enable whispers on that subscription (`stream_from name, whisper: true`), or keep
-  the old delivery with `--whisper_to_all_subscribers` (`CABBY_WHISPER_TO_ALL_SUBSCRIBERS=true`,
-  or `whisper_to_all_subscribers = true` under `[app]`) on every server; it is a Cabby-only
-  setting with no `ANYCABLE_*` name. While 0.5 and upgraded servers share a pub/sub, a 0.5 server
-  ignores the new command, so whispers sent through upgraded servers do not reach the clients of
-  0.5 servers, and whispers sent through 0.5 servers still reach every subscriber on every server
-  (they look like a transient broadcast that skips one socket). Setting
-  `--whisper_to_all_subscribers` on the upgraded servers until the last 0.5 server is replaced
-  keeps whispers flowing between them; remove it afterwards.
 
 ### Changed
 
@@ -427,10 +406,6 @@ Differences from the AnyCable Go server are listed by ID in
   for good, so a server broadcasting to ever new streams (one per user or record, say) grew
   without bound. Only the streams copied for the server's subscribers keep one now, until their
   last subscriber leaves or their consumer is dropped.
-- With the NATS broker, the history of a stream that no client on the server had subscribed to for
-  `--history_ttl` could mix two streams when a client subscribed again: if NATS had deleted the
-  stream and made it again meanwhile, the server's copy went on after its last offset with the
-  new stream's messages. The copy is now made again from the stream's start (D-152).
 - With Redis pub/sub, a stream whose last client on the server left and that got a new one before
   the server had released its Redis subscription stayed subscribed in Redis but was never reported
   active again: every subscription to it on that server waited 1 second and logged `pub/sub
