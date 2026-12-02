@@ -13,15 +13,15 @@
 
 use std::convert::Infallible;
 use std::net::{ToSocketAddrs, UdpSocket};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cabby_core::common::StringMap;
 use cabby_core::logger::{Level, Logger};
 
-use super::{IntervalWriter, Metrics, MetricsError, StatsdConfig};
+use super::{IntervalWriter, Lifecycle, Metrics, MetricsError, StatsdConfig};
 
 /// How long the sender waits after a failed connect or send before it connects
 /// again (go-statsd `DefaultRetryTimeout`).
@@ -232,8 +232,8 @@ pub struct StatsdWriter {
     config: StatsdConfig,
     tags: Option<StringMap>,
     transport: Arc<Transport>,
-    /// Set by `run` (boxed: the writer stays small, as upstream's `*statsd.Client`).
-    client: Mutex<Option<Box<Client>>>,
+    /// Started by `run` (boxed: the writer stays small, as upstream's `*statsd.Client`).
+    client: Lifecycle<Box<Client>>,
 }
 
 impl std::fmt::Debug for StatsdWriter {
@@ -252,7 +252,7 @@ impl StatsdWriter {
     }
 
     fn with_transport(config: StatsdConfig, tags: Option<StringMap>, transport: Transport) -> Self {
-        Self { config, tags, transport: Arc::new(transport), client: Mutex::new(None) }
+        Self { config, tags, transport: Arc::new(transport), client: Lifecycle::default() }
     }
 
     /// Starts the sender thread, which connects right away (as go-statsd's
@@ -278,70 +278,9 @@ impl StatsdWriter {
             .map_err(|e| MetricsError(format!("starting the StatsD sender: {e}")))?;
         Ok(SenderHandles { queue, stop, connected, finished })
     }
-}
 
-impl IntervalWriter for StatsdWriter {
-    fn run(&self, interval: u64) -> Result<(), MetricsError> {
-        let mut rendered = String::new();
-        let mut in_name = false;
-        if let Some(tags) = &self.tags {
-            let format = resolve_tag_format(&self.config.tag_format)?;
-            in_name = format.in_name;
-            // Upstream passes a Go map (random order); sorted here.
-            let mut sorted: Vec<_> = tags.iter().collect();
-            sorted.sort();
-            for (i, (k, v)) in sorted.into_iter().enumerate() {
-                if i == 0 {
-                    rendered.push_str(format.first);
-                } else {
-                    rendered.push(format.other);
-                }
-                rendered.push_str(k);
-                rendered.push(format.key_value);
-                rendered.push_str(v);
-            }
-        }
-        let lost = Arc::new(AtomicU64::new(0));
-        let SenderHandles { queue, stop, connected, finished } = self.start_sender(&lost)?;
-        *self.client.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Box::new(Client { tags: rendered, in_name, queue, stop, lost, connected, finished }));
-
-        let tags_info = match &self.tags {
-            // Go's `%v` of a map: sorted `map[k:v ...]`.
-            Some(tags) => {
-                let mut sorted: Vec<_> = tags.iter().map(|(k, v)| format!("{k}:{v}")).collect();
-                sorted.sort();
-                format!(", tags=map[{}], style={}", sorted.join(" "), self.config.tag_format)
-            }
-            None => String::new(),
-        };
-        // Upstream logs through the runner's logger (no context).
-        Logger::default().log(
-            Level::Info,
-            &format!(
-                "Send statsd metrics to {} with every {interval}s (prefix={}{tags_info})",
-                self.config.host, self.config.prefix
-            ),
-            &[],
-        );
-        Ok(())
-    }
-
-    /// Stops the sender (go-statsd `Close`): the packets already queued are
-    /// sent if it is connected, for at most [`STOP_TIMEOUT`].
-    fn stop(&self) {
-        let client = self.client.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(client) = client {
-            client.stop(self.transport.stop_timeout);
-        }
-    }
-
-    fn write(&self, metrics: &Metrics) -> Result<(), MetricsError> {
-        let guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(client) = guard.as_ref() else {
-            return Ok(());
-        };
-
+    /// Renders the interval's packets and queues them for the sender.
+    fn queue_packets(&self, client: &Client, metrics: &Metrics) {
         let prefix = &self.config.prefix;
         let mut lines: Vec<String> = Vec::new();
         let mut line = |name: &str, value: i64, kind: &str| {
@@ -400,6 +339,71 @@ impl IntervalWriter for StatsdWriter {
                 Err(TrySendError::Disconnected(_)) => break,
             }
         }
+    }
+}
+
+impl IntervalWriter for StatsdWriter {
+    fn run(&self, interval: u64) -> Result<(), MetricsError> {
+        let mut rendered = String::new();
+        let mut in_name = false;
+        if let Some(tags) = &self.tags {
+            let format = resolve_tag_format(&self.config.tag_format)?;
+            in_name = format.in_name;
+            // Upstream passes a Go map (random order); sorted here.
+            let mut sorted: Vec<_> = tags.iter().collect();
+            sorted.sort();
+            for (i, (k, v)) in sorted.into_iter().enumerate() {
+                if i == 0 {
+                    rendered.push_str(format.first);
+                } else {
+                    rendered.push(format.other);
+                }
+                rendered.push_str(k);
+                rendered.push(format.key_value);
+                rendered.push_str(v);
+            }
+        }
+        let started = self.client.start(|| {
+            let lost = Arc::new(AtomicU64::new(0));
+            let SenderHandles { queue, stop, connected, finished } = self.start_sender(&lost)?;
+            Ok(Box::new(Client { tags: rendered, in_name, queue, stop, lost, connected, finished }))
+        })?;
+        if !started {
+            // Stopped already: the metrics are shutting down.
+            return Ok(());
+        }
+
+        let tags_info = match &self.tags {
+            // Go's `%v` of a map: sorted `map[k:v ...]`.
+            Some(tags) => {
+                let mut sorted: Vec<_> = tags.iter().map(|(k, v)| format!("{k}:{v}")).collect();
+                sorted.sort();
+                format!(", tags=map[{}], style={}", sorted.join(" "), self.config.tag_format)
+            }
+            None => String::new(),
+        };
+        // Upstream logs through the runner's logger (no context).
+        Logger::default().log(
+            Level::Info,
+            &format!(
+                "Send statsd metrics to {} with every {interval}s (prefix={}{tags_info})",
+                self.config.host, self.config.prefix
+            ),
+            &[],
+        );
+        Ok(())
+    }
+
+    /// Stops the sender (go-statsd `Close`): the packets already queued are
+    /// sent if it is connected, for at most [`STOP_TIMEOUT`].
+    fn stop(&self) {
+        if let Some(client) = self.client.stop() {
+            client.stop(self.transport.stop_timeout);
+        }
+    }
+
+    fn write(&self, metrics: &Metrics) -> Result<(), MetricsError> {
+        self.client.with(|client| self.queue_packets(client, metrics));
         Ok(())
     }
 }
@@ -407,6 +411,7 @@ impl IntervalWriter for StatsdWriter {
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -531,6 +536,21 @@ mod tests {
         assert_eq!(Ok(Ok(())), ran.recv_timeout(DEADLINE), "run returns once shut down");
     }
 
+    /// A writer stopped before its `run` starts no sender. `Metrics::shutdown`
+    /// stops the writers while `Metrics::run` may still be starting them (each
+    /// `run` is called on a thread of its own); a `run` after the `stop`
+    /// started a sender that connected and retried until the writer was
+    /// dropped.
+    #[test]
+    fn a_writer_stopped_before_it_runs_starts_no_sender() {
+        let (connect, calls, _release) = gated_connect();
+        let w = writer(connect, Duration::from_secs(60));
+        w.stop();
+        w.run(1).expect("run");
+        w.write(&metrics(1)).expect("write");
+        assert!(calls.recv_timeout(QUIET).is_err(), "no sender connects");
+    }
+
     /// After a failed connect, the sender waits the retry delay before it
     /// connects again (go-statsd: 5 s), whatever the writes in between; the
     /// metrics queued meanwhile are sent after the reconnect.
@@ -581,7 +601,7 @@ mod tests {
     /// Waits until the writer's sender has a socket.
     fn wait_connected(w: &StatsdWriter) {
         let deadline = Instant::now() + DEADLINE;
-        while !w.client.lock().unwrap().as_ref().is_some_and(|c| c.connected.load(Ordering::Acquire)) {
+        while w.client.with(|c| c.connected.load(Ordering::Acquire)) != Some(true) {
             assert!(Instant::now() < deadline, "the sender connects");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -667,7 +687,7 @@ mod tests {
         for value in 0..(QUEUE_CAPACITY + extra) as i64 {
             w.write(&metrics(value)).expect("write");
         }
-        let lost = |w: &StatsdWriter| w.client.lock().unwrap().as_ref().map(|c| c.lost.load(Ordering::Relaxed));
+        let lost = |w: &StatsdWriter| w.client.with(|c| c.lost.load(Ordering::Relaxed));
         assert_eq!(Some(extra as u64), lost(&w));
 
         let (socket, addr) = sink();

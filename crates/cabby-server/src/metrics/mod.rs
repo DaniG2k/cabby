@@ -64,6 +64,66 @@ pub trait IntervalWriter: Send + Sync {
     fn write(&self, metrics: &Metrics) -> Result<(), MetricsError>;
 }
 
+/// What a writer's `run` starts and its `stop` ends (the handle of the
+/// writer's thread). Both take one lock, so a `stop` that comes before or while
+/// `run` starts the writer is not lost: once stopped, nothing starts.
+/// [`Metrics::shutdown`] stops the writers while [`Metrics::run`] may still be
+/// starting them, each on a thread of its own.
+#[derive(Debug)]
+pub(crate) struct Lifecycle<T>(Mutex<Stage<T>>);
+
+#[derive(Debug)]
+enum Stage<T> {
+    Idle,
+    Running(T),
+    Stopped,
+}
+
+impl<T> Default for Lifecycle<T> {
+    fn default() -> Self {
+        Self(Mutex::new(Stage::Idle))
+    }
+}
+
+impl<T> Lifecycle<T> {
+    /// Running `value` already (tests build writers around a channel).
+    #[cfg(test)]
+    pub(crate) fn running(value: T) -> Self {
+        Self(Mutex::new(Stage::Running(value)))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Stage<T>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Calls `start` and keeps what it returns as running, unless the writer
+    /// was stopped: then `start` is not called, and this returns `Ok(false)`.
+    pub(crate) fn start(&self, start: impl FnOnce() -> Result<T, MetricsError>) -> Result<bool, MetricsError> {
+        let mut stage = self.lock();
+        if matches!(*stage, Stage::Stopped) {
+            return Ok(false);
+        }
+        *stage = Stage::Running(start()?);
+        Ok(true)
+    }
+
+    /// Stops for good and returns what was running.
+    pub(crate) fn stop(&self) -> Option<T> {
+        match std::mem::replace(&mut *self.lock(), Stage::Stopped) {
+            Stage::Running(value) => Some(value),
+            Stage::Idle | Stage::Stopped => None,
+        }
+    }
+
+    /// `f` of what is running, under the lock; `None` unless running.
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        match &*self.lock() {
+            Stage::Running(value) => Some(f(value)),
+            Stage::Idle | Stage::Stopped => None,
+        }
+    }
+}
+
 /// What the rest of the server reports to (upstream `Instrumenter`).
 pub trait Instrumenter: Send + Sync {
     fn counter_increment(&self, name: &str);

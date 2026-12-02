@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use cabby_core::logger::{Attr, Level, LogValue};
 
-use super::{IntervalWriter, Metrics, MetricsError, log};
+use super::{IntervalWriter, Lifecycle, Metrics, MetricsError, log};
 use crate::mrb;
 
 enum Msg {
@@ -42,8 +42,9 @@ pub const NO_MRUBY: &str = "--metrics_log_formatter needs mruby, and this cabby 
 /// Upstream `RubyPrinter`.
 pub struct RubyPrinter {
     path: String,
-    /// Holds at most one message: a `Print` waiting means the slot is read.
-    tx: Mutex<Option<mpsc::SyncSender<Msg>>>,
+    /// The VM thread's channel, started by `run`. It holds at most one
+    /// message: a `Print` waiting means the slot is read.
+    tx: Lifecycle<mpsc::SyncSender<Msg>>,
     pending: Slot,
     emit: Emit,
 }
@@ -62,45 +63,47 @@ impl RubyPrinter {
             return Err(MetricsError(NO_MRUBY.into()));
         }
         let emit: Emit = Arc::new(|line: &str| log(Level::Info, line, &[]));
-        Ok(RubyPrinter { path: path.to_owned(), tx: Mutex::new(None), pending: Slot::default(), emit })
+        Ok(RubyPrinter { path: path.to_owned(), tx: Lifecycle::default(), pending: Slot::default(), emit })
     }
 
     fn send(&self, msg: Msg) -> bool {
-        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-        tx.as_ref().is_some_and(|tx| tx.send(msg).is_ok())
+        self.tx.with(|tx| tx.send(msg).is_ok()).unwrap_or(false)
     }
 
     /// Puts `snapshot` in the slot, replacing one not formatted yet, and wakes
     /// the VM thread unless a wakeup is already waiting.
     fn offer(&self, snapshot: Snapshot) {
         *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
-        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tx) = tx.as_ref() {
+        self.tx.with(|tx| {
             // Full: a `Print` is waiting and will take this snapshot.
             let _ = tx.try_send(Msg::Print);
-        }
+        });
     }
 }
 
 /// The VM side: loads the script, then formats the snapshot in `pending` on
-/// each wakeup until the printer is dropped.
+/// each wakeup until the printer stops. A script that fails to load ends it at
+/// once: there is nothing to format with.
 fn serve(path: String, rx: mpsc::Receiver<Msg>, pending: Slot, emit: Emit) {
     let mut module: Option<mrb::MrbValue> = None;
     let engine = mrb::default_engine();
     for msg in rx {
         match msg {
-            Msg::Run { interval, reply } => {
-                let loaded = load(&engine, &path);
-                if loaded.is_ok() {
+            Msg::Run { interval, reply } => match load(&engine, &path) {
+                Ok(loaded) => {
                     log(
                         Level::Info,
                         &format!("Log metrics every {interval}s using a custom Ruby formatter from {path}"),
                         &[],
                     );
+                    module = Some(loaded);
+                    let _ = reply.send(Ok(()));
                 }
-                module = loaded.as_ref().ok().cloned();
-                let _ = reply.send(loaded.map(|_| ()));
-            }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+            },
             Msg::Print => {
                 let snapshot = pending.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let (Some(module), Some(snapshot)) = (&module, snapshot)
@@ -154,13 +157,19 @@ fn print(engine: &mrb::Engine, module: &mrb::MrbValue, snapshot: Snapshot) -> Op
 
 impl IntervalWriter for RubyPrinter {
     fn run(&self, interval: u64) -> Result<(), MetricsError> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        let (path, pending, emit) = (self.path.clone(), Arc::clone(&self.pending), Arc::clone(&self.emit));
-        std::thread::Builder::new()
-            .name("mruby-printer".into())
-            .spawn(move || serve(path, rx, pending, emit))
-            .map_err(|e| MetricsError(format!("starting the mruby printer: {e}")))?;
-        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        let started = self.tx.start(|| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (path, pending, emit) = (self.path.clone(), Arc::clone(&self.pending), Arc::clone(&self.emit));
+            std::thread::Builder::new()
+                .name("mruby-printer".into())
+                .spawn(move || serve(path, rx, pending, emit))
+                .map_err(|e| MetricsError(format!("starting the mruby printer: {e}")))?;
+            Ok(tx)
+        })?;
+        if !started {
+            // Stopped already: the metrics are shutting down.
+            return Ok(());
+        }
 
         let (reply, done) = mpsc::channel();
         if !self.send(Msg::Run { interval, reply }) {
@@ -176,7 +185,7 @@ impl IntervalWriter for RubyPrinter {
     /// handed: no snapshot comes once the metrics stop, so the thread and its
     /// VM need not wait for the printer to be dropped.
     fn stop(&self) {
-        self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(self.tx.stop());
     }
 
     /// Hands the interval snapshot to the VM thread; a snapshot it has not
@@ -310,6 +319,43 @@ mod tests {
         }
     }
 
+    /// A printer stopped before its `run` starts no VM thread and loads no
+    /// script (here one that would fail to load). `Metrics::shutdown` stops
+    /// the writers while `Metrics::run` may still be starting them on threads
+    /// of their own; a `run` after the `stop` started a thread that kept its
+    /// VM until the printer was dropped.
+    #[cfg(feature = "mruby")]
+    #[test]
+    fn a_printer_stopped_before_it_runs_loads_nothing() {
+        let path = script("formatter-stopped-before-it-runs", "x = 1\n");
+        let printer = RubyPrinter::new(&path.to_string_lossy()).expect("printer");
+        printer.stop();
+        let ran = printer.run(1);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(Ok(()), ran, "nothing starts, so nothing fails");
+        assert!(!printer.send(Msg::Print), "no VM thread");
+    }
+
+    /// A formatter that fails to load ends its VM thread at once, as nothing
+    /// can be formatted. Before, the thread kept its VM until the printer was
+    /// stopped or dropped.
+    #[cfg(feature = "mruby")]
+    #[test]
+    fn a_formatter_that_fails_to_load_ends_its_vm_thread() {
+        use std::time::{Duration, Instant};
+
+        let path = script("formatter-failing-to-load", "raise 'formatter is broken'\n");
+        let printer = RubyPrinter::new(&path.to_string_lossy()).expect("printer");
+        let ran = printer.run(1);
+        let _ = std::fs::remove_file(&path);
+        assert!(ran.expect_err("the script does not load").0.contains("formatter is broken"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while printer.send(Msg::Print) {
+            assert!(Instant::now() < deadline, "the VM thread ends");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Metrics with one gauge set to `value`.
     fn gauge_metrics(value: u64) -> Metrics {
         use crate::metrics::Instrumenter as _;
@@ -328,7 +374,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         let printer = RubyPrinter {
             path: "formatter.rb".into(),
-            tx: Mutex::new(Some(tx)),
+            tx: Lifecycle::running(tx),
             pending: Slot::default(),
             emit: Arc::new(|_: &str| {}),
         };
@@ -350,7 +396,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         let printer = RubyPrinter {
             path: "formatter.rb".into(),
-            tx: Mutex::new(Some(tx)),
+            tx: Lifecycle::running(tx),
             pending: Slot::default(),
             emit: Arc::new(|_: &str| {}),
         };
