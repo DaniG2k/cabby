@@ -662,15 +662,7 @@ impl Service {
         for stream in streams {
             let sink = Arc::clone(&output);
             let echo = echo.clone();
-            std::thread::spawn(move || {
-                for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                    if let Some(log) = &echo {
-                        let (level, msg) = server_log_record(&line);
-                        log_at!(log, level, msg);
-                    }
-                    lock(&sink).push_line(line.as_bytes());
-                }
-            });
+            std::thread::spawn(move || drain_output(stream, &sink, echo.as_ref()));
         }
 
         let url = client_url(&host, port);
@@ -810,6 +802,29 @@ impl Service {
         stop_child(&mut r.child);
         let _ = std::fs::remove_file(&r.conf_path);
         Ok(())
+    }
+}
+
+/// Reads the server's output `stream` until it ends, keeping each line in
+/// `tail` and logging it to `echo`. A line that is not UTF-8 (a traced
+/// message, say) is logged with replacement characters: reading must go on,
+/// as a server that writes into a closed pipe stops.
+fn drain_output(stream: impl Read, tail: &Mutex<OutputTail>, echo: Option<&Logger>) {
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if !matches!(reader.read_until(b'\n', &mut buf), Ok(1..)) {
+            return;
+        }
+        let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(log) = echo {
+            let text = String::from_utf8_lossy(line);
+            let (level, msg) = server_log_record(&text);
+            log_at!(log, level, msg);
+        }
+        lock(tail).push_line(line);
     }
 }
 
@@ -1370,6 +1385,18 @@ mod tests {
         assert_eq!(None, watchdog_main(&[], None));
         assert_eq!(Some(ExitCode::FAILURE), watchdog_main(&args(&[WATCHDOG_ARG0]), None));
         assert_eq!(Some(ExitCode::FAILURE), watchdog_main(&args(&[WATCHDOG_ARG0, "x", "/tmp/c.conf"]), None));
+    }
+
+    /// The server's output is read to its end, also past a line that is not
+    /// UTF-8 (a traced message, say), which is kept with replacement
+    /// characters. Reading used to stop at such a line: the server then
+    /// wrote into a closed pipe, which stopped it.
+    #[test]
+    fn the_server_output_is_read_past_lines_that_are_not_utf8() {
+        let output: &[u8] = b"first\n<<- [PUB \xff\xfe 2]\r\nlast\n";
+        let tail = Mutex::new(OutputTail::default());
+        drain_output(output, &tail, Some(&Logger::default()));
+        assert_eq!("first\n<<- [PUB \u{fffd}\u{fffd} 2]\nlast\n", lock(&tail).text(OUTPUT_LIMIT));
     }
 
     #[test]

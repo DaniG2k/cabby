@@ -635,6 +635,11 @@ Differences from the AnyCable Go server are listed by ID in
   `CLIENT SETNAME`, `ROLE` through Sentinel) within the dial timeout (`dial_timeout` in the URL,
   5 s by default); before, it waited for the answer without end. A Redis Streams broadcaster shut
   down while it connects stops at once.
+- With embedded NATS (`--embed_nats`), a line of the NATS server's output that is not UTF-8 (with
+  `--enats_trace`, a traced message can hold any bytes) no longer stops the server: its output is
+  read on, and with `--enats_debug` the line is logged with replacement characters. Before, the
+  server's output was no longer read after such a line, the NATS server stopped at its next line,
+  and Cabby stopped with `embedded NATS server exited unexpectedly`.
 
 ### Fixed (new defaults)
 
