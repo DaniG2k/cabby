@@ -613,6 +613,9 @@ Differences from the AnyCable Go server are listed by ID in
   longer stops the server: a packet's buffer is as large as the lines it holds. Before, each
   metrics write reserved the whole limit, and such a limit ended the process at the first write
   (D-NEW).
+- A Postgres connection string in key/value form (`--postgres_url='host=db password=...'`) with
+  `://` in a value, such as a password or an `application_name`, is accepted. Before, the server
+  stopped at startup with `the scheme must be postgres:// or postgresql://`.
 
 ### Fixed (new defaults)
 

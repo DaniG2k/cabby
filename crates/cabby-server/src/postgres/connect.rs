@@ -177,12 +177,19 @@ pub(crate) fn parse_url(url: &str) -> Result<ParsedUrl, String> {
 /// The URI schemes accepted (case-insensitive).
 const SCHEMES: [&str; 2] = ["postgres", "postgresql"];
 
+/// Where the `://` after a URI's scheme is: a string that starts with a
+/// scheme. In a key/value string a `key=` comes before any value, so a `://`
+/// in a value does not make it a URI.
+fn scheme_end(url: &str) -> Option<usize> {
+    url.find("://").filter(|&i| !url[..i].contains('='))
+}
+
 /// Parses a connection string as written, then, for a URI that doesn't
 /// parse, with the lenient user info split ([`split_userinfo`]). Errors never
 /// contain parts of the string: they could be credentials.
 pub(crate) fn parse(url: &str) -> Result<(ParsedUrl, tokio_postgres::Config), String> {
     let invalid = |e: String| format!("invalid --postgres_url: {e}");
-    let is_uri = match url.find("://") {
+    let is_uri = match scheme_end(url) {
         Some(i) if SCHEMES.iter().any(|s| url[..i].eq_ignore_ascii_case(s)) => true,
         Some(_) => return Err(invalid("the scheme must be postgres:// or postgresql://".to_owned())),
         None => false,
@@ -191,7 +198,7 @@ pub(crate) fn parse(url: &str) -> Result<(ParsedUrl, tokio_postgres::Config), St
     // tokio-postgres reads a URI's user info up to its first `@`: when the
     // authority has none but the path does (a `/` in a password), only the
     // lenient split reads the user info as tokio-postgres does.
-    let attempts = match url.find("://").map(|i| split_userinfo_strict(&url[i + 3..])) {
+    let attempts = match scheme_end(url).map(|i| split_userinfo_strict(&url[i + 3..])) {
         Some((None, hostpart)) if is_uri && hostpart.split('?').next().is_some_and(|b| b.contains('@')) => &[true][..],
         _ if is_uri => &[false, true][..],
         _ => &[false][..],
@@ -233,7 +240,7 @@ fn sanitize(text: &str) -> String {
 fn parse_url_with(url: &str, lenient: bool) -> Result<ParsedUrl, String> {
     let mut sslmode = SslMode::Prefer;
     let mut sslrootcert = None;
-    let uri = url.find("://").filter(|i| SCHEMES.iter().any(|s| url[..*i].eq_ignore_ascii_case(s)));
+    let uri = scheme_end(url).filter(|i| SCHEMES.iter().any(|s| url[..*i].eq_ignore_ascii_case(s)));
     let conninfo = if let Some(scheme_len) = uri {
         let scheme = format!("{}://", url[..scheme_len].to_ascii_lowercase());
         let rest = &url[scheme_len + 3..];
@@ -1427,6 +1434,17 @@ mod tests {
             };
             assert!(!shown.contains("s3cret") && !shown.contains("s3 cret") && !shown.contains("u:"), "{url}: {shown}");
         }
+    }
+
+    /// A key/value string is no URI because a value contains `://`; before,
+    /// it was refused with the URI scheme error.
+    #[test]
+    fn key_value_strings_may_contain_a_scheme_separator() {
+        let s = spec("host=db user=u password=a://s3cret dbname=app").unwrap();
+        assert_eq!(Some(&b"a://s3cret"[..]), s.config.get_password());
+        assert_eq!(Some("u"), s.config.get_user());
+        let s = spec("host=db application_name='cabby://worker' sslmode=disable").unwrap();
+        assert_eq!(Some("cabby://worker"), s.config.get_application_name());
     }
 
     #[test]
