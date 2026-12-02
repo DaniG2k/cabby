@@ -891,19 +891,25 @@ impl SseStream {
     /// `mark`, and wakes the session if it was refused a frame meanwhile: call
     /// it once the history is written. Does not wait for the client.
     fn release(&self, mark: Watermark) {
-        let refused = {
+        let (flushed, refused) = {
             let mut gate = lock(&self.gate);
             for frame in gate.live.open(mark) {
                 if let Some(event) = self.event(&mut gate.live, Bytes::from(frame)) {
                     gate.ready.push_back(event);
                 }
             }
-            // As for live writes, a failed write ends the response.
-            let _ = self.flush(&mut gate);
-            std::mem::take(&mut gate.refused)
+            (self.flush(&mut gate), std::mem::take(&mut gate.refused))
         };
+        self.end_if_failed(&flushed);
         if refused {
             self.on_writable();
+        }
+    }
+
+    /// As for live writes, a failed write ends the response.
+    fn end_if_failed(&self, flushed: &Result<bool, ConnectionError>) {
+        if flushed.is_err() {
+            self.conn.close(CLOSE_ABNORMAL_CLOSURE, "");
         }
     }
 
@@ -969,6 +975,7 @@ impl SseStream {
             // Refused again: the response calls back.
             return;
         }
+        self.end_if_failed(&flushed);
         let handler = lock(&self.writable).clone();
         if let Some(handler) = handler {
             handler();
@@ -3632,6 +3639,43 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             unlimited.write(&frame, now).unwrap();
         }
         assert!(!unlimited.is_done(), "0: no limit");
+    }
+
+    /// A writer whose body writes fail (the client is gone).
+    struct BrokenWriter(http::HeaderMap);
+
+    impl ResponseWriter for BrokenWriter {
+        fn headers_mut(&mut self) -> &mut http::HeaderMap {
+            &mut self.0
+        }
+        fn write_header(&mut self, _status: u16) {}
+        fn write(&mut self, _data: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) {}
+    }
+
+    /// A write that fails when an SSE read releases its held messages, or
+    /// when the response takes its kept events, ends the response, as a
+    /// failed live write does: the read does not wait for its next message to
+    /// notice.
+    #[test]
+    fn a_failed_write_at_release_ends_the_sse_response() {
+        let conn = Arc::new(sse::Connection::new(Box::new(BrokenWriter(Default::default()))));
+        let stream = SseStream::new(conn.clone(), "c".to_owned());
+        stream.write(&reply_frame(SseDataEncoder, 3, "ep"), Instant::now()).unwrap();
+        conn.established();
+        assert!(!conn.is_done());
+        stream.release(mark("ep", 2, false));
+        assert!(conn.is_done(), "the response ends");
+
+        let conn = Arc::new(sse::Connection::new(Box::new(BrokenWriter(Default::default()))));
+        let stream = SseStream::new(conn.clone(), "c".to_owned());
+        conn.established();
+        stream.release(Watermark::default());
+        lock(&stream.gate).ready.push_back(vec![Bytes::from_static(b"data: kept")]);
+        stream.on_writable();
+        assert!(conn.is_done(), "the response ends");
     }
 
     /// A data response's headers and status go out only if the poll was not
