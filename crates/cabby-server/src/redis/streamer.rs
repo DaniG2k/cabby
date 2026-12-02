@@ -260,7 +260,15 @@ impl Inner {
                 self.finished.set();
                 return;
             }
-            let client = match self.init_client().await {
+            let connected = tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => {
+                    self.finished.set();
+                    return;
+                }
+                c = self.init_client() => c,
+            };
+            let client = match connected {
                 Ok(c) => c,
                 Err(e) => {
                     log_error!(self.log, "failed to connect to Redis", "error" => e.to_string());

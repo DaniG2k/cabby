@@ -629,6 +629,12 @@ Differences from the AnyCable Go server are listed by ID in
   attempt fails once no message has come for 5 seconds, and is tried again as other failed
   attempts are. So does an attempt whose first fetch fails; before, it went on with the messages
   it had, and the stream's history could lack the others.
+- A Redis connection that waits for replies without a time limit (the Redis broker's, and the
+  Redis Streams broadcaster's with `--redisx_read_block_milliseconds=0`) fails, and is made again,
+  when Redis does not answer the commands the server sends while connecting (`CLUSTER SLOTS`,
+  `CLIENT SETNAME`, `ROLE` through Sentinel) within the dial timeout (`dial_timeout` in the URL,
+  5 s by default); before, it waited for the answer without end. A Redis Streams broadcaster shut
+  down while it connects stops at once.
 
 ### Fixed (new defaults)
 

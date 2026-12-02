@@ -606,7 +606,7 @@ impl ConnectSpec {
             };
             for (host, port) in valid_masters(&masters, master) {
                 match self.master_connection(&host, port, protocol, config, tls_config.as_ref()).await {
-                    Ok(mut conn) => match is_master(&mut conn).await {
+                    Ok(mut conn) => match self.within_dial_timeout(is_master(&mut conn)).await {
                         Ok(true) => return Ok(conn),
                         Ok(false) => {}
                         Err(e) => master_err = Some(e),
@@ -651,7 +651,8 @@ impl ConnectSpec {
     }
 
     /// A connection to a master at `host:port` (as a Sentinel gave it):
-    /// plain, or over TLS with `tls_config`.
+    /// plain, or over TLS with `tls_config`. Either is opened (the commands
+    /// that open it answered) within the dial timeout.
     async fn master_connection(
         &self,
         host: &str,
@@ -667,9 +668,12 @@ impl ConnectSpec {
                 .set_tcp_settings(self.tcp_settings());
             return Client::open(info)?.get_multiplexed_async_connection_with_config(config).await;
         };
-        let stream = self.tls_handshake(tls_config, host, port).await?;
-        let (conn, driver) =
-            MultiplexedConnection::new_with_config(&self.redis_info(protocol), stream, config.clone()).await?;
+        let info = self.redis_info(protocol);
+        let open = async {
+            let stream = self.tls_handshake(tls_config, host, port).await?;
+            MultiplexedConnection::new_with_config(&info, stream, config.clone()).await
+        };
+        let (conn, driver) = self.within_dial_timeout(open).await?;
         // The driver ends when the last handle of the connection is dropped.
         tokio::spawn(driver);
         Ok(conn)
@@ -773,6 +777,15 @@ impl ConnectSpec {
         }
     }
 
+    /// A step of opening a connection that waits for the server, within the
+    /// dial timeout: the connection may wait for replies without a time
+    /// limit (`response_timeout: None`).
+    async fn within_dial_timeout<T>(&self, step: impl std::future::Future<Output = RedisResult<T>>) -> RedisResult<T> {
+        tokio::time::timeout(self.connect_timeout(), step)
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()))
+    }
+
     fn connection_config(&self, response_timeout: Option<Duration>) -> AsyncConnectionConfig {
         AsyncConnectionConfig::new()
             .set_connection_timeout(Some(self.connect_timeout()))
@@ -811,11 +824,11 @@ impl ConnectSpec {
 
     /// Names the connection with the URL's `client_name`, if any (on a
     /// cluster connection, the connection to each node it holds). A failure
-    /// leaves the connection unnamed.
+    /// (or no answer within the dial timeout) leaves the connection unnamed.
     async fn set_name(&self, conn: &mut impl ConnectionLike) {
         if !self.client_name.is_empty() {
-            let _: RedisResult<Value> =
-                redis::cmd("CLIENT").arg("SETNAME").arg(&self.client_name).query_async(conn).await;
+            let name = redis::cmd("CLIENT").arg("SETNAME").arg(&self.client_name).to_owned();
+            let _: RedisResult<Value> = self.within_dial_timeout(name.query_async(conn)).await;
         }
     }
 
@@ -844,7 +857,7 @@ impl ConnectSpec {
         let config = self.connection_config(response_timeout);
         let mut conn = self.first_connection(ProtocolVersion::RESP2, &config).await?;
         if let Topology::Single(addr @ Addr::Tcp(..)) = &self.topology
-            && is_cluster_node(&mut conn).await?
+            && self.within_dial_timeout(is_cluster_node(&mut conn)).await?
         {
             return self.cluster_commands(std::slice::from_ref(addr), response_timeout).await;
         }
