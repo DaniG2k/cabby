@@ -636,8 +636,12 @@ impl Service {
         self.start_with(&server_binary())
     }
 
-    /// [`Service::start`] with an explicit `nats-server` executable.
+    /// [`Service::start`] with an explicit `nats-server` executable. A
+    /// service whose server runs already is not started again.
     pub fn start_with(&self, bin: &Path) -> Result<(), EnatsError> {
+        if lock(&self.running).is_some() {
+            return Err(EnatsError("failed to start NATS server, cause: it is running already".into()));
+        }
         let default_store = self.default_store_dir();
         let conf = self.config_text(default_store.as_deref())?;
         let (host, port) = match parse_host_port(&self.config.service_addr)? {
@@ -1448,6 +1452,30 @@ mod tests {
         tail.push_line(b"last line");
         assert!(tail.buf.len() <= OUTPUT_LIMIT);
         assert_eq!("last line\n", tail.text(100), "the tail starts at a line boundary");
+    }
+
+    /// A service whose server runs is not started again. A second start used
+    /// to replace the running server's handle: that server was then neither
+    /// supervised nor stopped by a shutdown.
+    #[test]
+    fn a_running_service_is_not_started_again() {
+        let service = Service::new(&Config::new());
+        let child = Command::new("sleep").arg("30").spawn().expect("sleep");
+        let pid = child.id();
+        let running = Running {
+            child,
+            watchdog: None,
+            output: Arc::default(),
+            conf_path: scratch("conf"),
+            host: "127.0.0.1".into(),
+            port: 1,
+        };
+        *lock(&service.running) = Some(running);
+
+        let err = service.start_with(Path::new("/usr/bin/true")).expect_err("a second start");
+        assert!(err.0.ends_with("it is running already"), "{err}");
+        assert_eq!(Some(pid), lock(&service.running).as_ref().map(|r| r.child.id()), "the running server is kept");
+        service.shutdown().expect("shutdown");
     }
 
     /// A server that dies after starting is reported (upstream's in-process
