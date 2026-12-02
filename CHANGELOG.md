@@ -609,6 +609,10 @@ Differences from the AnyCable Go server are listed by ID in
 - The streams an application's answer to an unsubscribe names are not started: the channel ends
   with it. Before, the client received their broadcasts for the channel it had left until it
   disconnected, and the server stayed subscribed to them in pub/sub until it stopped (D-091).
+- A StatsD packet size limit (`--statsd_max_packet_size`) larger than the system can allocate no
+  longer stops the server: a packet's buffer is as large as the lines it holds. Before, each
+  metrics write reserved the whole limit, and such a limit ended the process at the first write
+  (D-NEW).
 
 ### Fixed (new defaults)
 

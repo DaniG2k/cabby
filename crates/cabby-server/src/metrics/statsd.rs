@@ -319,7 +319,8 @@ impl StatsdWriter {
 
         let max = usize::try_from(self.config.max_packet_size).unwrap_or(0).max(1);
         let mut packets = Vec::new();
-        let mut packet = String::with_capacity(max);
+        // The limit bounds a packet; the buffer holds what is written.
+        let mut packet = String::with_capacity(max.min(lines.iter().map(String::len).sum()));
         for l in lines {
             if !packet.is_empty() && packet.len() + l.len() > max {
                 packets.push(std::mem::take(&mut packet));
@@ -673,6 +674,23 @@ mod tests {
             w.stop();
             assert!(started.elapsed() < STOP_TIMEOUT + QUIET, "{addr}: stop took {:?}", started.elapsed());
         }
+    }
+
+    /// A packet size limit far above what a packet holds sizes no buffer: a
+    /// packet's buffer is as large as its lines. Before, each write reserved
+    /// the whole limit, and a limit the system cannot allocate ended the
+    /// process at the first write.
+    #[test]
+    fn the_packet_size_limit_is_no_buffer_size() {
+        let (socket, addr) = sink();
+        let mut config = StatsdConfig::new();
+        config.host = addr.to_string();
+        config.max_packet_size = i64::MAX;
+        let w = StatsdWriter::with_transport(config, None, Transport::default());
+        w.run(1).expect("run");
+        w.write(&metrics(7)).expect("write");
+        assert_eq!(Some(packet(7)), recv(&socket));
+        w.stop();
     }
 
     /// With the sender's queue full, a write drops the packets it cannot
