@@ -38,7 +38,7 @@ use std::borrow::Cow;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use async_nats::{Client, ConnectOptions, ServerAddr};
@@ -148,11 +148,16 @@ fn with_local_host(url: &str) -> Cow<'_, str> {
 /// Connection changes are logged to `log` as upstream's handlers do
 /// (`DisconnectErrHandler`: `connection failed`, `ReconnectHandler`:
 /// `connection restored`), and so is a first connection that fails, once.
+///
+/// The connection ends once the returned client and every `Client` cloned
+/// from it are dropped, drained or not. A client that is reconnecting then
+/// stops once it connects: async-nats reads its commands only while
+/// connected.
 pub async fn connect(
     config: &NatsConfig,
     log: Logger,
     gave_up: impl FnOnce(NatsError) + Send + 'static,
-) -> Result<Client, NatsError> {
+) -> Result<Arc<Client>, NatsError> {
     connect_watched(config, log, None, Box::new(gave_up)).await
 }
 
@@ -166,9 +171,9 @@ async fn connect_watched(
     log: Logger,
     catch_up: Option<Arc<CatchUp>>,
     gave_up: GaveUp,
-) -> Result<Client, NatsError> {
+) -> Result<Arc<Client>, NatsError> {
     let addrs = server_addrs(&config.servers)?;
-    let client_slot: Arc<OnceLock<Client>> = Arc::new(OnceLock::new());
+    let client_slot = Arc::new(OnceLock::new());
     let attempts = Attempts::new(log.clone(), gave_up);
     let delay_log = log.clone();
     let events = ConnectionEvents { log, servers: config.servers.clone(), client: Arc::clone(&client_slot), catch_up };
@@ -191,8 +196,8 @@ async fn connect_watched(
     if config.dont_randomize_servers {
         options = options.retain_servers_order();
     }
-    let client = options.connect(addrs).await.map_err(|e| NatsError(e.to_string()))?;
-    let _ = client_slot.set(client.clone());
+    let client = Arc::new(options.connect(addrs).await.map_err(|e| NatsError(e.to_string()))?);
+    let _ = client_slot.set(Arc::downgrade(&client));
     Ok(client)
 }
 
@@ -246,11 +251,18 @@ const RESUBSCRIBED_TIMEOUT: Duration = Duration::from_secs(5);
 struct ConnectionEvents {
     log: Logger,
     servers: String,
-    client: Arc<OnceLock<Client>>,
+    /// The client these events are about. Not a client itself: async-nats
+    /// keeps the event handler for as long as the connection runs, and the
+    /// connection runs while a client is left.
+    client: Arc<OnceLock<Weak<Client>>>,
     catch_up: Option<Arc<CatchUp>>,
 }
 
 impl ConnectionEvents {
+    fn client(&self) -> Option<Arc<Client>> {
+        self.client.get().and_then(Weak::upgrade)
+    }
+
     fn on_event(&self, event: &async_nats::Event, disconnected: &AtomicBool) {
         match event {
             async_nats::Event::Disconnected => {
@@ -265,8 +277,8 @@ impl ConnectionEvents {
             // The first connection is not a reconnect (Go calls `ConnectedCB` then).
             async_nats::Event::Connected if disconnected.swap(false, Ordering::SeqCst) => {
                 log_info!(self.log, "connection restored", "url" => self.connected_url());
-                if let (Some(catch_up), Some(client)) = (&self.catch_up, self.client.get()) {
-                    let (catch_up, client) = (Arc::clone(catch_up), client.clone());
+                if let (Some(catch_up), Some(client)) = (&self.catch_up, self.client()) {
+                    let catch_up = Arc::clone(catch_up);
                     // Reported late: ignored if this connection is lost first.
                     let connection = catch_up.generation();
                     runtime().spawn(async move {
@@ -292,7 +304,7 @@ impl ConnectionEvents {
         if configured.len() == 1 {
             return normalize(&configured[0]);
         }
-        match self.client.get() {
+        match self.client() {
             Some(c) => {
                 let info = c.server_info();
                 super::logged_server_url(&format!("nats://{}:{}", info.host, info.port))
@@ -546,7 +558,7 @@ impl Drop for SubscriptionTask {
 }
 
 async fn run_connection(
-    client: async_nats::Client,
+    client: Arc<Client>,
     mut control: tokio::sync::mpsc::UnboundedReceiver<Control>,
     mut publications: tokio::sync::mpsc::Receiver<(String, Vec<u8>)>,
     dispatcher: Dispatcher<Incoming>,

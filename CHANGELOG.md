@@ -619,6 +619,11 @@ Differences from the AnyCable Go server are listed by ID in
 - The Prometheus server of a `--metrics_port` other than the main port (without `--metrics_host`)
   shuts down with the server. Before, it kept listening after the shutdown until the process
   ended.
+- Rust embedding API: a NATS connection closes once its last handle is gone, drained or not: a
+  `nats::client::Connection` dropped without `close`, or one whose `close` (or the NATS broker's
+  shutdown) stopped waiting for it to drain. Before, it stayed connected for the life of the
+  process. `cabby_core::nats::client::connect` returns the client in an `Arc` now (a breaking
+  change).
 
 ### Fixed (new defaults)
 

@@ -506,7 +506,7 @@ struct Inner {
     local: Memory,
     epoch: RwLock<String>,
     ready: Ready,
-    client: Mutex<Option<Client>>,
+    client: Mutex<Option<Arc<Client>>>,
     js: RwLock<Option<Js>>,
     backlog: Mutex<Vec<StreamMessage>>,
     /// The JetStream streams made, by stream: when NATS created each one (unix
@@ -1558,7 +1558,7 @@ impl Broker for Nats {
         *lock(&self.inner.client) = Some(client.clone());
         let inner = self.inner.clone();
         let task = runtime().spawn(async move {
-            match inner.init_jetstream_with_retry(client).await {
+            match inner.init_jetstream_with_retry(Client::clone(&client)).await {
                 Ok(()) => {
                     inner.ready.set(ReadyState::Ready);
                     // Publishing blocks on the NATS runtime: flush from a plain thread.
@@ -2610,7 +2610,7 @@ mod tests {
         let inner = Arc::downgrade(&broker.inner);
         let reopened = block_on(async move {
             let client = client::connect(&unreachable, Logger::root(), |_| {}).await.unwrap();
-            let js = Js { js: jetstream::new(client), kv };
+            let js = Js { js: jetstream::new(Client::clone(&client)), kv };
             let state = CopyState::default();
             let reopen = Inner::reopen(&inner, &js, "s", 0, &state);
             tokio::time::timeout(Duration::from_secs(2), reopen).await.map(|opened| opened.is_none())
