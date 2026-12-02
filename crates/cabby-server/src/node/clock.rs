@@ -148,6 +148,7 @@ struct TickerState {
     stopped: bool,
 }
 
+#[derive(Default)]
 struct SystemTickerInner {
     state: Mutex<TickerState>,
     changed: Condvar,
@@ -160,35 +161,41 @@ pub(super) struct SystemTicker {
 
 pub(super) fn ticker(period: Duration) -> Arc<dyn Ticker> {
     assert!(!period.is_zero(), "non-positive interval for a ticker (Go panics too)");
-    let inner = Arc::new(SystemTickerInner { state: Mutex::new(TickerState::default()), changed: Condvar::new() });
+    let inner = Arc::new(SystemTickerInner::default());
     let ticking = inner.clone();
     std::thread::Builder::new()
         .name("cabby-ticker".into())
-        .spawn(move || {
-            let mut next = Instant::now() + period;
-            let mut state = lock(&ticking.state);
-            loop {
-                if state.stopped {
-                    return;
-                }
-                let now = Instant::now();
-                if now >= next {
-                    // One tick is buffered: one receiver takes it (the
-                    // others would wake to find nothing).
-                    state.buffered = true;
-                    ticking.changed.notify_one();
-                    // Ticks missed while nobody received are dropped (Go adjusts too),
-                    // skipped in one step: a period of a few nanoseconds (a disconnect
-                    // rate near its maximum) misses millions of ticks per millisecond.
-                    let missed = (now - next).as_nanos() / period.as_nanos() + 1;
-                    next += Duration::from_nanos(u64::try_from(missed * period.as_nanos()).unwrap_or(u64::MAX));
-                    continue;
-                }
-                state = ticking.changed.wait_timeout(state, next - now).unwrap_or_else(PoisonError::into_inner).0;
-            }
-        })
+        .spawn(move || ticking.run(period, Instant::now))
         .expect("spawn a ticker thread");
     Arc::new(SystemTicker { inner })
+}
+
+impl SystemTickerInner {
+    /// The ticker thread: a tick every `period` of the clock `now` until the
+    /// ticker stops.
+    fn run(&self, period: Duration, now: impl Fn() -> Instant) {
+        let mut next = now() + period;
+        let mut state = lock(&self.state);
+        loop {
+            if state.stopped {
+                return;
+            }
+            let now = now();
+            if now >= next {
+                // One tick is buffered: one receiver takes it (the
+                // others would wake to find nothing).
+                state.buffered = true;
+                self.changed.notify_one();
+                // Ticks missed while nobody received are dropped (Go adjusts too),
+                // skipped in one step: a period of a few nanoseconds (a disconnect
+                // rate near its maximum) misses millions of ticks per millisecond.
+                let missed = (now - next).as_nanos() / period.as_nanos() + 1;
+                next += Duration::from_nanos(u64::try_from(missed * period.as_nanos()).unwrap_or(u64::MAX));
+                continue;
+            }
+            state = self.changed.wait_timeout(state, next - now).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
 }
 
 impl Ticker for SystemTicker {
@@ -273,6 +280,66 @@ mod tests {
         t.recv();
         assert!(start.elapsed() >= Duration::from_millis(4));
         t.stop();
+    }
+
+    /// A clock that is `step` later at each reading.
+    fn stepping_clock(step: Duration) -> impl Fn() -> Instant + Send + 'static {
+        let start = Instant::now();
+        let readings = std::sync::atomic::AtomicU32::new(0);
+        move || start + step * readings.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A period shorter than one turn of the ticker's loop (a disconnect rate
+    /// near its maximum: here each reading of the clock comes a microsecond
+    /// after the last, for a period of a nanosecond) leaves the ticker's lock
+    /// free: receivers take ticks, and the ticker stops.
+    #[test]
+    fn a_period_shorter_than_the_tickers_loop_lets_receivers_take_ticks() {
+        let inner = Arc::new(SystemTickerInner::default());
+        let ticking = inner.clone();
+        std::thread::spawn(move || ticking.run(Duration::from_nanos(1), stepping_clock(Duration::from_micros(1))));
+        let t: Arc<dyn Ticker> = Arc::new(SystemTicker { inner });
+
+        let (tx, rx) = mpsc::channel();
+        let receiver = t.clone();
+        std::thread::spawn(move || {
+            for _ in 0..1000 {
+                receiver.recv();
+            }
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(30)).is_ok(), "the receivers took no tick");
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            t.stop();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(30)).is_ok(), "the ticker did not stop");
+    }
+
+    /// Ticks due while the buffered one waits for a receiver are dropped: the
+    /// tick after it comes at the next period, not as soon as it is taken.
+    /// The longest of a few waits counts: a busy machine may delay a receiver
+    /// until the next tick.
+    #[test]
+    fn ticks_due_while_one_waits_are_dropped() {
+        const PERIOD: Duration = Duration::from_millis(50);
+        let longest = (0..3)
+            .map(|_| {
+                let t = ticker(PERIOD);
+                // Five ticks come due: the first is buffered, the others are dropped.
+                std::thread::sleep(PERIOD * 11 / 2);
+                t.recv();
+                let taken = Instant::now();
+                t.recv();
+                let waited = taken.elapsed();
+                t.stop();
+                waited
+            })
+            .max()
+            .unwrap();
+        assert!(longest >= PERIOD / 10, "the next tick came {longest:?} after the buffered one was taken");
     }
 
     const HOUR: Duration = Duration::from_secs(3600);
