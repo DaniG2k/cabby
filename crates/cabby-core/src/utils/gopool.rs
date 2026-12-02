@@ -137,16 +137,35 @@ struct Shared {
     /// give (tests set it).
     #[cfg(test)]
     failing_spawns: std::sync::atomic::AtomicUsize,
+    /// Holds the next thread start until the test passes it twice: once to
+    /// know the start is under way, once to let it go on (tests set it).
+    #[cfg(test)]
+    held_spawn: Mutex<Option<Arc<std::sync::Barrier>>>,
 }
 
 impl Shared {
     /// Starts a thread running `f`.
     fn spawn(&self, name: String, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
         #[cfg(test)]
-        if self.failing_spawns.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
-            return Err(std::io::ErrorKind::WouldBlock.into());
+        {
+            let held = lock(&self.held_spawn).take();
+            if let Some(held) = held {
+                held.wait();
+                held.wait();
+            }
+            if self.failing_spawns.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
         }
         std::thread::Builder::new().name(name).spawn(f).map(drop)
+    }
+
+    /// Called by a scheduler that gives up after its own worker failed to
+    /// start: one scheduler waiting for room tries in its place. One that
+    /// found the pool full while that start held the last worker slot would
+    /// otherwise wait with no worker left to wake it.
+    fn give_up_after_failed_start(&self) {
+        self.space.notify_one();
     }
 }
 
@@ -196,6 +215,8 @@ impl GoPool {
             space: Condvar::new(),
             #[cfg(test)]
             failing_spawns: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            held_spawn: Mutex::new(None),
         });
 
         lock(&POOLS).push(Arc::downgrade(&shared));
@@ -262,6 +283,9 @@ impl GoPool {
                 Some(deadline) => {
                     let now = Instant::now();
                     if now >= deadline {
+                        if retry.is_some() {
+                            self.shared.give_up_after_failed_start();
+                        }
                         return Err(ScheduleTimeoutError);
                     }
                     Some(retry.map_or(deadline - now, |retry| retry.min(deadline - now)))
@@ -291,6 +315,7 @@ impl GoPool {
                 Placement::SpawnFirst(t) => {
                     drop(st);
                     if !start_worker(&self.shared) {
+                        self.shared.give_up_after_failed_start();
                         return Err(t);
                     }
                     task = t;
@@ -367,7 +392,8 @@ fn start_worker(shared: &Arc<Shared>) -> bool {
 /// [`start_worker`] for the worker of a task just queued. When it cannot
 /// start, schedulers waiting for room are woken: one may start a worker in
 /// its place (a scheduler whose own attempt failed does not wake the others,
-/// which then try again only after [`SPAWN_RETRY`]).
+/// which then try again only after [`SPAWN_RETRY`]; if it gives up, it wakes
+/// one of them).
 fn start_new_worker(shared: &Arc<Shared>) {
     if !start_worker(shared) {
         shared.space.notify_all();
@@ -669,6 +695,77 @@ mod tests {
         scheduler.join().expect("no panic");
         let ran: Vec<i32> = (0..2).map(|_| rx.recv_timeout(Duration::from_secs(5)).expect("a task runs")).collect();
         assert_eq!(vec![1, 2], ran);
+    }
+
+    /// A pool of one worker slot whose worker cannot start, with its first
+    /// task queued, and the channel its tasks report on (the first sends 1).
+    fn pool_without_worker() -> (Arc<GoPool>, mpsc::Sender<i32>, mpsc::Receiver<i32>) {
+        let pool = Arc::new(GoPool::new("t", 1));
+        pool.shared.failing_spawns.store(usize::MAX, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        let first = tx.clone();
+        assert!(pool.try_schedule(Box::new(move || first.send(1).unwrap())).is_ok(), "the first task is queued");
+        (pool, tx, rx)
+    }
+
+    /// Holds the pool's next worker start; the test passes the barrier once
+    /// to know the start is under way, and again to let it go on.
+    fn hold_next_start(pool: &GoPool) -> Arc<std::sync::Barrier> {
+        let held = Arc::new(std::sync::Barrier::new(2));
+        *lock(&pool.shared.held_spawn) = Some(Arc::clone(&held));
+        held
+    }
+
+    fn wait_until_blocked(pool: &GoPool, blocked: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&pool.shared.state).blocked != blocked {
+            assert!(Instant::now() < deadline, "{blocked} schedulers did not wait");
+            std::thread::yield_now();
+        }
+    }
+
+    /// While one scheduler holds the only worker slot for a start that
+    /// fails, another finds the pool full and waits without a deadline. When
+    /// the first then gives up, the waiting one tries in its place: its task
+    /// runs once a worker can start. `retried`: the start held is one the
+    /// first scheduler tries after waiting (its first ones failed at once).
+    fn a_scheduler_giving_up_wakes_one_waiting(retried: bool, give_up: impl FnOnce(&GoPool) -> bool + Send + 'static) {
+        let (pool, tx, rx) = pool_without_worker();
+        let held = (!retried).then(|| hold_next_start(&pool));
+        let giving_up = {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || give_up(&pool))
+        };
+        let held = held.unwrap_or_else(|| {
+            wait_until_blocked(&pool, 1);
+            hold_next_start(&pool)
+        });
+        held.wait();
+        let waiting = {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || pool.schedule(Box::new(move || tx.send(2).unwrap())))
+        };
+        wait_until_blocked(&pool, 1);
+        held.wait();
+        assert!(giving_up.join().expect("no panic"), "the first scheduler gives up");
+
+        pool.shared.failing_spawns.store(0, Ordering::SeqCst);
+        let ran: Vec<i32> =
+            (0..2).map(|_| rx.recv_timeout(Duration::from_secs(5)).expect("the waiting task runs")).collect();
+        assert_eq!(vec![1, 2], ran);
+        waiting.join().expect("no panic");
+    }
+
+    #[test]
+    fn a_refused_try_schedule_wakes_a_scheduler_waiting_for_room() {
+        a_scheduler_giving_up_wakes_one_waiting(false, |pool| pool.try_schedule(Box::new(|| {})).is_err());
+    }
+
+    #[test]
+    fn a_schedule_timeout_that_expires_wakes_a_scheduler_waiting_for_room() {
+        a_scheduler_giving_up_wakes_one_waiting(true, |pool| {
+            pool.schedule_timeout(Duration::from_millis(500), Box::new(|| {})).is_err()
+        });
     }
 
     /// A worker due for replacement keeps working when its replacement
