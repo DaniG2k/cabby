@@ -789,12 +789,19 @@ fn frame_position(offset: &str) -> Option<(u64, &str)> {
 struct LiveGate {
     /// The frames written while held, in order.
     held: Option<Vec<Vec<u8>>>,
+    /// Bytes of the held frames.
+    held_bytes: u64,
     mark: Watermark,
 }
 
 impl LiveGate {
     fn held() -> Self {
-        Self { held: Some(Vec::new()), mark: Watermark::default() }
+        Self { held: Some(Vec::new()), ..Self::default() }
+    }
+
+    /// Whether frames are held.
+    fn is_held(&self) -> bool {
+        self.held.is_some()
     }
 
     /// Keeps a copy of `frame` while held; false once open.
@@ -802,6 +809,7 @@ impl LiveGate {
         match &mut self.held {
             Some(held) => {
                 held.push(frame.to_vec());
+                self.held_bytes += frame.len() as u64;
                 true
             }
             None => false,
@@ -811,6 +819,7 @@ impl LiveGate {
     /// Opens at `mark`; returns the frames held, to be written now.
     fn open(&mut self, mark: Watermark) -> Vec<Vec<u8>> {
         self.mark = mark;
+        self.held_bytes = 0;
         self.held.take().unwrap_or_default()
     }
 
@@ -835,9 +844,10 @@ impl LiveGate {
 /// [`sse::Connection`] is (D-141): a frame is compared with the watermark once,
 /// when the stream takes it, so an event the response then refuses is kept
 /// (`ready`) and written before any later frame, once the client has read. The
-/// stream takes a frame only while nothing is kept, except for the frames held
-/// during the history read, which are all kept at release: so it keeps at most
-/// one event, or those held frames.
+/// stream takes a frame only while nothing is kept, and none while it holds
+/// them: the session keeps those, within its pending size limit, and is woken
+/// at release. So it keeps at most one event. Written synchronously (other
+/// writers), held frames are kept and all written at release.
 struct SseStream {
     conn: Arc<sse::Connection>,
     cursor: String,
@@ -853,6 +863,8 @@ struct SseGate {
     /// Events taken but not yet accepted by the response, in order, each as
     /// the parts [`sse::Connection::try_write`] writes.
     ready: VecDeque<Vec<Bytes>>,
+    /// A frame was refused while held: the session is woken at release.
+    refused: bool,
 }
 
 impl SseStream {
@@ -861,7 +873,7 @@ impl SseStream {
             conn,
             cursor,
             up_to_date: false,
-            gate: Mutex::new(SseGate { live: LiveGate::held(), ready: VecDeque::new() }),
+            gate: Mutex::new(SseGate { live: LiveGate::held(), ..SseGate::default() }),
             writable: Mutex::new(None),
         });
         // The kept events go out when the response can take them, with or
@@ -876,16 +888,23 @@ impl SseStream {
     }
 
     /// Writes the frames held and then every frame as it comes, compared with
-    /// `mark`: call it once the history is written. Does not wait for the client.
+    /// `mark`, and wakes the session if it was refused a frame meanwhile: call
+    /// it once the history is written. Does not wait for the client.
     fn release(&self, mark: Watermark) {
-        let mut gate = lock(&self.gate);
-        for frame in gate.live.open(mark) {
-            if let Some(event) = self.event(&mut gate.live, Bytes::from(frame)) {
-                gate.ready.push_back(event);
+        let refused = {
+            let mut gate = lock(&self.gate);
+            for frame in gate.live.open(mark) {
+                if let Some(event) = self.event(&mut gate.live, Bytes::from(frame)) {
+                    gate.ready.push_back(event);
+                }
             }
+            // As for live writes, a failed write ends the response.
+            let _ = self.flush(&mut gate);
+            std::mem::take(&mut gate.refused)
+        };
+        if refused {
+            self.on_writable();
         }
-        // As for live writes, a failed write ends the response.
-        let _ = self.flush(&mut gate);
     }
 
     /// What to write for a frame: its data event (shared with the other
@@ -922,9 +941,13 @@ impl SseStream {
     }
 
     /// Takes a frame: `Ok(false)` (not taken) while kept events wait for the
-    /// client.
-    fn deliver(&self, frame: Bytes) -> Result<bool, ConnectionError> {
+    /// client, or while frames are held unless `hold` (a synchronous write).
+    fn deliver(&self, frame: Bytes, hold: bool) -> Result<bool, ConnectionError> {
         let mut gate = lock(&self.gate);
+        if gate.live.is_held() && !hold {
+            gate.refused = true;
+            return Ok(false);
+        }
         if gate.live.keep(&frame) {
             return Ok(true);
         }
@@ -955,7 +978,7 @@ impl SseStream {
 
 impl Connection for SseStream {
     fn write(&self, msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
-        self.deliver(Bytes::copy_from_slice(msg)).map(|_| ())
+        self.deliver(Bytes::copy_from_slice(msg), true).map(|_| ())
     }
 
     fn write_binary(&self, msg: &[u8], deadline: Instant) -> Result<(), ConnectionError> {
@@ -980,7 +1003,7 @@ impl Connection for SseStream {
 
     fn try_write_frame(&self, frame: &Arc<SentFrame>, _timeout: Duration) -> Result<bool, ConnectionError> {
         match frame.frame_type {
-            FrameType::Text => self.deliver(frame.payload.clone()),
+            FrameType::Text => self.deliver(frame.payload.clone(), false),
             FrameType::Binary => self.write_binary(&frame.payload, Instant::now()).map(|()| true),
             FrameType::Close => {
                 self.close(frame.close_code, &frame.close_reason);
@@ -1027,6 +1050,9 @@ struct PollState {
     done: bool,
     /// Open unless the endpoint holds the messages.
     gate: LiveGate,
+    /// The most bytes the gate holds before the poll is answered `204` (0: no
+    /// limit).
+    hold_limit: u64,
 }
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1085,9 +1111,13 @@ impl PollConnection {
         None
     }
 
-    /// Holds the messages written from now on, until [`PollConnection::release`].
-    fn hold(&self) {
-        lock(&self.state).gate = LiveGate::held();
+    /// Holds the messages written from now on, until [`PollConnection::release`]:
+    /// past `limit` bytes (0: no limit), the poll is answered `204` and what it
+    /// held is dropped.
+    fn hold(&self, limit: u64) {
+        let mut st = lock(&self.state);
+        st.gate = LiveGate::held();
+        st.hold_limit = limit;
     }
 
     /// Answers with the first held message the client does not have, if any;
@@ -1185,7 +1215,15 @@ impl Connection for PollConnection {
     fn write(&self, msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
         let data = {
             let mut st = lock(&self.state);
-            if st.done || st.gate.keep(msg) {
+            if st.done {
+                return Ok(());
+            }
+            if st.gate.keep(msg) {
+                if st.hold_limit > 0 && st.gate.held_bytes > st.hold_limit {
+                    // As when the poll interval elapses: the client polls again.
+                    st.gate = LiveGate::default();
+                    self.close_with(&mut st, 204, "No content");
+                }
                 return Ok(());
             }
             self.respond(&mut st, msg)?
@@ -1592,7 +1630,7 @@ impl Handler {
         // Live messages wait until the history is read again with the subscription
         // installed: what was published since the first read is in one or the
         // other (D-089).
-        poll.hold();
+        poll.hold(self.config.max_pending_size);
         if let Err(e) = self.subscribe(&guard.session, &s.params) {
             log_error!(slog, "failed to subscribe", "err" => e);
             self.count_history(&s.params, Some(0));
@@ -3130,7 +3168,7 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
     fn poll_session() -> (PollConnection, Arc<Rec>) {
         let rec = Arc::new(Rec::default());
         let poll = PollConnection::new(Box::new(RecWriter { rec: rec.clone(), headers: Default::default() }));
-        poll.hold();
+        poll.hold(0);
         (poll, rec)
     }
 
@@ -3519,6 +3557,71 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
 
         let events = got.strip_prefix(history.as_bytes()).expect("the history comes first");
         assert_eq!((vec![1, 2, 3, 4], offsets(1..=4, "ep")), sse_read(events));
+    }
+
+    /// Over the server's response writer, an SSE read takes no live message
+    /// while it holds them for the history: the session keeps each (within
+    /// its pending size limit) and is woken once the history is written; the
+    /// messages it then delivers are compared with the watermark (D-089).
+    #[test]
+    fn live_messages_wait_in_the_session_while_the_history_is_written() {
+        use http_body_util::BodyExt;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (w, _gone, resp) = server::channel_response_with_limits(1024, Duration::from_secs(60), false, None, None);
+        let writer = shared_writer(Box::new(w));
+        {
+            let mut w = lock_writer(&writer);
+            w.write_header(200);
+            w.flush();
+        }
+        let conn = Arc::new(sse::Connection::with_writer(writer.clone()));
+        let stream = SseStream::new(conn.clone(), "c".to_owned());
+        let (tx, writable) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        stream.set_writable_handler(Box::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        }));
+        let live = |n| Arc::new(SentFrame::text(reply_frame(SseDataEncoder, n, "ep")));
+        assert_eq!(Ok(false), stream.try_write_frame(&live(2), Duration::from_secs(60)), "not taken while held");
+        conn.established();
+        stream.release(mark("ep", 2, false));
+        writable.try_recv().expect("the session is woken at release");
+        assert_eq!(Ok(true), stream.try_write_frame(&live(2), Duration::from_secs(60)), "the client has 2");
+        assert_eq!(Ok(true), stream.try_write_frame(&live(3), Duration::from_secs(60)));
+        stream.close(CLOSE_NORMAL_CLOSURE, "");
+        lock_writer(&writer).finish();
+        let body = rt.block_on(async { resp.await.into_body().collect().await.unwrap().to_bytes() });
+        assert_eq!((vec![3], offsets(3..=3, "ep")), sse_read(&body));
+    }
+
+    /// A long-poll that holds more than `max_pending_size` bytes of live
+    /// messages while it reads the history is answered `204`, as an elapsed
+    /// poll interval is: the client polls again from its offset. What it held
+    /// is dropped.
+    #[test]
+    fn a_long_poll_holding_more_than_max_pending_size_is_answered_204() {
+        let rec = Arc::new(Rec::default());
+        let poll = PollConnection::new(Box::new(RecWriter { rec: rec.clone(), headers: Default::default() }));
+        let frame = reply_frame(PollEncoder, 3, "ep");
+        poll.hold(2 * frame.len() as u64);
+        let now = Instant::now();
+        poll.write(&frame, now).unwrap();
+        poll.write(&frame, now).unwrap();
+        assert!(!poll.is_done(), "up to the limit");
+        poll.write(&frame, now).unwrap();
+        assert!(poll.is_done(), "past the limit");
+        let st = lock(&rec.state).clone();
+        assert_eq!((Some(204), true), (st.status, st.body.is_empty()), "{st:?}");
+        assert!(!lock(&poll.state).gate.is_held(), "nothing is kept");
+        poll.release(mark("ep", 2, false));
+        assert_eq!(Some(204), lock(&rec.state).status);
+
+        let unlimited = PollConnection::new(Box::new(RecWriter { rec: rec.clone(), headers: Default::default() }));
+        unlimited.hold(0);
+        for _ in 0..10 {
+            unlimited.write(&frame, now).unwrap();
+        }
+        assert!(!unlimited.is_done(), "0: no limit");
     }
 
     /// Closing a long-poll (the poll interval elapsing, shutdown) does not wait
