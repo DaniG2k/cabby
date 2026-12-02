@@ -510,6 +510,8 @@ pub struct Service {
     config: Config,
     log: Logger,
     name: Mutex<String>,
+    /// Held through a start, so that starts at once run one server.
+    starting: Mutex<()>,
     running: Arc<Mutex<Option<Running>>>,
     on_exit: Arc<Mutex<Option<ExitHandler>>>,
 }
@@ -521,6 +523,7 @@ impl Service {
             config: config.clone(),
             log: Logger::default().with("context", "enats"),
             name: Mutex::new(String::new()),
+            starting: Mutex::new(()),
             running: Arc::default(),
             on_exit: Arc::default(),
         }
@@ -637,8 +640,10 @@ impl Service {
     }
 
     /// [`Service::start`] with an explicit `nats-server` executable. A
-    /// service whose server runs already is not started again.
+    /// service whose server runs already is not started again; a start made
+    /// while another is under way waits for it.
     pub fn start_with(&self, bin: &Path) -> Result<(), EnatsError> {
+        let _starting = lock(&self.starting);
         if lock(&self.running).is_some() {
             return Err(EnatsError("failed to start NATS server, cause: it is running already".into()));
         }
@@ -1717,5 +1722,44 @@ mod tests {
         assert!(err.0.starts_with("failed to start NATS server: exited with "), "{err}");
         assert!(lock(&service.running).is_none(), "nothing runs");
         assert_eq!(0, configs(), "the config file is removed");
+    }
+
+    /// Two starts of one service at once run one server: the other start is
+    /// told that it runs already. Before, both could start a server, and the
+    /// service kept only one of them.
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_starts_run_one_server() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // The fake server is ready at once: the test accepts its connections.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || listener.incoming().for_each(drop));
+        let dir = scratch("concurrent-starts");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("nats-server");
+        std::fs::write(&bin, "#!/bin/sh\nexec sleep 10\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let service = Service::new(&Config { service_addr: format!("nats://127.0.0.1:{port}"), ..Config::new() });
+
+        for _ in 0..10 {
+            let both = std::sync::Barrier::new(2);
+            let results: Vec<Result<(), EnatsError>> = std::thread::scope(|s| {
+                let starts: Vec<_> = (0..2)
+                    .map(|_| {
+                        s.spawn(|| {
+                            both.wait();
+                            service.start_with(&bin)
+                        })
+                    })
+                    .collect();
+                starts.into_iter().map(|start| start.join().expect("no panic")).collect()
+            });
+            service.shutdown().expect("shutdown");
+            let refused: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+            assert_eq!(vec![EnatsError("failed to start NATS server, cause: it is running already".into())], refused);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
