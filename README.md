@@ -14,9 +14,11 @@ flags and `anycable.toml`. Swap the binary, keep your channels. It also speaks t
 
 ## Benchmarks
 
-Medians of 5 runs on one machine, the same settings and workloads for every server.
+Medians of 5 runs on one DigitalOcean c-16 (Xeon Platinum 8280), the same settings and workloads
+for every server.
 
-**At least 4× the load on one core,** with p99 kept under 50 ms, at untuned settings.
+**At least 4× the load on one core** on this host, with p99 kept under 50 ms, at untuned settings.
+On another c-16, with a Xeon Platinum 8358, AnyCable held 150k msg/s: at least 2.7× there.
 
 <p align="center">
   <img src="docs/benchmarks/ceiling.svg" width="720" alt="Highest load one core can hold, p99 at most 50 ms and no message lost. AnyCable 100 thousand messages per second, Cabby at least 400 thousand." />
@@ -25,18 +27,18 @@ Medians of 5 runs on one machine, the same settings and workloads for every serv
 **About a third of AnyCable's memory,** and it stays low with large messages.
 
 <p align="center">
-  <img src="docs/benchmarks/memory.svg" width="720" alt="Server memory. 10,000 idle clients: Action Cable 403 MB, AnyCable 292, Cabby 108. 5,000-client room at 100k messages per second: AnyCable 180 MB, Cabby 62. 5,000-client room with 32 KiB messages: Action Cable 694 MB, AnyCable 179, Cabby 62." />
+  <img src="docs/benchmarks/memory.svg" width="720" alt="Server memory. 10,000 idle clients: Action Cable 423 MB, AnyCable 287, Cabby 108. 5,000-client room at 100k messages per second: AnyCable 182 MB, Cabby 63. 5,000-client room with 32 KiB messages: AnyCable 175 MB, Cabby 63. Action Cable did not sustain either room." />
 </p>
 
 **Lower latency from 50k to 150k messages/s.**
 
 <p align="center">
-  <img src="docs/benchmarks/latency.svg" width="720" alt="Broadcast delivery latency p99 with 1,000 clients. 50k messages per second: AnyCable 0.86 ms, Cabby 0.70. 100k: 2.63 and 1.33 ms. 150k: 10.30 and 6.64 ms. Action Cable did not sustain any of these loads." />
+  <img src="docs/benchmarks/latency.svg" width="720" alt="Broadcast delivery latency p99 with 1,000 clients. 50k messages per second: AnyCable 1.26 ms, Cabby 0.99. 100k: 3.04 and 0.67 ms. 150k: 8.07 and 4.72 ms. Action Cable did not sustain any of these loads." />
 </p>
 
-Cabby doesn't win everywhere: it uses more OS threads (102 against AnyCable's 10 with 10,000 idle
-clients, 411 against 10 in a reconnect flood), reconnects take as long as AnyCable's, and Soketi
-needs less CPU at 50k msg/s.
+Cabby doesn't win everywhere: it uses more OS threads (82 against AnyCable's 10 with 10,000 idle
+clients, 403 against 10 in a reconnect flood), reconnects take as long as AnyCable's, and Soketi
+needs less memory per extra Pusher connection (3.7 against 9.1 KB).
 [`docs/benchmarks.md`](docs/benchmarks.md) has every workload, the Soketi and Reverb comparison, the
 method, and the scripts to rerun it all.
 
