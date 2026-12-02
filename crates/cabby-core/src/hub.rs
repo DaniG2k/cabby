@@ -1005,6 +1005,22 @@ mod tests {
         hub.shutdown();
     }
 
+    /// A gate started on a cancelled context ends its loop at once, as one
+    /// whose context is cancelled later does. Before, the loop waited for a
+    /// message until the gate was dropped.
+    #[test]
+    fn a_gate_started_on_a_cancelled_context_ends_its_loop() {
+        let ctx = GateContext::new();
+        ctx.cancel();
+        let gate: Gate = Gate::new(&ctx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // The loop holds the gate's shared state until it ends.
+        while Arc::strong_count(&gate.shared) > 1 {
+            assert!(std::time::Instant::now() < deadline, "the gate's loop still runs");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// Deviation D-077: sessions with the same id are registered, subscribed and
     /// unregistered independently.
     #[test]
