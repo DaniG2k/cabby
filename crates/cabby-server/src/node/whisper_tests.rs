@@ -75,7 +75,8 @@ impl Broadcaster for Wire {
 
 /// `{"channel":"AppChannel","whispers":true|false}` streams from [`STREAM`];
 /// with `whispers` its answer enables whispers on it (`$w`), as an
-/// application channel does with `whispers_to`.
+/// application channel does with `whispers_to`. With `"rejected":true` it
+/// rejects the subscription after that, with the same answer otherwise.
 struct AppChannel;
 
 impl Controller for AppChannel {
@@ -89,15 +90,16 @@ impl Controller for AppChannel {
         Outcome { result: None, error: Some(ControllerError::new("not used")) }
     }
     fn subscribe(&self, _sid: &str, _env: Option<&SessionEnv>, _ids: &str, channel: &str) -> Outcome<CommandResult> {
-        let whispers = serde_json::from_str::<Value>(channel).ok().and_then(|v| v["whispers"].as_bool());
-        let istate =
-            whispers.unwrap_or(false).then(|| StringMap::from([(WHISPER_STREAM_STATE.to_owned(), STREAM.to_owned())]));
-        let confirm = json!({"type": "confirm_subscription", "identifier": channel}).to_string();
+        let options = serde_json::from_str::<Value>(channel).unwrap_or_default();
+        let istate = (options["whispers"] == true)
+            .then(|| StringMap::from([(WHISPER_STREAM_STATE.to_owned(), STREAM.to_owned())]));
+        let rejected = options["rejected"] == true;
+        let kind = if rejected { "reject_subscription" } else { "confirm_subscription" };
         Outcome {
             result: Some(CommandResult {
-                status: Status::Success,
+                status: if rejected { Status::Failure } else { Status::Success },
                 streams: vec![STREAM.to_owned()],
-                transmissions: vec![confirm],
+                transmissions: vec![json!({"type": kind, "identifier": channel}).to_string()],
                 istate,
                 ..Default::default()
             }),
@@ -407,4 +409,33 @@ fn with_whisper_compat_0_5_newer_servers_deliver_a_whisper_only_to_subscriptions
         serde_json::from_slice::<Value>(&whisper).expect("JSON"),
         "the whisper is published once, in the form Cabby 0.5 servers deliver, marked"
     );
+}
+
+/// A whisper needs the subscription, as the channel's other commands do: on a
+/// channel whose subscription was not confirmed it reaches nobody.
+#[test]
+fn a_whisper_needs_the_subscription() {
+    let cluster = Cluster::new(1);
+    let peer = cluster.client(0, "peer", &app(true));
+
+    let node = cluster.nodes[0].clone();
+    let rec = Arc::new(Rec::default());
+    let outsider = Session::new(&node, Arc::new(RecConn(rec.clone())), "/cable", None, "outsider", Vec::new());
+    node.authenticated(&outsider, "outsider");
+    let identifier = json!({"channel": "AppChannel", "whispers": true, "rejected": true}).to_string();
+    let subscribe = Message { command: "subscribe".into(), identifier: identifier.clone(), ..Default::default() };
+    node.subscribe(&outsider, &subscribe).expect("subscribe");
+    rec.wait_frames(1);
+    assert_eq!(vec![format!("reject_subscription:{identifier}")], rec.frames());
+
+    let whisper = Message {
+        command: "whisper".into(),
+        identifier,
+        data: Some(MessageData::Json(json!("psst"))),
+        ..Default::default()
+    };
+    let refused = node.whisper(&outsider, &whisper).expect_err("a whisper without the subscription");
+    assert!(refused.0.starts_with("unknown subscription"), "{refused:?}");
+    cluster.marker();
+    assert_eq!(Vec::<String>::new(), peer.messages_before_marker());
 }

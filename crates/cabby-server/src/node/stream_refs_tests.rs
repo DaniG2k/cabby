@@ -500,3 +500,16 @@ fn the_pusher_channel_is_reserved_for_the_pusher_endpoint() {
     rig.subscribe(&pusher, identifier);
     assert!(pusher.subscriptions().has_channel(identifier));
 }
+
+/// A `$pusher` subscription refused to a session of another endpoint gives
+/// the session no Disconnect interest (in the `auto` mode, the default): the
+/// application never answered it.
+#[test]
+fn a_refused_pusher_subscription_gives_no_disconnect_interest() {
+    let rig = rig();
+    rig.node.reserve_pusher_channel();
+    let (cable, _rx) = rig.session("cable");
+    rig.subscribe(&cable, r#"{"channel":"$pusher","stream":"all-chat"}"#);
+    assert!(!cable.subscriptions().has_channel(r#"{"channel":"$pusher","stream":"all-chat"}"#));
+    assert!(!cable.is_disconnectable());
+}
