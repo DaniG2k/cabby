@@ -208,6 +208,9 @@ enum NonblockingSend {
     RetryNow,
     /// Ownership handed off (`WRITER_WAIT_WRITABLE` or pool drain spawned).
     HandedOff,
+    /// The transport failed: ownership handed off to the pool drain, which
+    /// handles the failure. The frame was not taken.
+    Failed,
 }
 
 /// Initial capacity of the write queue (upstream `NewQueue(16)`).
@@ -833,7 +836,7 @@ impl Session {
                 // The pool drain writes it again and handles the failure.
                 *lock(&self.refused) = Some(frame);
                 self.spawn_drain();
-                NonblockingSend::HandedOff
+                NonblockingSend::Failed
             }
         }
     }
@@ -858,7 +861,7 @@ impl Session {
             };
             match self.try_send_nonblocking(frame, &hot) {
                 NonblockingSend::Sent | NonblockingSend::RetryNow => {}
-                NonblockingSend::HandedOff => return,
+                NonblockingSend::HandedOff | NonblockingSend::Failed => return,
             }
         }
     }
@@ -1502,8 +1505,9 @@ impl Session {
     }
 
     /// [`Session::send`]; whether the message was taken: written, or queued
-    /// to be. A closed queue refuses it, and so does a queue at the pending
-    /// size limit (the session is then disconnected as too slow).
+    /// to be. A closed queue refuses it, and so do a queue at the pending
+    /// size limit (the session is then disconnected as too slow) and a
+    /// transport that has failed (the writer then handles the failure).
     pub(super) fn send_taken(&self, msg: &dyn EncodedMessageJson) -> bool {
         match self.encoder().encode(msg) {
             Ok(frame) => self.push_frame(Arc::new(frame)),
@@ -1540,8 +1544,8 @@ impl Session {
         self.push_frame_hot(frame, &hot)
     }
 
-    /// Writes or queues a frame; whether it was taken (a closed queue, or one
-    /// at the pending size limit, refuses it).
+    /// Writes or queues a frame; whether it was taken (a closed queue, one at
+    /// the pending size limit, or a transport that has failed refuses it).
     fn push_frame_hot(&self, frame: Arc<SentFrame>, hot: &HotConfig) -> bool {
         // Fast path for non-blocking transports (WebSocket): when the writer is
         // idle and nothing is queued, hand the frame straight to the transport
@@ -1583,6 +1587,7 @@ impl Session {
                 }
                 NonblockingSend::RetryNow => self.drain_nonblocking(),
                 NonblockingSend::HandedOff => {}
+                NonblockingSend::Failed => return false,
             }
             return true;
         }
