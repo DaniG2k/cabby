@@ -163,6 +163,14 @@ impl Inner {
                 concat!("websocket: the client is not using the websocket protocol: ", "request method is not GET"),
             ));
         }
+        // RFC 6455 asks for HTTP/1.1 at least; the server cannot hand an older
+        // connection over.
+        if req.version() < http::Version::HTTP_11 {
+            return Err((
+                400,
+                concat!("websocket: the client is not using the websocket protocol: ", "HTTP version is not 1.1"),
+            ));
+        }
         if !token_list_contains(headers, SEC_WEBSOCKET_VERSION, "13") {
             return Err((400, "websocket: unsupported version: 13 not found in 'Sec-Websocket-Version' header"));
         }

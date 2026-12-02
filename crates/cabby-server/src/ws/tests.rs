@@ -1140,3 +1140,21 @@ fn deviation_d137_the_endpoint_generates_session_ids() {
     let info = info_with_request_id(&config, "req-ws-1");
     assert_eq!(("req-ws-1", ""), (info.uid.as_str(), info.request_id.as_str()));
 }
+
+/// An HTTP/1.0 upgrade request is answered `400`, as RFC 6455 asks for
+/// HTTP/1.1 at least; before, it got a `101` and the connection closed.
+#[test]
+fn an_http10_upgrade_is_answered_400() {
+    let (server, addr, rx) = ws_server(&Config::new());
+    let mut stream = connect(addr);
+    write!(
+        stream,
+        "GET /cable HTTP/1.0\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    )
+    .unwrap();
+    let resp = read_response(&mut stream);
+    assert_eq!((400, Some("13")), (resp.status, resp.header("sec-websocket-version")));
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "no session");
+    server.shutdown();
+}

@@ -596,6 +596,8 @@ Differences from the AnyCable Go server are listed by ID in
 - A request head over 64 KiB that arrives while the previous request on the connection (one
   without a body) is still being answered is answered with `Connection: close`, as one sent after
   that response is (D-150). Before, the connection was kept, with the memory the head needed.
+- A WebSocket upgrade request over HTTP/1.0 is answered `400` (D-NEW). Before, it was answered
+  `101` and the connection was closed at once.
 
 ### Fixed (new defaults)
 
