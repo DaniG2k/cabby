@@ -47,7 +47,8 @@ impl Broadcaster for Recorder {
 }
 
 /// Subscribes every channel (no streams) and answers performs with the streams
-/// named in their data: `{"start":[...],"stop":[...]}`.
+/// named in their data: `{"start":[...],"stop":[...]}`. Its answer to the
+/// unsubscribe of a channel named `restarting...` starts the stream `s`.
 struct Scripted;
 
 fn strings(v: &Value) -> Vec<String> {
@@ -77,8 +78,9 @@ impl Controller for Scripted {
             error: None,
         }
     }
-    fn unsubscribe(&self, _sid: &str, _env: Option<&SessionEnv>, _ids: &str, _ch: &str) -> Outcome<CommandResult> {
-        Outcome { result: Some(CommandResult { status: Status::Success, ..Default::default() }), error: None }
+    fn unsubscribe(&self, _sid: &str, _env: Option<&SessionEnv>, _ids: &str, ch: &str) -> Outcome<CommandResult> {
+        let streams = if ch.starts_with("restarting") { vec!["s".into()] } else { Vec::new() };
+        Outcome { result: Some(CommandResult { status: Status::Success, streams, ..Default::default() }), error: None }
     }
     fn perform(
         &self,
@@ -512,4 +514,20 @@ fn a_refused_pusher_subscription_gives_no_disconnect_interest() {
     rig.subscribe(&cable, r#"{"channel":"$pusher","stream":"all-chat"}"#);
     assert!(!cable.subscriptions().has_channel(r#"{"channel":"$pusher","stream":"all-chat"}"#));
     assert!(!cable.is_disconnectable());
+}
+
+/// Deviation D-091: the streams of an unsubscribe answer are not started: the
+/// channel ends with the answer, so nothing would let go of their references
+/// (and the session would get their broadcasts for a channel it left).
+#[test]
+fn deviation_d091_streams_of_an_unsubscribe_answer_are_not_started() {
+    let rig = rig();
+    let (s, _rx) = rig.session("a");
+    rig.subscribe(&s, "restarting");
+    rig.unsubscribe(&s, "restarting");
+    assert!(!s.subscriptions().has_channel("restarting"));
+    assert_eq!(Vec::<String>::new(), rig.recorder.events());
+
+    rig.disconnect(&s);
+    assert_eq!(Vec::<String>::new(), rig.recorder.events());
 }
