@@ -44,7 +44,8 @@ use crate::metrics::Instrumenter;
 use crate::node::{self, CLOSE_NORMAL_CLOSURE, ConnectionError, Node, Session, SessionOption};
 use crate::server::{
     self, AllowedOrigins, ConnInfo, HeadersExtractor, HttpRequest, RequestInfo, ResponseFuture, ResponseWriter,
-    SharedResponseWriter, StopWaits, lock_writer, query_param, query_param_utf8, shared_writer, write_cors_headers,
+    SharedResponseWriter, StopWaits, WritableHandler, lock_writer, query_param, query_param_utf8, shared_writer,
+    write_cors_headers,
 };
 
 /// Default ping interval in seconds (upstream `DefaultPingInterval`).
@@ -340,6 +341,11 @@ struct ConnState {
     established: bool,
     /// Messages written before the response started.
     backlog: Vec<u8>,
+    /// A non-blocking write was refused before the response started: the
+    /// writable handler runs once it starts.
+    refused: bool,
+    /// The writable handler, also given to the response writer.
+    writable: Option<WritableHandler>,
     /// A write failed (the client took nothing for the write timeout, or is
     /// gone): later writes fail the same way, also once closed, so the
     /// session's writer sees the failure.
@@ -347,7 +353,10 @@ struct ConnState {
 }
 
 /// A server-to-client event stream over an HTTP response (upstream `sse.Connection`).
-/// Messages written before [`Connection::established`] are buffered.
+/// Messages written before [`Connection::established`] are buffered; a
+/// non-blocking write is refused once the buffer holds what the response's
+/// queue takes ([`server::MAX_BUFFERED`]), so the session keeps the rest
+/// within its pending size limit until the response starts.
 ///
 /// Over the server's response writer the connection is non-blocking
 /// ([`node::Connection::try_write_frame`]): an event the response's queue cannot
@@ -416,8 +425,9 @@ impl Connection {
 
     /// The connection's state before a write: `Some` result when the write is
     /// done with (failed before, dropped once closed, or kept until the
-    /// response is established).
-    fn before_write(&self, parts: &[&[u8]]) -> Option<Result<bool, ConnectionError>> {
+    /// response is established; a non-blocking one is refused while the
+    /// backlog holds [`server::MAX_BUFFERED`] bytes or more).
+    fn before_write(&self, parts: &[&[u8]], nonblocking: bool) -> Option<Result<bool, ConnectionError>> {
         let mut state = self.state();
         if let Some(err) = &state.failed {
             return Some(Err(err.clone()));
@@ -426,6 +436,10 @@ impl Connection {
             return Some(Ok(true));
         }
         if !state.established {
+            if nonblocking && state.backlog.len() >= server::MAX_BUFFERED {
+                state.refused = true;
+                return Some(Ok(false));
+            }
             for part in parts {
                 state.backlog.extend_from_slice(part);
             }
@@ -461,7 +475,7 @@ impl Connection {
     fn send_parts(&self, parts: &[Bytes]) -> Result<bool, ConnectionError> {
         const END: Bytes = Bytes::from_static(b"\n\n");
         let slices: Vec<&[u8]> = parts.iter().map(|p| &p[..]).collect();
-        if let Some(res) = self.before_write(&slices) {
+        if let Some(res) = self.before_write(&slices, true) {
             return res;
         }
         let mut chunks = Vec::with_capacity(parts.len() + 1);
@@ -479,7 +493,7 @@ impl Connection {
     /// A write of one event that waits for room in the response (at most the
     /// write timeout).
     fn send(&self, msg: &[u8]) -> Result<bool, ConnectionError> {
-        if let Some(res) = self.before_write(&[msg]) {
+        if let Some(res) = self.before_write(&[msg], false) {
             return res;
         }
         let mut event = Vec::with_capacity(msg.len() + 2);
@@ -530,21 +544,28 @@ impl Connection {
         self.state().done
     }
 
-    /// Marks the response as started and flushes buffered messages. The writer
-    /// is taken first, so a write that sees the response started comes after
-    /// the buffered messages.
+    /// Marks the response as started and flushes buffered messages, then runs
+    /// the writable handler if a write was refused meanwhile. The writer is
+    /// taken first, so a write that sees the response started comes after the
+    /// buffered messages.
     pub fn established(&self) {
         let mut w = lock_writer(&self.writer);
-        let backlog = {
+        let (backlog, writable) = {
             let mut state = self.state();
             state.established = true;
-            std::mem::take(&mut state.backlog)
+            let writable = if std::mem::take(&mut state.refused) { state.writable.clone() } else { None };
+            (std::mem::take(&mut state.backlog), writable)
         };
         if !backlog.is_empty() {
             // Upstream ignores this error too: the next write reports a broken
-            // response. The queue is empty here: this write does not wait.
+            // response. The queue is empty here and the backlog holds what it
+            // takes: this write does not wait.
             let _ = w.write(&backlog);
             w.flush();
+        }
+        drop(w);
+        if let Some(writable) = writable {
+            writable();
         }
     }
 
@@ -593,7 +614,9 @@ impl node::Connection for Connection {
     }
 
     fn set_writable_handler(&self, handler: Box<dyn Fn() + Send + Sync>) {
-        lock_writer(&self.writer).set_writable_handler(Arc::from(handler));
+        let handler: WritableHandler = Arc::from(handler);
+        self.state().writable = Some(handler.clone());
+        lock_writer(&self.writer).set_writable_handler(handler);
     }
 }
 
@@ -1998,6 +2021,101 @@ mod tests {
         assert!(session.is_closed(), "disconnected as too slow");
         let slow = metrics.counter(node::METRICS_DISCONNECTED_SLOW_CLIENTS).expect("the counter");
         assert_eq!(1, slow.value());
+    }
+
+    /// A node with a sign-in that accepts everyone, and its metrics.
+    fn node_with_metrics() -> (Arc<Node>, Arc<crate::metrics::Metrics>) {
+        let metrics = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
+        let node = Node::new(
+            node::Config::new(),
+            vec![
+                node::NodeOption::Controller(Arc::new(App::new(true))),
+                node::NodeOption::Instrumenter(metrics.clone()),
+            ],
+        );
+        let subscriber = Arc::new(node::LegacySubscriber::new(node.clone()));
+        node.set_broker(Arc::new(cabby_core::broker::Legacy::new(subscriber)));
+        node.start().unwrap();
+        (node, metrics)
+    }
+
+    /// Before the response starts (the subscriptions of the request are still
+    /// being made), the connection keeps at most what the response's queue
+    /// takes ([`server::MAX_BUFFERED`]); the session keeps the rest, up to
+    /// `max_pending_size`, past which it is disconnected as too slow.
+    #[test]
+    fn events_before_the_response_starts_are_limited_by_max_pending_size() {
+        let (node, metrics) = node_with_metrics();
+        let (w, _gone, _resp) = crate::server::channel_response_with_limits(
+            server::MAX_BUFFERED,
+            Duration::from_secs(60),
+            false,
+            None,
+            None,
+        );
+        let writer = shared_writer(Box::new(w));
+        let req = get("/events?stream=s1", &[]);
+        let info = RequestInfo::new(&http_request(&req), None).unwrap();
+        let config = Config { max_pending_size: 300_000, ..Config::new() };
+        let (session, _conn) = new_sse_session(&node, &config, &writer, &req, &info).unwrap().expect("signed in");
+
+        let message = format!(r#"{{"message":"{}"}}"#, "x".repeat(100_000));
+        // About 100,000 bytes each: the connection takes eleven (1 MiB), the
+        // twelfth is refused and kept, the others wait in the session's queue.
+        for _ in 0..14 {
+            session.send_json_transmission(&message);
+        }
+        assert!(!session.is_closed(), "fewer than max_pending_size bytes wait in the session");
+        for _ in 0..2 {
+            session.send_json_transmission(&message);
+        }
+        assert!(session.is_closed(), "disconnected as too slow");
+        let slow = metrics.counter(node::METRICS_DISCONNECTED_SLOW_CLIENTS).expect("the counter");
+        assert_eq!(1, slow.value());
+    }
+
+    /// The events the session kept before the response started go out once it
+    /// starts, after those the connection kept, in order.
+    #[test]
+    fn events_kept_before_the_response_starts_follow_it_in_order() {
+        use http_body_util::BodyExt;
+        let (node, _metrics) = node_with_metrics();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (w, _gone, resp) = crate::server::channel_response_with_limits(
+            server::MAX_BUFFERED,
+            Duration::from_secs(60),
+            false,
+            None,
+            None,
+        );
+        let writer = shared_writer(Box::new(w));
+        let req = get("/events?stream=s1", &[]);
+        let info = RequestInfo::new(&http_request(&req), None).unwrap();
+        let (session, conn) = new_sse_session(&node, &Config::new(), &writer, &req, &info).unwrap().expect("signed in");
+        // The connection keeps the first eleven, the session the others.
+        let padding = "x".repeat(100_000);
+        for i in 0..16 {
+            let padding = if i < 11 { padding.as_str() } else { "" };
+            session.send_json_transmission(&format!(r#"{{"message":"m{i:02}:{padding}"}}"#));
+        }
+        assert!(!session.is_closed());
+        {
+            let mut w = lock_writer(&writer);
+            w.write_header(200);
+            w.flush();
+        }
+        conn.established();
+
+        let mut body = rt.block_on(resp).into_body();
+        let mut got = String::new();
+        while !got.contains("m15:") {
+            let frame = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), body.frame()).await });
+            let frame = frame.expect("the events in time").expect("a frame").expect("data");
+            got.push_str(&String::from_utf8_lossy(&frame.into_data().unwrap()));
+        }
+        let positions: Vec<usize> = (0..16).map(|i| got.find(&format!("m{i:02}:")).expect("every event")).collect();
+        assert!(positions.is_sorted(), "{positions:?}");
+        session.disconnect("test", CLOSE_NORMAL_CLOSURE);
     }
 
     /// D-141: over the server's response writer, an SSE connection takes
