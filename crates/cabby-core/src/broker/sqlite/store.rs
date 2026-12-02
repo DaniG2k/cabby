@@ -263,7 +263,13 @@ pub(super) fn write_batch(
                 WriteOp::History { stream, offset, ts_secs, data } => {
                     history.execute(params![stream, units::offset_to_sql(*offset), ts_secs, data])?;
                     let entry = newest.entry(stream.as_str()).or_insert((*offset, *ts_secs));
-                    *entry = (entry.0.max(*offset), entry.1.max(*ts_secs));
+                    // As `UPSERT_STREAM` across batches: past the deadline of
+                    // what came before, the stream starts again here.
+                    *entry = if units::stream_deadline(entry.1, history_ttl) < *ts_secs {
+                        (*offset, *ts_secs)
+                    } else {
+                        (entry.0.max(*offset), entry.1.max(*ts_secs))
+                    };
                 }
                 WriteOp::SessionCommit { sid, data, expires_at_ms } => {
                     commit.execute(params![sid, data, expires_at_ms])?;
@@ -615,6 +621,21 @@ mod tests {
         write_batch(&mut conn, &[history_at("s", 1, T0 + 4000)], &StreamMaxima::new(), 300, T0 + 4000, false).unwrap();
 
         assert_eq!(vec![("s".to_owned(), 1, T0 + 7000)], stream_rows(&conn));
+    }
+
+    /// So does a stream whose deadline passed between two of its messages in
+    /// one batch (a batch that waited, or a TTL of 0): the stream's offset is
+    /// the later message's. The batch used to store the higher offset, of the
+    /// stream the memory broker had dropped, which a restart then restored.
+    #[test]
+    fn a_stream_past_its_deadline_within_a_batch_restarts_its_offsets() {
+        let dir = TempDir::new();
+        let mut conn = open(&dir.file("cabby.db")).unwrap();
+        let ops = [history_at("s", 9, T0), history_at("s", 1, T0 + 4000), history_at("s", 2, T0 + 4000)];
+
+        write_batch(&mut conn, &ops, &StreamMaxima::new(), 300, T0 + 4000, false).unwrap();
+
+        assert_eq!(vec![("s".to_owned(), 2, T0 + 7000)], stream_rows(&conn));
     }
 
     /// The `EXPLAIN QUERY PLAN` details of `sql`, one line per step.
