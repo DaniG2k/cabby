@@ -1644,3 +1644,58 @@ fn a_restore_whose_welcome_the_queue_refuses_leaves_the_session_restorable() {
     assert_eq!(r#"{"type":"welcome","sid":"alice-3","restored":true,"restored_ids":["chat"]}"#, first);
     assert_eq!(ALICE, restored.session.get_identifiers());
 }
+
+/// A connection whose writes fail (its client is gone); it tells whether it
+/// was closed.
+#[derive(Default)]
+struct Broken {
+    closed: AtomicBool,
+}
+
+impl Connection for Broken {
+    fn write(&self, _msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
+        Err(ConnectionError("write: broken pipe".into()))
+    }
+    fn write_binary(&self, msg: &[u8], deadline: Instant) -> Result<(), ConnectionError> {
+        self.write(msg, deadline)
+    }
+    fn write_ping(&self, _deadline: Instant) -> Result<(), ConnectionError> {
+        Err(ConnectionError("write: broken pipe".into()))
+    }
+    fn read(&self) -> Result<Vec<u8>, ConnectionError> {
+        Err(ConnectionError("websocket: close 1006 (abnormal closure)".into()))
+    }
+    fn close(&self, _code: i32, _reason: &str) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A restore whose connection fails before the welcome (a frame queued while
+/// the entry is taken cannot be written: the client is gone) leaves nothing
+/// of the session on the server: the session is detached as any session
+/// that goes (it leaves the hub, its streams are let go), and its client
+/// restores the session with its previous id. Before, the session stayed
+/// registered, with its streams, until the server stopped.
+#[test]
+fn a_restore_whose_connection_fails_before_the_welcome_leaves_nothing_behind() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+    rig.drop_connection(&alice);
+
+    let conn = Arc::new(Broken::default());
+    let session = Session::new(&rig.node, conn.clone(), "/cable", None, "alice-2", cached_opts(Some("alice-1")));
+    let (failing, closed) = (session.clone(), conn.clone());
+    *lock(&rig.broker.on_restore) = Some(Box::new(move || {
+        failing.send_json_transmission(r#"{"type":"early"}"#);
+        eventually("the failed write closes the connection", || closed.closed.load(Ordering::SeqCst));
+    }));
+    assert_eq!(None, rig.node.authenticate(&session, &[]).expect("authenticate"));
+    assert!(session.is_closed());
+    assert_eq!(Ok("alice-2".to_owned()), rig.teardowns.recv_timeout(WAIT), "the session is detached");
+    assert_eq!(0, rig.node.size(), "no session stays registered");
+    assert_eq!([0, 0], rig.restore_counters(), "a client that left is not counted");
+
+    let (restored, first) = rig.connect("alice-3", None, Some("alice-1"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-3","restored":true,"restored_ids":["chat"]}"#, first);
+    assert_eq!(ALICE, restored.session.get_identifiers());
+}
