@@ -1,7 +1,7 @@
-date=2026-11-25T14:54:09Z
-cpu=AMD Ryzen 5 PRO 6650H with Radeon Graphics
-kernel=7.3.0-11-generic
+date=2026-12-01T17:44:35Z
+cpu=Intel(R) Xeon(R) Platinum 8280 CPU @ 2.70GHz
+kernel=7.0.0-43-generic
 server_cpus=0-1 bench_cpus=4-11 bench_threads=4 runs=5 warmup=1 order=shuffled seed=42
-suts=anycable-go cabby
-cabby=a79dc2b
-anycable-go="26a1a703a54b870e42f5660c3d0785db2c602764"
+suts=anycable-go cabby cabby-v0511
+cabby=b0aa3f4
+anycable-go="ef995afbfa177e8e0b789cc651c7d11a550ccc70"
