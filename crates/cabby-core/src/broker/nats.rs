@@ -495,6 +495,10 @@ pub struct Nats {
     inner: Arc<Inner>,
 }
 
+/// See [`Inner::during_open`].
+#[cfg(test)]
+type OpenHook = Box<dyn FnOnce(&Inner, &str) + Send>;
+
 struct Inner {
     broadcaster: Option<Arc<dyn Broadcaster>>,
     /// Hands stored broadcasts to the broadcaster in offset order (D-144).
@@ -534,6 +538,10 @@ struct Inner {
     /// How long NATS takes to delete a consumer, in milliseconds (tests).
     #[cfg(test)]
     deletion_delay: std::sync::atomic::AtomicU64,
+    /// Called once NATS has made the next consumer, before its first fetch,
+    /// with the consumer's name (tests).
+    #[cfg(test)]
+    during_open: Mutex<Option<OpenHook>>,
 }
 
 impl Nats {
@@ -567,6 +575,8 @@ impl Nats {
                 failing_attempts: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(test)]
                 deletion_delay: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                during_open: Mutex::new(None),
             }),
         }
     }
@@ -1191,6 +1201,13 @@ impl Inner {
         let cons = js.js.create_consumer_on_stream(config, &prefixed).await.map_err(ConsumerError::create)?;
         let name = cons.cached_info().name.clone();
         log_debug!(log(), "created JetStream consumer", "consumer" => &name, "stream" => stream);
+        #[cfg(test)]
+        {
+            let hook = lock(&self.during_open).take();
+            if let Some(hook) = hook {
+                hook(self, &name);
+            }
+        }
         match self.start_copy(stream, &cons).await {
             Ok(messages) => {
                 *lock(&state.name) = name;
@@ -2690,6 +2707,48 @@ mod tests {
         assert!(copied.is_some() && adopted.is_some(), "copied: {copied:?}, adopted: {adopted:?}");
         assert!(remade.is_some(), "the consumer is made again");
         assert_eq!(expected, got, "the history in the new epoch");
+    }
+
+    /// An epoch taken while a consumer is being made (here once NATS has
+    /// made it, before its first fetch) makes it again, which checks its
+    /// stream: when the stream's consumer is first made, and when it is made
+    /// again. Such a consumer used to go on copying, its copy serving
+    /// history in the new epoch without that check.
+    #[test]
+    fn an_epoch_taken_while_a_consumer_is_made_makes_it_again() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "epoch-while-made");
+        let broker = ready_broker(&server.url());
+        for data in ["1", "2"] {
+            broker.handle_broadcast(&message("s", data)).unwrap();
+        }
+        let mut made_again = Vec::new();
+        for epoch in ["second", "third"] {
+            let (made_tx, made) = std::sync::mpsc::channel();
+            *lock(&broker.inner.during_open) = Some(Box::new(move |inner: &Inner, name: &str| {
+                inner.adopt_epoch(epoch);
+                let _ = made_tx.send(name.to_owned());
+            }));
+            match broker.inner.jconsumers.peek("s") {
+                None => drop(broker.subscribe("s")),
+                Some(handle) => handle.state.lost.notify_one(),
+            }
+            let during = made.recv_timeout(Duration::from_secs(10)).expect("a consumer is made");
+            let handle = broker.inner.jconsumers.peek("s").expect("the stream's consumer");
+            let again = eventually(Duration::from_secs(10), || {
+                let name = lock(&handle.state.name).clone();
+                (name != during && !handle.state.stale.load(Ordering::SeqCst)).then_some(())
+            });
+            made_again.push((epoch, again.is_some()));
+        }
+        let got = history(&broker, "s");
+        let epoch = broker.epoch();
+        broker.shutdown().unwrap();
+        drop(server);
+
+        assert_eq!(vec![("second", true), ("third", true)], made_again, "made again after each epoch");
+        assert_eq!("third", epoch);
+        assert_eq!(vec![("1".to_owned(), 1), ("2".to_owned(), 2)], got, "the history in the last epoch");
     }
 
     /// A second consumer made for a stream that has one (two subscribes at
