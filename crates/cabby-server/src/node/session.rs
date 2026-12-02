@@ -199,13 +199,10 @@ const WRITER_DONE: u8 = 3;
 /// the transport's writable callback to resume draining.
 const WRITER_WAIT_WRITABLE: u8 = 4;
 
-/// Outcome of one non-blocking write attempt while the caller holds `WRITER_BUSY`.
+/// Outcome of a non-blocking write of one frame while the caller holds `WRITER_BUSY`.
 enum NonblockingSend {
     /// Accepted by the transport; caller still owns `WRITER_BUSY`.
     Sent,
-    /// Refused, then the transport immediately became writable again and this
-    /// caller re-acquired `WRITER_BUSY` with the frame parked in `refused`.
-    RetryNow,
     /// Ownership handed off (`WRITER_WAIT_WRITABLE` or pool drain spawned).
     HandedOff,
     /// The transport failed: ownership handed off to the pool drain, which
@@ -818,31 +815,34 @@ impl Session {
     /// Writes one frame to a non-blocking transport while holding `WRITER_BUSY`.
     /// Close frames and failures hand off to the pool drain so disconnecting
     /// never runs on a producer's thread (a hub gate, a command).
-    fn try_send_nonblocking(&self, frame: Arc<SentFrame>, hot: &HotConfig) -> NonblockingSend {
+    fn try_send_nonblocking(&self, mut frame: Arc<SentFrame>, hot: &HotConfig) -> NonblockingSend {
         if frame.frame_type == FrameType::Close {
             *lock(&self.refused) = Some(frame);
             self.spawn_drain();
             return NonblockingSend::HandedOff;
         }
 
-        self.writable.store(false, Ordering::SeqCst);
-        match self.conn.try_write_frame(&frame, hot.write_timeout) {
-            Ok(true) => {
-                hot.record_sent(frame.payload.len() as u64);
-                NonblockingSend::Sent
-            }
-            Ok(false) => {
-                if self.park_refused(frame) {
-                    NonblockingSend::RetryNow
-                } else {
-                    NonblockingSend::HandedOff
+        loop {
+            self.writable.store(false, Ordering::SeqCst);
+            match self.conn.try_write_frame(&frame, hot.write_timeout) {
+                Ok(true) => {
+                    hot.record_sent(frame.payload.len() as u64);
+                    return NonblockingSend::Sent;
                 }
-            }
-            Err(_) => {
-                // The pool drain writes it again and handles the failure.
-                *lock(&self.refused) = Some(frame);
-                self.spawn_drain();
-                NonblockingSend::Failed
+                Ok(false) => {
+                    if !self.park_refused(frame) {
+                        return NonblockingSend::HandedOff;
+                    }
+                    // Writable again, and the writer is back with this
+                    // caller: try the parked frame again.
+                    frame = lock(&self.refused).take().expect("a frame is parked while the writer waits");
+                }
+                Err(_) => {
+                    // The pool drain writes it again and handles the failure.
+                    *lock(&self.refused) = Some(frame);
+                    self.spawn_drain();
+                    return NonblockingSend::Failed;
+                }
             }
         }
     }
@@ -866,7 +866,7 @@ impl Session {
                 continue;
             };
             match self.try_send_nonblocking(frame, &hot) {
-                NonblockingSend::Sent | NonblockingSend::RetryNow => {}
+                NonblockingSend::Sent => {}
                 NonblockingSend::HandedOff | NonblockingSend::Failed => return,
             }
         }
@@ -1553,7 +1553,8 @@ impl Session {
             if !self.write_queue.is_empty_atomic() {
                 // Another thread enqueued before releasing the writer; preserve
                 // FIFO order by queuing behind it and draining while we hold
-                // `WRITER_BUSY`.
+                // `WRITER_BUSY`. Queued, the frame is taken, as when another
+                // thread drains: the writer handles a failure the drain meets.
                 let taken = self.enqueue_frame(frame);
                 if taken {
                     self.drain_nonblocking();
@@ -1577,7 +1578,6 @@ impl Session {
                         self.kick_writer();
                     }
                 }
-                NonblockingSend::RetryNow => self.drain_nonblocking(),
                 NonblockingSend::HandedOff => {}
                 NonblockingSend::Failed => return false,
             }
@@ -3139,6 +3139,8 @@ mod tests {
         on_refusal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// The last write's.
         timeout: Mutex<Duration>,
+        /// The connection failed: every write fails.
+        failed: AtomicBool,
     }
 
     impl Valve {
@@ -3154,6 +3156,10 @@ mod tests {
             self.refusals.load(Ordering::SeqCst)
         }
 
+        fn check_failed(&self) -> Result<(), ConnectionError> {
+            if self.failed.load(Ordering::SeqCst) { Err(ConnectionError("broken pipe".into())) } else { Ok(()) }
+        }
+
         fn release(&self, n: usize) {
             *lock(&self.capacity) += n;
             if self.refused.swap(false, Ordering::SeqCst)
@@ -3166,6 +3172,7 @@ mod tests {
 
     impl Connection for Valve {
         fn write(&self, msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
+            self.check_failed()?;
             lock(&self.frames).push(String::from_utf8_lossy(msg).into_owned());
             Ok(())
         }
@@ -3186,6 +3193,7 @@ mod tests {
         }
         fn try_write_frame(&self, frame: &Arc<SentFrame>, timeout: Duration) -> Result<bool, ConnectionError> {
             *lock(&self.timeout) = timeout;
+            self.check_failed()?;
             let mut capacity = lock(&self.capacity);
             if *capacity == 0 {
                 drop(capacity);
@@ -3396,6 +3404,31 @@ mod tests {
         producer.recv_timeout(Duration::from_secs(5)).unwrap().join().unwrap();
         assert_eq!(vec!["a", "b"], valve.frames(), "the wakeup was consumed by the thread that lost the writer");
         assert_eq!(WRITER_IDLE, s.writer.load(Ordering::SeqCst));
+    }
+
+    /// A frame the transport fails on is not taken, also when the transport
+    /// first refused it as full and then failed (calling the writable handler,
+    /// as a failing transport does).
+    #[test]
+    fn a_frame_the_transport_fails_on_is_not_taken() {
+        for refused_first in [false, true] {
+            let valve = Arc::new(Valve::default());
+            let s = Session::build(valve.clone(), SessionEnv::new("/cable", None));
+            s.send_messages();
+            s.set_connected(true);
+
+            if refused_first {
+                let failing = valve.clone();
+                *lock(&valve.on_refusal) = Some(Box::new(move || {
+                    failing.failed.store(true, Ordering::SeqCst);
+                    failing.release(0);
+                }));
+            } else {
+                valve.failed.store(true, Ordering::SeqCst);
+            }
+            let taken = s.push_frame(Arc::new(SentFrame::text(b"x".to_vec())));
+            assert_eq!((false, u64::from(refused_first)), (taken, valve.refusals()), "refused first: {refused_first}");
+        }
     }
 
     #[test]
