@@ -32,7 +32,11 @@
 //!   whatever per-thread state the tasks accumulated.
 //! * A worker thread the system cannot start (no thread to give) is logged. A new
 //!   worker's slot is given back, and its task stays queued for a running worker or
-//!   the one a later task starts; a worker due for replacement keeps working.
+//!   the one a later task starts; a worker due for replacement keeps working. The
+//!   queue holds the tasks of workers still starting and up to `size / 2` more:
+//!   past that, a schedule tries a worker for the queued tasks first and keeps its
+//!   own task, so the pool refuses it or blocks as when saturated, and a blocked
+//!   scheduler tries again every [`SPAWN_RETRY`] while no worker can start.
 //! * [`GoPool::schedule`] blocks the calling thread while the pool is saturated, which
 //!   is the upstream back-pressure contract. On an async runtime's worker it waits
 //!   through [`blocking::wait`], so the runtime's other tasks move to another thread
@@ -57,6 +61,10 @@ pub const WORKER_RESPAWN_THRESHOLD: usize = 1 << 16;
 
 /// How long a parked worker waits for a task before it exits.
 pub const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often a scheduler blocked while no worker thread can be started tries
+/// to start one.
+pub const SPAWN_RETRY: Duration = Duration::from_millis(100);
 
 /// Identity of a pool worker (upstream tests compare goroutine IDs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -152,6 +160,9 @@ enum Placement {
     Done,
     /// Queued, with a new worker counted in `State::workers`: start it.
     Spawn,
+    /// Not queued: the queue is full of tasks whose workers could not start.
+    /// A new worker is counted for them: start it, then place the task again.
+    SpawnFirst(Task),
     Full(Task),
 }
 
@@ -223,44 +234,70 @@ impl GoPool {
     fn schedule_until(&self, deadline: Option<Instant>, mut task: Task) -> Result<(), ScheduleTimeoutError> {
         let mut st = lock(&self.shared.state);
         loop {
-            match self.place(&mut st, task) {
+            // The longest wait for room: a worker that could not be started
+            // is tried again after `SPAWN_RETRY`.
+            let retry = match self.place(&mut st, task) {
                 Placement::Done => return Ok(()),
                 Placement::Spawn => {
                     drop(st);
-                    start_worker(&self.shared);
+                    start_new_worker(&self.shared);
                     return Ok(());
+                }
+                Placement::SpawnFirst(t) => {
+                    task = t;
+                    drop(st);
+                    let started = start_worker(&self.shared);
+                    st = lock(&self.shared.state);
+                    if started {
+                        continue;
+                    }
+                    Some(SPAWN_RETRY)
                 }
                 Placement::Full(t) => {
                     task = t;
-                    st.blocked += 1;
-                    st = match deadline {
-                        None => self.shared.space.wait(st).unwrap_or_else(|e| e.into_inner()),
-                        Some(deadline) => {
-                            let now = Instant::now();
-                            if now >= deadline {
-                                st.blocked -= 1;
-                                return Err(ScheduleTimeoutError);
-                            }
-                            self.shared.space.wait_timeout(st, deadline - now).unwrap_or_else(|e| e.into_inner()).0
-                        }
-                    };
-                    st.blocked -= 1;
+                    None
                 }
-            }
+            };
+            let wait = match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(ScheduleTimeoutError);
+                    }
+                    Some(retry.map_or(deadline - now, |retry| retry.min(deadline - now)))
+                }
+                None => retry,
+            };
+            st.blocked += 1;
+            st = match wait {
+                None => self.shared.space.wait(st).unwrap_or_else(|e| e.into_inner()),
+                Some(wait) => self.shared.space.wait_timeout(st, wait).unwrap_or_else(|e| e.into_inner()).0,
+            };
+            st.blocked -= 1;
         }
     }
 
     /// Schedules a task without blocking; gives the task back if the pool is saturated.
-    pub fn try_schedule(&self, task: Task) -> Result<(), Task> {
+    pub fn try_schedule(&self, mut task: Task) -> Result<(), Task> {
         let mut st = lock(&self.shared.state);
-        match self.place(&mut st, task) {
-            Placement::Done => Ok(()),
-            Placement::Spawn => {
-                drop(st);
-                start_worker(&self.shared);
-                Ok(())
+        loop {
+            match self.place(&mut st, task) {
+                Placement::Done => return Ok(()),
+                Placement::Spawn => {
+                    drop(st);
+                    start_new_worker(&self.shared);
+                    return Ok(());
+                }
+                Placement::SpawnFirst(t) => {
+                    drop(st);
+                    if !start_worker(&self.shared) {
+                        return Err(t);
+                    }
+                    task = t;
+                    st = lock(&self.shared.state);
+                }
+                Placement::Full(t) => return Err(t),
             }
-            Placement::Full(t) => Err(t),
         }
     }
 
@@ -273,9 +310,16 @@ impl GoPool {
             return Placement::Done;
         }
         if st.workers < self.shared.size {
+            // Without failed starts, the queue holds at most the tasks of
+            // the workers still starting while workers can be added (the
+            // buffer fills only once they all run).
+            let room = st.queue.len() < st.workers + self.shared.queue_cap;
+            st.workers += 1;
+            if !room {
+                return Placement::SpawnFirst(task);
+            }
             // Keep FIFO order: the new worker starts from the front of the
             // queue (and the task stays there if no worker can be started).
-            st.workers += 1;
             st.queue.push_back(task);
             return Placement::Spawn;
         }
@@ -309,14 +353,23 @@ impl std::fmt::Debug for GoPool {
     }
 }
 
-/// Starts a worker for a slot already counted in `State::workers`. When the
-/// system has no thread to give, the slot is given back and the task queued
-/// for the worker stays queued: a running worker takes it, or the one a later
-/// task starts.
-fn start_worker(shared: &Arc<Shared>) {
-    if !spawn_worker(shared) {
+/// Starts a worker for a slot already counted in `State::workers`; false
+/// when the system has no thread to give: the slot is given back, and the
+/// queued tasks stay queued for a running worker or one started later.
+fn start_worker(shared: &Arc<Shared>) -> bool {
+    let started = spawn_worker(shared);
+    if !started {
         lock(&shared.state).workers -= 1;
-        // A scheduler waiting for room may start a worker in its place.
+    }
+    started
+}
+
+/// [`start_worker`] for the worker of a task just queued. When it cannot
+/// start, schedulers waiting for room are woken: one may start a worker in
+/// its place (a scheduler whose own attempt failed does not wake the others,
+/// which then try again only after [`SPAWN_RETRY`]).
+fn start_new_worker(shared: &Arc<Shared>) {
+    if !start_worker(shared) {
         shared.space.notify_all();
     }
 }
