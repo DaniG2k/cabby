@@ -580,7 +580,8 @@ Differences from the AnyCable Go server are listed by ID in
   endpoint no longer gets the client a Disconnect call when it leaves (`--disconnect_mode=auto`,
   the default): the application never answered that subscription.
 - A whisper needs the subscription, as `message`, `presence`, `join` and `leave` do: on a channel
-  the client is not subscribed to, it reaches nobody and is refused with `unknown subscription`.
+  the client is not subscribed to, it reaches nobody and is refused with `unknown subscription`
+  (D-182).
 - The streams an application's answer to an unsubscribe names are not started: the channel ends
   with it. Before, the client received their broadcasts for the channel it had left until it
   disconnected, and the server stayed subscribed to them in pub/sub until it stopped (D-091).
