@@ -313,6 +313,18 @@ fn filtered(identifier: &str) -> String {
     filtered_identifier(identifier).filtered()
 }
 
+/// The error of a channel command (`message`, `whisper`, `presence`, `join`,
+/// `leave`) on a channel the session is not subscribed to.
+fn unknown_subscription(id: &str) -> NodeError {
+    NodeError(format!("unknown subscription {}", filtered(id)))
+}
+
+/// Whether the session is subscribed to the channel `id`, as a channel
+/// command needs ([`unknown_subscription`] otherwise).
+fn check_subscribed(s: &Session, id: &str) -> Result<(), NodeError> {
+    if s.subscriptions().has_channel(id) { Ok(()) } else { Err(unknown_subscription(id)) }
+}
+
 /// Who asks for a presence change on a subscription.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PresenceBy {
@@ -1463,9 +1475,7 @@ impl Node {
 
     pub fn perform(&self, s: &Arc<Session>, msg: &Message) -> Result<Option<CommandResult>, NodeError> {
         let id = &msg.identifier;
-        if !s.subscriptions().has_channel(id) {
-            return Err(NodeError(format!("unknown subscription {}", filtered(id))));
-        }
+        check_subscribed(s, id)?;
 
         let data = match &msg.data {
             Some(MessageData::Json(serde_json::Value::String(data))) => data,
@@ -1509,7 +1519,7 @@ impl Node {
     pub fn history(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
         let id = &msg.identifier;
         let Some(streams) = s.subscriptions().streams_for(id) else {
-            return Err(NodeError(format!("unknown subscription {}", filtered(id))));
+            return Err(unknown_subscription(id));
         };
 
         let history = &msg.history;
@@ -1583,12 +1593,15 @@ impl Node {
 
     /// Sends the message to the session's whisper stream (from the channel
     /// state), excluding the sender; ignored without a whisper stream (upstream
-    /// `Whisper`). It is marked as a whisper, so every server delivers it only
-    /// to the subscriptions that take whispers on the stream (between servers
-    /// it is a [`WHISPER_COMMAND`] on the stream's channel); with
-    /// `whisper_compat_0_5`, it travels as the marked message, which Cabby 0.5
-    /// servers deliver to every subscriber of the stream.
+    /// `Whisper`), refused on a channel the session is not subscribed to, as
+    /// the channel's other commands are (an answer that rejects a subscription
+    /// may still set its whisper stream). It is marked as a whisper, so every
+    /// server delivers it only to the subscriptions that take whispers on the
+    /// stream (between servers it is a [`WHISPER_COMMAND`] on the stream's
+    /// channel); with `whisper_compat_0_5`, it travels as the marked message,
+    /// which Cabby 0.5 servers deliver to every subscriber of the stream.
     pub fn whisper(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
+        check_subscribed(s, &msg.identifier)?;
         let stream = s.channel_state_field(&msg.identifier, WHISPER_STREAM_STATE);
         if stream.is_empty() {
             log_debug!(s.logger(), "whisper stream not found",
@@ -1619,9 +1632,7 @@ impl Node {
 
     pub fn presence(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
         let id = &msg.identifier;
-        if !s.subscriptions().has_channel(id) {
-            return Err(NodeError(format!("unknown subscription {}", filtered(id))));
-        }
+        check_subscribed(s, id)?;
 
         // Check that the presence stream is configured (thus, the feature is enabled)
         let stream = s.channel_state_field(id, PRESENCE_STREAM_STATE);
@@ -1647,16 +1658,12 @@ impl Node {
     }
 
     pub fn presence_join(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
-        if !s.subscriptions().has_channel(&msg.identifier) {
-            return Err(NodeError(format!("unknown subscription {}", filtered(&msg.identifier))));
-        }
+        check_subscribed(s, &msg.identifier)?;
         self.handle_presence_reply(s, &msg.identifier, PRESENCE_JOIN_TYPE, msg.presence.as_ref(), PresenceBy::Client)
     }
 
     pub fn presence_leave(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
-        if !s.subscriptions().has_channel(&msg.identifier) {
-            return Err(NodeError(format!("unknown subscription {}", filtered(&msg.identifier))));
-        }
+        check_subscribed(s, &msg.identifier)?;
         self.handle_presence_reply(s, &msg.identifier, PRESENCE_LEAVE_TYPE, msg.presence.as_ref(), PresenceBy::Client)
     }
 

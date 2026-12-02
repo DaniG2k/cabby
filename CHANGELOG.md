@@ -604,6 +604,8 @@ Differences from the AnyCable Go server are listed by ID in
 - With the Pusher endpoint configured, a `$pusher` subscription refused to a client of another
   endpoint no longer gets the client a Disconnect call when it leaves (`--disconnect_mode=auto`,
   the default): the application never answered that subscription.
+- A whisper needs the subscription, as `message`, `presence`, `join` and `leave` do: on a channel
+  the client is not subscribed to, it reaches nobody and is refused with `unknown subscription`.
 
 ### Fixed (new defaults)
 
