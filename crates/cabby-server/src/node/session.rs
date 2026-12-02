@@ -2419,6 +2419,37 @@ mod tests {
         assert_eq!(1, clock.stops());
     }
 
+    /// Intervals set to zero once the timers run (through
+    /// [`Session::apply`]) turn their timers off, as zero does at the start:
+    /// each fires once more, then is not armed again. Before, each fired again
+    /// at once, without end.
+    #[test]
+    fn timers_whose_interval_becomes_zero_stop() {
+        let clock = TestClock::new();
+        let (s, rx) = session(
+            &clock,
+            vec![
+                SessionOption::PingInterval(Duration::from_secs(3)),
+                SessionOption::KeepaliveIntervals {
+                    sessions_ttl: Duration::from_secs(5),
+                    presence_ttl: Duration::from_secs(7),
+                },
+            ],
+        );
+        s.start_timers();
+        s.apply(vec![
+            SessionOption::PingInterval(Duration::ZERO),
+            SessionOption::KeepaliveIntervals { sessions_ttl: Duration::ZERO, presence_ttl: Duration::ZERO },
+        ]);
+        let mut fired = 0;
+        while clock.pending() > 0 && fired < 10 {
+            clock.fire_later()();
+            fired += 1;
+        }
+        assert_eq!((3, 0), (fired, clock.pending()), "the ping, keepalive and presence timers fire once each");
+        assert!(next(&rx).starts_with(r#"{"type":"ping","message":"#));
+    }
+
     /// Pins D-054: huge pong, keepalive and write intervals are capped at ten
     /// years; pings at a day, as in AnyCable 1.6.22.
     #[test]
