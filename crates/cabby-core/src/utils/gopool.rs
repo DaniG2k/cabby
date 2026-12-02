@@ -650,7 +650,8 @@ mod tests {
     /// While no worker thread can be started, the pool queues no more tasks
     /// than its buffer holds: a task past that is refused (`try_schedule`)
     /// once a worker has been tried for the queued ones. Once a worker
-    /// starts, the queued tasks run first.
+    /// starts, the queued task and the next one run (on two workers, in no
+    /// fixed order).
     #[test]
     fn workers_that_cannot_start_leave_the_queue_bounded() {
         let pool = GoPool::new("t", 2);
@@ -667,7 +668,9 @@ mod tests {
 
         pool.shared.failing_spawns.store(0, Ordering::SeqCst);
         pool.schedule(Box::new(move || tx.send(10).unwrap()));
-        let ran: Vec<usize> = (0..2).map(|_| rx.recv_timeout(Duration::from_secs(5)).expect("a task runs")).collect();
+        let mut ran: Vec<usize> =
+            (0..2).map(|_| rx.recv_timeout(Duration::from_secs(5)).expect("a task runs")).collect();
+        ran.sort_unstable();
         assert_eq!(vec![0, 10], ran);
     }
 
