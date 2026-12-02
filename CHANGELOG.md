@@ -8,7 +8,16 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-02
+
+Cabby 0.6.0 changes some defaults: the server generates every session id, connections to Redis
+over TLS verify the server's certificate, a server that loses NATS keeps reconnecting, idle HTTP
+keep-alive connections are closed after 620 s, and SSE, Durable Streams and Pusher sessions get
+the pending size limit. A whisper reaches only the subscriptions that take whispers. It adds a
+channel prefix for Redis pub/sub and a public channel prefix for Pusher, keeps clients that do not
+need the broker from waiting on one that stops answering, and fixes many smaller issues. The
+entries marked **Breaking** say who is affected and how to keep the old behavior;
+[Upgrading to 0.6](https://docs.cabbyhq.com/upgrading-to-0-6) walks through a rolling upgrade.
 
 ### Changed (new defaults)
 
