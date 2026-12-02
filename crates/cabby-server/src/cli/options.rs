@@ -98,8 +98,6 @@ const POSTGRES: &str = "POSTGRES:";
 #[derive(Default)]
 pub(crate) struct State {
     pub c: Config,
-    path: String,
-    headers: String,
     cookie_filter: String,
     mtags: String,
     broadcast_adapters: String,
@@ -350,12 +348,15 @@ fn clear_none_secret_bases(c: &mut Config) {
     }
 }
 
+/// A list setting given as one string (Go `strings.Split`).
+fn split(s: &str, sep: char) -> Vec<String> {
+    s.split(sep).map(str::to_owned).collect()
+}
+
 /// The settings computed from others once every source has been read.
 fn finalize(state: State, emit: &mut dyn FnMut(&str)) -> Config {
     let State {
         mut c,
-        path,
-        headers,
         cookie_filter,
         mtags,
         broadcast_adapters,
@@ -374,17 +375,14 @@ fn finalize(state: State, emit: &mut dyn FnMut(&str)) -> Config {
         print_config: _,
     } = state;
 
-    let split = |s: &str, sep: char| s.split(sep).map(str::to_owned).collect::<Vec<_>>();
-
     if !broadcast_adapters.is_empty() {
         c.broadcast_adapters = split(&broadcast_adapters, ',');
     }
 
-    if !path.is_empty() {
-        c.ws.paths = split(&path, ',');
+    // Lower case, from `--headers` or the configuration file.
+    for header in &mut c.rpc.proxy_headers {
+        *header = header.to_lowercase();
     }
-
-    c.rpc.proxy_headers = split(&headers.to_lowercase(), ',');
 
     if !cookie_filter.is_empty() {
         c.rpc.proxy_cookies = split(&cookie_filter, ',');
@@ -793,7 +791,11 @@ fn server_flags(c: &Config) -> Vec<Flag> {
                 "path",
                 &c.ws.paths.join(","),
                 "WebSocket endpoint path (you can specify multiple paths using comma as separator)",
-                |s, v| s.path = v,
+                |s, v| {
+                    if !v.is_empty() {
+                        s.c.ws.paths = split(&v, ',');
+                    }
+                },
             ),
             str_flag("health-path", &c.server.health_path, "HTTP health endpoint path", |s, v| {
                 s.c.server.health_path = v
@@ -1275,7 +1277,9 @@ fn rpc_flags(c: &Config) -> Vec<Flag> {
                 "Max time to wait in an RPC queue (in ms); zero means no limit",
                 |s, v| s.c.rpc.wait_timeout = v,
             ),
-            str_flag("headers", &r.proxy_headers.join(","), "List of headers to proxy to RPC", |s, v| s.headers = v),
+            str_flag("headers", &r.proxy_headers.join(","), "List of headers to proxy to RPC", |s, v| {
+                s.c.rpc.proxy_headers = split(&v, ',')
+            }),
             str_flag("proxy-cookies", "", "Cookie keys to send to RPC, default is all", |s, v| s.cookie_filter = v),
             hidden(str_flag("rpc_impl", &r.implementation, "RPC implementation (grpc, http)", |s, v| {
                 s.c.rpc.implementation = v
@@ -2069,6 +2073,48 @@ mod tests {
         let c = res.unwrap().0;
         assert_eq!(c.rpc.proxy_headers, vec!["cookie", "x-api-key"]);
         assert_eq!(c.rpc.proxy_cookies, vec!["a", "b"]);
+    }
+
+    /// `[ws] paths` and `[rpc] proxy_headers` in the configuration file are
+    /// kept unless `--path`/`--headers` (or their variables) are set; the file's
+    /// header names are compared in lower case, as the flag's are.
+    #[test]
+    fn file_paths_and_proxy_headers_are_kept() {
+        let file = config_file(
+            "paths-headers",
+            "[ws]\npaths = [\"/ws\", \"/live\"]\n[rpc]\nproxy_headers = [\"X-Api-Key\", \"Cookie\"]\n",
+        );
+        let c = run_file(&file, &[], &[]).unwrap().0;
+        assert_eq!(
+            (c.ws.paths, c.rpc.proxy_headers),
+            (vec!["/ws".into(), "/live".into()], vec!["x-api-key".into(), "cookie".into()])
+        );
+
+        let c = run_file(&file, &["--path=/flag", "--headers=X-Flag"], &[]).unwrap().0;
+        assert_eq!((c.ws.paths, c.rpc.proxy_headers), (vec!["/flag".into()], vec!["x-flag".into()]));
+        let c = run_file(&file, &[], &[("CABBY_PATH", "/env"), ("CABBY_HEADERS", "")]).unwrap().0;
+        assert_eq!((c.ws.paths, c.rpc.proxy_headers), (vec!["/env".into()], vec![String::new()]));
+        let c = run_file(&file, &["--path="], &[]).unwrap().0;
+        assert_eq!(c.ws.paths, vec!["/ws", "/live"], "an empty --path keeps the paths");
+
+        let empty = config_file("no-proxy-headers", "[rpc]\nproxy_headers = []\n");
+        let c = run_file(&empty, &[], &[]).unwrap().0;
+        assert!(c.rpc.proxy_headers.is_empty(), "{:?}", c.rpc.proxy_headers);
+        let c = run(&[], &[]).0.unwrap().0;
+        assert_eq!((c.ws.paths, c.rpc.proxy_headers), (vec!["/cable".into()], vec!["cookie".into()]));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_file(&empty).unwrap();
+    }
+
+    /// `--print-config` with other paths and headers loads back to them.
+    #[test]
+    fn printed_paths_and_proxy_headers_load_back() {
+        let (res, out) = run(&["--print-config", "--path=/a,/b", "--headers=X-A"], &[]);
+        assert!(res.unwrap().1);
+        let file = config_file("printed-paths", &out);
+        let c = run_file(&file, &[], &[]).unwrap().0;
+        assert_eq!((c.ws.paths, c.rpc.proxy_headers), (vec!["/a".into(), "/b".into()], vec!["x-a".into()]));
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// Pins D-019: values outside the narrower Rust setting types are clamped.

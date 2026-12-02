@@ -583,6 +583,9 @@ Differences from the AnyCable Go server are listed by ID in
 - With the NATS broker, a subscription no longer waits for NATS to delete the consumers of streams
   no client on the server has subscribed to for `--history_ttl`, one request after the other; they
   are deleted in the background.
+- `[ws] paths` and `[rpc] proxy_headers` in the configuration file take effect; before, the
+  defaults of `--path` and `--headers` replaced them, so the file could not change the WebSocket
+  paths, and `proxy_headers = []` still sent the `Cookie` header to the RPC server (D-NEW).
 
 ### Fixed (new defaults)
 
