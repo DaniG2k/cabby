@@ -197,6 +197,44 @@ fn context_run_inside_a_method_keeps_the_methods_frame() {
     vm.close();
 }
 
+/// Ruby code and a Rust method that runs it, calling each other until the VM
+/// stack reaches its limit. A nested run's frame extends the stack before it
+/// sets its register count, and that extension is the only one at each level,
+/// so the limit's `SystemStackError` is raised there, with a collection on
+/// every allocation of the raise. The collector read the frame's register
+/// count before it was set (a stale or uninitialized value, which decides how
+/// far it marks the stack); without a sanitizer for uninitialized reads that
+/// does not show, so this checks that the raise reaches the innermost method
+/// cleanly, every level returns, and the VM stays usable.
+#[test]
+fn the_stack_limit_at_a_nested_run_is_an_error() {
+    // Each level adds Rust and C frames to the native stack too.
+    let probe = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+        let vm = Vm::open();
+        vm.load_string("GC.interval_ratio = 1").expect("a collection on every allocation");
+        let locals: String = (0..200).map(|i| format!("a{i} = {i}; ")).collect();
+        let proc_ = compile(&vm, &format!("{locals}deeper"));
+        proc_.gc_protect();
+        let seen: Rc<std::cell::RefCell<(u32, Vec<String>)>> = Rc::default();
+        let (seen2, proc2) = (seen.clone(), proc_.clone());
+        let f: Method = Rc::new(move |vm, this| {
+            seen2.borrow_mut().0 += 1;
+            if let Err(e) = vm.run(&proc2, this) {
+                seen2.borrow_mut().1.push(e.message);
+            }
+            Ok(None)
+        });
+        vm.define_method(&vm.object_class(), "deeper", 0, false, f).expect("define");
+        assert!(vm.run(&proc_, &vm.top_self()).expect("the outermost run returns").is_nil());
+        let (levels, errors) = seen.borrow().clone();
+        assert!(levels > 1000, "{levels} levels");
+        assert_eq!(errors, ["stack level too deep. (limit=(0x40000 - 128))"]);
+        assert_eq!(vm.load_string("1 + 1").expect("usable").fixnum(), 2);
+        vm.close();
+    });
+    probe.expect("thread").join().expect("the probe passes");
+}
+
 /// Yielding to a compiled top-level proc read its missing environment.
 #[test]
 fn yield_to_a_proc_without_environment_fails() {

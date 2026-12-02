@@ -29,7 +29,15 @@ void cabby_unwind_ci(mrb_state *mrb, ptrdiff_t nth_ci) {
  * jumps to the caller's jump buffer) instead of continuing in the frame below,
  * and a fiber switch sees the C boundary. Top-level code ends with OP_STOP,
  * which leaves the frame in place, while a block's OP_RETURN pops it: the
- * frame is popped here when it is still there. */
+ * frame is popped here when it is still there.
+ *
+ * cipush leaves the frame's register count as the slot's last user left it
+ * (or uninitialized, in a slot the frame array just grew by), and
+ * mrb_context_run sets it only after extending the stack, which can collect
+ * (the SystemStackError it raises at the limit allocates). The collector
+ * marks the stack up to the current frame's register count, so the count is
+ * 0 until then: nothing of the new frame is live yet, the caller's registers
+ * lie below its stack base, and the proc and self are rooted by the caller. */
 mrb_value cabby_run_nested(mrb_state *mrb, struct RProc *p, mrb_value self);
 
 mrb_value cabby_run_nested(mrb_state *mrb, struct RProc *p, mrb_value self) {
@@ -38,6 +46,7 @@ mrb_value cabby_run_nested(mrb_state *mrb, struct RProc *p, mrb_value self) {
   mrb_callinfo *ci = cipush(mrb);
   mrb_value v;
 
+  ci->nregs = 0;
   ci->mid = ci[-1].mid;
   ci->proc = p;
   ci->stackent = mrb->c->stack;
