@@ -1,6 +1,7 @@
 //! Deferred Disconnect callbacks (upstream `node/disconnect_queue.go` and
 //! `node/disconnector.go`).
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -131,10 +132,12 @@ impl DisconnectQueue {
         }
     }
 
-    /// Calls the session's Disconnect, while the node lives.
+    /// Calls the session's Disconnect, while the node lives. A panic in the
+    /// call is caught (the panic hook reports it), so the worker or the
+    /// shutdown goes on with the next sessions (D-009).
     fn disconnect_now(&self, session: &Arc<Session>) {
         if let Some(node) = self.node.upgrade() {
-            let _ = node.disconnect_now(session);
+            let _ = catch_unwind(AssertUnwindSafe(|| node.disconnect_now(session)));
         }
     }
 
