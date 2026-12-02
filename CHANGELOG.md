@@ -585,10 +585,10 @@ Differences from the AnyCable Go server are listed by ID in
   are deleted in the background.
 - `[ws] paths` and `[rpc] proxy_headers` in the configuration file take effect; before, the
   defaults of `--path` and `--headers` replaced them, so the file could not change the WebSocket
-  paths, and `proxy_headers = []` still sent the `Cookie` header to the RPC server (D-NEW).
+  paths, and `proxy_headers = []` still sent the `Cookie` header to the RPC server (D-179).
 - A WebSocket client that sends its subprotocols on several `Sec-WebSocket-Protocol` header lines
   is answered as if it had sent them on one: the subprotocol and a `cabby-token.` or
-  `anycable-token.` token on a later line are taken. Before, only the first line was read (D-NEW).
+  `anycable-token.` token on a later line are taken. Before, only the first line was read (D-180).
 - A Durable Streams catch-up or long-poll read whose session is disconnected while its history is
   read (the API's disconnect, a shutdown) is answered with the disconnect's status alone. Before,
   that response could carry the data's headers, among them its `Cache-Control`, so a cache could
@@ -596,7 +596,7 @@ Differences from the AnyCable Go server are listed by ID in
 - A request head over 64 KiB that arrives while the previous request on the connection (one
   without a body) is still being answered is answered with `Connection: close`, as one sent after
   that response is (D-150). Before, the connection was kept, with the memory the head needed.
-- A WebSocket upgrade request over HTTP/1.0 is answered `400` (D-NEW). Before, it was answered
+- A WebSocket upgrade request over HTTP/1.0 is answered `400` (D-181). Before, it was answered
   `101` and the connection was closed at once.
 - A `--disconnect_rate` of a few million calls per second or more makes Disconnect calls. Before,
   where one turn of the throttle's loop took longer than its period (on Linux), the throttle kept
@@ -612,7 +612,7 @@ Differences from the AnyCable Go server are listed by ID in
 - A StatsD packet size limit (`--statsd_max_packet_size`) larger than the system can allocate no
   longer stops the server: a packet's buffer is as large as the lines it holds. Before, each
   metrics write reserved the whole limit, and such a limit ended the process at the first write
-  (D-NEW).
+  (D-183).
 - A Postgres connection string in key/value form (`--postgres_url='host=db password=...'`) with
   `://` in a value, such as a password or an `application_name`, is accepted. Before, the server
   stopped at startup with `the scheme must be postgres:// or postgresql://`.
