@@ -256,8 +256,8 @@ impl Disconnector for DisconnectQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node::{Config, Connection, ConnectionError};
-    use cabby_core::common::SessionEnv;
+    use crate::node::{Config, Connection, ConnectionError, NodeOption};
+    use cabby_core::common::{CommandResult, ConnectResult, Controller, ControllerError, Outcome, SessionEnv};
     use std::cell::RefCell;
     use std::sync::Barrier;
     use std::sync::mpsc;
@@ -432,5 +432,77 @@ mod tests {
         assert_eq!(Err(NodeError("disconnect queue is full, discarding Disconnect".into())), b_result);
         assert_eq!(1, queue.size());
         assert_eq!(1, discarded(&metrics));
+    }
+
+    /// Its Disconnect panics for the session `faulty` and passes the others'
+    /// ids to the test.
+    struct Faulty(Mutex<mpsc::Sender<String>>);
+
+    impl Controller for Faulty {
+        fn start(&self) -> Result<(), ControllerError> {
+            Ok(())
+        }
+        fn shutdown(&self) -> Result<(), ControllerError> {
+            Ok(())
+        }
+        fn authenticate(&self, _: &str, _: Option<&SessionEnv>) -> Outcome<ConnectResult> {
+            Outcome { result: None, error: Some(ControllerError::new("not used")) }
+        }
+        fn subscribe(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str) -> Outcome<CommandResult> {
+            Outcome { result: None, error: Some(ControllerError::new("not used")) }
+        }
+        fn unsubscribe(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str) -> Outcome<CommandResult> {
+            Outcome { result: None, error: Some(ControllerError::new("not used")) }
+        }
+        fn perform(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str, _: &str) -> Outcome<CommandResult> {
+            Outcome { result: None, error: Some(ControllerError::new("not used")) }
+        }
+        fn disconnect(&self, sid: &str, _: Option<&SessionEnv>, _: &str, _: &[String]) -> Result<(), ControllerError> {
+            assert_ne!("faulty", sid, "disconnect failed");
+            let _ = self.0.lock().unwrap().send(sid.to_owned());
+            Ok(())
+        }
+    }
+
+    /// A queue of one worker over a node with the [`Faulty`] controller, its
+    /// `faulty` and `next` sessions queued; and the ids Disconnect is called
+    /// with.
+    fn queue_with_a_faulty_session() -> (Arc<DisconnectQueue>, mpsc::Receiver<String>) {
+        let (tx, rx) = mpsc::channel();
+        let node = Node::new(Config::new(), vec![NodeOption::Controller(Arc::new(Faulty(Mutex::new(tx))))]);
+        let mut config = DisconnectQueueConfig::new();
+        config.workers_num = 1;
+        config.rate = 1000;
+        let queue = Arc::new(DisconnectQueue::new(node.clone(), &config));
+        for sid in ["faulty", "next"] {
+            let s = Session::new(&node, Arc::new(Idle), "/cable", None, sid, Vec::new());
+            queue.enqueue(s).expect("queued");
+        }
+        (queue, rx)
+    }
+
+    /// Extends D-009: a Disconnect call that panics leaves the worker making
+    /// the next calls. Before, the panic ended the worker: with every worker
+    /// gone, no Disconnect call was made and the queue filled up.
+    #[test]
+    fn deviation_d009_a_worker_survives_a_panicking_disconnect() {
+        let (queue, rx) = queue_with_a_faulty_session();
+        let run = {
+            let queue = queue.clone();
+            std::thread::spawn(move || queue.run())
+        };
+        assert_eq!(Ok("next".to_owned()), rx.recv_timeout(Duration::from_secs(5)));
+
+        queue.shutdown(&Context::default()).expect("shut down");
+        assert!(matches!(run.join(), Ok(Ok(()))), "the workers end without a panic");
+    }
+
+    /// Extends D-009: at shutdown, a remaining Disconnect call that panics
+    /// leaves the next ones made.
+    #[test]
+    fn deviation_d009_a_panicking_disconnect_leaves_the_remaining_calls_made_at_shutdown() {
+        let (queue, rx) = queue_with_a_faulty_session();
+        queue.shutdown(&Context::default()).expect("shut down");
+        assert_eq!(Ok("next".to_owned()), rx.try_recv());
     }
 }
