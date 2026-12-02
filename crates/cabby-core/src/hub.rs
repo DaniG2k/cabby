@@ -528,7 +528,10 @@ impl<S: ?Sized + HubSession> HubInner<S> {
     }
 
     fn info(&self, session: &Arc<S>) -> Option<Arc<SessionInfo<S>>> {
-        read(&self.state).sessions.get(&session_key(session)).cloned()
+        let info = read(&self.state).sessions.get(&session_key(session)).cloned();
+        #[cfg(test)]
+        tests::AFTER_LOOKUP.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
+        info
     }
 
     /// Upstream `disconnectSessions`' scheduled task: disconnects every session
@@ -962,6 +965,65 @@ pub(crate) mod test_doubles {
 mod tests {
     use super::test_doubles::*;
     use super::*;
+
+    thread_local! {
+        /// Runs once, on the thread that set it, after a session's entry is
+        /// looked up and the hub's lock released: a test registers the
+        /// session again there.
+        pub(super) static AFTER_LOOKUP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// A hub with the session `1` registered, and the session.
+    fn hub_with_a_session() -> (Arc<Hub>, SessionRef) {
+        let hub: Arc<Hub> = Arc::new(Hub::new(1));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let session: SessionRef = Arc::new(Recorder { sid: "1".into(), frames: tx });
+        hub.add_session(Arc::clone(&session));
+        (hub, session)
+    }
+
+    /// Registers the session again once the next call has looked its entry up.
+    fn register_again_during_the_next_call(hub: &Arc<Hub>, session: &SessionRef) {
+        let (hub, session) = (Arc::clone(hub), Arc::clone(session));
+        AFTER_LOOKUP.with(|hook| *hook.borrow_mut() = Some(Box::new(move || hub.add_session(session))));
+    }
+
+    /// A session registered again while it subscribes is subscribed: the
+    /// subscription goes to the new entry. Before, it was dropped (logged as
+    /// a subscription without registration).
+    #[test]
+    fn a_session_registered_again_while_it_subscribes_is_subscribed() {
+        let (hub, session) = hub_with_a_session();
+        register_again_during_the_next_call(&hub, &session);
+        hub.subscribe_session(&session, "s", "c");
+        assert_eq!(1, hub.streams_size());
+
+        hub.remove_session(&session);
+        assert_eq!(0, hub.streams_size());
+        hub.shutdown();
+    }
+
+    /// A session registered again while it leaves a channel or a stream
+    /// leaves it: the new entry, which took the subscriptions over, lets go
+    /// of them. Before, the replaced entry's empty list was used: a channel's
+    /// streams stayed subscribed, and a stream left stayed listed.
+    #[test]
+    fn a_session_registered_again_while_it_unsubscribes_leaves_its_streams() {
+        let (hub, session) = hub_with_a_session();
+        hub.subscribe_session(&session, "a", "c");
+        hub.subscribe_session(&session, "b", "c");
+        register_again_during_the_next_call(&hub, &session);
+        hub.unsubscribe_session_from_channel(&session, "c");
+        assert_eq!(0, hub.streams_size());
+
+        hub.subscribe_session(&session, "a", "c");
+        register_again_during_the_next_call(&hub, &session);
+        hub.unsubscribe_session(&session, "a", "c");
+        let info = hub.inner.info(&session).expect("registered");
+        assert_eq!(0, lock(&info.streams).list.len(), "the stream left is not listed");
+        hub.shutdown();
+    }
 
     #[test]
     fn gate_index_is_fnv1a_64() {
