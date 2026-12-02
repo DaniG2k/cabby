@@ -1646,10 +1646,12 @@ fn a_restore_whose_welcome_the_queue_refuses_leaves_the_session_restorable() {
 }
 
 /// A connection whose writes fail (its client is gone); it tells whether it
-/// was closed.
+/// was closed. Non-blocking, it refuses frames at once, as the WebSocket
+/// connection does once it has failed.
 #[derive(Default)]
 struct Broken {
     closed: AtomicBool,
+    nonblocking: bool,
 }
 
 impl Connection for Broken {
@@ -1667,6 +1669,9 @@ impl Connection for Broken {
     }
     fn close(&self, _code: i32, _reason: &str) {
         self.closed.store(true, Ordering::SeqCst);
+    }
+    fn nonblocking(&self) -> bool {
+        self.nonblocking
     }
 }
 
@@ -1694,6 +1699,28 @@ fn a_restore_whose_connection_fails_before_the_welcome_leaves_nothing_behind() {
     assert_eq!(Ok("alice-2".to_owned()), rig.teardowns.recv_timeout(WAIT), "the session is detached");
     assert_eq!(0, rig.node.size(), "no session stays registered");
     assert_eq!([0, 0], rig.restore_counters(), "a client that left is not counted");
+
+    let (restored, first) = rig.connect("alice-3", None, Some("alice-1"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-3","restored":true,"restored_ids":["chat"]}"#, first);
+    assert_eq!(ALICE, restored.session.get_identifiers());
+}
+
+/// A restore whose welcome the connection refuses at once (it has failed:
+/// the client is gone) does not count the client as welcomed: the restore
+/// gives the entry back, and the client restores the session with its
+/// previous id. Before, the welcome counted as queued, and the session's
+/// disconnect wrote the entry under the id the client never got.
+#[test]
+fn a_restore_whose_welcome_the_connection_refuses_leaves_the_session_restorable() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+    rig.drop_connection(&alice);
+
+    let conn = Arc::new(Broken { nonblocking: true, ..Broken::default() });
+    let session = Session::new(&rig.node, conn, "/cable", None, "alice-2", cached_opts(Some("alice-1")));
+    assert_eq!(None, rig.node.authenticate(&session, &[]).expect("authenticate"));
+    assert_eq!([0, 0], rig.restore_counters(), "a client that left is not counted");
+    assert_eq!(Ok("alice-2".to_owned()), rig.teardowns.recv_timeout(WAIT), "the session is detached");
 
     let (restored, first) = rig.connect("alice-3", None, Some("alice-1"));
     assert_eq!(r#"{"type":"welcome","sid":"alice-3","restored":true,"restored_ids":["chat"]}"#, first);
