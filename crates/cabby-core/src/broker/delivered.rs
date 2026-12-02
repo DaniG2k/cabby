@@ -18,7 +18,7 @@
 //! each for [`WINDOW`]. A copy or a late announcement that arrives after its
 //! member was forgotten is delivered, as before.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -35,17 +35,17 @@ type Member = (String, String);
 struct Last {
     seq: u64,
     at: Instant,
-    /// Its entry in [`State::order`].
+    /// Its key in [`State::order`].
     entry: u64,
 }
 
 #[derive(Default)]
 struct State {
     last: HashMap<Member, Last>,
-    /// (when, member, entry), oldest first; an entry superseded by a later
-    /// one of its member takes room until it comes out, or until superseded
-    /// entries fill half the memory.
-    order: VecDeque<(Instant, Member, u64)>,
+    /// Each remembered member once, under the entry of its last delivered
+    /// announcement (which grows with every one), with its time: oldest
+    /// first.
+    order: BTreeMap<u64, (Instant, Member)>,
     next_entry: u64,
 }
 
@@ -81,26 +81,22 @@ impl DeliveredPresence {
             return false;
         }
         let State { last, order, next_entry } = &mut *st;
-        // Superseded entries go at once when they fill half the memory, so
-        // that only remembered members take its room (amortized: at least
-        // half the capacity is admitted between two passes).
-        if order.len() >= self.capacity && last.len() <= self.capacity / 2 {
-            order.retain(|(_, member, entry)| last.get(member).is_some_and(|l| l.entry == *entry));
+        // A member announced again takes no more room.
+        if let Some(previous) = last.get(&key) {
+            order.remove(&previous.entry);
         }
         // Room for one more, and nothing older than the window.
-        while let Some((at, _, _)) = order.front() {
-            if order.len() < self.capacity && now.saturating_duration_since(*at) < self.window {
+        loop {
+            let full = order.len() >= self.capacity;
+            let Some(oldest) = order.first_entry() else { break };
+            if !full && now.saturating_duration_since(oldest.get().0) < self.window {
                 break;
             }
-            if let Some((_, gone, entry)) = order.pop_front()
-                && last.get(&gone).is_some_and(|l| l.entry == entry)
-            {
-                last.remove(&gone);
-            }
+            last.remove(&oldest.remove().1);
         }
         *next_entry += 1;
         last.insert(key.clone(), Last { seq, at: now, entry: *next_entry });
-        order.push_back((now, key, *next_entry));
+        order.insert(*next_entry, (now, key));
         true
     }
 }
@@ -138,6 +134,25 @@ mod tests {
         assert!(!d.admit_at("s", "a", 1, t0), "a is still remembered");
         let st = d.state.lock().unwrap();
         assert!(st.order.len() <= 4, "{} entries", st.order.len());
+    }
+
+    /// Nor when the memory is more than half full: a member announced again
+    /// takes no more room. Its earlier entries used to push the oldest
+    /// members out until half the memory was left to them.
+    #[test]
+    fn a_member_announced_often_does_not_push_the_others_out_of_a_full_memory() {
+        let d = DeliveredPresence::new(4, Duration::from_secs(10));
+        let t0 = Instant::now();
+        for member in ["a", "b", "c"] {
+            assert!(d.admit_at("s", member, 1, t0));
+        }
+        for seq in 1..=20 {
+            assert!(d.admit_at("s", "flapping", seq, t0));
+        }
+        for member in ["a", "b", "c"] {
+            assert!(!d.admit_at("s", member, 1, t0), "{member} is still remembered");
+        }
+        assert!(!d.admit_at("s", "flapping", 20, t0));
     }
 
     /// The memory keeps the last `capacity` members, each for the window;
