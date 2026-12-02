@@ -1297,6 +1297,8 @@ impl Node {
                 result: Some(CommandResult {
                     status: Status::Failure,
                     transmissions: vec![rejection_message(id)],
+                    // The application did not answer: no Disconnect interest.
+                    disconnect_interest: -1,
                     ..Default::default()
                 }),
                 error: None,

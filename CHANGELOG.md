@@ -601,6 +601,9 @@ Differences from the AnyCable Go server are listed by ID in
 - A `--disconnect_rate` of a few million calls per second or more makes Disconnect calls. Before,
   where one turn of the throttle's loop took longer than its period (on Linux), the throttle kept
   its lock: no Disconnect call was made and the shutdown did not finish.
+- With the Pusher endpoint configured, a `$pusher` subscription refused to a client of another
+  endpoint no longer gets the client a Disconnect call when it leaves (`--disconnect_mode=auto`,
+  the default): the application never answered that subscription.
 
 ### Fixed (new defaults)
 
