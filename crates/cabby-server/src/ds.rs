@@ -1190,6 +1190,19 @@ impl PollConnection {
         Ok(())
     }
 
+    /// Answers a data response's `status` (`200`, `304`) with the headers
+    /// `set_headers` sets, unless the poll was answered or closed already:
+    /// whether it answered now.
+    fn answer(&self, status: u16, set_headers: impl FnOnce(&mut http::HeaderMap)) -> bool {
+        let mut st = lock(&self.state);
+        if st.done {
+            return false;
+        }
+        set_headers(lock_writer(&self.writer).headers_mut());
+        self.close_with(&mut st, i32::from(status), "");
+        true
+    }
+
     fn close_with(&self, st: &mut PollState, code: i32, reason: &str) {
         if st.done {
             return;
@@ -1555,14 +1568,11 @@ impl Handler {
         };
 
         if req.method == "HEAD" {
-            {
-                let mut w = lock_writer(w);
-                let h = w.headers_mut();
+            poll.answer(200, |h| {
                 set_header(h, "content-type", "application/json");
                 set_header(h, "cache-control", "no-store");
                 set_header(h, STREAM_OFFSET_HEADER, &encode_offset(tail.offset, &tail.epoch));
-            }
-            poll.close(200, "");
+            });
             return None;
         }
 
@@ -1682,31 +1692,31 @@ impl Handler {
     ) {
         let tail = backlog.last().unwrap_or(tail);
         let next_offset = encode_offset(tail.offset, &tail.epoch);
-        {
-            let mut w = lock_writer(w);
-            let h = w.headers_mut();
+        let etag = (s.params.raw_offset != NOW_OFFSET).then(|| stream_etag(&s.params, &next_offset));
+        // The headers and status go out only if the poll was not closed
+        // meanwhile (a disconnect answers it).
+        let headers = |h: &mut http::HeaderMap| {
             set_header(h, "cache-control", cache_control);
             set_header(h, STREAM_OFFSET_HEADER, &next_offset);
             set_header(h, STREAM_UP_TO_DATE_HEADER, "true");
-        }
-
-        if s.params.raw_offset != NOW_OFFSET {
-            let etag = stream_etag(&s.params, &next_offset);
-            set_header(lock_writer(w).headers_mut(), "etag", &etag);
-
-            if etag_matches(req.header("If-None-Match"), &etag) {
-                log_debug!(slog, "not modified");
-                self.count_history(&s.params, Some(0));
-                poll.close(304, "");
-                return;
+            if let Some(etag) = &etag {
+                set_header(h, "etag", etag);
             }
+        };
+
+        if etag.as_deref().is_some_and(|etag| etag_matches(req.header("If-None-Match"), etag)) {
+            log_debug!(slog, "not modified");
+            self.count_history(&s.params, Some(0));
+            poll.answer(304, headers);
+            return;
         }
 
         log_debug!(slog, "write history", "len" => backlog.len());
         self.count_history(&s.params, Some(backlog.len()));
-        poll.close(200, "");
-        // Upstream ignores this error too.
-        let _ = lock_writer(w).write(&encode_json_batch(backlog));
+        if poll.answer(200, headers) {
+            // Upstream ignores this error too.
+            let _ = lock_writer(w).write(&encode_json_batch(backlog));
+        }
     }
 
     /// The history of a live read, read once the subscription is installed, and
@@ -3622,6 +3632,30 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             unlimited.write(&frame, now).unwrap();
         }
         assert!(!unlimited.is_done(), "0: no limit");
+    }
+
+    /// A data response's headers and status go out only if the poll was not
+    /// answered already: on a poll the server closed meanwhile (`410` on a
+    /// disconnect), the cache headers of the data stay off the `410`.
+    #[test]
+    fn a_data_answer_leaves_a_closed_poll_as_it_was() {
+        let cache = |h: &mut http::HeaderMap| set_header(h, "cache-control", "public, max-age=60");
+        let rec = Arc::new(Rec::default());
+        let poll = PollConnection::new(Box::new(RecWriter { rec: rec.clone(), headers: Default::default() }));
+        assert!(poll.answer(200, cache));
+        let st = lock(&rec.state).clone();
+        assert_eq!((Some(200), "public, max-age=60"), (st.status, st.header("cache-control")));
+
+        let (w, _gone, resp) = server::channel_response_with_limits(1024, Duration::from_secs(60), false, None, None);
+        let writer = shared_writer(Box::new(w));
+        let poll = PollConnection::with_writer(writer.clone());
+        poll.close(CLOSE_GOING_AWAY, "");
+        assert!(!poll.answer(200, cache), "answered already");
+        lock_writer(&writer).finish();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let head = rt.block_on(resp);
+        assert_eq!(410, head.status().as_u16());
+        assert_eq!(Some("no-store"), head.headers().get("cache-control").and_then(|v| v.to_str().ok()));
     }
 
     /// Closing a long-poll (the poll interval elapsing, shutdown) does not wait

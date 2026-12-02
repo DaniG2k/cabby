@@ -589,6 +589,10 @@ Differences from the AnyCable Go server are listed by ID in
 - A WebSocket client that sends its subprotocols on several `Sec-WebSocket-Protocol` header lines
   is answered as if it had sent them on one: the subprotocol and a `cabby-token.` or
   `anycable-token.` token on a later line are taken. Before, only the first line was read (D-NEW).
+- A Durable Streams catch-up or long-poll read whose session is disconnected while its history is
+  read (the API's disconnect, a shutdown) is answered with the disconnect's status alone. Before,
+  that response could carry the data's headers, among them its `Cache-Control`, so a cache could
+  keep the `410`, and the data as its body.
 
 ### Fixed (new defaults)
 
