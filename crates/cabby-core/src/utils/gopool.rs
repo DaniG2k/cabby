@@ -568,6 +568,56 @@ mod tests {
         assert_eq!(vec![1, 2], ran);
     }
 
+    /// While no worker thread can be started, the pool queues no more tasks
+    /// than its buffer holds: a task past that is refused (`try_schedule`)
+    /// once a worker has been tried for the queued ones. Once a worker
+    /// starts, the queued tasks run first.
+    #[test]
+    fn workers_that_cannot_start_leave_the_queue_bounded() {
+        let pool = GoPool::new("t", 2);
+        pool.shared.failing_spawns.store(usize::MAX, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        let accepted: Vec<usize> = (0..10)
+            .filter(|&i| {
+                let tx = tx.clone();
+                pool.try_schedule(Box::new(move || tx.send(i).unwrap())).is_ok()
+            })
+            .collect();
+        assert_eq!(vec![0], accepted, "the buffer holds one task");
+        assert_eq!(1, lock(&pool.shared.state).queue.len());
+
+        pool.shared.failing_spawns.store(0, Ordering::SeqCst);
+        pool.schedule(Box::new(move || tx.send(10).unwrap()));
+        let ran: Vec<usize> = (0..2).map(|_| rx.recv_timeout(Duration::from_secs(5)).expect("a task runs")).collect();
+        assert_eq!(vec![0, 10], ran);
+    }
+
+    /// A scheduler that waits while no worker thread can be started tries
+    /// again now and then (not in a loop), and its task runs once a worker
+    /// starts.
+    #[test]
+    fn a_scheduler_waiting_for_a_worker_that_cannot_start_tries_again() {
+        const ATTEMPTS: usize = 1000;
+        let pool = Arc::new(GoPool::new("t", 1));
+        pool.shared.failing_spawns.store(ATTEMPTS, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        let first = tx.clone();
+        assert!(pool.try_schedule(Box::new(move || first.send(1).unwrap())).is_ok(), "the first task is queued");
+        let scheduler = {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || pool.schedule(Box::new(move || tx.send(2).unwrap())))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!scheduler.is_finished(), "scheduled past a full queue");
+        let tried = ATTEMPTS - pool.shared.failing_spawns.load(Ordering::SeqCst);
+        assert!((2..=10).contains(&tried), "{tried} attempts to start a worker in 300 ms");
+
+        pool.shared.failing_spawns.store(0, Ordering::SeqCst);
+        scheduler.join().expect("no panic");
+        let ran: Vec<i32> = (0..2).map(|_| rx.recv_timeout(Duration::from_secs(5)).expect("a task runs")).collect();
+        assert_eq!(vec![1, 2], ran);
+    }
+
     /// A worker due for replacement keeps working when its replacement
     /// cannot be started.
     #[test]
