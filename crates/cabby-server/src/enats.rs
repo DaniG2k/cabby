@@ -181,11 +181,24 @@ fn parse_host_port(addr: &str) -> Result<(String, Option<u16>), EnatsError> {
     Ok((host.to_owned(), port))
 }
 
-/// The host this process connects to for a server listening on `host`: an
-/// empty host listens on every interface (nats-server's default `0.0.0.0`), so
-/// the server is reached on the IPv4 loopback address.
+/// The host this process connects to for a server listening on `host`: a
+/// server listening on every interface (an empty host, nats-server's default
+/// `0.0.0.0`, or `::`) is reached on the loopback address.
 fn connect_host(host: &str) -> &str {
-    if host.is_empty() { "127.0.0.1" } else { host }
+    match host {
+        "" | "0.0.0.0" => "127.0.0.1",
+        "::" => "::1",
+        _ => host,
+    }
+}
+
+/// Whether a server listening on `host` and `port` accepts connections, on
+/// any address `host` resolves to: nats-server given a host name listens on
+/// one of them (`localhost`: its IPv4 address), not always the first.
+fn accepts_connections(host: &str, port: u16) -> bool {
+    (connect_host(host), port)
+        .to_socket_addrs()
+        .is_ok_and(|mut addrs| addrs.any(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()))
 }
 
 /// `host:port`, with an IPv6 host in brackets (Go `net.JoinHostPort`).
@@ -734,10 +747,7 @@ impl Service {
                     let out = lock(&r.output).text(OUTPUT_LIMIT);
                     return Err(EnatsError(format!("failed to start NATS server: exited with {status}\n{out}")));
                 }
-                let addr = (connect_host(&r.host), r.port).to_socket_addrs().ok().and_then(|mut a| a.next());
-                if let Some(addr) = addr
-                    && TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
-                {
+                if accepts_connections(&r.host, r.port) {
                     return Ok(());
                 }
             }
@@ -1113,6 +1123,20 @@ mod tests {
         assert!(parse_host_port("nats://h:port").is_err());
     }
 
+    /// The server is found ready on any address its host resolves to:
+    /// nats-server given `localhost` listens on its IPv4 address only, which
+    /// may come after `::1`. Only the first address used to be probed, and
+    /// such a server failed to start. A server listening on every interface
+    /// is reached on the loopback address.
+    #[test]
+    fn readiness_is_probed_on_every_address_of_the_host() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for host in ["localhost", "127.0.0.1", "0.0.0.0", ""] {
+            assert!(accepts_connections(host, port), "{host:?}");
+        }
+    }
+
     /// The URL this process connects to (JetStream readiness): an IPv6 host
     /// in brackets, an empty host (every interface) through the loopback
     /// address. Before, `nats://[::1]:4222` was probed as `nats://::1:4222`,
@@ -1124,6 +1148,8 @@ mod tests {
         assert_eq!("nats://[fe80::1%25en0]:4222", client_url("fe80::1%25en0", 4222));
         assert_eq!("nats://localhost:4222", client_url("localhost", 4222));
         assert_eq!("nats://127.0.0.1:4222", client_url("", 4222));
+        assert_eq!("nats://127.0.0.1:4222", client_url("0.0.0.0", 4222));
+        assert_eq!("nats://[::1]:4222", client_url("::", 4222));
         for url in ["nats://[::1]:4222", "nats://127.0.0.1:4222"] {
             assert!(url.parse::<async_nats::ServerAddr>().is_ok(), "{url}");
         }

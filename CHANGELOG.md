@@ -640,6 +640,11 @@ Differences from the AnyCable Go server are listed by ID in
   read on, and with `--enats_debug` the line is logged with replacement characters. Before, the
   server's output was no longer read after such a line, the NATS server stopped at its next line,
   and Cabby stopped with `embedded NATS server exited unexpectedly`.
+- Embedded NATS given a host name (`--enats_addr=nats://localhost:4222`) starts: the server is
+  found ready on any address of the name. Before, only its first address was tried (`::1` for
+  `localhost` on many systems, where the NATS server does not listen), and the start failed with
+  `failed to start NATS server within 5 seconds`. A server listening on `0.0.0.0` or `::` is
+  reached on the loopback address.
 
 ### Fixed (new defaults)
 
