@@ -200,24 +200,69 @@ void cabby_set_dispatch(cabby_dispatch_fn f) { cabby_dispatch = f; }
  * (mruby 1.2 checks only the target fiber's frames for C boundaries). Called
  * from Ruby code, the VM carries on in the new context, which is supported.
  * The wrappers refuse the C case with mruby's own error. The original
- * functions are the same in every VM. */
+ * functions are the same in every VM.
+ *
+ * Fiber#transfer from Ruby code is refused too while a C function that runs
+ * that code (a Rust method calling Run, or a C method yielding) is still
+ * running in a fiber: see transfer_leaves_c_frames. */
 static mrb_func_t fiber_resume_orig;
 static mrb_func_t fiber_transfer_orig;
 
-static mrb_value fiber_switch_guard(mrb_state *mrb, mrb_value self, mrb_func_t *orig) {
+/* Whether a frame of `c` is a C boundary (mruby's own test, as Fiber.yield
+ * makes it): a C function called from C, or Ruby code a C function runs, its
+ * native frame still on the stack. */
+static int has_c_boundary(const struct mrb_context *c) {
+  const mrb_callinfo *ci;
+  if (c->cibase == NULL) {
+    return 0;
+  }
+  for (ci = c->ci; ci >= c->cibase; ci--) {
+    if (ci->acc < 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Whether a transfer would leave a C boundary behind in a fiber: the current
+ * one, or one that waits in Fiber#resume for it, directly or through other
+ * resumed fibers. The VM loop of the C function's call then runs the fiber
+ * transferred to and whatever follows it: a fiber that ends goes on in its
+ * previous fiber (the root fiber, unless it was resumed), so the loop can run
+ * code of a fiber that waits further down the native stack, and the C
+ * function returns into frames of the wrong context. A C boundary in the root
+ * fiber is no such case: with none in the fibers above it, the newest root
+ * frames are the innermost call's, which control comes back to as usual.
+ * Fiber.yield refuses a C boundary in the current fiber itself; Fiber#resume
+ * keeps the order (the resumed fiber returns to its resumer). */
+static int transfer_leaves_c_frames(mrb_state *mrb) {
+  struct mrb_context *c = mrb->c;
+  while (c != mrb->root_c) {
+    if (has_c_boundary(c)) {
+      return 1;
+    }
+    c = c->prev;
+    if (c == NULL || c->status != MRB_FIBER_RESUMING) {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+static mrb_value fiber_switch_guard(mrb_state *mrb, mrb_value self, mrb_func_t *orig, int transfer) {
   mrb_func_t f = __atomic_load_n(orig, __ATOMIC_ACQUIRE);
-  if (f == NULL || mrb->c->ci->acc < 0) {
+  if (f == NULL || mrb->c->ci->acc < 0 || (transfer && transfer_leaves_c_frames(mrb))) {
     mrb_raise(mrb, E_FIBER_ERROR, "can't cross C function boundary");
   }
   return f(mrb, self);
 }
 
 static mrb_value cabby_fiber_resume(mrb_state *mrb, mrb_value self) {
-  return fiber_switch_guard(mrb, self, &fiber_resume_orig);
+  return fiber_switch_guard(mrb, self, &fiber_resume_orig, 0);
 }
 
 static mrb_value cabby_fiber_transfer(mrb_state *mrb, mrb_value self) {
-  return fiber_switch_guard(mrb, self, &fiber_transfer_orig);
+  return fiber_switch_guard(mrb, self, &fiber_transfer_orig, 1);
 }
 
 static void wrap_method(mrb_state *mrb, struct RClass *cls, const char *name, mrb_func_t *orig, mrb_func_t repl) {

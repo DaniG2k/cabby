@@ -416,6 +416,51 @@ fn fiber_resume_from_rust_is_refused() {
     vm.close();
 }
 
+/// `Fiber#transfer` from a proc that a Rust method runs inside a fiber
+/// switched contexts while the method was still running: the fiber
+/// transferred to (or the root fiber, where a fiber that ends goes on) went
+/// on with code of the root fiber that waits below the method on the native
+/// stack, and the method returned into frames of another context (a crash).
+/// It is refused like any C boundary, also from a fiber resumed inside the
+/// method. Inside a method that runs in the root fiber a transfer comes back
+/// to that method's frames and works; so does resuming a fiber anywhere, and
+/// a transfer outside a method.
+#[test]
+fn fiber_transfer_across_a_rust_method_in_a_fiber_is_refused() {
+    let vm = Vm::open();
+    let obj = vm.object_class();
+    let refused: Rc<std::cell::RefCell<Vec<String>>> = Rc::default();
+    for (name, code) in [
+        ("to_root", "$root.transfer 7"),
+        ("to_new", "Fiber.new { 1 }.transfer"),
+        ("from_resumed", "Fiber.new { Fiber.new { 1 }.transfer; 2 }.resume"),
+        ("resumes", "f = Fiber.new { Fiber.yield 3; 4 }; [f.resume, f.resume]"),
+    ] {
+        let proc_ = compile(&vm, code);
+        proc_.gc_protect();
+        let refused = refused.clone();
+        let f: Method = Rc::new(move |vm, this| match vm.run(&proc_, this) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) => {
+                refused.borrow_mut().push(e.message);
+                Ok(None)
+            }
+        });
+        vm.define_method(&obj, name, 0, false, f).expect("define");
+    }
+    vm.load_string("$root = Fiber.current; $runs = 0").expect("setup");
+    let script = "$runs += 1; f = Fiber.new { [to_root, to_new, from_resumed, resumes] }; [f.resume, $runs].inspect";
+    assert_eq!(vm.load_string(script).expect("runs").to_s().expect("to_s"), "[[nil, nil, nil, [3, 4]], 1]");
+    assert_eq!(*refused.borrow(), vec!["can't cross C function boundary"; 3]);
+    let script = "$runs += 1; [to_root, to_new, from_resumed, resumes, $runs].inspect";
+    assert_eq!(vm.load_string(script).expect("runs").to_s().expect("to_s"), "[7, 1, 1, [3, 4], 2]");
+    assert_eq!(refused.borrow().len(), 3);
+    // Outside a Rust method a transfer still switches fibers.
+    let r = vm.load_string("g = Fiber.new { $root.transfer 5; 6 }; [g.transfer, g.transfer].inspect");
+    assert_eq!(r.expect("runs").to_s().expect("to_s"), "[5, 6]");
+    vm.close();
+}
+
 /// Re-parsing with one parser (errors, unterminated heredocs) and running.
 #[test]
 fn reparsing_is_safe() {

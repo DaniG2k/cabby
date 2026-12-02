@@ -156,7 +156,11 @@ let safe Rust cause undefined behavior, so `cabby-mruby-sys` keeps these invaria
   (`Val::call`, or a block defined in C) switched contexts while the C caller popped
   frames of the old one. The shim wraps both and raises mruby's own
   `FiberError: can't cross C function boundary` in that case; from Ruby code fibers work
-  as usual. `Fiber.yield` from a proc run inside a Rust method is refused the same way.
+  as usual. `Fiber.yield` from a proc run inside a Rust method is refused the same way, and
+  so is `Fiber#transfer` from such a proc when the method runs in a fiber (or from a fiber
+  resumed inside it): the fiber transferred to could go on with root-fiber code that waits
+  below the method, and the method would return into frames of another context. Inside a
+  method running in the root fiber, a transfer comes back to the method's frames and works.
 - **`ENV` is read-only.** mruby-env's `ENV` reads the process environment, which other threads
   of the server read at the same time. Its writers (`ENV[]=`, `store`, and `delete` and `clear`,
   which use `[]=`) called `setenv` and `unsetenv`, which race with those reads. `cabby_open`
