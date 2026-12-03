@@ -52,6 +52,13 @@ Differences from the AnyCable Go server are listed by ID in
   up to the write timeout or 5 s, whichever is shorter, so that the entries the reader has taken
   are handled first; before, a Redis that stopped answering kept the reader waiting without a
   time limit after the shutdown, which gave up after 5 s.
+- The Redis Streams broadcaster reconnects when its group creation fails other than with
+  `BUSYGROUP`, also for want of an answer in time, and reports it ready only once the group exists;
+  before, it carried on and reported it ready. An acknowledgement that does not reach Redis or
+  gets no answer ends the batch and the reader reconnects; before, the batch went on on the same
+  connection. At shutdown the consumer is removed only when no entry is pending for it; before, it
+  was removed with entries it had read or claimed but not acknowledged, which then no server
+  could claim (D-188).
 - An answer that rejects a subscription no longer changes the session's channel state or presence:
   the channel state and the presence join it carried were kept, so later calls to the application
   (a Disconnect call carries every channel's state) and the session cache carried state for a

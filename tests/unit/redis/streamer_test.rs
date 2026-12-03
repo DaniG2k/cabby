@@ -169,7 +169,7 @@ fn pending(scope: &RedisScope, stream: &str) -> i64 {
 }
 
 /// regression-for: redis/streamer_test.go#TestStreamerAcksClaims
-/// note: Deviation D-109: a backlog is read 1000 entries at a time. The handler closes the client on the first entry, so the streamer stops after its first read and the pending list holds what that read took (upstream: the whole backlog).
+/// note: Deviation D-109: a backlog is read 1000 entries at a time. The handler closes the client on the first entry, so the streamer stops after its first read and the pending list holds what that read took (upstream: the whole backlog). The first entry's acknowledgement then fails, which ends the batch (D-188; upstream handles the rest of the read without acknowledging it).
 #[test]
 fn deviation_d109_a_backlog_is_read_in_batches() {
     if backend() == Backend::Go {
@@ -191,11 +191,12 @@ fn deviation_d109_a_backlog_is_read_in_batches() {
     let first = received.drain(1, DRAIN);
     assert_eq!(1, first.len(), "the backlog was not read");
     let taken = pending(&scope, &stream);
-    // The rest of what the first read took (Go's handler keeps 10 at a time).
+    // Entries handled after the first: none, the failed acknowledgement
+    // ends the batch (D-188).
     let rest = received.drain(BACKLOG, Duration::from_millis(500));
 
     assert_eq!(1000, taken, "entries the first read took");
-    assert_eq!(999, rest.len(), "entries handled after the first");
+    assert_eq!(0, rest.len(), "entries handled after the first");
 }
 
 /// IDs of `user`'s connections (`CLIENT LIST`).

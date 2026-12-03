@@ -251,8 +251,18 @@ fn read_command(r: &mut impl BufRead) -> Option<Vec<String>> {
 /// master (`None`). Counts the commands it answered.
 pub(super) struct Fake {
     pub(super) addr: SocketAddr,
-    commands: Arc<AtomicUsize>,
-    stalled: Arc<connect::Signal>,
+    seen: Arc<Seen>,
+}
+
+/// What a [`Fake`] has seen, over all its connections.
+#[derive(Default)]
+struct Seen {
+    /// Commands answered.
+    answered: AtomicUsize,
+    /// Set when a command left without an answer, or held, arrives.
+    stalled: connect::Signal,
+    /// Every command received.
+    received: std::sync::Mutex<Vec<Vec<String>>>,
 }
 
 /// What a [`Fake`] answers. Commands are named by their name, or by their
@@ -282,26 +292,30 @@ impl Fake {
     pub(super) fn scripted(script: Script) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let commands = Arc::new(AtomicUsize::new(0));
-        let stalled = Arc::new(connect::Signal::default());
-        let (counter, signal, script) = (commands.clone(), stalled.clone(), Arc::new(script));
+        let seen = Arc::<Seen>::default();
+        let (shared, script) = (seen.clone(), Arc::new(script));
         std::thread::spawn(move || {
             for conn in listener.incoming().flatten() {
-                let (counter, signal, script) = (counter.clone(), signal.clone(), script.clone());
-                std::thread::spawn(move || serve(conn, &script, &counter, &signal));
+                let (seen, script) = (shared.clone(), script.clone());
+                std::thread::spawn(move || serve(conn, &script, &seen));
             }
         });
-        Fake { addr, commands, stalled }
+        Fake { addr, seen }
     }
 
     fn commands(&self) -> usize {
-        self.commands.load(Ordering::SeqCst)
+        self.seen.answered.load(Ordering::SeqCst)
+    }
+
+    /// Whether the command `name` ([`Script`]) has arrived.
+    pub(super) fn received(&self, name: &str) -> bool {
+        self.seen.received.lock().unwrap().iter().any(|args| names(name, args))
     }
 
     /// Waits until a command left without an answer, or held, arrives;
     /// false if `timeout` elapses first.
     pub(super) fn wait_stalled(&self, timeout: Duration) -> bool {
-        self.stalled.wait(timeout)
+        self.seen.stalled.wait(timeout)
     }
 }
 
@@ -311,22 +325,23 @@ fn names(name: &str, args: &[String]) -> bool {
     name.split(' ').all(|word| args.next().is_some_and(|arg| word.eq_ignore_ascii_case(arg)))
 }
 
-fn serve(conn: TcpStream, script: &Script, commands: &AtomicUsize, stalled: &connect::Signal) -> Option<()> {
+fn serve(conn: TcpStream, script: &Script, seen: &Seen) -> Option<()> {
     let mut writer = conn.try_clone().ok()?;
     let mut reader = BufReader::new(conn);
     loop {
         let args = read_command(&mut reader)?;
+        seen.received.lock().unwrap().push(args.clone());
         if script.unanswered.iter().any(|name| names(name, &args)) {
-            stalled.set();
+            seen.stalled.set();
             continue;
         }
         if let Some((name, release)) = &script.held
             && names(name, &args)
         {
-            stalled.set();
+            seen.stalled.set();
             release.wait(Duration::from_secs(10));
         }
-        commands.fetch_add(1, Ordering::SeqCst);
+        seen.answered.fetch_add(1, Ordering::SeqCst);
         if let Some((_, reply)) = script.replies.iter().find(|(name, _)| names(name, &args)) {
             writer.write_all(reply.as_bytes()).ok()?;
             continue;

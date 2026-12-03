@@ -159,36 +159,38 @@ impl Streamer {
         let block = Duration::from_millis(inner.block_ms.max(0) as u64);
         inner.finished.wait(block + SHUTDOWN_GRACE);
 
-        let cmd = redis::cmd("XGROUP")
-            .arg("DELCONSUMER")
-            .arg(&inner.stream)
-            .arg(&inner.group)
-            .arg(&inner.consumer)
-            .to_owned();
-        let c = Arc::clone(&client);
-        let spec = inner.blocks_without_limit().then(|| inner.spec.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        // Redis runs a connection's commands in order, and a read that
+        // blocks without a limit waits until an entry arrives: its connection
+        // is closed first, which ends the read on Redis' side (an entry it
+        // took is pending then), and another connection removes the consumer.
+        let (reading, spec) = if inner.blocks_without_limit() {
+            client.closed.store(true, Ordering::SeqCst);
+            inner.client.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(client);
+            (None, inner.spec.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        } else {
+            (Some(client), None)
+        };
+        let consumer = inner.consumer_commands();
+        let c = reading.clone();
         let remove = async move {
-            match spec.flatten() {
-                // Redis runs the connection's commands in order, and the read
-                // it was given waits until an entry arrives: another
-                // connection removes the consumer.
-                Some(spec) => {
-                    let mut conn = spec.commands(Some(SHUTDOWN_GRACE)).await?;
-                    cmd.query_async::<Value>(&mut conn).await
-                }
-                None => c.query(&cmd).await,
-            }
+            let conn = match (c, spec) {
+                (Some(c), _) if c.closed.load(Ordering::SeqCst) => return Err(closed_error()),
+                (Some(c), _) => c.conn.clone(),
+                (None, Some(spec)) => spec.commands(Some(SHUTDOWN_GRACE)).await?,
+                (None, None) => return Err(closed_error()),
+            };
+            consumer.remove(conn).await
         };
         match connect::wait_on(SHUTDOWN_GRACE, remove) {
-            Some(Ok(_)) => {}
+            Some(Ok(true)) => {}
+            Some(Ok(false)) => log_info!(inner.log, "entries are pending for the Redis stream consumer: kept"),
             Some(Err(e)) => log_error!(inner.log, "failed to remove Redis stream consumer", "error" => e.to_string()),
             None => log_error!(inner.log, "failed to remove Redis stream consumer", "error" => "timeout"),
         }
 
-        client.closed.store(true, Ordering::SeqCst);
-        if inner.blocks_without_limit() {
-            // Closes the connection, which ends the read on Redis' side.
-            inner.client.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(client) = reading {
+            client.closed.store(true, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -215,7 +217,36 @@ impl Drop for Streamer {
     }
 }
 
+/// The commands that remove the consumer at shutdown.
+struct ConsumerCommands {
+    pending: Cmd,
+    remove: Cmd,
+}
+
+impl ConsumerCommands {
+    /// Removes the consumer from the group unless entries are pending for
+    /// it: removing it would leave them to no consumer, since only entries
+    /// pending for a consumer of the group can be claimed. A consumer kept
+    /// holds them until another claims them (D-188). True when removed.
+    async fn remove(self, mut conn: Commands) -> RedisResult<bool> {
+        let pending: Value = self.pending.query_async(&mut conn).await?;
+        if !matches!(&pending, Value::Array(entries) if entries.is_empty()) {
+            return Ok(false);
+        }
+        self.remove.query_async::<Value>(&mut conn).await?;
+        Ok(true)
+    }
+}
+
 impl Inner {
+    fn consumer_commands(&self) -> ConsumerCommands {
+        let (stream, group, consumer) = (&self.stream, &self.group, &self.consumer);
+        ConsumerCommands {
+            pending: redis::cmd("XPENDING").arg(stream).arg(group).arg("-").arg("+").arg(1).arg(consumer).to_owned(),
+            remove: redis::cmd("XGROUP").arg("DELCONSUMER").arg(stream).arg(group).arg(consumer).to_owned(),
+        }
+    }
+
     fn current_client(&self) -> Option<Arc<Client>> {
         self.client.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -299,8 +330,7 @@ impl Inner {
             let client = match connected {
                 Ok(c) => c,
                 Err(e) => {
-                    log_error!(self.log, "failed to connect to Redis", "error" => e.to_string());
-                    if self.maybe_reconnect(&mut retries).await {
+                    if self.reconnects_after("failed to connect to Redis", &e, &mut retries).await {
                         continue 'connect;
                     }
                     return;
@@ -322,18 +352,16 @@ impl Inner {
                 .to_owned();
             let creating = self.bounded(&client, client.query(&create));
             let Some(created) = self.until_shutdown(creating).await else { continue 'connect };
-            if let Err(e) = created {
-                // Upstream only reacts to Redis (server) errors here.
-                if e.kind() != redis::ErrorKind::Io && e.code().is_some() {
-                    if e.code() == Some("BUSYGROUP") {
-                        log_debug!(self.log, "Redis consumer group already exists");
-                    } else {
-                        log_error!(self.log, "failed to create consumer group", "error" => e.to_string());
-                        if self.maybe_reconnect(&mut retries).await {
-                            continue 'connect;
-                        }
-                        return;
+            match created {
+                Ok(_) => {}
+                Err(e) if e.code() == Some("BUSYGROUP") => log_debug!(self.log, "Redis consumer group already exists"),
+                // Any other failure, also no answer in time, leaves the group
+                // unconfirmed (D-188).
+                Err(e) => {
+                    if self.reconnects_after("failed to create consumer group", &e, &mut retries).await {
+                        continue 'connect;
                     }
+                    return;
                 }
             }
 
@@ -357,8 +385,7 @@ impl Inner {
                     // consumer's.
                     match self.bounded(&client, self.autoclaim(&client, &claim_from)).await {
                         Err(e) => {
-                            log_error!(self.log, "failed to claim from Redis stream", "error" => e.to_string());
-                            if self.maybe_reconnect(&mut retries).await {
+                            if self.reconnects_after("failed to claim from Redis stream", &e, &mut retries).await {
                                 continue 'connect;
                             }
                             return;
@@ -368,7 +395,12 @@ impl Inner {
                             claim_from = next;
                             if !reclaimed.is_empty() {
                                 log_debug!(self.log, "reclaimed messages", "size" => reclaimed.len());
-                                self.handle_range(&client, reclaimed).await;
+                                if let Err(e) = self.handle_range(&client, reclaimed).await {
+                                    if self.reconnects_after("failed to ack message", &e, &mut retries).await {
+                                        continue 'connect;
+                                    }
+                                    return;
+                                }
                             }
                         }
                     }
@@ -379,15 +411,19 @@ impl Inner {
                 let Some(read) = self.until_shutdown(self.read(&client)).await else { continue };
                 match read {
                     Err(e) => {
-                        log_error!(self.log, "failed to read from Redis stream", "error" => e.to_string());
-                        if self.maybe_reconnect(&mut retries).await {
+                        if self.reconnects_after("failed to read from Redis stream", &e, &mut retries).await {
                             continue 'connect;
                         }
                         return;
                     }
                     Ok(messages) => {
                         retries.failures = 0;
-                        self.handle_range(&client, messages).await;
+                        if let Err(e) = self.handle_range(&client, messages).await {
+                            if self.reconnects_after("failed to ack message", &e, &mut retries).await {
+                                continue 'connect;
+                            }
+                            return;
+                        }
                     }
                 }
             }
@@ -430,7 +466,12 @@ impl Inner {
             .to_owned()
     }
 
-    async fn handle_range(&self, client: &Client, messages: Vec<Entry>) {
+    /// Handles `messages` and acknowledges each handled one. An
+    /// acknowledgement that doesn't reach Redis, or gets no answer in time,
+    /// ends the batch with its error (D-188): the connection is not to be
+    /// used further, and the entries not handled stay pending, to be claimed
+    /// again. An error reply is logged.
+    async fn handle_range(&self, client: &Client, messages: Vec<Entry>) -> RedisResult<()> {
         for (id, fields) in messages {
             log_debug!(self.log, "received message");
             match (self.handler)(fields) {
@@ -439,17 +480,12 @@ impl Inner {
                     pipe.cmd("XACK").arg(&self.stream).arg(&self.group).arg(&id);
                     pipe.cmd("XDEL").arg(&self.stream).arg(&id);
                     self.failing.lock().unwrap_or_else(|e| e.into_inner()).handled(&id);
-                    // Not cut short by shutdown: shutdown removes the
-                    // consumer, and with it the entries it has not
-                    // acknowledged, which no other consumer can claim then.
-                    // The reader acknowledges the entries it has read first.
-                    match self.bounded(client, client.query_pipeline(&pipe)).await {
-                        Ok(replies) => {
-                            if let Some(Value::ServerError(e)) = replies.first() {
-                                log_error!(self.log, "failed to ack message", "error" => e.to_string());
-                            }
-                        }
-                        Err(e) => log_error!(self.log, "failed to ack message", "error" => e.to_string()),
+                    // Not cut short by shutdown: the reader acknowledges the
+                    // entries it has read before it stops, so that shutdown
+                    // can remove the consumer (D-188).
+                    let replies = self.bounded(client, client.query_pipeline(&pipe)).await?;
+                    if let Some(Value::ServerError(e)) = replies.first() {
+                        log_error!(self.log, "failed to ack message", "error" => e.to_string());
                     }
                 }
                 Err(e) => {
@@ -461,6 +497,13 @@ impl Inner {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Logs `failure` with `error`, then [`Self::maybe_reconnect`].
+    async fn reconnects_after(&self, failure: &str, error: &impl std::fmt::Display, retries: &mut Retries) -> bool {
+        log_error!(self.log, failure, "error" => error.to_string());
+        self.maybe_reconnect(retries).await
     }
 
     /// Upstream `maybeReconnect`: false when the reader must stop (attempts
@@ -718,14 +761,16 @@ mod tests {
     }
 
     /// What a Redis answers a reader: claim passes take `claimed` entries,
-    /// every read gets `read` entries, and the commands named in
-    /// `unanswered` get no answer (see [`Script`]).
+    /// every read gets `read` entries, no entry is pending for the consumer
+    /// at shutdown, and the commands named in `unanswered` get no answer
+    /// (see [`Script`]).
     fn script(unanswered: &'static [&'static str], claimed: usize, read: usize) -> Script {
         let entry = |i: usize| format!("*2\r\n{}*2\r\n{}{}", resp(&format!("{i}-0")), resp("payload"), resp("x"));
         let entries = |n: usize| format!("*{n}\r\n{}", (1..=n).map(entry).collect::<String>());
         let replies = vec![
             ("XAUTOCLAIM", format!("*2\r\n{}{}", resp("0-0"), entries(claimed))),
             ("XREADGROUP", format!("*1\r\n*2\r\n{}{}", resp("s"), entries(read))),
+            ("XPENDING", "*0\r\n".to_owned()),
         ];
         Script { unanswered, replies, ..Script::default() }
     }
@@ -772,25 +817,81 @@ mod tests {
     }
 
     /// With a block time of 0, a command other than the read that Redis
-    /// doesn't answer fails after the write timeout. A group creation is
-    /// then taken as done and the claim pass comes next; a claim pass that
-    /// fails has the reader reconnect (here it may not, and stops); an
-    /// acknowledgement no longer holds the reader. They used to wait for the
-    /// answer without end. Shutdown waits for a claim pass or an
-    /// acknowledgement up to the write timeout (200 ms here) or 5 s,
-    /// whichever is shorter.
+    /// doesn't answer fails after the write timeout, and the reader
+    /// reconnects (here it may not, and stops). They used to wait for the
+    /// answer without end.
     #[test]
     fn commands_of_a_reader_without_a_block_time_time_out() {
-        for unanswered in [&["XGROUP CREATE", "XAUTOCLAIM"][..], &["XAUTOCLAIM"], &["XACK"]] {
+        for unanswered in [&["XGROUP CREATE"][..], &["XAUTOCLAIM"], &["XACK"]] {
             let server = redis_with(unanswered, 1);
             let streamer = reader(&server, "write_timeout=200ms", Arc::new(|_| Ok(())));
             assert!(server.wait_stalled(Duration::from_secs(2)), "{unanswered:?} was not sent");
-            if unanswered.contains(&"XAUTOCLAIM") {
-                let stopped = streamer.inner.finished.wait(Duration::from_secs(2));
-                assert!(stopped, "{unanswered:?}: the reader is still waiting for the answer");
-            }
+            let stopped = streamer.inner.finished.wait(Duration::from_secs(2));
+            assert!(stopped, "{unanswered:?}: the reader goes on as if it had been answered");
             shuts_down_at_once(&streamer, unanswered[0]);
         }
+    }
+
+    /// Pins D-188: a group creation that fails other than with `BUSYGROUP`
+    /// (here, no answer within the write timeout) has the reader reconnect
+    /// (here it may not, and stops) without reporting it ready. It used to
+    /// carry on as if the group existed and report it ready.
+    #[test]
+    fn deviation_d188_a_group_creation_without_an_answer_is_retried() {
+        let server = redis_with(&["XGROUP CREATE"], 1);
+        let streamer = reader(&server, "write_timeout=200ms", Arc::new(|_| Ok(())));
+        assert!(streamer.inner.finished.wait(Duration::from_secs(2)), "the reader carries on");
+        assert!(!streamer.wait_ready(Duration::ZERO), "the reader reported it ready");
+    }
+
+    /// Pins D-188: an acknowledgement that doesn't reach Redis or gets no
+    /// answer ends the batch, and the reader reconnects (here it may not,
+    /// and stops); the entries it hasn't handled stay pending and are
+    /// claimed again. It used to go on with the batch, then read on the same
+    /// connection, which waits without a time limit with a block time of 0.
+    #[test]
+    fn deviation_d188_an_acknowledgement_without_an_answer_ends_the_batch() {
+        let server = redis_with(&["XACK"], 2);
+        let handled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = handled.clone();
+        let handler: StreamHandler = Arc::new(move |_| {
+            h.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let streamer = reader(&server, "write_timeout=200ms", handler);
+        assert!(streamer.inner.finished.wait(Duration::from_secs(2)), "the reader carries on");
+        assert_eq!(1, handled.load(Ordering::SeqCst));
+    }
+
+    /// Pins D-188: shutdown keeps a consumer for which entries are pending,
+    /// since removing it would leave them to no consumer. Here its claim
+    /// pass gets the reply after the write timeout, during the shutdown: the
+    /// entries it claimed are the consumer's, but were not handled.
+    #[test]
+    fn deviation_d188_shutdown_keeps_a_consumer_with_pending_entries() {
+        let release = Arc::new(Signal::default());
+        let mut script = script(&[], 2, 0);
+        let pending = format!("*1\r\n*4\r\n{}{}:2000\r\n:1\r\n", resp("1-0"), resp("c1"));
+        script.replies.insert(0, ("XPENDING", pending));
+        let server = Fake::scripted(Script { held: Some(("XAUTOCLAIM", release.clone())), ..script });
+        let streamer = reader(&server, "write_timeout=200ms", Arc::new(|_| Ok(())));
+        assert!(server.wait_stalled(Duration::from_secs(2)), "XAUTOCLAIM was not sent");
+
+        streamer.shutdown().unwrap();
+        release.set();
+
+        assert!(server.received("XPENDING"), "the pending entries were not looked up");
+        assert!(!server.received("XGROUP DELCONSUMER"), "the consumer was removed");
+    }
+
+    /// A consumer for which no entry is pending is removed at shutdown.
+    #[test]
+    fn shutdown_removes_a_consumer_without_pending_entries() {
+        let server = redis_with(&[], 0);
+        let streamer = reader(&server, "write_timeout=200ms", Arc::new(|_| Ok(())));
+        assert!(streamer.wait_ready(Duration::from_secs(2)));
+        streamer.shutdown().unwrap();
+        assert!(server.received("XGROUP DELCONSUMER"), "the consumer was kept");
     }
 
     /// A reader shut down while its claim pass waits for the reply handles
