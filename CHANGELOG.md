@@ -36,6 +36,10 @@ Differences from the AnyCable Go server are listed by ID in
   The connection that was being restored still leaves the server and lets go of its streams. A
   restore that a remote disconnect closes before the welcome makes no Disconnect call either
   (D-187).
+- A `--metrics_tags` entry without a value (`env` instead of `env:dev`), from the flag,
+  `CABBY_METRICS_TAGS` or `ANYCABLE_METRICS_TAGS`, stopped Cabby with a panic and exit status
+  101. It is now a configuration error, `invalid metrics tag "env" in --metrics_tags: expected
+  key:value`, with exit status 1, like other invalid settings (D-018).
 
 ## [0.6.0] - 2026-12-02
 

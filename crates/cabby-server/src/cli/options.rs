@@ -19,6 +19,8 @@
 use std::io::Write;
 use std::path::PathBuf;
 
+use cabby_core::toml_config::go_quote;
+
 use super::flags::{self, App, Binding, Flag, Setter, Val, env_conflict, env_var_names};
 use super::{CliError, CliOption};
 use crate::config::{Config, EnvMap, StartupNote};
@@ -117,17 +119,22 @@ pub(crate) struct State {
 }
 
 /// Parses `--metrics_tags` (`key:value,key:value`; upstream unexported `parseTags`).
+/// Text after a second `:` in an entry is dropped, as upstream drops it.
 ///
-/// # Panics
+/// # Errors
 ///
-/// On an entry without a `:`, as upstream does (an index out of range there).
-pub fn parse_tags(s: &str) -> std::collections::HashMap<String, String> {
+/// An entry without a `:` (D-018; upstream panics on an index out of range).
+pub fn parse_tags(s: &str) -> Result<std::collections::HashMap<String, String>, CliError> {
     s.split(',')
         .map(|tag| {
             let mut parts = tag.split(':');
-            let key = parts.next().unwrap_or_default();
-            let value = parts.next().unwrap_or_else(|| panic!("invalid metrics tag {tag:?}: expected key:value"));
-            (key.to_owned(), value.to_owned())
+            match (parts.next(), parts.next()) {
+                (Some(key), Some(value)) => Ok((key.to_owned(), value.to_owned())),
+                _ => Err(CliError(format!(
+                    "invalid metrics tag {} in --metrics_tags: expected key:value",
+                    go_quote(tag)
+                ))),
+            }
         })
         .collect()
 }
@@ -287,7 +294,7 @@ pub fn new_config_from_cli_with(
     flags::run_actions(&flags, &parsed, &mut state);
 
     let print_config = state.print_config;
-    let mut c = finalize(state, &mut emit);
+    let mut c = finalize(state, &mut emit)?;
     c.startup_notes.splice(0..0, file_notes.into_iter().chain(env_notes));
 
     // TTLs beyond a year would overflow duration arithmetic (AnyCable 1.6.22).
@@ -354,7 +361,7 @@ fn split(s: &str, sep: char) -> Vec<String> {
 }
 
 /// The settings computed from others once every source has been read.
-fn finalize(state: State, emit: &mut dyn FnMut(&str)) -> Config {
+fn finalize(state: State, emit: &mut dyn FnMut(&str)) -> Result<Config, CliError> {
     let State {
         mut c,
         cookie_filter,
@@ -397,7 +404,7 @@ fn finalize(state: State, emit: &mut dyn FnMut(&str)) -> Config {
     }
 
     if !mtags.is_empty() {
-        c.metrics.tags = parse_tags(&mtags);
+        c.metrics.tags = parse_tags(&mtags)?;
     }
 
     if c.metrics.log_interval > 0 {
@@ -639,7 +646,7 @@ fn finalize(state: State, emit: &mut dyn FnMut(&str)) -> Config {
         c.http_broadcast.secret_base.clear();
     }
 
-    c
+    Ok(c)
 }
 
 // --- Flag definitions -----------------------------------------------------------
@@ -2127,18 +2134,46 @@ mod tests {
         assert_eq!(res.unwrap().0.api.port, 0);
     }
 
-    /// Pins D-018: a tag without a value stops the program with a message.
+    /// Pins D-018: a tag without a value, from the flag or either variable, is
+    /// a configuration error naming the tag, not a panic.
     #[test]
-    #[should_panic(expected = "invalid metrics tag \"env\": expected key:value")]
-    fn deviation_d018_malformed_metrics_tag_panics_with_a_message() {
-        parse_tags("env");
+    fn deviation_d018_malformed_metrics_tag_is_a_configuration_error() {
+        let error = |tag: &str| format!("invalid metrics tag {tag} in --metrics_tags: expected key:value");
+        assert_eq!(parse_tags("env").unwrap_err().0, error("\"env\""));
+        assert_eq!(parse_tags("env:dev,").unwrap_err().0, error("\"\""));
+        for (args, env) in [
+            (&["--metrics_tags=env:dev,rev"][..], &[][..]),
+            (&[], &[("CABBY_METRICS_TAGS", "env:dev,rev")]),
+            (&[], &[("ANYCABLE_METRICS_TAGS", "env:dev,rev")]),
+        ] {
+            let (res, out) = run(args, env);
+            assert_eq!(res.unwrap_err().0, error("\"rev\""), "{args:?} {env:?}");
+            assert_eq!(out, "", "no usage text for a value that parses as a string");
+        }
     }
 
     #[test]
     fn tags() {
-        let tags = parse_tags("env:dev,rev:1.1");
+        let tags = parse_tags("env:dev,rev:1.1,extra:a:b").unwrap();
         assert_eq!(tags.get("env").map(String::as_str), Some("dev"));
         assert_eq!(tags.get("rev").map(String::as_str), Some("1.1"));
+        assert_eq!(tags.get("extra").map(String::as_str), Some("a"), "text after a second `:` is dropped");
+        let (res, _) = run(&[], &[("CABBY_METRICS_TAGS", "env:dev")]);
+        assert_eq!(res.unwrap().0.metrics.tags, parse_tags("env:dev").unwrap());
+    }
+
+    /// `[metrics.tags]` is a table: its entries are taken as they are, and a
+    /// string in its place is a file error, not a panic.
+    #[test]
+    fn metrics_tags_from_the_configuration_file() {
+        let table = config_file("metrics-tags", "[metrics.tags]\nenv = \"dev\"\n");
+        assert_eq!(run_file(&table, &[], &[]).unwrap().0.metrics.tags, parse_tags("env:dev").unwrap());
+        let (c, _) = run_file(&table, &["--metrics_tags=rev:1"], &[]).unwrap();
+        assert_eq!(c.metrics.tags, parse_tags("rev:1").unwrap(), "the flag replaces the file's tags");
+        let string = config_file("metrics-tags-string", "[metrics]\ntags = \"env\"\n");
+        assert!(run_file(&string, &[], &[]).is_err());
+        std::fs::remove_file(&table).unwrap();
+        std::fs::remove_file(&string).unwrap();
     }
 
     #[test]

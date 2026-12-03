@@ -124,7 +124,7 @@ pub fn session_options_from_params(target: &str) -> usize {
 /// `NewConfigFromCLI` with `--metrics_tags=<s>` sets `Metrics.Tags = parseTags(s)`.
 pub fn parse_tags(s: &str) -> HashMap<String, String> {
     match backend() {
-        Backend::Rust => rs::parse_tags(s),
+        Backend::Rust => rs::parse_tags(s).unwrap_or_else(|e| panic!("parseTags failed: {e}")),
         Backend::Go => {
             let flag = format!("--metrics_tags={s}");
             let run = new_config_from_cli(&["", "--ignore-config-path", &flag], &BTreeMap::new(), &[]);
