@@ -10,6 +10,32 @@ Differences from the AnyCable Go server are listed by ID in
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** CORS responses allow credentials only for origins that `allowed_origins` (or the
+  API's `cors_hosts`) names. An origin allowed through an entry `*` or `https://*` gets
+  `Access-Control-Allow-Origin` with its origin, as before, but no
+  `Access-Control-Allow-Credentials: true`, so a page there that asks for credentials cannot read
+  the responses of SSE, Durable Streams, the HTTP broadcast endpoint, the API and the Pusher REST
+  API (its browser may still send a simple request, such as a GET, with cookies; a request that
+  needs a preflight is not sent). With the setting empty, responses keep
+  `Access-Control-Allow-Origin: *` and no longer carry `Access-Control-Allow-Credentials`; a
+  browser never lets a page that asked for credentials read a `*` answer, so nothing changes for
+  pages there. An origin that an entry names (`app.example.com`, `*.example.com`,
+  `https://app.example.com`) keeps `Access-Control-Allow-Credentials: true`, also when the list
+  has a `*` entry too. The startup warning about every origin being allowed now names these
+  endpoints as well (D-189, [`docs/configuration.md`](docs/configuration.md#allowed-origins)).
+
+  Who is affected: pages on another origin that call these endpoints with credentials
+  (`EventSource` with `withCredentials: true`, `fetch` with `credentials: "include"`) and read the
+  responses while the setting has a `*` or `https://*` entry. List those pages' origins instead,
+  for example `--allowed_origins=https://app.example.com` (or
+  `cors_hosts = "https://app.example.com"` under `[api]`). Requests without credentials work as
+  before.
+- **Breaking (Rust embedding API):** `cabby_server::cli::parse_tags` returns
+  `Result<HashMap<String, String>, CliError>` instead of the map, with the error above for an
+  entry without a value.
+
 ### Fixed
 
 - Opening a connection to a Redis Cluster gives up after three dial timeouts (`dial_timeout` in
@@ -40,34 +66,6 @@ Differences from the AnyCable Go server are listed by ID in
   `CABBY_METRICS_TAGS` or `ANYCABLE_METRICS_TAGS`, stopped Cabby with a panic and exit status
   101. It is now a configuration error, `invalid metrics tag "env" in --metrics_tags: expected
   key:value`, with exit status 1, like other invalid settings (D-018).
-- **Breaking (Rust embedding API):** `cabby_server::cli::parse_tags` returns
-  `Result<HashMap<String, String>, CliError>` instead of the map, with the error above for an
-  entry without a value.
-### Changed
-
-- **Breaking:** CORS responses allow credentials only for origins that `allowed_origins` (or the
-  API's `cors_hosts`) names. An origin allowed through an entry `*` or `https://*` gets
-  `Access-Control-Allow-Origin` with its origin, as before, but no
-  `Access-Control-Allow-Credentials: true`, so a page there that asks for credentials cannot read
-  the responses of SSE, Durable Streams, the HTTP broadcast endpoint, the API and the Pusher REST
-  API (its browser may still send a simple request, such as a GET, with cookies; a request that
-  needs a preflight is not sent). With the setting empty, responses keep
-  `Access-Control-Allow-Origin: *` and no longer carry `Access-Control-Allow-Credentials`; a
-  browser never lets a page that asked for credentials read a `*` answer, so nothing changes for
-  pages there. An origin that an entry names (`app.example.com`, `*.example.com`,
-  `https://app.example.com`) keeps `Access-Control-Allow-Credentials: true`, also when the list
-  has a `*` entry too. The startup warning about every origin being allowed now names these
-  endpoints as well (D-189, [`docs/configuration.md`](docs/configuration.md#allowed-origins)).
-
-  Who is affected: pages on another origin that call these endpoints with credentials
-  (`EventSource` with `withCredentials: true`, `fetch` with `credentials: "include"`) and read the
-  responses while the setting has a `*` or `https://*` entry. List those pages' origins instead,
-  for example `--allowed_origins=https://app.example.com` (or
-  `cors_hosts = "https://app.example.com"` under `[api]`). Requests without credentials work as
-  before.
-
-### Fixed
-
 - A request whose `Host` header is not `host[:port]` (such as `Host: a b`, `Host: example.com/path`
   or a port that is not a number up to 65535) is answered `400 Bad Request: malformed Host header`
   and its connection closed, on every listener and before any endpoint sees it. Before, the value
