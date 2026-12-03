@@ -371,6 +371,10 @@ fn names(name: &str, args: &[String]) -> bool {
 }
 
 fn serve(conn: TcpStream, script: &Script, seen: &Seen) -> Option<()> {
+    // As Redis does on every client connection. Replies are written one per
+    // command: without it, the second reply to a pipeline waits for the
+    // client's TCP acknowledgement of the first, which Linux delays by 40 ms.
+    conn.set_nodelay(true).ok()?;
     let mut writer = conn.try_clone().ok()?;
     let mut reader = BufReader::new(conn);
     loop {
