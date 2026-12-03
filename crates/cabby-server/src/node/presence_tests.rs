@@ -33,10 +33,17 @@ const STREAM: &str = "room";
 
 /// Every subscription streams from [`STREAM`] and, except on a channel named
 /// `plain...`, enables presence on it; the answer to a channel named
-/// `joined...` also joins the session to presence as `1`. A perform answers
-/// with the presence event its data names: `{"join":{"id":...,"info":...}}`
-/// or `{"leave":"<id>"}`.
+/// `joined...` also joins the session to presence as `1`, and so does the
+/// answer to a channel named `rejected...`, which rejects the subscription.
+/// Every unsubscribe answer carries the channel state that enables presence.
+/// A perform answers with the presence event its data names:
+/// `{"join":{"id":...,"info":...}}` or `{"leave":"<id>"}`.
 struct App;
+
+/// The channel state that enables presence on [`STREAM`].
+fn presence_enabled() -> StringMap {
+    StringMap::from([(PRESENCE_STREAM_STATE.to_owned(), STREAM.to_owned())])
+}
 
 fn presence_event(script: &Value) -> Option<PresenceEvent> {
     if let Some(join) = script.get("join") {
@@ -64,14 +71,17 @@ impl Controller for App {
         Outcome { result: None, error: Some(ControllerError::new("not used")) }
     }
     fn subscribe(&self, _sid: &str, _env: Option<&SessionEnv>, _ids: &str, channel: &str) -> Outcome<CommandResult> {
-        let presence = channel.starts_with("joined").then(|| json!({"join": {"id": "1", "info": {"name": "one"}}}));
+        let rejected = channel.starts_with("rejected");
+        let presence =
+            (rejected || channel.starts_with("joined")).then(|| json!({"join": {"id": "1", "info": {"name": "one"}}}));
+        let (status, reply) =
+            if rejected { (Status::Failure, "reject_subscription") } else { (Status::Success, "confirm_subscription") };
         Outcome {
             result: Some(CommandResult {
-                status: Status::Success,
+                status,
                 streams: vec![STREAM.into()],
-                transmissions: vec![json!({"type": "confirm_subscription", "identifier": channel}).to_string()],
-                istate: (!channel.starts_with("plain"))
-                    .then(|| StringMap::from([(PRESENCE_STREAM_STATE.to_owned(), STREAM.to_owned())])),
+                transmissions: vec![json!({"type": reply, "identifier": channel}).to_string()],
+                istate: (!channel.starts_with("plain")).then(presence_enabled),
                 presence: presence.as_ref().and_then(presence_event),
                 ..Default::default()
             }),
@@ -79,7 +89,14 @@ impl Controller for App {
         }
     }
     fn unsubscribe(&self, _sid: &str, _env: Option<&SessionEnv>, _ids: &str, _ch: &str) -> Outcome<CommandResult> {
-        Outcome { result: Some(CommandResult { status: Status::Success, ..Default::default() }), error: None }
+        Outcome {
+            result: Some(CommandResult {
+                status: Status::Success,
+                istate: Some(presence_enabled()),
+                ..Default::default()
+            }),
+            error: None,
+        }
     }
     fn perform(
         &self,
@@ -269,6 +286,11 @@ fn left(id: &str) -> Value {
     json!({"type": "leave", "id": id})
 }
 
+/// The session's state for the channel `id`, if it has any.
+fn channel_state(s: &Session, id: &str) -> Option<StringMap> {
+    s.get_env().channel_states.and_then(|mut states| states.remove(id))
+}
+
 fn refused(res: Result<(), NodeError>) -> String {
     let err = res.expect_err("refused").0;
     assert!(err.contains("presence is set by the application"), "{err}");
@@ -447,6 +469,39 @@ fn an_application_join_over_its_own_join_with_another_id_changes_nothing() {
     rig.mark("joined again");
     assert_eq!(Vec::<Value>::new(), presence_before(&observer_rx, "joined again"));
     assert_eq!(vec![("1".to_owned(), Some(json!({"name": "one"})))], rig.members());
+}
+
+/// A rejected subscription keeps nothing of its answer but the rejection:
+/// the channel state and the join it carries change neither the session's
+/// state nor the presence set.
+#[test]
+fn a_rejected_subscription_keeps_no_channel_state_or_presence() {
+    let rig = rig();
+    let (observer, observer_rx) = rig.session("observer");
+    rig.subscribe(&observer, "enabled");
+    let (client, client_rx) = rig.session("client");
+    rig.subscribe(&client, "rejected");
+
+    let rejection: Value = serde_json::from_str(&client_rx.recv_timeout(DEADLINE).expect("a frame")).expect("JSON");
+    assert_eq!(json!({"type": "reject_subscription", "identifier": "rejected"}), rejection);
+    assert!(!client.subscriptions().has_channel("rejected"));
+    assert_eq!(None, channel_state(&client, "rejected"));
+    assert_eq!(Vec::<(String, Option<Value>)>::new(), rig.members());
+    rig.mark("after-subscribe");
+    assert_eq!(Vec::<Value>::new(), presence_before(&observer_rx, "after-subscribe"));
+}
+
+/// Unsubscribing ends the channel's state: none is left for the channel,
+/// whatever state the answer carries.
+#[test]
+fn unsubscribing_leaves_no_channel_state() {
+    let rig = rig();
+    let (client, _rx) = rig.session("client");
+    rig.subscribe(&client, "enabled");
+    assert_eq!(Some(presence_enabled()), channel_state(&client, "enabled"));
+
+    rig.unsubscribe(&client, "enabled");
+    assert_eq!(None, channel_state(&client, "enabled"));
 }
 
 /// The subscription keeps presence set by the application only until it ends:

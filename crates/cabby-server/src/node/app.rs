@@ -1354,7 +1354,7 @@ impl Node {
         let _hold = (confirmed && (msg.history.since > 0 || !msg.history.streams.is_empty())).then(|| s.hold_live(id));
 
         if let Some(res) = &result {
-            self.handle_command_reply(s, msg, res);
+            self.handle_command_reply(s, msg, res, confirmed);
             self.mark_disconnectable(s, res.disconnect_interest);
         }
 
@@ -1447,8 +1447,10 @@ impl Node {
             }
         }
 
+        // The answer's channel state and presence are for a subscription the
+        // session keeps: one whose unsubscribe failed.
         if let Some(res) = &result {
-            self.handle_command_reply(s, msg, res);
+            self.handle_command_reply(s, msg, res, error.is_some());
         }
 
         // The closed session needs its channels to correctly unsubscribe pub/sub on disconnect
@@ -1508,7 +1510,7 @@ impl Node {
         }
 
         if let Some(res) = &result
-            && self.handle_command_reply(s, msg, res)
+            && self.handle_command_reply(s, msg, res, true)
         {
             self.commit_session(s);
         }
@@ -1906,9 +1908,17 @@ impl Node {
 
     /// Applies a command result: stream changes (under the session's
     /// registration lock), channel and connection state, broadcasts,
-    /// transmissions and presence. Returns whether any cached state changed
-    /// (upstream unexported `handleCommandReply`).
-    fn handle_command_reply(&self, s: &Arc<Session>, msg: &Message, reply: &CommandResult) -> bool {
+    /// transmissions and presence. The channel state and presence apply only
+    /// when the session `holds_channel` after the command: a rejected
+    /// subscription, or one the command ended, keeps neither. Returns whether
+    /// any cached state changed (upstream unexported `handleCommandReply`).
+    fn handle_command_reply(
+        &self,
+        s: &Arc<Session>,
+        msg: &Message,
+        reply: &CommandResult,
+        holds_channel: bool,
+    ) -> bool {
         let id = &msg.identifier;
         let mut dirty = false;
         // The application may list streams in a reply that is not a success (a
@@ -1951,7 +1961,7 @@ impl Node {
         }
 
         if !closed {
-            if let Some(istate) = &reply.istate {
+            if let Some(istate) = reply.istate.as_ref().filter(|_| holds_channel) {
                 dirty = true;
                 s.update_env(&mut |env| env.merge_channel_state(id, istate));
             }
@@ -1962,7 +1972,9 @@ impl Node {
 
             // A session that closed meanwhile (the wait above) joins no
             // presence: no member for a session gone. A leave still goes.
-            if let Some(presence) = reply.presence.as_ref().filter(|p| p.kind != PRESENCE_JOIN_TYPE || !s.is_closed()) {
+            if let Some(presence) =
+                reply.presence.as_ref().filter(|p| holds_channel && (p.kind != PRESENCE_JOIN_TYPE || !s.is_closed()))
+            {
                 // An answer's join, accepted by the broker or not, gives the
                 // subscription's presence to the application; the first one
                 // replaces what the client set.

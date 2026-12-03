@@ -24,6 +24,11 @@ Differences from the AnyCable Go server are listed by ID in
   up to the write timeout or 5 s, whichever is shorter, so that the entries the reader has taken
   are handled first; before, a Redis that stopped answering kept the reader waiting without a
   time limit after the shutdown, which gave up after 5 s.
+- An answer that rejects a subscription no longer changes the session's channel state or presence:
+  the channel state and the presence join it carried were kept, so later calls to the application
+  and the session cache carried state for a channel the session was not subscribed to, and the
+  session could join presence there. The answer to an unsubscribe no longer leaves channel state
+  behind for the channel it ends (D-186).
 
 ## [0.6.0] - 2026-12-02
 
