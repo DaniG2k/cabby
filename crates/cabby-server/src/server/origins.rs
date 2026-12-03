@@ -88,27 +88,47 @@ impl AllowedOrigins {
     /// Whether pages on every site are allowed: the setting is empty, or an
     /// entry's host is `*` (`*`, `https://*`).
     pub fn allows_every_site(&self) -> bool {
-        self.entries.as_ref().is_none_or(|entries| {
-            entries.iter().any(|entry| match entry {
-                Entry::Host(host) | Entry::Origin { name: host, .. } => matches!(host.wildcard, Wildcard::Any),
-            })
-        })
+        self.entries.as_ref().is_none_or(|entries| entries.iter().any(Entry::every_site))
     }
 
     /// Whether an `Origin` header value (empty when absent) is allowed.
     pub fn allows(&self, origin: &str) -> bool {
+        self.allowed(origin) != OriginMatch::Denied
+    }
+
+    /// How an `Origin` header value (empty when absent) is allowed: an entry
+    /// that names it wins over one whose host is `*`.
+    pub(crate) fn allowed(&self, origin: &str) -> OriginMatch {
         let Some(entries) = &self.entries else {
-            return true;
+            return OriginMatch::EverySite;
         };
         if entries.is_empty() {
-            return false;
+            return OriginMatch::Denied;
         }
         let origin = lowercase(origin);
         let Some(origin) = OriginParts::parse(&origin) else {
-            return false;
+            return OriginMatch::Denied;
         };
-        entries.iter().any(|entry| entry.matches(&origin))
+        let mut allowed = OriginMatch::Denied;
+        for entry in entries.iter().filter(|entry| entry.matches(&origin)) {
+            if !entry.every_site() {
+                return OriginMatch::Listed;
+            }
+            allowed = OriginMatch::EverySite;
+        }
+        allowed
     }
+}
+
+/// How [`AllowedOrigins::allowed`] allows an origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OriginMatch {
+    /// No entry matches.
+    Denied,
+    /// The setting is empty, or only entries whose host is `*` match.
+    EverySite,
+    /// An entry that names the origin's host or domain matches.
+    Listed,
 }
 
 /// Lower-cases as the entries are (`str::to_lowercase`), without copying a
@@ -167,6 +187,17 @@ impl Entry {
             Some(port) => port.parse().map_err(|_| EntryProblem::InvalidHost)?,
         };
         Ok(Some(Self::Origin { scheme, name: HostPattern::new(name), port }))
+    }
+
+    fn host(&self) -> &HostPattern {
+        match self {
+            Self::Host(host) | Self::Origin { name: host, .. } => host,
+        }
+    }
+
+    /// Whether the entry's host is `*`: it names no site.
+    fn every_site(&self) -> bool {
+        matches!(self.host().wildcard, Wildcard::Any)
     }
 
     fn matches(&self, origin: &OriginParts<'_>) -> bool {
@@ -335,6 +366,35 @@ mod tests {
         }
         for limited in ["example.com", "*.example.com", "*example.com", "https://app.example.com", "ftp://x", ","] {
             assert!(!AllowedOrigins::new(limited).allows_every_site(), "{limited:?}");
+        }
+    }
+
+    /// Pins D-189: an origin an entry names (a host, a domain pattern, a full
+    /// origin) is listed; one only an entry whose host is `*` matches is
+    /// allowed as every site is, as is any origin by an empty setting.
+    #[test]
+    fn deviation_d189_tells_listed_origins_from_every_site() {
+        use OriginMatch::*;
+        for (setting, origin, want) in [
+            ("", "https://app.example.com", EverySite),
+            ("*", "https://app.example.com", EverySite),
+            ("https://*", "https://app.example.com", EverySite),
+            ("http://*:8080", "http://app.example.com:8080", EverySite),
+            ("https://*", "http://app.example.com", Denied),
+            ("app.example.com", "https://app.example.com", Listed),
+            ("*.example.com", "https://app.example.com", Listed),
+            ("*example.com", "https://example.com", Listed),
+            ("https://app.example.com", "https://app.example.com", Listed),
+            ("https://app.example.com", "https://other.example.net", Denied),
+            ("*, https://app.example.com", "https://app.example.com", Listed),
+            ("https://app.example.com, *", "https://app.example.com", Listed),
+            ("https://app.example.com, *", "https://other.example.net", EverySite),
+            ("*", "null", Denied),
+            (",", "https://app.example.com", Denied),
+        ] {
+            let matcher = AllowedOrigins::new(setting);
+            assert_eq!(want, matcher.allowed(origin), "{setting:?} {origin:?}");
+            assert_eq!(want != Denied, matcher.allows(origin), "{setting:?} {origin:?}");
         }
     }
 

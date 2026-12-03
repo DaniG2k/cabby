@@ -2139,6 +2139,15 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         }
     }
 
+    /// Pins D-189 on Durable Streams (CORS hosts from `allowed_origins`).
+    #[test]
+    fn deviation_d189_cors_credentials_only_for_listed_origins() {
+        crate::server::tests::support::assert_cors_credentials_only_for_listed_origins("/ds/s1", |origins| {
+            let endpoint = Served::with_config(None, |conf| conf.allowed_origins = origins.to_owned());
+            (endpoint.addr, endpoint)
+        });
+    }
+
     /// Pins D-145: a read from an offset is a history request, counted with
     /// the messages it returns (none for a `304`); one the broker cannot serve
     /// (an unknown epoch, answered `410`) is rejected. A `now` read and a

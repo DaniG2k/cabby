@@ -137,10 +137,19 @@ fn deviation_d030_null_event_body_is_unprocessable() {
 /// The REST API on a server bound to port 0, with a handler recording
 /// broadcasts, whose body reads may take `body_timeout`.
 fn served_api(body_timeout: std::time::Duration) -> (Config, Arc<HttpServer>, SocketAddr, Arc<RecordedBroadcasts>) {
+    served_api_with(body_timeout, |_| {})
+}
+
+/// [`served_api`] with the settings changed by `configure`.
+fn served_api_with(
+    body_timeout: std::time::Duration,
+    configure: impl FnOnce(&mut Config),
+) -> (Config, Arc<HttpServer>, SocketAddr, Arc<RecordedBroadcasts>) {
     let mut conf = Config::new();
     conf.app_id = "app".into();
     conf.app_key = "key".into();
     conf.secret = "secret".into();
+    configure(&mut conf);
     let broker =
         Arc::new(core_broker::Memory::new(None, None, &core_broker::Config::new(), Arc::new(core_broker::SystemClock)));
     let recorded = Arc::new(RecordedBroadcasts::default());
@@ -150,6 +159,18 @@ fn served_api(body_timeout: std::time::Duration) -> (Config, Arc<HttpServer>, So
     server.setup_handler(&conf.api_path(), Arc::new(api).into_handler());
     let addr = start(&server);
     (conf, server, addr, recorded)
+}
+
+/// Pins D-189 on the Pusher REST API (`--http_broadcast_cors`).
+#[test]
+fn deviation_d189_cors_credentials_only_for_listed_origins() {
+    crate::server::tests::support::assert_cors_credentials_only_for_listed_origins("/apps/app/events", |hosts| {
+        let (_, server, addr, _) = served_api_with(crate::server::BODY_READ_TIMEOUT, |conf| {
+            conf.add_cors_headers = true;
+            conf.cors_hosts = hosts.to_owned();
+        });
+        (addr, crate::server::tests::support::ServerGuard(server))
+    });
 }
 
 /// D-150 on the Pusher REST API's server.

@@ -9,7 +9,7 @@ use cabby_core::gourl;
 use cabby_core::logger::LogFilter;
 use cabby_core::utils::nanoid;
 
-use super::{AllowedOrigins, ConnInfo};
+use super::{AllowedOrigins, ConnInfo, OriginMatch};
 
 /// The parts of an incoming HTTP request the server inspects.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -393,6 +393,9 @@ pub const CORS_ALLOW_HEADERS: &str =
     "Origin, X-Requested-With, X-Request-ID, Content-Type, Accept, X-CSRF-Token, Authorization";
 
 /// Upstream `WriteCORSHeaders`: an empty setting allows any origin.
+/// Credentials are allowed only for an origin an entry names (D-189): an
+/// origin allowed through `*` (or an empty setting) is answered as for
+/// requests without cookies or authorization.
 pub fn write_cors_headers(headers: &mut http::HeaderMap, origin: &str, origins: &AllowedOrigins) {
     use http::HeaderValue;
     use http::header::{
@@ -400,18 +403,21 @@ pub fn write_cors_headers(headers: &mut http::HeaderMap, origin: &str, origins: 
         ACCESS_CONTROL_ALLOW_ORIGIN, VARY,
     };
 
+    let allowed = origins.allowed(origin);
     if origins.allows_any() {
         headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     } else {
         headers.append(VARY, HeaderValue::from_static("Origin"));
-        if origins.allows(origin)
+        if allowed != OriginMatch::Denied
             && let Ok(value) = HeaderValue::from_str(&origin.to_lowercase())
         {
             headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, value);
         }
     }
     headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static(CORS_ALLOW_METHODS));
-    headers.insert(ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
+    if allowed == OriginMatch::Listed {
+        headers.insert(ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
+    }
     headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static(CORS_ALLOW_HEADERS));
 }
 

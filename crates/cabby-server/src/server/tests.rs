@@ -134,6 +134,64 @@ pub(crate) mod support {
         None
     }
 
+    /// CORS settings with, for each, origins and the answer to them: the
+    /// `Access-Control-Allow-Origin` and whether credentials are allowed (D-189).
+    pub(crate) type CorsCase = (&'static str, Option<&'static str>, bool);
+    pub(crate) const CORS_CASES: &[(&str, &[CorsCase])] = &[
+        ("", &[("https://app.example.com", Some("*"), false)]),
+        ("*", &[("https://app.example.com", Some("https://app.example.com"), false)]),
+        (
+            "https://*",
+            &[
+                ("https://app.example.com", Some("https://app.example.com"), false),
+                ("http://app.example.com", None, false),
+            ],
+        ),
+        (
+            "app.example.com",
+            &[
+                ("https://app.example.com", Some("https://app.example.com"), true),
+                ("https://other.example.net", None, false),
+            ],
+        ),
+        ("*.example.com", &[("https://app.example.com", Some("https://app.example.com"), true)]),
+        (
+            "https://app.example.com,*",
+            &[
+                ("https://app.example.com", Some("https://app.example.com"), true),
+                ("https://other.example.net", Some("https://other.example.net"), false),
+            ],
+        ),
+    ];
+
+    /// Pins D-189 on an endpoint at `path`: `serve(setting)` serves it with
+    /// `setting` as its CORS hosts, giving its address and what keeps it
+    /// running, and its preflights answer [`CORS_CASES`].
+    pub(crate) fn assert_cors_credentials_only_for_listed_origins<G>(
+        path: &str,
+        mut serve: impl FnMut(&str) -> (SocketAddr, G),
+    ) {
+        for (setting, cases) in CORS_CASES {
+            let (addr, _running) = serve(setting);
+            for &(origin, allow_origin, credentials) in *cases {
+                let resp = request(addr, &format!("OPTIONS {path} HTTP/1.1\r\nHost: x\r\nOrigin: {origin}"), b"");
+                assert_eq!(200, resp.status, "{path} {setting:?} {origin:?}");
+                assert_eq!(allow_origin, resp.header("access-control-allow-origin"), "{path} {setting:?} {origin:?}");
+                let want = credentials.then_some("true");
+                assert_eq!(want, resp.header("access-control-allow-credentials"), "{path} {setting:?} {origin:?}");
+            }
+        }
+    }
+
+    /// Shuts a server down when dropped.
+    pub(crate) struct ServerGuard(pub Arc<HttpServer>);
+
+    impl Drop for ServerGuard {
+        fn drop(&mut self) {
+            self.0.shutdown();
+        }
+    }
+
     pub(crate) use crate::server::http_server::LARGE_HEAD_BYTES;
 
     /// `prefix` (a request line and headers, without the final blank line)
@@ -422,6 +480,23 @@ fn writes_cors_headers_like_go() {
     let mut denied = ::http::HeaderMap::new();
     write_cors_headers(&mut denied, "http://other.com", &AllowedOrigins::new("example.com"));
     assert!(denied.get("access-control-allow-origin").is_none());
+}
+
+/// Pins D-189: `Access-Control-Allow-Credentials: true` goes only with an
+/// origin an entry names; an origin allowed through `*` (or an empty setting)
+/// is answered without it.
+#[test]
+fn deviation_d189_cors_credentials_only_for_listed_origins() {
+    for (setting, cases) in CORS_CASES {
+        for &(origin, allow_origin, credentials) in *cases {
+            let mut headers = ::http::HeaderMap::new();
+            write_cors_headers(&mut headers, origin, &AllowedOrigins::new(setting));
+            let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap());
+            assert_eq!(allow_origin, header("access-control-allow-origin"), "{setting:?} {origin:?}");
+            let want = credentials.then_some("true");
+            assert_eq!(want, header("access-control-allow-credentials"), "{setting:?} {origin:?}");
+        }
+    }
 }
 
 #[test]
@@ -966,10 +1041,20 @@ mod api_support {
         max_body_size: i64,
         body_timeout: Duration,
     ) -> (Arc<HttpServer>, SocketAddr, Arc<Recorder>) {
+        api_server_with(body_timeout, |conf| {
+            conf.secret = secret.to_owned();
+            conf.max_body_size = max_body_size;
+        })
+    }
+
+    /// [`api_server_within`] with the API's settings changed by `configure`.
+    pub(super) fn api_server_with(
+        body_timeout: Duration,
+        configure: impl FnOnce(&mut crate::api::Config),
+    ) -> (Arc<HttpServer>, SocketAddr, Arc<Recorder>) {
         let recorder = Arc::new(Recorder::default());
         let mut conf = crate::api::Config::new();
-        conf.secret = secret.to_owned();
-        conf.max_body_size = max_body_size;
+        configure(&mut conf);
         let api = crate::api::Server::new(&mut conf, Arc::new(Legacy::new(Arc::new(Noop))), recorder.clone()).unwrap();
         api.start().unwrap();
         let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
@@ -980,6 +1065,19 @@ mod api_support {
         let addr = start(&server);
         (server, addr, recorder)
     }
+}
+
+/// Pins D-189 on the API (`cors_headers` with `cors_hosts`).
+#[test]
+fn deviation_d189_api_cors_credentials_only_for_listed_origins() {
+    assert_cors_credentials_only_for_listed_origins("/api/publish", |hosts| {
+        let (server, addr, _) = api_support::api_server_with(BODY_READ_TIMEOUT, |conf| {
+            conf.secret = "sekret".into();
+            conf.add_cors_headers = true;
+            conf.cors_hosts = hosts.to_owned();
+        });
+        (addr, ServerGuard(server))
+    });
 }
 
 /// Pins D-119 for the API: a publish body that stops arriving is answered 422

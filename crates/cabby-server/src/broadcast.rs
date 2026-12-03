@@ -688,6 +688,21 @@ mod tests {
         fn handle_pubsub(&self, _json: &[u8]) {}
     }
 
+    /// Pins D-189 on the HTTP broadcast endpoint (`--http_broadcast_cors`).
+    #[test]
+    fn deviation_d189_cors_credentials_only_for_listed_origins() {
+        crate::server::tests::support::assert_cors_credentials_only_for_listed_origins(DEFAULT_HTTP_PATH, |hosts| {
+            let mut config = HttpConfig::new();
+            config.add_cors_headers = true;
+            config.cors_hosts = hosts.to_owned();
+            let broadcaster = HttpBroadcaster::new(Arc::new(Recorder::default()) as Arc<dyn Handler>, &config);
+            broadcaster.prepare().unwrap();
+            let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+            server.setup_handler(DEFAULT_HTTP_PATH, broadcaster.http_handler());
+            (start(&server), crate::server::tests::support::ServerGuard(server))
+        });
+    }
+
     #[test]
     fn serves_broadcasts_over_http() {
         let recorder = Arc::new(Recorder::default());

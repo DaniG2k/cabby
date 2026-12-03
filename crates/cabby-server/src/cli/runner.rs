@@ -1176,10 +1176,13 @@ const PUBLIC_MODE_WARNING: &str = "Server is running in the public mode";
 
 /// The warning when the WebSocket endpoint accepts every origin: a browser
 /// sends the user's cookies with a WebSocket upgrade whatever page opens it,
-/// and only `allowed_origins` turns other sites' pages away.
+/// and only `allowed_origins` turns other sites' pages away. The HTTP
+/// endpoints that take their CORS hosts from it answer such pages too, for
+/// requests without cookies (D-189).
 const EVERY_ORIGIN_WARNING: &str = "allowed_origins allows every origin: pages on any site can open WebSocket \
-connections in a user's browser, with the user's cookies. Set allowed_origins (--allowed_origins, \
-CABBY_ALLOWED_ORIGINS) to your application's origins to silence this warning";
+connections in a user's browser, with the user's cookies, and read SSE, Durable Streams, HTTP broadcast and Pusher \
+API responses, without them. Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your application's \
+origins to silence this warning";
 
 /// [`PUBLIC_MODE_WARNING`] when every origin is allowed too.
 const PUBLIC_MODE_EVERY_ORIGIN_WARNING: &str = "Server is running in the public mode; allowed_origins allows every \
@@ -1696,14 +1699,16 @@ Fix or remove the entry to silence this warning",
 
     /// When the WebSocket endpoint accepts every origin (`allowed_origins`
     /// empty, the default, or with a `*` host), one warning at startup says
-    /// that pages on any site can open connections with the user's cookies and
+    /// that pages on any site can open connections with the user's cookies,
+    /// and read the HTTP endpoints' responses without them (D-189), and
     /// names the setting; none when the setting names the allowed origins. In
     /// the public mode, upstream's warning says it instead of a second line.
     #[test]
     fn a_startup_warning_says_when_every_origin_is_allowed() {
         const EVERY_ORIGIN: &str = "allowed_origins allows every origin: pages on any site can open WebSocket \
-connections in a user's browser, with the user's cookies. Set allowed_origins (--allowed_origins, \
-CABBY_ALLOWED_ORIGINS) to your application's origins to silence this warning";
+connections in a user's browser, with the user's cookies, and read SSE, Durable Streams, HTTP broadcast and Pusher \
+API responses, without them. Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your application's \
+origins to silence this warning";
         let with_origins = |origins: &str, public: bool| {
             let mut c = Config::new();
             c.server.allowed_origins = origins.to_owned();

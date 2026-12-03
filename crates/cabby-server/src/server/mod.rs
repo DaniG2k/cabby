@@ -14,6 +14,7 @@ mod response_writer;
 pub(crate) mod tests;
 
 pub use mounts::{api_handler, metrics_handler};
+pub(crate) use origins::OriginMatch;
 pub use origins::{AllowedOrigins, EntryProblem, InvalidEntry};
 
 pub use cabby_core::logger::TomlError;

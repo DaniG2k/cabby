@@ -1751,6 +1751,17 @@ mod tests {
         assert_eq!(Some("Origin"), resp.header("vary"));
     }
 
+    /// Pins D-189 on SSE (CORS hosts from `allowed_origins`).
+    #[test]
+    fn deviation_d189_cors_credentials_only_for_listed_origins() {
+        crate::server::tests::support::assert_cors_credentials_only_for_listed_origins("/events", |origins| {
+            let mut config = Config::new();
+            config.allowed_origins = origins.to_owned();
+            let endpoint = Served::new(App::new(true), &config, BODY_READ_TIMEOUT);
+            (endpoint.addr, endpoint)
+        });
+    }
+
     /// Sign-in needs no body: a failed one is answered 401 without waiting for
     /// the body, for a POST (whose body would have the commands) and a GET.
     #[test]

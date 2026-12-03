@@ -193,7 +193,7 @@ origin until you set the list. When the WebSocket endpoint accepts every origin 
 empty, or an entry `*` or `https://*`), Cabby logs at startup:
 
 ```text
-WRN allowed_origins allows every origin: pages on any site can open WebSocket connections in a user's browser, with the user's cookies. Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your application's origins to silence this warning context=config
+WRN allowed_origins allows every origin: pages on any site can open WebSocket connections in a user's browser, with the user's cookies, and read SSE, Durable Streams, HTTP broadcast and Pusher API responses, without them. Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your application's origins to silence this warning context=config
 ```
 
 With `--public`, the public mode warning says it instead:
@@ -219,6 +219,18 @@ only that port. A trailing slash (`https://app.example.com/`) is ignored. For an
 another scheme, such as `capacitor://localhost` from a mobile app, use a host pattern
 (`localhost`). AnyCable compares every entry with the host, so a full origin never matches there
 (deviation D-128).
+
+CORS responses allow credentials (`Access-Control-Allow-Credentials: true`) only for an origin
+that an entry names: a host pattern such as `app.example.com` or `*.example.com`, or a full
+origin. An origin allowed only through `*` or `https://*` gets `Access-Control-Allow-Origin`
+without credentials, and an empty setting answers `Access-Control-Allow-Origin: *`. A page on
+such an origin that asks for credentials (`EventSource` with `withCredentials: true`, `fetch`
+with `credentials: "include"`) may still have its browser send a simple request, such as a GET,
+with the user's cookies, but it cannot read the response, and a request that needs a preflight is
+not sent. Requests without credentials work as before. To let a page on another origin read SSE,
+Durable Streams, the HTTP broadcast endpoint, the API or the Pusher REST API with credentials,
+put its origin in the list (`cors_hosts` for the API). A named entry counts even when the list
+also has `*` (deviation D-189).
 
 An entry that can never match is ignored, and Cabby logs one warning for it at startup:
 
