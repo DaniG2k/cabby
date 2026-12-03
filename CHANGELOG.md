@@ -8,6 +8,16 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Fixed
+
+- Opening a connection to a Redis Cluster gives up after three dial timeouts (`dial_timeout` in
+  the URL, 5 s by default: one each for connecting to the given nodes, asking them for the slots
+  and connecting to the masters they list) when a node opens the connection but does not answer
+  the commands that set it up; before, the Redis broker and the Redis Streams broadcaster with a
+  block time of 0 waited for the answer without a time limit.
+
 ## [0.6.0] - 2026-12-02
 
 Cabby 0.6.0 changes some defaults: the server generates every session id, connections to Redis

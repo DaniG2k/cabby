@@ -220,7 +220,7 @@ fn deviation_d116_sentinel_master_names() {
 /// The master set the fake Sentinel monitors.
 const MASTER_SET: &str = "mymaster";
 
-fn bulk(s: &str) -> String {
+pub(super) fn bulk(s: &str) -> String {
     format!("${}\r\n{s}\r\n", s.len())
 }
 
@@ -254,6 +254,17 @@ pub(super) struct Fake {
     commands: Arc<AtomicUsize>,
 }
 
+/// What a [`Fake`] answers. Commands are named by their name, or by their
+/// name and first argument (`"XGROUP CREATE"`).
+#[derive(Default)]
+pub(super) struct Script {
+    pub(super) master: Option<SocketAddr>,
+    /// Commands left without an answer.
+    pub(super) unanswered: &'static [&'static str],
+    /// Replies (RESP) to commands, in place of the usual ones.
+    pub(super) replies: Vec<(&'static str, String)>,
+}
+
 impl Fake {
     fn start(master: Option<SocketAddr>) -> Self {
         Self::start_with(master, &[])
@@ -262,14 +273,18 @@ impl Fake {
     /// [`Fake::start`], leaving the commands named in `unanswered` without
     /// an answer.
     pub(super) fn start_with(master: Option<SocketAddr>, unanswered: &'static [&'static str]) -> Self {
+        Self::scripted(Script { master, unanswered, ..Script::default() })
+    }
+
+    pub(super) fn scripted(script: Script) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let commands = Arc::new(AtomicUsize::new(0));
-        let counter = commands.clone();
+        let (counter, script) = (commands.clone(), Arc::new(script));
         std::thread::spawn(move || {
             for conn in listener.incoming().flatten() {
-                let counter = counter.clone();
-                std::thread::spawn(move || serve(conn, master, unanswered, &counter));
+                let (counter, script) = (counter.clone(), script.clone());
+                std::thread::spawn(move || serve(conn, &script, &counter));
             }
         });
         Fake { addr, commands }
@@ -280,17 +295,26 @@ impl Fake {
     }
 }
 
-fn serve(conn: TcpStream, master: Option<SocketAddr>, unanswered: &[&str], commands: &AtomicUsize) -> Option<()> {
+/// Whether `args` is the command `name` ([`Script`]).
+fn names(name: &str, args: &[String]) -> bool {
+    let mut args = args.iter();
+    name.split(' ').all(|word| args.next().is_some_and(|arg| word.eq_ignore_ascii_case(arg)))
+}
+
+fn serve(conn: TcpStream, script: &Script, commands: &AtomicUsize) -> Option<()> {
     let mut writer = conn.try_clone().ok()?;
     let mut reader = BufReader::new(conn);
     loop {
         let args = read_command(&mut reader)?;
-        let command = args.first()?.to_uppercase();
-        if unanswered.contains(&command.as_str()) {
+        if script.unanswered.iter().any(|name| names(name, &args)) {
             continue;
         }
         commands.fetch_add(1, Ordering::SeqCst);
-        let reply = match (command.as_str(), master) {
+        if let Some((_, reply)) = script.replies.iter().find(|(name, _)| names(name, &args)) {
+            writer.write_all(reply.as_bytes()).ok()?;
+            continue;
+        }
+        let reply = match (args.first()?.to_uppercase().as_str(), script.master) {
             ("ROLE", Some(_)) => format!("*2\r\n{}*1\r\n{}", bulk("sentinel"), bulk(MASTER_SET)),
             ("ROLE", None) => format!("*3\r\n{}:0\r\n*0\r\n", bulk("master")),
             ("SENTINEL", Some(m)) => {
