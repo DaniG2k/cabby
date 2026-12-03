@@ -252,6 +252,7 @@ fn read_command(r: &mut impl BufRead) -> Option<Vec<String>> {
 pub(super) struct Fake {
     pub(super) addr: SocketAddr,
     commands: Arc<AtomicUsize>,
+    stalled: Arc<connect::Signal>,
 }
 
 /// What a [`Fake`] answers. Commands are named by their name, or by their
@@ -280,18 +281,25 @@ impl Fake {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let commands = Arc::new(AtomicUsize::new(0));
-        let (counter, script) = (commands.clone(), Arc::new(script));
+        let stalled = Arc::new(connect::Signal::default());
+        let (counter, signal, script) = (commands.clone(), stalled.clone(), Arc::new(script));
         std::thread::spawn(move || {
             for conn in listener.incoming().flatten() {
-                let (counter, script) = (counter.clone(), script.clone());
-                std::thread::spawn(move || serve(conn, &script, &counter));
+                let (counter, signal, script) = (counter.clone(), signal.clone(), script.clone());
+                std::thread::spawn(move || serve(conn, &script, &counter, &signal));
             }
         });
-        Fake { addr, commands }
+        Fake { addr, commands, stalled }
     }
 
     fn commands(&self) -> usize {
         self.commands.load(Ordering::SeqCst)
+    }
+
+    /// Waits until a command left without an answer arrives; false if
+    /// `timeout` elapses first.
+    pub(super) fn wait_stalled(&self, timeout: Duration) -> bool {
+        self.stalled.wait(timeout)
     }
 }
 
@@ -301,12 +309,13 @@ fn names(name: &str, args: &[String]) -> bool {
     name.split(' ').all(|word| args.next().is_some_and(|arg| word.eq_ignore_ascii_case(arg)))
 }
 
-fn serve(conn: TcpStream, script: &Script, commands: &AtomicUsize) -> Option<()> {
+fn serve(conn: TcpStream, script: &Script, commands: &AtomicUsize, stalled: &connect::Signal) -> Option<()> {
     let mut writer = conn.try_clone().ok()?;
     let mut reader = BufReader::new(conn);
     loop {
         let args = read_command(&mut reader)?;
         if script.unanswered.iter().any(|name| names(name, &args)) {
+            stalled.set();
             continue;
         }
         commands.fetch_add(1, Ordering::SeqCst);

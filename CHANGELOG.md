@@ -17,6 +17,12 @@ Differences from the AnyCable Go server are listed by ID in
   and connecting to the masters they list) when a node opens the connection but does not answer
   the commands that set it up; before, the Redis broker and the Redis Streams broadcaster with a
   block time of 0 waited for the answer without a time limit.
+- The Redis Streams broadcaster with a block time of 0 (`--redisx_read_block_milliseconds=0`)
+  gives its group creation, claims and acknowledgements the write timeout (`write_timeout` in the
+  URL), so one that Redis does not answer fails instead of waiting, and its shutdown waits for a
+  claim or acknowledgement no longer than that, and not for a group creation (D-147); before, a
+  Redis that stopped answering kept the reader waiting without a time limit, and the shutdown
+  waited 5 s for it.
 
 ## [0.6.0] - 2026-12-02
 

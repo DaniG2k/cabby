@@ -47,6 +47,9 @@ const READ_COUNT: usize = 1000;
 struct Client {
     conn: Commands,
     closed: AtomicBool,
+    /// How long a command other than the read may wait for its reply on a
+    /// connection without a response timeout (rueidis `ConnWriteTimeout`).
+    write_timeout: Duration,
 }
 
 impl Client {
@@ -240,6 +243,31 @@ impl Inner {
             .then(|| Duration::from_millis(self.block_ms.max(0) as u64) + Duration::from_secs(10))
     }
 
+    /// Waits for `step` of the reader; `None` if shutdown comes first. Only a
+    /// reader whose reads block without a limit (a block time of 0) is cut
+    /// short: with a block time, every reply comes within the connection's
+    /// response timeout.
+    async fn until_shutdown<T>(&self, step: impl Future<Output = T>) -> Option<T> {
+        if !self.blocks_without_limit() {
+            return Some(step.await);
+        }
+        tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => None,
+            r = step => Some(r),
+        }
+    }
+
+    /// Waits for `reply`, the reply on `client` to a command other than the
+    /// read. Where the connection has no response timeout (a block time of
+    /// 0), the reply fails after the write timeout.
+    async fn bounded<T>(&self, client: &Client, reply: impl Future<Output = RedisResult<T>>) -> RedisResult<T> {
+        if !self.blocks_without_limit() {
+            return reply.await;
+        }
+        connect::within(client.write_timeout, reply).await
+    }
+
     /// Upstream `initClient`: the current client, connecting if there is none.
     async fn init_client(&self) -> Result<Arc<Client>, redis::RedisError> {
         if let Some(c) = self.current_client() {
@@ -248,7 +276,7 @@ impl Inner {
         let spec = self.spec.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(spec) = spec else { return Err(closed_error()) };
         let conn = spec.commands(self.response_timeout()).await?;
-        let client = Arc::new(Client { conn, closed: AtomicBool::new(false) });
+        let client = Arc::new(Client { conn, closed: AtomicBool::new(false), write_timeout: spec.write_timeout });
         *self.client.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&client));
         Ok(client)
     }
@@ -292,7 +320,9 @@ impl Inner {
                 .arg("$")
                 .arg("MKSTREAM")
                 .to_owned();
-            if let Err(e) = client.query(&create).await {
+            let creating = self.bounded(&client, client.query(&create));
+            let Some(created) = self.until_shutdown(creating).await else { continue 'connect };
+            if let Err(e) = created {
                 // Upstream only reacts to Redis (server) errors here.
                 if e.kind() != redis::ErrorKind::Io && e.code().is_some() {
                     if e.code() == Some("BUSYGROUP") {
@@ -322,7 +352,10 @@ impl Inner {
                 }
 
                 if last_claimed_at + claim_every < now_ms() {
-                    match self.autoclaim(&client, &claim_from).await {
+                    // Not cut short by shutdown, as acknowledgements aren't
+                    // (see `handle_range`): claimed entries are this
+                    // consumer's.
+                    match self.bounded(&client, self.autoclaim(&client, &claim_from)).await {
                         Err(e) => {
                             log_error!(self.log, "failed to claim from Redis stream", "error" => e.to_string());
                             if self.maybe_reconnect(&mut retries).await {
@@ -341,16 +374,9 @@ impl Inner {
                     }
                 }
 
-                let read = if self.blocks_without_limit() {
-                    // Only an entry ends such a read: shutdown doesn't wait for it.
-                    tokio::select! {
-                        biased;
-                        () = self.shutdown.cancelled() => continue,
-                        r = self.read(&client) => r,
-                    }
-                } else {
-                    self.read(&client).await
-                };
+                // Only an entry ends a read that blocks without a limit:
+                // shutdown doesn't wait for it.
+                let Some(read) = self.until_shutdown(self.read(&client)).await else { continue };
                 match read {
                     Err(e) => {
                         log_error!(self.log, "failed to read from Redis stream", "error" => e.to_string());
@@ -413,7 +439,11 @@ impl Inner {
                     pipe.cmd("XACK").arg(&self.stream).arg(&self.group).arg(&id);
                     pipe.cmd("XDEL").arg(&self.stream).arg(&id);
                     self.failing.lock().unwrap_or_else(|e| e.into_inner()).handled(&id);
-                    match client.query_pipeline(&pipe).await {
+                    // Not cut short by shutdown: shutdown removes the
+                    // consumer, and with it the entries it has not
+                    // acknowledged, which no other consumer can claim then.
+                    // The reader acknowledges the entries it has read first.
+                    match self.bounded(client, client.query_pipeline(&pipe)).await {
                         Ok(replies) => {
                             if let Some(Value::ServerError(e)) = replies.first() {
                                 log_error!(self.log, "failed to ack message", "error" => e.to_string());
@@ -630,6 +660,7 @@ fn stream_entries(reply: &Value, stream: &str) -> Vec<Entry> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::sentinel_tests::{Fake, Script, bulk as resp};
     use super::*;
 
     fn bulk(s: &str) -> Value {
@@ -676,7 +707,7 @@ mod tests {
     /// used to go on waiting for the answer after the shutdown.
     #[test]
     fn a_reader_shut_down_while_it_connects_stops_at_once() {
-        let server = super::super::sentinel_tests::Fake::start_with(None, &["CLUSTER"]);
+        let server = Fake::start_with(None, &["CLUSTER"]);
         let config = RedisConfig { url: format!("redis://{}?dial_timeout=30s", server.addr), ..RedisConfig::new() };
         let options = StreamerOptions { block_ms: Some(0), consumer_name: Some("c1".to_owned()), handler: None };
         let streamer = Streamer::new("s", "g", &config, options);
@@ -684,6 +715,103 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         streamer.shutdown().unwrap();
         assert!(streamer.inner.finished.wait(Duration::from_secs(2)), "the reader is still connecting");
+    }
+
+    /// A Redis that never answers the commands named in `unanswered` (see
+    /// [`Script`]), where claim passes find nothing and every read gets
+    /// `entries` entries.
+    fn redis_with(unanswered: &'static [&'static str], entries: usize) -> Fake {
+        let entry = |i: usize| format!("*2\r\n{}*2\r\n{}{}", resp(&format!("{i}-0")), resp("payload"), resp("x"));
+        let read: String = (1..=entries).map(entry).collect();
+        let replies = vec![
+            ("XAUTOCLAIM", format!("*2\r\n{}*0\r\n", resp("0-0"))),
+            ("XREADGROUP", format!("*1\r\n*2\r\n{}*{entries}\r\n{read}", resp("s"))),
+        ];
+        Fake::scripted(Script { unanswered, replies, ..Script::default() })
+    }
+
+    /// A started reader of `server` with a block time of 0 that doesn't
+    /// reconnect. `options` are the URL's.
+    fn reader(server: &Fake, options: &str, handler: StreamHandler) -> Streamer {
+        let config = RedisConfig {
+            url: format!("redis://{}?{options}", server.addr),
+            max_reconnect_attempts: 0,
+            ..RedisConfig::new()
+        };
+        let options =
+            StreamerOptions { block_ms: Some(0), consumer_name: Some("c1".to_owned()), handler: Some(handler) };
+        let streamer = Streamer::new("s", "g", &config, options);
+        streamer.start().unwrap();
+        streamer
+    }
+
+    /// Shuts `streamer` down, which takes less than a second and stops its
+    /// reader.
+    fn shuts_down_at_once(streamer: &Streamer, what: &str) {
+        let started = std::time::Instant::now();
+        streamer.shutdown().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "{what}: {:?}", started.elapsed());
+        assert!(streamer.inner.finished.wait(Duration::ZERO), "{what}: the reader is still waiting");
+    }
+
+    /// Pins D-147: a reader whose reads block without a limit (a block time
+    /// of 0) stops at once on shutdown while Redis doesn't answer its group
+    /// creation. It used to go on waiting for the answer after the shutdown,
+    /// and the shutdown waited 5 s for it.
+    #[test]
+    fn deviation_d147_shutdown_does_not_wait_for_a_group_creation_without_an_answer() {
+        let server = redis_with(&["XGROUP CREATE"], 1);
+        let streamer = reader(&server, "write_timeout=30s", Arc::new(|_| Ok(())));
+        assert!(server.wait_stalled(Duration::from_secs(2)), "XGROUP CREATE was not sent");
+        shuts_down_at_once(&streamer, "XGROUP CREATE");
+    }
+
+    /// With a block time of 0, a command other than the read that Redis
+    /// doesn't answer fails after the write timeout. A group creation is
+    /// then taken as done and the claim pass comes next; a claim pass that
+    /// fails has the reader reconnect (here it may not, and stops); shutdown
+    /// waits for an acknowledgement no longer. They used to wait for the
+    /// answer without end, and shutdown waited 5 s for them.
+    #[test]
+    fn commands_of_a_reader_without_a_block_time_time_out() {
+        for unanswered in [&["XGROUP CREATE", "XAUTOCLAIM"][..], &["XAUTOCLAIM"], &["XACK"]] {
+            let server = redis_with(unanswered, 1);
+            let streamer = reader(&server, "write_timeout=200ms", Arc::new(|_| Ok(())));
+            assert!(server.wait_stalled(Duration::from_secs(2)), "{unanswered:?} was not sent");
+            if unanswered.contains(&"XAUTOCLAIM") {
+                let stopped = streamer.inner.finished.wait(Duration::from_secs(2));
+                assert!(stopped, "{unanswered:?}: the reader is still waiting for the answer");
+            }
+            shuts_down_at_once(&streamer, unanswered[0]);
+        }
+    }
+
+    /// A reader shut down while it handles the entries of a read handles and
+    /// acknowledges all of them before it stops, also with a block time of
+    /// 0: shutdown removes the consumer, and with it the entries it hasn't
+    /// acknowledged, which no other consumer can claim then. With a block
+    /// time of 0 it used to stop after the entry being handled.
+    #[test]
+    fn a_reader_shut_down_while_it_handles_a_read_handles_all_of_it() {
+        let server = redis_with(&[], 3);
+        let handled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (first, go) = (Arc::new(Signal::default()), Arc::new(Signal::default()));
+        let (h, f, g) = (handled.clone(), first.clone(), go.clone());
+        let handler: StreamHandler = Arc::new(move |_| {
+            if h.fetch_add(1, Ordering::SeqCst) == 0 {
+                f.set();
+                g.wait(Duration::from_secs(2));
+            }
+            Ok(())
+        });
+        let streamer = reader(&server, "write_timeout=30s", handler);
+        assert!(first.wait(Duration::from_secs(2)), "the first entry was not handled");
+
+        streamer.inner.shutdown.cancel();
+        go.set();
+
+        assert!(streamer.inner.finished.wait(Duration::from_secs(2)), "the reader is still running");
+        assert_eq!(3, handled.load(Ordering::SeqCst));
     }
 
     /// Pins D-109: a read takes at most 1000 entries.
