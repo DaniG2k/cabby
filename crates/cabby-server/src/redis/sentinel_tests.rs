@@ -264,6 +264,8 @@ pub(super) struct Script {
     pub(super) unanswered: &'static [&'static str],
     /// Replies (RESP) to commands, in place of the usual ones.
     pub(super) replies: Vec<(&'static str, String)>,
+    /// A command whose reply waits until the signal is set.
+    pub(super) held: Option<(&'static str, Arc<connect::Signal>)>,
 }
 
 impl Fake {
@@ -296,8 +298,8 @@ impl Fake {
         self.commands.load(Ordering::SeqCst)
     }
 
-    /// Waits until a command left without an answer arrives; false if
-    /// `timeout` elapses first.
+    /// Waits until a command left without an answer, or held, arrives;
+    /// false if `timeout` elapses first.
     pub(super) fn wait_stalled(&self, timeout: Duration) -> bool {
         self.stalled.wait(timeout)
     }
@@ -317,6 +319,12 @@ fn serve(conn: TcpStream, script: &Script, commands: &AtomicUsize, stalled: &con
         if script.unanswered.iter().any(|name| names(name, &args)) {
             stalled.set();
             continue;
+        }
+        if let Some((name, release)) = &script.held
+            && names(name, &args)
+        {
+            stalled.set();
+            release.wait(Duration::from_secs(10));
         }
         commands.fetch_add(1, Ordering::SeqCst);
         if let Some((_, reply)) = script.replies.iter().find(|(name, _)| names(name, &args)) {

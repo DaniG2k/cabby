@@ -717,17 +717,22 @@ mod tests {
         assert!(streamer.inner.finished.wait(Duration::from_secs(2)), "the reader is still connecting");
     }
 
-    /// A Redis that never answers the commands named in `unanswered` (see
-    /// [`Script`]), where claim passes find nothing and every read gets
-    /// `entries` entries.
-    fn redis_with(unanswered: &'static [&'static str], entries: usize) -> Fake {
+    /// What a Redis answers a reader: claim passes take `claimed` entries,
+    /// every read gets `read` entries, and the commands named in
+    /// `unanswered` get no answer (see [`Script`]).
+    fn script(unanswered: &'static [&'static str], claimed: usize, read: usize) -> Script {
         let entry = |i: usize| format!("*2\r\n{}*2\r\n{}{}", resp(&format!("{i}-0")), resp("payload"), resp("x"));
-        let read: String = (1..=entries).map(entry).collect();
+        let entries = |n: usize| format!("*{n}\r\n{}", (1..=n).map(entry).collect::<String>());
         let replies = vec![
-            ("XAUTOCLAIM", format!("*2\r\n{}*0\r\n", resp("0-0"))),
-            ("XREADGROUP", format!("*1\r\n*2\r\n{}*{entries}\r\n{read}", resp("s"))),
+            ("XAUTOCLAIM", format!("*2\r\n{}{}", resp("0-0"), entries(claimed))),
+            ("XREADGROUP", format!("*1\r\n*2\r\n{}{}", resp("s"), entries(read))),
         ];
-        Fake::scripted(Script { unanswered, replies, ..Script::default() })
+        Script { unanswered, replies, ..Script::default() }
+    }
+
+    /// A Redis as [`script`] with claim passes that find nothing.
+    fn redis_with(unanswered: &'static [&'static str], read: usize) -> Fake {
+        Fake::scripted(script(unanswered, 0, read))
     }
 
     /// A started reader of `server` with a block time of 0 that doesn't
@@ -769,9 +774,11 @@ mod tests {
     /// With a block time of 0, a command other than the read that Redis
     /// doesn't answer fails after the write timeout. A group creation is
     /// then taken as done and the claim pass comes next; a claim pass that
-    /// fails has the reader reconnect (here it may not, and stops); shutdown
-    /// waits for an acknowledgement no longer. They used to wait for the
-    /// answer without end, and shutdown waited 5 s for them.
+    /// fails has the reader reconnect (here it may not, and stops); an
+    /// acknowledgement no longer holds the reader. They used to wait for the
+    /// answer without end. Shutdown waits for a claim pass or an
+    /// acknowledgement up to the write timeout (200 ms here) or 5 s,
+    /// whichever is shorter.
     #[test]
     fn commands_of_a_reader_without_a_block_time_time_out() {
         for unanswered in [&["XGROUP CREATE", "XAUTOCLAIM"][..], &["XAUTOCLAIM"], &["XACK"]] {
@@ -784,6 +791,30 @@ mod tests {
             }
             shuts_down_at_once(&streamer, unanswered[0]);
         }
+    }
+
+    /// A reader shut down while its claim pass waits for the reply handles
+    /// the entries the pass claims, also with a block time of 0: they are
+    /// the consumer's, and shutdown removes the consumer with the entries it
+    /// hasn't acknowledged, which no other consumer can claim then.
+    #[test]
+    fn a_reader_shut_down_during_a_claim_pass_handles_the_entries_it_claims() {
+        let release = Arc::new(Signal::default());
+        let server = Fake::scripted(Script { held: Some(("XAUTOCLAIM", release.clone())), ..script(&[], 2, 0) });
+        let handled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = handled.clone();
+        let handler: StreamHandler = Arc::new(move |_| {
+            h.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let streamer = reader(&server, "write_timeout=30s", handler);
+        assert!(server.wait_stalled(Duration::from_secs(2)), "XAUTOCLAIM was not sent");
+
+        streamer.inner.shutdown.cancel();
+        release.set();
+
+        assert!(streamer.inner.finished.wait(Duration::from_secs(2)), "the reader is still running");
+        assert_eq!(2, handled.load(Ordering::SeqCst));
     }
 
     /// A reader shut down while it handles the entries of a read handles and
