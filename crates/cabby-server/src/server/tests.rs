@@ -135,7 +135,7 @@ pub(crate) mod support {
     }
 
     /// CORS settings with, for each, origins and the answer to them: the
-    /// `Access-Control-Allow-Origin` and whether credentials are allowed (D-189).
+    /// `Access-Control-Allow-Origin` and whether credentials are allowed (D-186).
     pub(crate) type CorsCase = (&'static str, Option<&'static str>, bool);
     pub(crate) const CORS_CASES: &[(&str, &[CorsCase])] = &[
         ("", &[("https://app.example.com", Some("*"), false)]),
@@ -164,7 +164,7 @@ pub(crate) mod support {
         ),
     ];
 
-    /// Pins D-189 on an endpoint at `path`: `serve(setting)` serves it with
+    /// Pins D-186 on an endpoint at `path`: `serve(setting)` serves it with
     /// `setting` as its CORS hosts, giving its address and what keeps it
     /// running, and its preflights answer [`CORS_CASES`].
     pub(crate) fn assert_cors_credentials_only_for_listed_origins<G>(
@@ -482,11 +482,11 @@ fn writes_cors_headers_like_go() {
     assert!(denied.get("access-control-allow-origin").is_none());
 }
 
-/// Pins D-189: `Access-Control-Allow-Credentials: true` goes only with an
+/// Pins D-186: `Access-Control-Allow-Credentials: true` goes only with an
 /// origin an entry names; an origin allowed through `*` (or an empty setting)
 /// is answered without it.
 #[test]
-fn deviation_d189_cors_credentials_only_for_listed_origins() {
+fn deviation_d186_cors_credentials_only_for_listed_origins() {
     for (setting, cases) in CORS_CASES {
         for &(origin, allow_origin, credentials) in *cases {
             let mut headers = ::http::HeaderMap::new();
@@ -1067,9 +1067,9 @@ mod api_support {
     }
 }
 
-/// Pins D-189 on the API (`cors_headers` with `cors_hosts`).
+/// Pins D-186 on the API (`cors_headers` with `cors_hosts`).
 #[test]
-fn deviation_d189_api_cors_credentials_only_for_listed_origins() {
+fn deviation_d186_api_cors_credentials_only_for_listed_origins() {
     assert_cors_credentials_only_for_listed_origins("/api/publish", |hosts| {
         let (server, addr, _) = api_support::api_server_with(BODY_READ_TIMEOUT, |conf| {
             conf.secret = "sekret".into();
@@ -1284,13 +1284,13 @@ fn host_echo_server() -> Arc<HttpServer> {
     server
 }
 
-/// Pins D-190: a `Host` header that is not `host[:port]` is answered
+/// Pins D-187: a `Host` header that is not `host[:port]` is answered
 /// `400 Bad Request: malformed Host header` before any handler sees the
 /// request, on every path and for upgrade requests too; so are several `Host`
 /// headers. Before, the value reached the handlers, and the URL given to the
 /// application was built from it.
 #[test]
-fn deviation_d190_a_malformed_host_is_answered_400() {
+fn deviation_d187_a_malformed_host_is_answered_400() {
     let server = host_echo_server();
     let addr = start(&server);
     let malformed: &[&[u8]] = &[
@@ -1350,12 +1350,12 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
     server.shutdown();
 }
 
-/// D-190 turns away no valid `Host`: names (upper case, a trailing dot,
+/// D-187 turns away no valid `Host`: names (upper case, a trailing dot,
 /// punycode, underscores), IPv4 and IPv6 addresses (with a zone), ports, an
 /// empty port or host, also with an absolute-form request target; the URL
 /// given to the application keeps the host as sent.
 #[test]
-fn deviation_d190_valid_hosts_reach_the_handlers() {
+fn deviation_d187_valid_hosts_reach_the_handlers() {
     let server = host_echo_server();
     let addr = start(&server);
     for host in [

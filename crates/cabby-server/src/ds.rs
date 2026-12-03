@@ -2139,9 +2139,9 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         }
     }
 
-    /// Pins D-189 on Durable Streams (CORS hosts from `allowed_origins`).
+    /// Pins D-186 on Durable Streams (CORS hosts from `allowed_origins`).
     #[test]
-    fn deviation_d189_cors_credentials_only_for_listed_origins() {
+    fn deviation_d186_cors_credentials_only_for_listed_origins() {
         crate::server::tests::support::assert_cors_credentials_only_for_listed_origins("/ds/s1", |origins| {
             let endpoint = Served::with_config(None, |conf| conf.allowed_origins = origins.to_owned());
             (endpoint.addr, endpoint)

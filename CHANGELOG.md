@@ -24,7 +24,7 @@ Differences from the AnyCable Go server are listed by ID in
   pages there. An origin that an entry names (`app.example.com`, `*.example.com`,
   `https://app.example.com`) keeps `Access-Control-Allow-Credentials: true`, also when the list
   has a `*` entry too. The startup warning about every origin being allowed now names these
-  endpoints as well (D-189, [`docs/configuration.md`](docs/configuration.md#allowed-origins)).
+  endpoints as well (D-186, [`docs/configuration.md`](docs/configuration.md#allowed-origins)).
 
   Who is affected: pages on another origin that call these endpoints with credentials
   (`EventSource` with `withCredentials: true`, `fetch` with `credentials: "include"`) and read the
@@ -56,12 +56,12 @@ Differences from the AnyCable Go server are listed by ID in
   channel the session was not subscribed to, and the session could join presence there. The answer
   to an unsubscribe no longer leaves channel state behind for the channel it ends. A Pusher
   `private-` or `presence-` subscription that fails no longer leaves channel state for that
-  channel (D-186).
+  channel (D-184).
 - A client that leaves during its session restore, before it is welcomed under the new id, no
   longer gets the application a Disconnect call: the client restores its session with the old id.
   The connection that was being restored still leaves the server and lets go of its streams. A
   restore that a remote disconnect closes before the welcome makes no Disconnect call either
-  (D-187).
+  (D-185).
 - A `--metrics_tags` entry without a value (`env` instead of `env:dev`), from the flag,
   `CABBY_METRICS_TAGS` or `ANYCABLE_METRICS_TAGS`, stopped Cabby with a panic and exit status
   101. It is now a configuration error, `invalid metrics tag "env" in --metrics_tags: expected
@@ -71,7 +71,7 @@ Differences from the AnyCable Go server are listed by ID in
   and its connection closed, on every listener and before any endpoint sees it. Before, the value
   reached the endpoints, and the request URL given to the application was built from it. Names,
   IPv4 and bracketed IPv6 addresses, ports and absolute-form requests are accepted as before
-  (D-190, [`docs/configuration.md`](docs/configuration.md#connections)).
+  (D-187, [`docs/configuration.md`](docs/configuration.md#connections)).
 
 ## [0.6.0] - 2026-12-02
 

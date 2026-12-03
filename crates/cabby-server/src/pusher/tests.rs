@@ -161,9 +161,9 @@ fn served_api_with(
     (conf, server, addr, recorded)
 }
 
-/// Pins D-189 on the Pusher REST API (`--http_broadcast_cors`).
+/// Pins D-186 on the Pusher REST API (`--http_broadcast_cors`).
 #[test]
-fn deviation_d189_cors_credentials_only_for_listed_origins() {
+fn deviation_d186_cors_credentials_only_for_listed_origins() {
     crate::server::tests::support::assert_cors_credentials_only_for_listed_origins("/apps/app/events", |hosts| {
         let (_, server, addr, _) = served_api_with(crate::server::BODY_READ_TIMEOUT, |conf| {
             conf.add_cors_headers = true;

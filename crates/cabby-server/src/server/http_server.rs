@@ -1145,7 +1145,7 @@ fn has_token(value: Option<&http::HeaderValue>, token: &str) -> bool {
 /// carry, and a request path with an invalid percent escape
 /// (`url.ParseRequestURI` fails), with a plain 400 and `Connection: close`.
 /// Cabby answers a `Host` header that is not `host[:port]` the same way
-/// (D-190, [`valid_host_header`]).
+/// (D-187, [`valid_host_header`]).
 fn go_request_check(req: &Request) -> Option<Response> {
     if req.method() == http::Method::OPTIONS && req.uri() == "*" {
         let mut resp = status_response(200);

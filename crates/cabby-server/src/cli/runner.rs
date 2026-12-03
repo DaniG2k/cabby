@@ -1178,7 +1178,7 @@ const PUBLIC_MODE_WARNING: &str = "Server is running in the public mode";
 /// sends the user's cookies with a WebSocket upgrade whatever page opens it,
 /// and only `allowed_origins` turns other sites' pages away. The HTTP
 /// endpoints that take their CORS hosts from it answer such pages too, for
-/// requests without cookies (D-189).
+/// requests without cookies (D-186).
 const EVERY_ORIGIN_WARNING: &str = "allowed_origins allows every origin: pages on any site can open WebSocket \
 connections in a user's browser, with the user's cookies, and read SSE, Durable Streams, HTTP broadcast and Pusher \
 API responses, without them. Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your application's \
@@ -1700,7 +1700,7 @@ Fix or remove the entry to silence this warning",
     /// When the WebSocket endpoint accepts every origin (`allowed_origins`
     /// empty, the default, or with a `*` host), one warning at startup says
     /// that pages on any site can open connections with the user's cookies,
-    /// and read the HTTP endpoints' responses without them (D-189), and
+    /// and read the HTTP endpoints' responses without them (D-186), and
     /// names the setting; none when the setting names the allowed origins. In
     /// the public mode, upstream's warning says it instead of a second line.
     #[test]

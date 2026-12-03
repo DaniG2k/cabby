@@ -369,11 +369,11 @@ mod tests {
         }
     }
 
-    /// Pins D-189: an origin an entry names (a host, a domain pattern, a full
+    /// Pins D-186: an origin an entry names (a host, a domain pattern, a full
     /// origin) is listed; one only an entry whose host is `*` matches is
     /// allowed as every site is, as is any origin by an empty setting.
     #[test]
-    fn deviation_d189_tells_listed_origins_from_every_site() {
+    fn deviation_d186_tells_listed_origins_from_every_site() {
         use OriginMatch::*;
         for (setting, origin, want) in [
             ("", "https://app.example.com", EverySite),

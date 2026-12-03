@@ -1751,9 +1751,9 @@ mod tests {
         assert_eq!(Some("Origin"), resp.header("vary"));
     }
 
-    /// Pins D-189 on SSE (CORS hosts from `allowed_origins`).
+    /// Pins D-186 on SSE (CORS hosts from `allowed_origins`).
     #[test]
-    fn deviation_d189_cors_credentials_only_for_listed_origins() {
+    fn deviation_d186_cors_credentials_only_for_listed_origins() {
         crate::server::tests::support::assert_cors_credentials_only_for_listed_origins("/events", |origins| {
             let mut config = Config::new();
             config.allowed_origins = origins.to_owned();

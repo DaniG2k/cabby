@@ -230,7 +230,7 @@ with the user's cookies, but it cannot read the response, and a request that nee
 not sent. Requests without credentials work as before. To let a page on another origin read SSE,
 Durable Streams, the HTTP broadcast endpoint, the API or the Pusher REST API with credentials,
 put its origin in the list (`cors_hosts` for the API). A named entry counts even when the list
-also has `*` (deviation D-189).
+also has `*` (deviation D-186).
 
 An entry that can never match is ignored, and Cabby logs one warning for it at startup:
 
@@ -487,7 +487,7 @@ whose head is over 64 KiB, the response says `Connection: close` and the server 
 connection; WebSocket upgrades are not affected (D-150).
 A request whose `Host` header is not `host[:port]` (a name, an IPv4 address or a bracketed IPv6
 address, then an optional port up to 65535) is answered `400 Bad Request: malformed Host header`
-and the connection is closed, before any endpoint sees it (D-190).
+and the connection is closed, before any endpoint sees it (D-187).
 Accepted connections have TCP keep-alive: the first probe after 15 s without traffic, then one
 every 15 s, and the connection is closed after 9 unanswered probes.
 

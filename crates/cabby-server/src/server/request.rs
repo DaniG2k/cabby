@@ -393,7 +393,7 @@ pub const CORS_ALLOW_HEADERS: &str =
     "Origin, X-Requested-With, X-Request-ID, Content-Type, Accept, X-CSRF-Token, Authorization";
 
 /// Upstream `WriteCORSHeaders`: an empty setting allows any origin.
-/// Credentials are allowed only for an origin an entry names (D-189): an
+/// Credentials are allowed only for an origin an entry names (D-186): an
 /// origin allowed through `*` (or an empty setting) is answered as for
 /// requests without cookies or authorization.
 pub fn write_cors_headers(headers: &mut http::HeaderMap, origin: &str, origins: &AllowedOrigins) {

@@ -688,9 +688,9 @@ mod tests {
         fn handle_pubsub(&self, _json: &[u8]) {}
     }
 
-    /// Pins D-189 on the HTTP broadcast endpoint (`--http_broadcast_cors`).
+    /// Pins D-186 on the HTTP broadcast endpoint (`--http_broadcast_cors`).
     #[test]
-    fn deviation_d189_cors_credentials_only_for_listed_origins() {
+    fn deviation_d186_cors_credentials_only_for_listed_origins() {
         crate::server::tests::support::assert_cors_credentials_only_for_listed_origins(DEFAULT_HTTP_PATH, |hosts| {
             let mut config = HttpConfig::new();
             config.add_cors_headers = true;
