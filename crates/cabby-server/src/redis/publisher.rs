@@ -211,9 +211,7 @@ async fn publish(
             () = idle_check, if conn.is_some() => {
                 if let Some(c) = conn.as_mut() {
                     let cmd = redis::cmd("PING");
-                    let pong: redis::RedisResult<redis::Value> = tokio::time::timeout(spec.write_timeout, cmd.query_async(c))
-                        .await
-                        .unwrap_or_else(|_| Err(timeout_error()));
+                    let pong: redis::RedisResult<redis::Value> = connect::within(spec.write_timeout, cmd.query_async(c)).await;
                     if pong.is_err() {
                         conn = None;
                     }
@@ -280,8 +278,7 @@ async fn send(
     let requests = batch.pipes.into_iter().map(|pipe| {
         let mut c = conn.clone();
         async move {
-            let sent: redis::RedisResult<()> =
-                tokio::time::timeout(timeout, pipe.query_async(&mut c)).await.unwrap_or_else(|_| Err(timeout_error()));
+            let sent: redis::RedisResult<()> = connect::within(timeout, pipe.query_async(&mut c)).await;
             (pipe, sent)
         }
     });
@@ -298,10 +295,6 @@ async fn send(
         }
     }
     (Batch { pipes: failed }, error)
-}
-
-fn timeout_error() -> redis::RedisError {
-    redis::RedisError::from(std::io::Error::from(std::io::ErrorKind::TimedOut))
 }
 
 #[cfg(test)]

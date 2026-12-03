@@ -73,6 +73,16 @@ where
     cabby_core::utils::blocking::wait(move || rx.recv_timeout(timeout).ok())
 }
 
+/// `fut`'s result, or a `TimedOut` I/O error once `limit` has passed.
+pub(crate) async fn within<T, E: From<std::io::Error>>(
+    limit: Duration,
+    fut: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    tokio::time::timeout(limit, fut)
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()))
+}
+
 /// A one-shot flag that threads can wait for.
 #[derive(Default)]
 pub(crate) struct Signal {
@@ -699,9 +709,7 @@ impl ConnectSpec {
             }
             connector.connect(name, tcp).await
         };
-        tokio::time::timeout(self.connect_timeout(), connect)
-            .await
-            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+        within(self.connect_timeout(), connect).await
     }
 
     /// The TLS settings of connections to a sentinel-managed master: the CA
@@ -781,9 +789,7 @@ impl ConnectSpec {
     /// dial timeout: the connection may wait for replies without a time
     /// limit (`response_timeout: None`).
     async fn within_dial_timeout<T>(&self, step: impl std::future::Future<Output = RedisResult<T>>) -> RedisResult<T> {
-        tokio::time::timeout(self.connect_timeout(), step)
-            .await
-            .unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()))
+        within(self.connect_timeout(), step).await
     }
 
     fn connection_config(&self, response_timeout: Option<Duration>) -> AsyncConnectionConfig {
