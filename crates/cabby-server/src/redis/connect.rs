@@ -294,7 +294,7 @@ pub(crate) struct ClusterCommands {
 
 impl ClusterCommands {
     /// [`ClusterConnection::route_command`], as every command on the
-    /// connection ([`Self::guarded`]).
+    /// connection ([`Self::guard`]).
     pub(crate) fn route_command(&mut self, cmd: Cmd, routing: RoutingInfo) -> RedisFuture<'_, Value> {
         let guard = self.guard();
         guard.wrap(Box::pin(self.conn.route_command(cmd, routing)))
@@ -982,6 +982,10 @@ impl ConnectSpec {
         }
         let client = builder.build()?;
         let check = NodeCheck::new(self)?;
+        // `get_async_generic_connection` is hidden in the `redis` crate, and
+        // `NodeConnection` tells the commands the crate sends on node
+        // connections by name: the exact version pin in Cargo.toml is
+        // load-bearing, and a bump re-checks both.
         let mut conn = match client.get_async_generic_connection::<NodeConnection>().await {
             Ok(conn) => conn,
             Err(e) => {
@@ -1275,25 +1279,12 @@ mod tests {
     /// after the dial timeout on its own.
     #[test]
     fn cluster_nodes_that_do_not_answer_leave_the_connection_to_the_others() {
-        use super::super::sentinel_tests::{Fake, Script, bulk};
+        use super::super::sentinel_tests::{Fake, Script};
         let silent = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (silent_node, silent_master) = (silent(), silent());
         let (master, no_ping_master) = (Fake::start_with(None, &[]), Fake::start_with(None, &["PING"]));
         let no_slots_node = Fake::start_with(None, &["CLUSTER SLOTS"]);
-        let range = |first: u16, last: u16, node: std::net::SocketAddr| {
-            format!(
-                "*3\r\n:{first}\r\n:{last}\r\n*3\r\n{}:{}\r\n{}",
-                bulk(&node.ip().to_string()),
-                node.port(),
-                bulk("id")
-            )
-        };
-        let slots = format!(
-            "*3\r\n{}{}{}",
-            range(0, 5000, master.addr),
-            range(5001, 10000, silent_master.local_addr().unwrap()),
-            range(10001, 16383, no_ping_master.addr)
-        );
+        let slots = cluster_slots(&[master.addr, silent_master.local_addr().unwrap(), no_ping_master.addr]);
         let node = Fake::scripted(Script { replies: vec![("CLUSTER SLOTS", slots)], ..Script::default() });
         let mut config = super::super::RedisConfig::new();
         config.url = format!(
@@ -1307,6 +1298,79 @@ mod tests {
         let opened = wait_on(Duration::from_secs(5), async move { spec.commands(None).await.map(drop) });
 
         assert!(matches!(opened, Some(Ok(()))), "{opened:?}");
+    }
+
+    /// A `CLUSTER SLOTS` reply that shares the slots out among `masters`.
+    fn cluster_slots(masters: &[std::net::SocketAddr]) -> String {
+        use super::super::sentinel_tests::bulk;
+        let share = 16384 / masters.len();
+        let ranges: String = masters
+            .iter()
+            .enumerate()
+            .map(|(i, node)| {
+                let (first, last) = (i * share, if i + 1 == masters.len() { 16383 } else { (i + 1) * share - 1 });
+                let node = format!("*3\r\n{}:{}\r\n{}", bulk(&node.ip().to_string()), node.port(), bulk("id"));
+                format!("*3\r\n:{first}\r\n:{last}\r\n{node}")
+            })
+            .collect();
+        format!("*{}\r\n{ranges}", masters.len())
+    }
+
+    /// A node of a cluster whose slots all are `master`'s, and the opening of
+    /// a cluster connection through it (with a dial timeout of 300 ms) whose
+    /// replies take up to `response_timeout`.
+    fn cluster_of(
+        master: std::net::SocketAddr,
+        response_timeout: Option<Duration>,
+    ) -> (super::super::sentinel_tests::Fake, impl std::future::Future<Output = RedisResult<Commands>>) {
+        use super::super::sentinel_tests::{Fake, Script};
+        let node =
+            Fake::scripted(Script { replies: vec![("CLUSTER SLOTS", cluster_slots(&[master]))], ..Script::default() });
+        let mut config = super::super::RedisConfig::new();
+        config.url = format!("redis://{}?addr={}&dial_timeout=300ms", node.addr, node.addr);
+        let spec = config.connect_spec().unwrap();
+        (node, async move { spec.commands(response_timeout).await })
+    }
+
+    /// A command on a cluster connection fails after the connection's
+    /// response timeout, as a command and as a routed one, when the node
+    /// doesn't answer it.
+    #[test]
+    fn cluster_commands_fail_after_the_response_timeout() {
+        use super::super::sentinel_tests::Fake;
+        use redis::cluster_routing::SingleNodeRoutingInfo;
+        let master = Fake::start_with(None, &["GET"]);
+        let (_node, opening) = cluster_of(master.addr, Some(Duration::from_millis(400)));
+        let got = wait_on(Duration::from_secs(5), async move {
+            let mut conn = opening.await?;
+            let get = redis::cmd("GET").arg("k").to_owned();
+            let sent: RedisResult<Value> = get.query_async(&mut conn).await;
+            let Commands::Cluster(cluster) = &mut conn else { panic!("not a cluster connection") };
+            let routed = cluster.route_command(get, RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random)).await;
+            Ok::<_, RedisError>([sent, routed].map(|r| r.map_err(|e| e.kind())))
+        });
+        let timed_out = Err(ErrorKind::Io);
+        assert!(matches!(&got, Some(Ok([a, b])) if *a == timed_out && *b == timed_out), "{got:?}");
+    }
+
+    /// Without a response timeout, a reply on a cluster connection may take
+    /// longer than the dial timeout, which only the commands that open and
+    /// check a node get ([`NodeConnection`]).
+    #[test]
+    fn cluster_commands_without_a_response_timeout_may_take_longer_than_the_dial_timeout() {
+        use super::super::sentinel_tests::{Fake, Script};
+        let release = Arc::new(Signal::default());
+        let master = Fake::scripted(Script { held: Some(("GET", release.clone())), ..Script::default() });
+        let (_node, opening) = cluster_of(master.addr, None);
+        let got = wait_on(Duration::from_secs(5), async move {
+            let mut conn = opening.await?;
+            let reply = tokio::spawn(async move { redis::cmd("GET").arg("k").query_async::<Value>(&mut conn).await });
+            // The reply comes twice the dial timeout after the command.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            release.set();
+            reply.await.expect("the command task")
+        });
+        assert!(matches!(got, Some(Ok(_))), "{got:?}");
     }
 
     #[test]

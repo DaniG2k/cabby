@@ -34,6 +34,10 @@ hyper = { version = "1.12.0", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 prost = "0.14.6"
 # Redis client (pub/sub over RESP3 pushes, streams, sentinel, cluster, rustls TLS).
+# The exact pin is load-bearing: Cabby's cluster connections (`NodeConnection` in
+# crates/cabby-server/src/redis/connect.rs) depend on which commands the crate sends on node
+# connections (`connect_and_check`, `check_connection`, `query_slots`) and on the hidden
+# `ClusterClient::get_async_generic_connection`. A version bump re-checks both.
 redis = { version = "=1.8.1", default-features = false, features = ["aio", "tokio-comp", "tokio-rustls-comp", "tls-rustls-insecure", "streams", "sentinel", "cluster-async"] }
 # SQLite broker (D-065): SQLite compiled in from the bundled amalgamation (public domain), so no
 # system library is needed; `cache` keeps `prepare_cached`.
