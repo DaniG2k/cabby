@@ -42,6 +42,8 @@ pub(crate) const QUEUE_CAPACITY: usize = 1024;
 const MAX_BATCH: usize = 512;
 /// How long a shutdown waits for the queued publications to be sent.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// The message of the idle check (`PING <message>`).
+const IDLE_CHECK: &str = "cabby";
 
 type Publication = (String, Vec<u8>);
 
@@ -210,7 +212,11 @@ async fn publish(
             () = drain.cancelled() => return,
             () = idle_check, if conn.is_some() => {
                 if let Some(c) = conn.as_mut() {
-                    let cmd = redis::cmd("PING");
+                    // With a message: on a cluster connection, a bare
+                    // `PING` is one of the commands that open a node and
+                    // gets the dial timeout (`NodeConnection`).
+                    let mut cmd = redis::cmd("PING");
+                    cmd.arg(IDLE_CHECK);
                     let pong: redis::RedisResult<redis::Value> = connect::within(spec.write_timeout, cmd.query_async(c)).await;
                     if pong.is_err() {
                         conn = None;
@@ -310,5 +316,64 @@ mod tests {
         // "a" and "{a}x" share a slot (hash tag); "b" and "c" have their own.
         assert_eq!(3, batch.pipes.len());
         assert_eq!(3, batch.pipes[0].len());
+    }
+
+    /// On a Redis Cluster, the idle check may take up to the write timeout,
+    /// as any reply does: a check answered after 2 s (dial timeout 50 ms,
+    /// write timeout 4 s) keeps the connection, and the next publication goes
+    /// out on it. The commands the `redis` crate sends to open a node (a bare
+    /// `PING`) keep the dial timeout. The check used to get the dial timeout
+    /// too, so a slower answer dropped the connection.
+    #[test]
+    fn idle_checks_on_a_cluster_take_the_write_timeout() {
+        use std::time::Instant;
+
+        use super::super::RedisConfig;
+        use super::super::sentinel_tests::{Fake, Script, cluster_slots};
+
+        let spec = |addr: std::net::SocketAddr| {
+            let url = format!("redis://{addr}?addr={addr}&dial_timeout=50ms&write_timeout=4s");
+            RedisConfig { url, keepalive_ping_interval: 1, ..RedisConfig::new() }.connect_spec().unwrap()
+        };
+        let release = Arc::new(Signal::default());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let master = Fake::serving(
+            listener,
+            Script {
+                replies: vec![("CLUSTER SLOTS", cluster_slots(&[addr]))],
+                held: Some(("PING cabby", release.clone())),
+                ..Script::default()
+            },
+        );
+        let publisher = Publisher::start(spec(addr), "test");
+        publisher.publish("ch", b"1".to_vec());
+        assert!(master.wait_stalled(Duration::from_secs(5)), "no idle check");
+        let connections = master.connections();
+        std::thread::sleep(Duration::from_secs(2));
+        release.set();
+        publisher.publish("ch", b"2".to_vec());
+        let started = Instant::now();
+        while master.count("PUBLISH") < 2 && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        publisher.shutdown();
+        assert_eq!(2, master.count("PUBLISH"));
+        assert_eq!(connections, master.connections(), "the check dropped the connection");
+
+        // A node that holds the bare `PING` that opens its connection.
+        let release = Arc::new(Signal::default());
+        let node = Fake::scripted(Script { held: Some(("PING", release.clone())), ..Script::default() });
+        let spec = spec(node.addr);
+        let started = Instant::now();
+        let opened =
+            connect::wait_on(
+                Duration::from_secs(5),
+                async move { spec.commands(Some(spec.write_timeout)).await.map(drop) },
+            );
+        let elapsed = started.elapsed();
+        release.set();
+        assert!(matches!(opened, Some(Err(_))), "{opened:?}");
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
     }
 }

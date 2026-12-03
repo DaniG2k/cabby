@@ -329,7 +329,7 @@ impl Guard {
 const NO_TIME_LIMIT: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// A connection to one node of a cluster. The commands the `redis` crate
-/// sends to open and check it (`PING`, `READONLY`, `CLUSTER SLOTS`) get the
+/// sends to open and check it (a bare `PING`, `READONLY`, `CLUSTER SLOTS`) get the
 /// dial timeout, the response timeout of the connection as the crate opens it
 /// ([`ConnectSpec::cluster_commands`]): a node that stops answering them is
 /// given up on its own, and the cluster connection serves the others
@@ -342,15 +342,18 @@ pub(crate) struct NodeConnection {
 }
 
 impl NodeConnection {
-    /// Whether `cmd` is one the `redis` crate sends to open or check a node.
+    /// Whether `cmd` is one the `redis` crate sends to open or check a node:
+    /// a bare `PING` or `READONLY`, or `CLUSTER SLOTS`. Cabby's own checks
+    /// carry an argument (`PING <message>`) and get the caller's time limit.
     fn is_check(cmd: &Cmd) -> bool {
-        let mut args = cmd.args_iter().map(|arg| match arg {
-            redis::Arg::Simple(bytes) => bytes,
-            _ => &[],
-        });
-        let is = |arg: Option<&[u8]>, name: &str| arg.is_some_and(|a| a.eq_ignore_ascii_case(name.as_bytes()));
-        let first = args.next();
-        is(first, "PING") || is(first, "READONLY") || (is(first, "CLUSTER") && is(args.next(), "SLOTS"))
+        let is = |words: &[&str]| {
+            let mut args = cmd.args_iter();
+            let named = words.iter().all(|word| {
+                matches!(args.next(), Some(redis::Arg::Simple(arg)) if arg.eq_ignore_ascii_case(word.as_bytes()))
+            });
+            named && args.next().is_none()
+        };
+        is(&["PING"]) || is(&["READONLY"]) || is(&["CLUSTER", "SLOTS"])
     }
 }
 
@@ -1279,7 +1282,7 @@ mod tests {
     /// after the dial timeout on its own.
     #[test]
     fn cluster_nodes_that_do_not_answer_leave_the_connection_to_the_others() {
-        use super::super::sentinel_tests::{Fake, Script};
+        use super::super::sentinel_tests::{Fake, Script, cluster_slots};
         let silent = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (silent_node, silent_master) = (silent(), silent());
         let (master, no_ping_master) = (Fake::start_with(None, &[]), Fake::start_with(None, &["PING"]));
@@ -1300,22 +1303,6 @@ mod tests {
         assert!(matches!(opened, Some(Ok(()))), "{opened:?}");
     }
 
-    /// A `CLUSTER SLOTS` reply that shares the slots out among `masters`.
-    fn cluster_slots(masters: &[std::net::SocketAddr]) -> String {
-        use super::super::sentinel_tests::bulk;
-        let share = 16384 / masters.len();
-        let ranges: String = masters
-            .iter()
-            .enumerate()
-            .map(|(i, node)| {
-                let (first, last) = (i * share, if i + 1 == masters.len() { 16383 } else { (i + 1) * share - 1 });
-                let node = format!("*3\r\n{}:{}\r\n{}", bulk(&node.ip().to_string()), node.port(), bulk("id"));
-                format!("*3\r\n:{first}\r\n:{last}\r\n{node}")
-            })
-            .collect();
-        format!("*{}\r\n{ranges}", masters.len())
-    }
-
     /// A node of a cluster whose slots all are `master`'s, and the opening of
     /// a cluster connection through it (with a dial timeout of 300 ms) whose
     /// replies take up to `response_timeout`.
@@ -1323,7 +1310,7 @@ mod tests {
         master: std::net::SocketAddr,
         response_timeout: Option<Duration>,
     ) -> (super::super::sentinel_tests::Fake, impl std::future::Future<Output = RedisResult<Commands>>) {
-        use super::super::sentinel_tests::{Fake, Script};
+        use super::super::sentinel_tests::{Fake, Script, cluster_slots};
         let node =
             Fake::scripted(Script { replies: vec![("CLUSTER SLOTS", cluster_slots(&[master]))], ..Script::default() });
         let mut config = super::super::RedisConfig::new();
@@ -1371,6 +1358,26 @@ mod tests {
             reply.await.expect("the command task")
         });
         assert!(matches!(got, Some(Ok(_))), "{got:?}");
+    }
+
+    /// Only the commands the `redis` crate sends to open and check a node
+    /// get the dial timeout; the publisher's idle check carries a message.
+    #[test]
+    fn node_checks_are_the_crates_bare_commands() {
+        let check = |args: &[&str]| {
+            let mut cmd = redis::cmd(args[0]);
+            cmd.arg(&args[1..]);
+            NodeConnection::is_check(&cmd)
+        };
+        assert!(check(&["PING"]));
+        assert!(check(&["ping"]));
+        assert!(check(&["READONLY"]));
+        assert!(check(&["CLUSTER", "SLOTS"]));
+        assert!(!check(&["PING", "cabby"]));
+        assert!(!check(&["CLUSTER", "SLOTS", "x"]));
+        assert!(!check(&["CLUSTER", "SHARDS"]));
+        assert!(!check(&["CLUSTER"]));
+        assert!(!check(&["GET", "k"]));
     }
 
     #[test]

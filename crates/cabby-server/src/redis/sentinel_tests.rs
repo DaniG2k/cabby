@@ -220,8 +220,23 @@ fn deviation_d116_sentinel_master_names() {
 /// The master set the fake Sentinel monitors.
 const MASTER_SET: &str = "mymaster";
 
-pub(super) fn bulk(s: &str) -> String {
+pub(crate) fn bulk(s: &str) -> String {
     format!("${}\r\n{s}\r\n", s.len())
+}
+
+/// A `CLUSTER SLOTS` reply that shares the slots out among `masters`.
+pub(crate) fn cluster_slots(masters: &[SocketAddr]) -> String {
+    let share = 16384 / masters.len();
+    let ranges: String = masters
+        .iter()
+        .enumerate()
+        .map(|(i, node)| {
+            let (first, last) = (i * share, if i + 1 == masters.len() { 16383 } else { (i + 1) * share - 1 });
+            let node = format!("*3\r\n{}:{}\r\n{}", bulk(&node.ip().to_string()), node.port(), bulk("id"));
+            format!("*3\r\n:{first}\r\n:{last}\r\n{node}")
+        })
+        .collect();
+    format!("*{}\r\n{ranges}", masters.len())
 }
 
 /// Reads one command (a RESP array of bulk strings); `None` at the end of the
@@ -249,8 +264,8 @@ fn read_command(r: &mut impl BufRead) -> Option<Vec<String>> {
 /// A plain RESP server answering what the `redis` crate sends a Sentinel
 /// (`master: Some(addr)`, naming `addr` as the master of [`MASTER_SET`]) or a
 /// master (`None`). Counts the commands it answered.
-pub(super) struct Fake {
-    pub(super) addr: SocketAddr,
+pub(crate) struct Fake {
+    pub(crate) addr: SocketAddr,
     seen: Arc<Seen>,
 }
 
@@ -259,6 +274,8 @@ pub(super) struct Fake {
 struct Seen {
     /// Commands answered.
     answered: AtomicUsize,
+    /// Connections accepted.
+    connections: AtomicUsize,
     /// Set when a command left without an answer, or held, arrives.
     stalled: connect::Signal,
     /// Every command received, and [`CLOSED`] where a connection ended.
@@ -268,14 +285,14 @@ struct Seen {
 /// What a [`Fake`] answers. Commands are named by their name, or by their
 /// name and first argument (`"XGROUP CREATE"`).
 #[derive(Default)]
-pub(super) struct Script {
-    pub(super) master: Option<SocketAddr>,
+pub(crate) struct Script {
+    pub(crate) master: Option<SocketAddr>,
     /// Commands left without an answer.
-    pub(super) unanswered: &'static [&'static str],
+    pub(crate) unanswered: &'static [&'static str],
     /// Replies (RESP) to commands, in place of the usual ones.
-    pub(super) replies: Vec<(&'static str, String)>,
+    pub(crate) replies: Vec<(&'static str, String)>,
     /// A command whose reply waits until the signal is set.
-    pub(super) held: Option<(&'static str, Arc<connect::Signal>)>,
+    pub(crate) held: Option<(&'static str, Arc<connect::Signal>)>,
 }
 
 impl Fake {
@@ -285,17 +302,22 @@ impl Fake {
 
     /// [`Fake::start`], leaving the commands named in `unanswered` without
     /// an answer.
-    pub(super) fn start_with(master: Option<SocketAddr>, unanswered: &'static [&'static str]) -> Self {
+    pub(crate) fn start_with(master: Option<SocketAddr>, unanswered: &'static [&'static str]) -> Self {
         Self::scripted(Script { master, unanswered, ..Script::default() })
     }
 
-    pub(super) fn scripted(script: Script) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    pub(crate) fn scripted(script: Script) -> Self {
+        Self::serving(TcpListener::bind("127.0.0.1:0").unwrap(), script)
+    }
+
+    /// [`Fake::scripted`] on `listener` (whose address the script may name).
+    pub(crate) fn serving(listener: TcpListener, script: Script) -> Self {
         let addr = listener.local_addr().unwrap();
         let seen = Arc::<Seen>::default();
         let (shared, script) = (seen.clone(), Arc::new(script));
         std::thread::spawn(move || {
             for conn in listener.incoming().flatten() {
+                shared.connections.fetch_add(1, Ordering::SeqCst);
                 let (seen, script) = (shared.clone(), script.clone());
                 std::thread::spawn(move || {
                     serve(conn, &script, &seen);
@@ -310,13 +332,23 @@ impl Fake {
         self.seen.answered.load(Ordering::SeqCst)
     }
 
+    /// The connections accepted so far.
+    pub(crate) fn connections(&self) -> usize {
+        self.seen.connections.load(Ordering::SeqCst)
+    }
+
     /// Whether the command `name` ([`Script`]) has arrived.
-    pub(super) fn received(&self, name: &str) -> bool {
-        self.seen.received.lock().unwrap().iter().any(|args| names(name, args))
+    pub(crate) fn received(&self, name: &str) -> bool {
+        self.count(name) > 0
+    }
+
+    /// How many times the command `name` ([`Script`]) has arrived.
+    pub(crate) fn count(&self, name: &str) -> usize {
+        self.seen.received.lock().unwrap().iter().filter(|args| names(name, args)).count()
     }
 
     /// Whether a connection ended before the command `name` first arrived.
-    pub(super) fn closed_before(&self, name: &str) -> bool {
+    pub(crate) fn closed_before(&self, name: &str) -> bool {
         let received = self.seen.received.lock().unwrap();
         let first = received.iter().position(|args| names(name, args));
         first.is_some_and(|i| received[..i].iter().any(|args| names(CLOSED, args)))
@@ -324,7 +356,7 @@ impl Fake {
 
     /// Waits until a command left without an answer, or held, arrives;
     /// false if `timeout` elapses first.
-    pub(super) fn wait_stalled(&self, timeout: Duration) -> bool {
+    pub(crate) fn wait_stalled(&self, timeout: Duration) -> bool {
         self.seen.stalled.wait(timeout)
     }
 }
@@ -367,7 +399,8 @@ fn serve(conn: TcpStream, script: &Script, seen: &Seen) -> Option<()> {
                 let fields = ["name", MASTER_SET, "ip", &ip, "port", &port, "flags", "master"];
                 format!("*1\r\n*{}\r\n{}", fields.len(), fields.map(bulk).concat())
             }
-            ("PING", _) => "+PONG\r\n".to_owned(),
+            // `PING <message>` echoes the message.
+            ("PING", _) => args.get(1).map_or_else(|| "+PONG\r\n".to_owned(), |message| bulk(message)),
             _ => "+OK\r\n".to_owned(),
         };
         writer.write_all(reply.as_bytes()).ok()?;

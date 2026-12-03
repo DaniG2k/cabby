@@ -14,7 +14,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 pub(crate) mod connect;
 pub(crate) mod publisher;
 #[cfg(test)]
-mod sentinel_tests;
+pub(crate) mod sentinel_tests;
 mod streamer;
 pub(crate) mod subscription;
 pub(crate) mod url;
