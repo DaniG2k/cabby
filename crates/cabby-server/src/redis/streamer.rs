@@ -372,14 +372,17 @@ impl Inner {
             }
 
             // Entries this consumer read, or claimed, before a reconnect and
-            // did not acknowledge: a claim pass takes them only once idle,
-            // and with a block time of 0 the next pass waits for a read to
-            // return, so they are handled now (D-188).
+            // did not acknowledge: a claim pass takes them only once idle
+            // for 2 s with a block time of 0, and the next pass waits for a
+            // read to return, so they are handled now (D-147).
             if let Err(e) = self.handle_own_pending(&client).await {
                 if self.reconnects_after("failed to handle pending entries of Redis stream", &e, &mut retries).await {
                     continue 'connect;
                 }
                 return;
+            }
+            if self.shutdown.is_cancelled() {
+                continue 'connect;
             }
 
             let claim_every = self.claim_idle_ms();
@@ -470,19 +473,23 @@ impl Inner {
 
     /// Handles the entries pending for this consumer: a read from an ID
     /// rather than `>` returns them from its pending list, at once, a page
-    /// of [`READ_COUNT`] at a time.
+    /// of [`READ_COUNT`] at a time. Shutdown stops it at the end of a page.
     async fn handle_own_pending(&self, client: &Client) -> RedisResult<()> {
         let mut from = SCAN_START.to_owned();
         loop {
             let reply = self.bounded(client, client.query(&self.group_read(None, &from))).await?;
-            let entries = stream_entries(&reply, &self.stream);
-            let Some((last, _)) = entries.last() else { return Ok(()) };
-            let (next, full) = (last.clone(), entries.len() == READ_COUNT);
-            self.handle_range(client, entries).await?;
-            if !full {
+            // Paged on the raw reply: an entry deleted meanwhile comes
+            // without its fields and isn't handled, but takes its place in
+            // the page.
+            let Some(page) = stream_reply(&reply, &self.stream) else { return Ok(()) };
+            let items = array(page);
+            let Some(last) = items.last().and_then(entry_id) else { return Ok(()) };
+            let full = items.len() == READ_COUNT;
+            self.handle_range(client, entries(page)).await?;
+            if !full || self.shutdown.is_cancelled() {
                 return Ok(());
             }
-            from = next;
+            from = last;
         }
     }
 
@@ -684,14 +691,27 @@ fn claimed(reply: Value) -> RedisResult<(String, Vec<Entry>)> {
     }
 }
 
+/// The ID of an `[id, [field, value, ...]]` entry.
+fn entry_id(item: &Value) -> Option<String> {
+    let Value::Array(pair) = item else { return None };
+    text(pair.first()?)
+}
+
+/// The items of an array reply; none for any other reply.
+fn array(v: &Value) -> &[Value] {
+    match v {
+        Value::Array(items) => items,
+        _ => &[],
+    }
+}
+
 /// `[[id, [field, value, ...]], ...]` (nil entries, deleted meanwhile, are skipped).
 fn entries(v: &Value) -> Vec<Entry> {
-    let Value::Array(items) = v else { return Vec::new() };
-    items
+    array(v)
         .iter()
         .filter_map(|item| {
+            let id = entry_id(item)?;
             let Value::Array(pair) = item else { return None };
-            let id = text(pair.first()?)?;
             let mut fields = HashMap::new();
             match pair.get(1) {
                 Some(Value::Array(kv)) => {
@@ -717,24 +737,21 @@ fn entries(v: &Value) -> Vec<Entry> {
         .collect()
 }
 
-/// The entries of `stream` in an `XREADGROUP` reply (RESP2 array or RESP3 map).
-fn stream_entries(reply: &Value, stream: &str) -> Vec<Entry> {
+/// The part of an `XREADGROUP` reply (RESP2 array or RESP3 map) for `stream`.
+fn stream_reply<'a>(reply: &'a Value, stream: &str) -> Option<&'a Value> {
     match reply {
-        Value::Array(streams) => streams
-            .iter()
-            .find_map(|s| match s {
-                Value::Array(pair) if pair.first().and_then(text).as_deref() == Some(stream) => {
-                    pair.get(1).map(entries)
-                }
-                _ => None,
-            })
-            .unwrap_or_default(),
-        Value::Map(streams) => streams
-            .iter()
-            .find_map(|(k, v)| (text(k).as_deref() == Some(stream)).then(|| entries(v)))
-            .unwrap_or_default(),
-        _ => Vec::new(),
+        Value::Array(streams) => streams.iter().find_map(|s| match s {
+            Value::Array(pair) if pair.first().and_then(text).as_deref() == Some(stream) => pair.get(1),
+            _ => None,
+        }),
+        Value::Map(streams) => streams.iter().find_map(|(k, v)| (text(k).as_deref() == Some(stream)).then_some(v)),
+        _ => None,
     }
+}
+
+/// The entries of `stream` in an `XREADGROUP` reply.
+fn stream_entries(reply: &Value, stream: &str) -> Vec<Entry> {
+    stream_reply(reply, stream).map(entries).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -801,16 +818,49 @@ mod tests {
     /// every read gets `read` entries, and the commands named in
     /// `unanswered` get no answer (see [`Script`]).
     fn script(unanswered: &'static [&'static str], claimed: usize, read: usize) -> Script {
-        let entry = |i: usize| format!("*2\r\n{}*2\r\n{}{}", resp(&format!("{i}-0")), resp("payload"), resp("x"));
-        let entries = |n: usize| format!("*{n}\r\n{}", (1..=n).map(entry).collect::<String>());
         let replies = vec![
-            (PENDING_READ, format!("*1\r\n*2\r\n{}{}", resp("s"), entries(0))),
-            ("XAUTOCLAIM", format!("*2\r\n{}{}", resp("0-0"), entries(claimed))),
-            ("XREADGROUP", format!("*1\r\n*2\r\n{}{}", resp("s"), entries(read))),
+            (PENDING_READ, read_reply(&[])),
+            ("XAUTOCLAIM", format!("*2\r\n{}{}", resp("0-0"), listed(&first(claimed)))),
+            ("XREADGROUP", read_reply(&first(read))),
             ("XPENDING", "*0\r\n".to_owned()),
         ];
         Script { unanswered, replies, ..Script::default() }
     }
+
+    /// Entry `<i>-0`, whose payload is `<i>`.
+    fn entry(i: usize) -> String {
+        format!("*2\r\n{}*2\r\n{}{}", resp(&format!("{i}-0")), resp("payload"), resp(&i.to_string()))
+    }
+
+    /// Entries `1-0` to `<n>-0`.
+    fn first(n: usize) -> Vec<String> {
+        (1..=n).map(entry).collect()
+    }
+
+    /// A list of `entries` as Redis replies it.
+    fn listed(entries: &[String]) -> String {
+        format!("*{}\r\n{}", entries.len(), entries.concat())
+    }
+
+    /// An `XREADGROUP` reply with `entries` of stream `s`.
+    fn read_reply(entries: &[String]) -> String {
+        format!("*1\r\n*2\r\n{}{}", resp("s"), listed(entries))
+    }
+
+    /// A Redis whose reader finds a full page of entries pending for its
+    /// consumer (`page` from ID 0), then none, and whose blocking read gets
+    /// no answer.
+    fn redis_with_pending_page(page: Vec<String>) -> Fake {
+        let mut script = script(&[BLOCKING_READ], 0, 0);
+        script.replies.insert(0, ("XREADGROUP GROUP g c1 COUNT 1000 STREAMS s 0-0", read_reply(&page)));
+        Fake::scripted(script)
+    }
+
+    /// The read after the full page of [`redis_with_pending_page`].
+    const SECOND_PAGE: &str = "XREADGROUP GROUP g c1 COUNT 1000 STREAMS s 1000-0";
+
+    /// The read of new entries by the reader of [`reader`].
+    const BLOCKING_READ: &str = "XREADGROUP GROUP g c1 COUNT 1000 BLOCK";
 
     /// The read of the entries pending for the consumer of [`reader`].
     const PENDING_READ: &str = "XREADGROUP GROUP g c1 COUNT 1000 STREAMS";
@@ -862,7 +912,7 @@ mod tests {
     /// answer without end.
     #[test]
     fn commands_of_a_reader_without_a_block_time_time_out() {
-        for unanswered in [&["XGROUP CREATE"][..], &["XAUTOCLAIM"], &["XACK"]] {
+        for unanswered in [&["XGROUP CREATE"][..], &[PENDING_READ], &["XAUTOCLAIM"], &["XACK"]] {
             let server = redis_with(unanswered, 1);
             let streamer = reader(&server, "write_timeout=200ms", Arc::new(|_| Ok(())));
             assert!(server.wait_stalled(Duration::from_secs(2)), "{unanswered:?} was not sent");
@@ -925,25 +975,15 @@ mod tests {
         assert!(!server.received("XGROUP DELCONSUMER"), "the consumer was removed");
     }
 
-    /// Pins D-188: a reader that connects, or reconnects, first handles the
+    /// Pins D-147: a reader that connects, or reconnects, first handles the
     /// entries pending for its consumer, read before and not acknowledged.
-    /// A claim pass takes them only once they are idle for the claim time,
-    /// and with a block time of 0 the next pass waits for a read to return:
-    /// on a quiet stream they used to wait for a new entry.
+    /// A claim pass takes them only once they are idle for 2 s, and the next
+    /// pass waits for a read to return: on a quiet stream they used to wait
+    /// for a new entry.
     #[test]
-    fn deviation_d188_a_reader_handles_its_pending_entries_when_it_connects() {
-        let mut script = script(&["XREADGROUP GROUP g c1 COUNT 1000 BLOCK"], 0, 0);
-        let pending = format!(
-            "*1\r\n*2\r\n{}*2\r\n*2\r\n{}*2\r\n{}{}*2\r\n{}*2\r\n{}{}",
-            resp("s"),
-            resp("1-0"),
-            resp("payload"),
-            resp("a"),
-            resp("2-0"),
-            resp("payload"),
-            resp("b")
-        );
-        script.replies.insert(0, (PENDING_READ, pending));
+    fn deviation_d147_a_reader_handles_its_pending_entries_when_it_connects() {
+        let mut script = script(&[BLOCKING_READ], 0, 0);
+        script.replies.insert(0, (PENDING_READ, read_reply(&first(2))));
         let server = Fake::scripted(script);
         let (tx, handled) = std::sync::mpsc::channel();
         let handler: StreamHandler = Arc::new(move |fields| {
@@ -953,9 +993,60 @@ mod tests {
         let streamer = reader(&server, "write_timeout=30s", handler);
 
         let next = || handled.recv_timeout(Duration::from_secs(2)).ok();
-        assert_eq!((Some("a".to_owned()), Some("b".to_owned())), (next(), next()));
+        assert_eq!((Some("1".to_owned()), Some("2".to_owned())), (next(), next()));
         assert!(server.wait_stalled(Duration::from_secs(2)), "the reader does not wait for new entries");
         shuts_down_at_once(&streamer, "pending entries");
+    }
+
+    /// A full page of pending entries is followed by a read from its last
+    /// ID, also when their handling fails, until a page is not full; then
+    /// the reader waits for new entries.
+    #[test]
+    fn a_reader_pages_through_its_pending_entries() {
+        let server = redis_with_pending_page(first(READ_COUNT));
+        let streamer = reader(&server, "write_timeout=30s", Arc::new(|_| Err(RedisError("failed".to_owned()))));
+        assert!(server.wait_stalled(Duration::from_secs(5)), "the reader does not wait for new entries");
+        assert!(server.received(SECOND_PAGE), "the second page is not read from the last ID of the first");
+        shuts_down_at_once(&streamer, "pending pages");
+    }
+
+    /// An entry deleted from the stream meanwhile (no fields) is not handled,
+    /// but counts in its page: a full page with one is followed by the next.
+    #[test]
+    fn a_deleted_pending_entry_counts_in_its_page() {
+        let mut page = first(READ_COUNT);
+        page[1] = format!("*2\r\n{}*-1\r\n", resp("2-0"));
+        let server = redis_with_pending_page(page);
+        let (tx, handled) = std::sync::mpsc::channel();
+        let handler: StreamHandler = Arc::new(move |fields| {
+            let _ = tx.send(fields["payload"].clone());
+            Ok(())
+        });
+        let streamer = reader(&server, "write_timeout=30s", handler);
+        assert!(server.wait_stalled(Duration::from_secs(5)), "the reader does not wait for new entries");
+        assert!(server.received(SECOND_PAGE), "a page with a deleted entry is taken as the last");
+        assert_eq!(READ_COUNT - 1, handled.try_iter().filter(|payload| payload != "2").count());
+        shuts_down_at_once(&streamer, "deleted entry");
+    }
+
+    /// Shutdown stops the handling of pending entries at the end of a page.
+    #[test]
+    fn shutdown_stops_the_pending_entries_at_a_page_boundary() {
+        let server = redis_with_pending_page(first(READ_COUNT));
+        let (started, release) = (Arc::new(Signal::default()), Arc::new(Signal::default()));
+        let (on_start, on_release) = (started.clone(), release.clone());
+        let handler: StreamHandler = Arc::new(move |_| {
+            on_start.set();
+            on_release.wait(Duration::from_secs(5));
+            Err(RedisError("failed".to_owned()))
+        });
+        let streamer = reader(&server, "write_timeout=30s", handler);
+        assert!(started.wait(Duration::from_secs(2)), "the first page is not handled");
+        streamer.inner.shutdown.cancel();
+        release.set();
+        assert!(streamer.inner.finished.wait(Duration::from_secs(2)), "the reader goes on after the page");
+        assert!(!server.received(SECOND_PAGE), "the reader reads the next page after the shutdown");
+        shuts_down_at_once(&streamer, "pending pages");
     }
 
     /// Pins D-188: a consumer whose pending entries can't be looked up (here
