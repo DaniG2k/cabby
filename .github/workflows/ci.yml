@@ -35,8 +35,9 @@ jobs:
       # Every crate's unit tests, including the cabby-server deviation pins,
       # and the mruby binding's memory-safety regression tests.
       - run: cargo test --workspace --lib --bins
-      # cabby-server without mruby: runs the D-062 pin.
-      - run: cargo test -p cabby-server --lib --bins
+      # cabby-server without mruby: runs the D-062 pin, and the D-018 pin on
+      # the cabby binary's exit status.
+      - run: cargo test -p cabby-server --lib --bins --test cli_errors
       - run: cargo test -p cabby-mruby-sys --tests
       - run: cargo xtask check-inputs
       - run: cargo xtask reference-checkout

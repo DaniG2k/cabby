@@ -40,6 +40,9 @@ Differences from the AnyCable Go server are listed by ID in
   `CABBY_METRICS_TAGS` or `ANYCABLE_METRICS_TAGS`, stopped Cabby with a panic and exit status
   101. It is now a configuration error, `invalid metrics tag "env" in --metrics_tags: expected
   key:value`, with exit status 1, like other invalid settings (D-018).
+- **Breaking (Rust embedding API):** `cabby_server::cli::parse_tags` returns
+  `Result<HashMap<String, String>, CliError>` instead of the map, with the error above for an
+  entry without a value.
 
 ## [0.6.0] - 2026-12-02
 

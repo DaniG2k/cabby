@@ -47,7 +47,7 @@ mruby (D-062), and no artifact contains `nats-server`.
    cargo clippy --workspace --all-targets -- -D warnings
    cargo clippy -p cabby-server --all-targets -- -D warnings   # without mruby
    cargo test --workspace --lib --bins
-   cargo test -p cabby-server --lib --bins                     # without mruby
+   cargo test -p cabby-server --lib --bins --test cli_errors   # without mruby
    cargo test -p cabby-mruby-sys --tests
    cargo xtask check-inputs
    eval "$(compat/scripts/services.sh start)"

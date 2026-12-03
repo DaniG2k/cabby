@@ -2,13 +2,14 @@
 
 use std::process::Command;
 
-/// Runs `cabby --ignore-config-path <args>` with only `env` set; returns its
-/// exit code and standard error.
+/// Runs `cabby --ignore-config-path --print-config <args>` with only `env`
+/// set; returns its exit code and standard error. `--print-config` makes a
+/// configuration that is accepted exit 0 at once instead of starting the server.
 fn cabby(args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_cabby"))
         .env_clear()
         .envs(env.iter().copied())
-        .arg("--ignore-config-path")
+        .args(["--ignore-config-path", "--print-config"])
         .args(args)
         .output()
         .expect("running cabby");
