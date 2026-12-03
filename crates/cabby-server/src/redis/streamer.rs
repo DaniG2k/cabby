@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cabby_core::logger::Logger;
 use cabby_core::utils::{go_duration, nanoid};
-use cabby_core::{log_debug, log_error, log_info};
+use cabby_core::{log_debug, log_error, log_info, log_warn};
 use redis::aio::ConnectionLike;
 use redis::{Cmd, RedisResult, Value};
 use tokio_util::sync::CancellationToken;
@@ -183,8 +183,11 @@ impl Streamer {
             consumer.remove(conn).await
         };
         match connect::wait_on(SHUTDOWN_GRACE, remove) {
-            Some(Ok(true)) => {}
-            Some(Ok(false)) => log_info!(inner.log, "entries are pending for the Redis stream consumer: kept"),
+            Some(Ok(Some(0))) => {}
+            Some(Ok(Some(dropped))) => {
+                log_warn!(inner.log, "removed Redis stream consumer had pending entries", "entries" => dropped);
+            }
+            Some(Ok(None)) => log_info!(inner.log, "entries are pending for the Redis stream consumer: kept"),
             Some(Err(e)) => log_error!(inner.log, "failed to remove Redis stream consumer", "error" => e.to_string()),
             None => log_error!(inner.log, "failed to remove Redis stream consumer", "error" => "timeout"),
         }
@@ -225,16 +228,19 @@ struct ConsumerCommands {
 
 impl ConsumerCommands {
     /// Removes the consumer from the group unless entries are pending for
-    /// it: removing it would leave them to no consumer, since only entries
-    /// pending for a consumer of the group can be claimed. A consumer kept
-    /// holds them until another claims them (D-188). True when removed.
-    async fn remove(self, mut conn: Commands) -> RedisResult<bool> {
+    /// it, or that is not known: removing it would leave them to no
+    /// consumer, since only entries pending for a consumer of the group can
+    /// be claimed. A consumer kept holds them until another claims them
+    /// (D-188). Returns how many pending entries the removal dropped
+    /// (entries that came between the check and the removal); `None` when
+    /// the consumer is kept.
+    async fn remove(self, mut conn: Commands) -> RedisResult<Option<i64>> {
         let pending: Value = self.pending.query_async(&mut conn).await?;
         if !matches!(&pending, Value::Array(entries) if entries.is_empty()) {
-            return Ok(false);
+            return Ok(None);
         }
-        self.remove.query_async::<Value>(&mut conn).await?;
-        Ok(true)
+        let dropped: Value = self.remove.query_async(&mut conn).await?;
+        Ok(Some(if let Value::Int(n) = dropped { n } else { 0 }))
     }
 }
 
@@ -365,6 +371,17 @@ impl Inner {
                 }
             }
 
+            // Entries this consumer read, or claimed, before a reconnect and
+            // did not acknowledge: a claim pass takes them only once idle,
+            // and with a block time of 0 the next pass waits for a read to
+            // return, so they are handled now (D-188).
+            if let Err(e) = self.handle_own_pending(&client).await {
+                if self.reconnects_after("failed to handle pending entries of Redis stream", &e, &mut retries).await {
+                    continue 'connect;
+                }
+                return;
+            }
+
             let claim_every = self.claim_idle_ms();
             let mut last_claimed_at: i64 = 0;
             // Where the next claim pass starts in the group's pending list.
@@ -436,18 +453,37 @@ impl Inner {
     }
 
     fn read_command(&self) -> Cmd {
-        redis::cmd("XREADGROUP")
-            .arg("GROUP")
-            .arg(&self.group)
-            .arg(&self.consumer)
-            .arg("COUNT")
-            .arg(READ_COUNT)
-            .arg("BLOCK")
-            .arg(self.block_ms)
-            .arg("STREAMS")
-            .arg(&self.stream)
-            .arg(">")
-            .to_owned()
+        self.group_read(Some(self.block_ms), ">")
+    }
+
+    /// `XREADGROUP` of entries after `from`, waiting up to `block` ms (none:
+    /// it doesn't wait).
+    fn group_read(&self, block: Option<i64>, from: &str) -> Cmd {
+        let mut cmd = redis::cmd("XREADGROUP");
+        cmd.arg("GROUP").arg(&self.group).arg(&self.consumer).arg("COUNT").arg(READ_COUNT);
+        if let Some(block) = block {
+            cmd.arg("BLOCK").arg(block);
+        }
+        cmd.arg("STREAMS").arg(&self.stream).arg(from);
+        cmd
+    }
+
+    /// Handles the entries pending for this consumer: a read from an ID
+    /// rather than `>` returns them from its pending list, at once, a page
+    /// of [`READ_COUNT`] at a time.
+    async fn handle_own_pending(&self, client: &Client) -> RedisResult<()> {
+        let mut from = SCAN_START.to_owned();
+        loop {
+            let reply = self.bounded(client, client.query(&self.group_read(None, &from))).await?;
+            let entries = stream_entries(&reply, &self.stream);
+            let Some((last, _)) = entries.last() else { return Ok(()) };
+            let (next, full) = (last.clone(), entries.len() == READ_COUNT);
+            self.handle_range(client, entries).await?;
+            if !full {
+                return Ok(());
+            }
+            from = next;
+        }
     }
 
     /// One claim pass from `start`; returns where the next pass starts and
@@ -760,20 +796,24 @@ mod tests {
         assert!(streamer.inner.finished.wait(Duration::from_secs(2)), "the reader is still connecting");
     }
 
-    /// What a Redis answers a reader: claim passes take `claimed` entries,
-    /// every read gets `read` entries, no entry is pending for the consumer
-    /// at shutdown, and the commands named in `unanswered` get no answer
-    /// (see [`Script`]).
+    /// What a Redis answers a reader: no entry is pending for the consumer
+    /// when it connects or at shutdown, claim passes take `claimed` entries,
+    /// every read gets `read` entries, and the commands named in
+    /// `unanswered` get no answer (see [`Script`]).
     fn script(unanswered: &'static [&'static str], claimed: usize, read: usize) -> Script {
         let entry = |i: usize| format!("*2\r\n{}*2\r\n{}{}", resp(&format!("{i}-0")), resp("payload"), resp("x"));
         let entries = |n: usize| format!("*{n}\r\n{}", (1..=n).map(entry).collect::<String>());
         let replies = vec![
+            (PENDING_READ, format!("*1\r\n*2\r\n{}{}", resp("s"), entries(0))),
             ("XAUTOCLAIM", format!("*2\r\n{}{}", resp("0-0"), entries(claimed))),
             ("XREADGROUP", format!("*1\r\n*2\r\n{}{}", resp("s"), entries(read))),
             ("XPENDING", "*0\r\n".to_owned()),
         ];
         Script { unanswered, replies, ..Script::default() }
     }
+
+    /// The read of the entries pending for the consumer of [`reader`].
+    const PENDING_READ: &str = "XREADGROUP GROUP g c1 COUNT 1000 STREAMS";
 
     /// A Redis as [`script`] with claim passes that find nothing.
     fn redis_with(unanswered: &'static [&'static str], read: usize) -> Fake {
@@ -865,8 +905,9 @@ mod tests {
 
     /// Pins D-188: shutdown keeps a consumer for which entries are pending,
     /// since removing it would leave them to no consumer. Here its claim
-    /// pass gets the reply after the write timeout, during the shutdown: the
-    /// entries it claimed are the consumer's, but were not handled.
+    /// pass gets no reply within the write timeout (the reply comes after the
+    /// shutdown): the entries Redis claimed for it are the consumer's, but
+    /// were not handled.
     #[test]
     fn deviation_d188_shutdown_keeps_a_consumer_with_pending_entries() {
         let release = Arc::new(Signal::default());
@@ -884,6 +925,65 @@ mod tests {
         assert!(!server.received("XGROUP DELCONSUMER"), "the consumer was removed");
     }
 
+    /// Pins D-188: a reader that connects, or reconnects, first handles the
+    /// entries pending for its consumer, read before and not acknowledged.
+    /// A claim pass takes them only once they are idle for the claim time,
+    /// and with a block time of 0 the next pass waits for a read to return:
+    /// on a quiet stream they used to wait for a new entry.
+    #[test]
+    fn deviation_d188_a_reader_handles_its_pending_entries_when_it_connects() {
+        let mut script = script(&["XREADGROUP GROUP g c1 COUNT 1000 BLOCK"], 0, 0);
+        let pending = format!(
+            "*1\r\n*2\r\n{}*2\r\n*2\r\n{}*2\r\n{}{}*2\r\n{}*2\r\n{}{}",
+            resp("s"),
+            resp("1-0"),
+            resp("payload"),
+            resp("a"),
+            resp("2-0"),
+            resp("payload"),
+            resp("b")
+        );
+        script.replies.insert(0, (PENDING_READ, pending));
+        let server = Fake::scripted(script);
+        let (tx, handled) = std::sync::mpsc::channel();
+        let handler: StreamHandler = Arc::new(move |fields| {
+            let _ = tx.send(fields["payload"].clone());
+            Ok(())
+        });
+        let streamer = reader(&server, "write_timeout=30s", handler);
+
+        let next = || handled.recv_timeout(Duration::from_secs(2)).ok();
+        assert_eq!((Some("a".to_owned()), Some("b".to_owned())), (next(), next()));
+        assert!(server.wait_stalled(Duration::from_secs(2)), "the reader does not wait for new entries");
+        shuts_down_at_once(&streamer, "pending entries");
+    }
+
+    /// Pins D-188: a consumer whose pending entries can't be looked up (here
+    /// `XPENDING` is refused) is kept at shutdown.
+    #[test]
+    fn deviation_d188_shutdown_keeps_a_consumer_whose_pending_entries_are_unknown() {
+        let mut script = script(&[], 0, 0);
+        script.replies.insert(0, ("XPENDING", "-NOPERM this user has no permissions to run it\r\n".to_owned()));
+        let server = Fake::scripted(script);
+        let streamer = reader(&server, "write_timeout=200ms", Arc::new(|_| Ok(())));
+        assert!(streamer.wait_ready(Duration::from_secs(2)));
+        streamer.shutdown().unwrap();
+        assert!(server.received("XPENDING"), "the pending entries were not looked up");
+        assert!(!server.received("XGROUP DELCONSUMER"), "the consumer was removed");
+    }
+
+    /// With a block time of 0, shutdown closes the reading connection, which
+    /// ends its read on Redis' side, before it looks up the entries pending
+    /// for the consumer: an entry the read took is pending then.
+    #[test]
+    fn shutdown_closes_the_reading_connection_before_it_looks_up_pending_entries() {
+        let server = redis_with(&["XREADGROUP GROUP g c1 COUNT 1000 BLOCK"], 0);
+        let streamer = reader(&server, "write_timeout=200ms", Arc::new(|_| Ok(())));
+        assert!(server.wait_stalled(Duration::from_secs(2)), "the reader does not read");
+        streamer.shutdown().unwrap();
+        assert!(server.closed_before("XPENDING"), "the reading connection was open at the look-up");
+    }
+
     /// A consumer for which no entry is pending is removed at shutdown.
     #[test]
     fn shutdown_removes_a_consumer_without_pending_entries() {
@@ -896,8 +996,7 @@ mod tests {
 
     /// A reader shut down while its claim pass waits for the reply handles
     /// the entries the pass claims, also with a block time of 0: they are
-    /// the consumer's, and shutdown removes the consumer with the entries it
-    /// hasn't acknowledged, which no other consumer can claim then.
+    /// the consumer's, and are handled before the reader stops.
     #[test]
     fn a_reader_shut_down_during_a_claim_pass_handles_the_entries_it_claims() {
         let release = Arc::new(Signal::default());
@@ -920,9 +1019,7 @@ mod tests {
 
     /// A reader shut down while it handles the entries of a read handles and
     /// acknowledges all of them before it stops, also with a block time of
-    /// 0: shutdown removes the consumer, and with it the entries it hasn't
-    /// acknowledged, which no other consumer can claim then. With a block
-    /// time of 0 it used to stop after the entry being handled.
+    /// 0, where it used to stop after the entry being handled.
     #[test]
     fn a_reader_shut_down_while_it_handles_a_read_handles_all_of_it() {
         let server = redis_with(&[], 3);

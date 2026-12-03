@@ -56,9 +56,14 @@ Differences from the AnyCable Go server are listed by ID in
   `BUSYGROUP`, also for want of an answer in time, and reports it ready only once the group exists;
   before, it carried on and reported it ready. An acknowledgement that does not reach Redis or
   gets no answer ends the batch and the reader reconnects; before, the batch went on on the same
-  connection. At shutdown the consumer is removed only when no entry is pending for it; before, it
-  was removed with entries it had read or claimed but not acknowledged, which then no server
-  could claim (D-188).
+  connection. When it connects or reconnects, the reader first handles the entries pending for
+  its consumer (an `XREADGROUP` from ID 0, which does not wait); before, they waited for a claim
+  pass, which with a block time of 0 waited for a new entry. At shutdown the consumer is removed
+  only when no entry is pending for it, which the broadcaster asks with a new command, `XPENDING`
+  (a Redis user restricted by ACL needs it; without it the consumer is kept at every shutdown,
+  with a `failed to remove Redis stream consumer` error); before, it was removed with entries it
+  had read or claimed but not acknowledged, which then no server could claim. A removal that
+  drops entries anyway (they came after the check) is logged as a warning (D-188).
 - An answer that rejects a subscription no longer changes the session's channel state or presence:
   the channel state and the presence join it carried were kept, so later calls to the application
   (a Disconnect call carries every channel's state) and the session cache carried state for a

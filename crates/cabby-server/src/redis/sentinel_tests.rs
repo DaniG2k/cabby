@@ -261,7 +261,7 @@ struct Seen {
     answered: AtomicUsize,
     /// Set when a command left without an answer, or held, arrives.
     stalled: connect::Signal,
-    /// Every command received.
+    /// Every command received, and [`CLOSED`] where a connection ended.
     received: std::sync::Mutex<Vec<Vec<String>>>,
 }
 
@@ -297,7 +297,10 @@ impl Fake {
         std::thread::spawn(move || {
             for conn in listener.incoming().flatten() {
                 let (seen, script) = (shared.clone(), script.clone());
-                std::thread::spawn(move || serve(conn, &script, &seen));
+                std::thread::spawn(move || {
+                    serve(conn, &script, &seen);
+                    seen.received.lock().unwrap().push(vec![CLOSED.to_owned()]);
+                });
             }
         });
         Fake { addr, seen }
@@ -312,12 +315,22 @@ impl Fake {
         self.seen.received.lock().unwrap().iter().any(|args| names(name, args))
     }
 
+    /// Whether a connection ended before the command `name` first arrived.
+    pub(super) fn closed_before(&self, name: &str) -> bool {
+        let received = self.seen.received.lock().unwrap();
+        let first = received.iter().position(|args| names(name, args));
+        first.is_some_and(|i| received[..i].iter().any(|args| names(CLOSED, args)))
+    }
+
     /// Waits until a command left without an answer, or held, arrives;
     /// false if `timeout` elapses first.
     pub(super) fn wait_stalled(&self, timeout: Duration) -> bool {
         self.seen.stalled.wait(timeout)
     }
 }
+
+/// Where [`Seen::received`] notes that a connection ended.
+const CLOSED: &str = "(closed)";
 
 /// Whether `args` is the command `name` ([`Script`]).
 fn names(name: &str, args: &[String]) -> bool {

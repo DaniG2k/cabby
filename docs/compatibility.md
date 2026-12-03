@@ -91,8 +91,10 @@ builds contain neither.
   read until an entry arrives, nor for a group creation Redis doesn't answer (D-147). An entry
   whose handling keeps failing is retried at every pass, as in Go, and its failure is logged at
   error level once (D-148). A group creation or an acknowledgement that gets no answer has the
-  reader reconnect instead of carrying on, and shutdown keeps a consumer for which entries are
-  pending, so that other servers claim them instead of losing them (D-188).
+  reader reconnect instead of carrying on; a reader that connects first handles the entries
+  pending for its consumer; and shutdown keeps a consumer for which entries are pending (it asks
+  with `XPENDING`, which a Redis user restricted by ACL needs), so that other servers claim them
+  instead of losing them (D-188).
 - **Pusher presence channels**: the socket that joins gets no `pusher_internal:member_added` for
   its own user; only the other subscribers do, as with Pusher. The Go server sends it to the
   joining socket too, so Laravel Echo's `joining` callback runs for the current user (D-136).
