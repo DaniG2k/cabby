@@ -8,7 +8,7 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [0.6.1] - 2026-12-04
+## [0.6.1] - 2026-12-03
 
 Cabby 0.6.1 is a patch release. CORS responses allow credentials only for origins that
 `allowed_origins` names, so a page on an origin let in by `*` or `https://*` can no longer read
