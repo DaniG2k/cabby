@@ -181,8 +181,8 @@ level and end in `(authorization required)`.
 
 `--allowed_origins` (`CABBY_ALLOWED_ORIGINS`, `allowed_origins` under `[server]`) is a
 comma-separated list of the origins whose pages may open WebSocket connections and get CORS
-headers from SSE, Durable Streams, the HTTP broadcast endpoint (`--http_broadcast_cors`) and the
-Pusher REST API. Empty, the default, allows every origin. `cors_hosts` under `[api]` takes the
+headers from SSE, Durable Streams, and with `--http_broadcast_cors` the HTTP broadcast endpoint
+and the Pusher REST API. Empty, the default, allows every origin. `cors_hosts` under `[api]` takes the
 same entries for the API's CORS headers.
 
 A browser sends the user's cookies with a WebSocket connection whatever page opens it. If your
@@ -193,8 +193,18 @@ origin until you set the list. When the WebSocket endpoint accepts every origin 
 empty, or an entry `*` or `https://*`), Cabby logs at startup:
 
 ```text
-WRN allowed_origins allows every origin: pages on any site can open WebSocket connections in a user's browser, with the user's cookies, and read SSE, Durable Streams, HTTP broadcast and Pusher API responses, without them. Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your application's origins to silence this warning context=config
+WRN allowed_origins allows every origin: pages on any site can open WebSocket connections in a user's browser, with the user's cookies. Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your application's origins to silence this warning context=config
 ```
+
+When the configuration serves endpoints that get their CORS headers from the setting, the first
+sentence names them, for example with `--sse --ds`:
+
+```text
+WRN allowed_origins allows every origin: pages on any site can open WebSocket connections in a user's browser, with the user's cookies, and read SSE and Durable Streams responses, without them. Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your application's origins to silence this warning context=config
+```
+
+The list may name SSE, Durable Streams, HTTP broadcast (with `--http_broadcast_cors`) and the
+Pusher REST API (with `--http_broadcast_cors`).
 
 With `--public`, the public mode warning says it instead:
 `WRN Server is running in the public mode; allowed_origins allows every origin, so pages on any

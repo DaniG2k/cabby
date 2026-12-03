@@ -363,7 +363,7 @@ impl Runner {
 
         if let Some((warning, config_context)) = access_warning(&self.config) {
             let attrs = if config_context { context().to_vec() } else { Vec::new() };
-            crate::metrics::log(Level::Warn, warning, &attrs);
+            crate::metrics::log(Level::Warn, &warning, &attrs);
         }
 
         for warning in redis_tls_warnings(&self.config) {
@@ -1178,11 +1178,36 @@ const PUBLIC_MODE_WARNING: &str = "Server is running in the public mode";
 /// sends the user's cookies with a WebSocket upgrade whatever page opens it,
 /// and only `allowed_origins` turns other sites' pages away. The HTTP
 /// endpoints that take their CORS hosts from it answer such pages too, for
-/// requests without cookies (D-186).
-const EVERY_ORIGIN_WARNING: &str = "allowed_origins allows every origin: pages on any site can open WebSocket \
-connections in a user's browser, with the user's cookies, and read SSE, Durable Streams, HTTP broadcast and Pusher \
-API responses, without them. Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your application's \
-origins to silence this warning";
+/// requests without cookies (D-186); the warning names those this
+/// configuration serves.
+fn every_origin_warning(c: &Config) -> String {
+    let reads = match cors_endpoints(c).as_slice() {
+        [] => String::new(),
+        [one] => format!(", and read {one} responses, without them"),
+        [names @ .., last] => format!(", and read {} and {last} responses, without them", names.join(", ")),
+    };
+    format!(
+        "allowed_origins allows every origin: pages on any site can open WebSocket connections in a user's browser, \
+with the user's cookies{reads}. Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your \
+application's origins to silence this warning"
+    )
+}
+
+/// The HTTP endpoints served with CORS headers for the origins of
+/// `allowed_origins`: SSE and Durable Streams when enabled, the HTTP
+/// broadcast endpoint and the Pusher REST API with `--http_broadcast_cors`.
+/// The API takes its CORS hosts from its own setting.
+fn cors_endpoints(c: &Config) -> Vec<&'static str> {
+    [
+        (c.sse.enabled, "SSE"),
+        (c.ds.enabled, "Durable Streams"),
+        (c.http_broadcast.add_cors_headers && c.broadcast_adapters.iter().any(|a| a == "http"), "HTTP broadcast"),
+        (c.pusher.add_cors_headers && c.pusher.enabled(), "Pusher REST API"),
+    ]
+    .into_iter()
+    .filter_map(|(served, name)| served.then_some(name))
+    .collect()
+}
 
 /// [`PUBLIC_MODE_WARNING`] when every origin is allowed too.
 const PUBLIC_MODE_EVERY_ORIGIN_WARNING: &str = "Server is running in the public mode; allowed_origins allows every \
@@ -1190,14 +1215,14 @@ origin, so pages on any site can open WebSocket connections too (set allowed_ori
 
 /// The startup warning about who may connect, with whether it carries
 /// `context=config`: upstream's public mode line, which also says when every
-/// origin is allowed, or else [`EVERY_ORIGIN_WARNING`] when every origin is.
-fn access_warning(c: &Config) -> Option<(&'static str, bool)> {
+/// origin is allowed, or else [`every_origin_warning`] when every origin is.
+fn access_warning(c: &Config) -> Option<(String, bool)> {
     let every_origin =
         !c.ws.paths.is_empty() && server::AllowedOrigins::new(&c.server.allowed_origins).allows_every_site();
     match (c.public_mode, every_origin) {
-        (true, true) => Some((PUBLIC_MODE_EVERY_ORIGIN_WARNING, false)),
-        (true, false) => Some((PUBLIC_MODE_WARNING, false)),
-        (false, true) => Some((EVERY_ORIGIN_WARNING, true)),
+        (true, true) => Some((PUBLIC_MODE_EVERY_ORIGIN_WARNING.to_owned(), false)),
+        (true, false) => Some((PUBLIC_MODE_WARNING.to_owned(), false)),
+        (false, true) => Some((every_origin_warning(c), true)),
         (false, false) => None,
     }
 }
@@ -1700,37 +1725,59 @@ Fix or remove the entry to silence this warning",
     /// When the WebSocket endpoint accepts every origin (`allowed_origins`
     /// empty, the default, or with a `*` host), one warning at startup says
     /// that pages on any site can open connections with the user's cookies,
-    /// and read the HTTP endpoints' responses without them (D-186), and
-    /// names the setting; none when the setting names the allowed origins. In
-    /// the public mode, upstream's warning says it instead of a second line.
+    /// and read without them the responses of the HTTP endpoints this
+    /// configuration answers them from (D-186), and names the setting; none
+    /// when the setting names the allowed origins. In the public mode,
+    /// upstream's warning says it instead of a second line.
     #[test]
     fn a_startup_warning_says_when_every_origin_is_allowed() {
-        const EVERY_ORIGIN: &str = "allowed_origins allows every origin: pages on any site can open WebSocket \
-connections in a user's browser, with the user's cookies, and read SSE, Durable Streams, HTTP broadcast and Pusher \
-API responses, without them. Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your application's \
+        const WEBSOCKET: &str = "allowed_origins allows every origin: pages on any site can open WebSocket \
+connections in a user's browser, with the user's cookies";
+        const SET: &str = ". Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your application's \
 origins to silence this warning";
-        let with_origins = |origins: &str, public: bool| {
-            let mut c = Config::new();
-            c.server.allowed_origins = origins.to_owned();
-            c.public_mode = public;
-            access_warning(&c)
-        };
-        for every in ["", "*", "https://*"] {
-            assert_eq!(Some((EVERY_ORIGIN, true)), with_origins(every, false), "{every:?}");
+        let warning = |args: &[&str]| access_warning(&cli_config(&[&["cabby"], args].concat()));
+        let every_origin = |reads: &str| Some((format!("{WEBSOCKET}{reads}{SET}"), true));
+
+        for every in ["", "--allowed_origins=*", "--allowed_origins=https://*"] {
+            let args: &[&str] = if every.is_empty() { &[] } else { &[every] };
+            assert_eq!(every_origin(""), warning(args), "{every:?}");
         }
         for limited in ["app.example.com", "https://app.example.com,*.example.com"] {
-            assert_eq!(None, with_origins(limited, false), "{limited:?}");
+            assert_eq!(None, warning(&[&format!("--allowed_origins={limited}")]), "{limited:?}");
         }
+
+        let pusher = ["--pusher_app_id=app", "--pusher_app_key=key", "--secret=s3cr3t"];
+        for (args, reads) in [
+            (&["--sse"][..], ", and read SSE responses, without them"),
+            (&["--sse", "--ds"][..], ", and read SSE and Durable Streams responses, without them"),
+            (&["--http_broadcast_cors"][..], ", and read HTTP broadcast responses, without them"),
+            (&["--http_broadcast_cors", "--broadcast_adapter=redisx"][..], ""),
+            (&pusher[..], ""),
+            (
+                &[&["--sse", "--ds", "--http_broadcast_cors"][..], &pusher[..]].concat()[..],
+                ", and read SSE, Durable Streams, HTTP broadcast and Pusher REST API responses, without them",
+            ),
+        ] {
+            assert_eq!(every_origin(reads), warning(args), "{args:?}");
+        }
+        // The API takes its CORS hosts from its own setting.
+        let mut api_cors = cli_config(&["cabby"]);
+        api_cors.api.add_cors_headers = true;
+        assert_eq!(every_origin(""), access_warning(&api_cors));
 
         assert_eq!(
             Some((
                 "Server is running in the public mode; allowed_origins allows every origin, so pages on any site \
-can open WebSocket connections too (set allowed_origins to limit them)",
+can open WebSocket connections too (set allowed_origins to limit them)"
+                    .to_owned(),
                 false
             )),
-            with_origins("", true)
+            warning(&["--public"])
         );
-        assert_eq!(Some(("Server is running in the public mode", false)), with_origins("app.example.com", true));
+        assert_eq!(
+            Some(("Server is running in the public mode".to_owned(), false)),
+            warning(&["--public", "--allowed_origins=app.example.com"])
+        );
     }
 
     /// The API's startup record says whether requests need authorization: at

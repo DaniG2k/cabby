@@ -23,8 +23,10 @@ Differences from the AnyCable Go server are listed by ID in
   browser never lets a page that asked for credentials read a `*` answer, so nothing changes for
   pages there. An origin that an entry names (`app.example.com`, `*.example.com`,
   `https://app.example.com`) keeps `Access-Control-Allow-Credentials: true`, also when the list
-  has a `*` entry too. The startup warning about every origin being allowed now names these
-  endpoints as well (D-186, [`docs/configuration.md`](docs/configuration.md#allowed-origins)).
+  has a `*` entry too. The startup warning about every origin being allowed now also names those
+  of these endpoints that take their CORS headers from `allowed_origins` and are served: SSE and
+  Durable Streams when enabled, the HTTP broadcast endpoint and the Pusher REST API with
+  `--http_broadcast_cors` (D-186, [`docs/configuration.md`](docs/configuration.md#allowed-origins)).
 
   Who is affected: pages on another origin that call these endpoints with credentials
   (`EventSource` with `withCredentials: true`, `fetch` with `credentials: "include"`) and read the
