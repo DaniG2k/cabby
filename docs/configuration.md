@@ -203,8 +203,9 @@ sentence names them, for example with `--sse --ds`:
 WRN allowed_origins allows every origin: pages on any site can open WebSocket connections in a user's browser, with the user's cookies, and read SSE and Durable Streams responses, without them. Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your application's origins to silence this warning context=config
 ```
 
-The list may name SSE, Durable Streams, HTTP broadcast (with `--http_broadcast_cors`) and the
-Pusher REST API (with `--http_broadcast_cors`).
+The list may name SSE (with `--sse`), Durable Streams (with `--ds`), and with
+`--http_broadcast_cors` HTTP broadcast (when the `http` broadcast adapter is in use) and the
+Pusher REST API (when Pusher is configured).
 
 With `--public`, the public mode warning says it instead:
 `WRN Server is running in the public mode; allowed_origins allows every origin, so pages on any

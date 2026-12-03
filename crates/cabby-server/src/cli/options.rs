@@ -460,9 +460,7 @@ fn finalize(state: State, emit: &mut dyn FnMut(&str)) -> Result<Config, CliError
     // If REDIS_URL is available or redisx broadcast adapter or redis broker is used
     // and no pubsub configured, enable Redis pub/sub.
     if c.pubsub_adapter == defaults.pubsub_adapter
-        && (c.redis.url != defaults.redis.url
-            || c.broadcast_adapters.iter().any(|a| a == "redisx")
-            || c.broker.adapter == "redis")
+        && (c.redis.url != defaults.redis.url || c.broadcasts("redisx") || c.broker.adapter == "redis")
     {
         c.pubsub_adapter = "redis".to_owned();
     }
@@ -523,7 +521,7 @@ fn finalize(state: State, emit: &mut dyn FnMut(&str)) -> Result<Config, CliError
 
     // Ensure pubsub and broadcaster channels are not the same
     // when redis pub/sub broadcaster is enabled
-    if c.broadcast_adapters.iter().any(|a| a == "redis") && c.redis_pubsub.channel == c.legacy_redis_broadcast.channel {
+    if c.broadcasts("redis") && c.redis_pubsub.channel == c.legacy_redis_broadcast.channel {
         emit(
             "WARNING: Same Redis channel is provided for broadcaster and pub/sub components, updating the latter one automatically\n",
         );

@@ -1021,11 +1021,15 @@ fn default_rpc_controller() -> ControllerFactory {
 /// reported on its own, naming the section, when the adapter is in use.
 fn redis_tls_warnings(c: &Config) -> Vec<String> {
     let mut warnings: Vec<String> = redis_tls_warning(c).into_iter().map(str::to_owned).collect();
-    let broadcasts = |name: &str| c.broadcast_adapters.iter().any(|a| a == name);
     let adapters = [
         (c.pubsub_adapter == "redis", &c.redis_pubsub.redis, "Redis pub/sub", "redis_pubsub.Redis"),
-        (broadcasts("redisx"), &c.redis_broadcast.redis, "the redisx broadcaster", "redis_stream_broadcast.redis"),
-        (broadcasts("redis"), &c.legacy_redis_broadcast.redis, "the redis broadcaster", "redis_pubsub_broadcast.redis"),
+        (c.broadcasts("redisx"), &c.redis_broadcast.redis, "the redisx broadcaster", "redis_stream_broadcast.redis"),
+        (
+            c.broadcasts("redis"),
+            &c.legacy_redis_broadcast.redis,
+            "the redis broadcaster",
+            "redis_pubsub_broadcast.redis",
+        ),
     ];
     // A copy of `[redis]` (the adapter has no section of its own) is reported above.
     let own = |r: &&crate::redis::RedisConfig| {
@@ -1080,7 +1084,7 @@ fn redis_sentinel_tls_note(c: &Config) -> Option<(Level, &'static str)> {
 fn redis_broadcast_warning(c: &Config) -> Option<String> {
     let redis_broker = c.broker.adapter == "redis";
     let redis_configured = redis_broker || c.redis.url != Config::new().redis.url;
-    let redis_broadcasts = c.broadcast_adapters.iter().any(|a| a == "redis" || a == "redisx");
+    let redis_broadcasts = c.broadcasts("redis") || c.broadcasts("redisx");
     if !redis_configured || redis_broadcasts {
         return None;
     }
@@ -1103,8 +1107,7 @@ fn live_only_broadcast_warning(c: &Config) -> Option<String> {
     if !matches!(c.broker.adapter.as_str(), "memory" | "sqlite" | "nats" | "redis" | "postgres") {
         return None;
     }
-    let live: Vec<&str> =
-        ["redis", "nats"].into_iter().filter(|a| c.broadcast_adapters.iter().any(|b| b == a)).collect();
+    let live: Vec<&str> = ["redis", "nats"].into_iter().filter(|a| c.broadcasts(a)).collect();
     let adapters = match live.as_slice() {
         [] => return None,
         [one] => format!("the {one} adapter"),
@@ -1201,7 +1204,7 @@ fn cors_endpoints(c: &Config) -> Vec<&'static str> {
     [
         (c.sse.enabled, "SSE"),
         (c.ds.enabled, "Durable Streams"),
-        (c.http_broadcast.add_cors_headers && c.broadcast_adapters.iter().any(|a| a == "http"), "HTTP broadcast"),
+        (c.http_broadcast.add_cors_headers && c.broadcasts("http"), "HTTP broadcast"),
         (c.pusher.add_cors_headers && c.pusher.enabled(), "Pusher REST API"),
     ]
     .into_iter()
@@ -1753,6 +1756,10 @@ origins to silence this warning";
             (&["--http_broadcast_cors"][..], ", and read HTTP broadcast responses, without them"),
             (&["--http_broadcast_cors", "--broadcast_adapter=redisx"][..], ""),
             (&pusher[..], ""),
+            (
+                &[&["--http_broadcast_cors", "--broadcast_adapter=redisx"][..], &pusher[..]].concat()[..],
+                ", and read Pusher REST API responses, without them",
+            ),
             (
                 &[&["--sse", "--ds", "--http_broadcast_cors"][..], &pusher[..]].concat()[..],
                 ", and read SSE, Durable Streams, HTTP broadcast and Pusher REST API responses, without them",

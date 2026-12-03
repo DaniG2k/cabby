@@ -328,6 +328,11 @@ impl Config {
         }
     }
 
+    /// Whether `adapter` is one of the broadcast adapters.
+    pub fn broadcasts(&self, adapter: &str) -> bool {
+        self.broadcast_adapters.iter().any(|a| a == adapter)
+    }
+
     /// Decodes `config_file_path` over the current values and records unknown keys
     /// (upstream `Config.LoadFromFile`).
     pub fn load_from_file(&mut self) -> Result<(), ConfigError> {
