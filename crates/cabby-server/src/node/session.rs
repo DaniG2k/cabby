@@ -418,10 +418,9 @@ pub struct Session {
     registration: Mutex<()>,
     /// Held across each write of the session's cache entry, from its
     /// serialization to the broker's answer, so the writes reach the broker
-    /// in the order they were made; true once the entry has had its last
-    /// write, which no other write follows: its disconnect's, or none for a
-    /// restored session that was not welcomed (see [`Session::cache_entry`]).
-    cache_entry: Mutex<bool>,
+    /// in the order they were made; says whether the session writes its
+    /// entry (see [`Session::cache_entry`]).
+    cache_entry: Mutex<EntryState>,
     /// Serializes connection writes (upstream `wmu`).
     write_lock: Mutex<()>,
     write_queue: Queue<Arc<SentFrame>>,
@@ -490,6 +489,20 @@ pub(super) const NOT_RECOVERABLE: &str = "session is not recoverable";
 
 fn json_error(e: impl std::fmt::Display) -> NodeError {
     NodeError(e.to_string())
+}
+
+/// Who writes a session's cache entry ([`Session::cache_entry`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EntryState {
+    /// The session: its commits and its disconnect write the entry.
+    Held,
+    /// No one yet: a restore took the entry and has not welcomed the session.
+    /// A session that goes meanwhile writes no entry and makes no Disconnect
+    /// call; the restore gives the entry back under the previous id.
+    Restoring,
+    /// No one: the session's disconnect made the entry's last write, or none
+    /// for a restore given back.
+    Released,
 }
 
 /// Decodes a cache entry like Go's `json.Unmarshal` into `cacheEntry`: field
@@ -589,7 +602,7 @@ impl Session {
             close_token: CancellationToken::new(),
             connected: AtomicBool::new(false),
             registration: Mutex::new(()),
-            cache_entry: Mutex::new(false),
+            cache_entry: Mutex::new(EntryState::Held),
             write_lock: Mutex::new(()),
             write_queue: Queue::lazy(WRITE_QUEUE_CAPACITY),
             writer: AtomicU8::new(WRITER_DETACHED),
@@ -1323,12 +1336,10 @@ impl Session {
 
     /// Holds the lock of the session's cache entry writes, waiting for a
     /// write in progress (a command's commit waiting for the broker) with
-    /// its command pool seat given up (D-036). The guard says whether the
-    /// entry has had its last write: a write that finds it so is not made.
-    /// The disconnect's write sets it, and a restore keeps it set until the
-    /// session is welcomed (a session that goes before gets no entry of its
-    /// own: the restore gives the entry back under the previous id).
-    pub(super) fn cache_entry(&self) -> MutexGuard<'_, bool> {
+    /// its command pool seat given up (D-036). The guard holds the entry's
+    /// [`EntryState`]: a write is made only while it is
+    /// [`EntryState::Held`].
+    pub(super) fn cache_entry(&self) -> MutexGuard<'_, EntryState> {
         cabby_core::utils::blocking::lock(&self.cache_entry)
     }
 
@@ -1676,8 +1687,8 @@ impl Session {
         if !self.is_resumeable() || !self.is_authenticated() {
             return;
         }
-        let released = self.cache_entry();
-        if *released {
+        let entry = self.cache_entry();
+        if *entry != EntryState::Held {
             return;
         }
         let broker = self.settings().broker.clone();

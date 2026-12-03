@@ -27,7 +27,7 @@ use cabby_core::{log_debug, log_error, log_info, log_warn};
 use super::call_context::with_close_context;
 use super::disconnect_queue::context_done;
 use super::revocations::Revocations;
-use super::session::{CacheEntryIn, NOT_RECOVERABLE, decode_cache_entry, go_value_text};
+use super::session::{CacheEntryIn, EntryState, NOT_RECOVERABLE, decode_cache_entry, go_value_text};
 use super::touches::Touches;
 use super::*;
 use crate::cli::SubscriberHandler;
@@ -335,6 +335,17 @@ enum PresenceBy {
     ApplicationFirst,
     /// The client: its `join` and `leave` commands, and the presence its `subscribe` carries.
     Client,
+}
+
+/// Whether the session holds the subscription a command's answer is for,
+/// once the command is done: the answer's channel state and presence apply
+/// only to a held one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Subscription {
+    /// Confirmed, kept, or one whose unsubscribe failed.
+    Held,
+    /// Rejected, or ended by the command.
+    NotHeld,
 }
 
 /// Marks the subscription `id` of `s` as joined to presence by the
@@ -965,8 +976,8 @@ impl Node {
     /// Writes the session's cache entry, unless its disconnect has written
     /// it already ([`Session::cache_entry`]).
     fn commit_session(&self, s: &Arc<Session>) {
-        let released = s.cache_entry();
-        if !*released {
+        let entry = s.cache_entry();
+        if *entry == EntryState::Held {
             self.write_entry(s);
         }
     }
@@ -1148,7 +1159,7 @@ impl Node {
     /// refuses (a client too slow, a connection that failed) is not one: the
     /// session closes, and leaves no entry under the id its client never got.
     fn welcomes(&self, s: &Session) -> bool {
-        let mut given_back = s.cache_entry();
+        let mut entry = s.cache_entry();
         if !s.is_closed()
             && s.send_taken(&Reply {
                 kind: WELCOME_TYPE.to_owned(),
@@ -1159,7 +1170,7 @@ impl Node {
             })
         {
             // Welcomed: the entry is the session's from now on.
-            *given_back = false;
+            *entry = EntryState::Held;
             return true;
         }
         s.close();
@@ -1220,8 +1231,10 @@ impl Node {
         // Until the session is welcomed, its entry is the one taken here,
         // given back under the previous id if the session goes before: its
         // disconnect writes no entry of its own and makes no Disconnect call
-        // (its client comes back with the previous id).
-        *s.cache_entry() = true;
+        // (its client comes back with the previous id). A session that a
+        // remote disconnect closes meanwhile makes no Disconnect call either,
+        // and its entry is not given back (D-084).
+        *s.cache_entry() = EntryState::Restoring;
 
         let mut resubscribed = Vec::new();
         {
@@ -1240,7 +1253,7 @@ impl Node {
                     s.set_identifiers("");
                     drop(reg);
                     // Not restored: the session holds its own entry.
-                    *s.cache_entry() = false;
+                    *s.cache_entry() = EntryState::Held;
                     Unrestored::Revoked.log(s, &prev_sid);
                     return false;
                 }
@@ -1359,7 +1372,8 @@ impl Node {
         let _hold = (confirmed && (msg.history.since > 0 || !msg.history.streams.is_empty())).then(|| s.hold_live(id));
 
         if let Some(res) = &result {
-            self.handle_command_reply(s, msg, res, confirmed);
+            let subscription = if confirmed { Subscription::Held } else { Subscription::NotHeld };
+            self.handle_command_reply(s, msg, res, subscription);
             self.mark_disconnectable(s, res.disconnect_interest);
         }
 
@@ -1452,10 +1466,10 @@ impl Node {
             }
         }
 
-        // The answer's channel state and presence are for a subscription the
-        // session keeps: one whose unsubscribe failed.
+        // The subscription ends unless its unsubscribe failed.
         if let Some(res) = &result {
-            self.handle_command_reply(s, msg, res, error.is_some());
+            let subscription = if error.is_some() { Subscription::Held } else { Subscription::NotHeld };
+            self.handle_command_reply(s, msg, res, subscription);
         }
 
         // The closed session needs its channels to correctly unsubscribe pub/sub on disconnect
@@ -1515,7 +1529,7 @@ impl Node {
         }
 
         if let Some(res) = &result
-            && self.handle_command_reply(s, msg, res, true)
+            && self.handle_command_reply(s, msg, res, Subscription::Held)
         {
             self.commit_session(s);
         }
@@ -1762,18 +1776,18 @@ impl Node {
             // broker (it holds the lock), and no later one is made. None for
             // a restored session that was not welcomed: its restore gives the
             // entry back under the previous id.
-            let mut released = s.cache_entry();
-            let given_back = std::mem::replace(&mut *released, true);
+            let mut entry = s.cache_entry();
+            let was = std::mem::replace(&mut *entry, EntryState::Released);
             if s.non_recoverable() {
                 // Closed by a remote disconnect: the entry must not be restored.
                 let _ = broker.delete_session(&sid);
-            } else if !given_back && !self.write_entry(s) {
+            } else if was == EntryState::Held && !self.write_entry(s) {
                 // Written again rather than touched: the entry no longer says
                 // that the session is connected, so it can be restored. A
                 // failed write would leave it saying so until it expires.
                 self.release_later(s, RELEASE_RETRY, self.clock.now() + self.sessions_ttl());
             }
-            given_back
+            was == EntryState::Restoring
         };
         let _ = broker.touch_presence(&sid);
 
@@ -1817,7 +1831,7 @@ impl Node {
     /// since); tried again after twice `delay` when the read or the write
     /// fails.
     fn release(&self, s: &Arc<Session>, delay: Duration, until: Instant) {
-        let _released = s.cache_entry();
+        let _entry = s.cache_entry();
         let written = match self.broker().restore_session(&s.get_id()) {
             Ok(Some(data)) if decode_cache_entry(&data).is_ok_and(|entry| entry.live.is_some()) => self.write_entry(s),
             Ok(_) => true,
@@ -1917,16 +1931,17 @@ impl Node {
     /// Applies a command result: stream changes (under the session's
     /// registration lock), channel and connection state, broadcasts,
     /// transmissions and presence. The channel state and presence apply only
-    /// when the session `holds_channel` after the command: a rejected
-    /// subscription, or one the command ended, keeps neither. Returns whether
-    /// any cached state changed (upstream unexported `handleCommandReply`).
+    /// to a [`Subscription::Held`]: a rejected subscription, or one the
+    /// command ended, keeps neither. Returns whether any cached state changed
+    /// (upstream unexported `handleCommandReply`).
     fn handle_command_reply(
         &self,
         s: &Arc<Session>,
         msg: &Message,
         reply: &CommandResult,
-        holds_channel: bool,
+        subscription: Subscription,
     ) -> bool {
+        let held = subscription == Subscription::Held;
         let id = &msg.identifier;
         let mut dirty = false;
         // The application may list streams in a reply that is not a success (a
@@ -1969,7 +1984,7 @@ impl Node {
         }
 
         if !closed {
-            if let Some(istate) = reply.istate.as_ref().filter(|_| holds_channel) {
+            if let Some(istate) = reply.istate.as_ref().filter(|_| held) {
                 dirty = true;
                 s.update_env(&mut |env| env.merge_channel_state(id, istate));
             }
@@ -1981,7 +1996,7 @@ impl Node {
             // A session that closed meanwhile (the wait above) joins no
             // presence: no member for a session gone. A leave still goes.
             if let Some(presence) =
-                reply.presence.as_ref().filter(|p| holds_channel && (p.kind != PRESENCE_JOIN_TYPE || !s.is_closed()))
+                reply.presence.as_ref().filter(|p| held && (p.kind != PRESENCE_JOIN_TYPE || !s.is_closed()))
             {
                 // An answer's join, accepted by the broker or not, gives the
                 // subscription's presence to the application; the first one
