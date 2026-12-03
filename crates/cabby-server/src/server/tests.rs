@@ -499,19 +499,21 @@ fn deviation_d186_cors_credentials_only_for_listed_origins() {
     }
 }
 
-/// D-186 holds for a header map that already says
-/// `Access-Control-Allow-Credentials: true`: the header is taken away unless
-/// an entry names the origin.
+/// D-186 holds for a header map that already has CORS headers: a denied
+/// origin's `Access-Control-Allow-Origin` and the credentials header of an
+/// origin no entry names are taken away.
 #[test]
 fn deviation_d186_cors_credentials_removed_unless_listed() {
     for (setting, cases) in CORS_CASES {
-        for &(origin, _, credentials) in *cases {
+        for &(origin, allow_origin, credentials) in *cases {
             let mut headers = ::http::HeaderMap::new();
+            headers.insert("access-control-allow-origin", ::http::HeaderValue::from_static("https://stale.example"));
             headers.insert("access-control-allow-credentials", ::http::HeaderValue::from_static("true"));
             write_cors_headers(&mut headers, origin, &AllowedOrigins::new(setting));
+            let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap());
+            assert_eq!(allow_origin, header("access-control-allow-origin"), "{setting:?} {origin:?}");
             let want = credentials.then_some("true");
-            let got = headers.get("access-control-allow-credentials").map(|v| v.to_str().unwrap());
-            assert_eq!(want, got, "{setting:?} {origin:?}");
+            assert_eq!(want, header("access-control-allow-credentials"), "{setting:?} {origin:?}");
         }
     }
 }
@@ -1331,6 +1333,10 @@ fn deviation_d187_a_malformed_host_is_answered_400() {
         b"[127.0.0.1]",
         b"[fe80::1%]",
         b"[fe80::1%25en%zz]",
+        b"[fe80::1%a=b&c]",
+        b"[fe80::1%a,b]",
+        b"[fe80::1%%25]",
+        b"[fe80::1%eth%30]",
         b"ex[ample.com",
         b"example.com]",
         b"example.com/path",
@@ -1373,8 +1379,8 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
 }
 
 /// D-187 turns away no valid `Host`: names (upper case, a trailing dot,
-/// punycode, underscores), IPv4 and IPv6 addresses (with a zone), ports, an
-/// empty port or host, also with an absolute-form request target; the URL
+/// punycode, underscores), IPv4 and IPv6 addresses (with a zone, escaped or
+/// not; `[fe80::1%25]` is the zone `25`), ports, an empty port or host, also with an absolute-form request target; the URL
 /// given to the application keeps the host as sent.
 #[test]
 fn deviation_d187_valid_hosts_reach_the_handlers() {
@@ -1397,6 +1403,9 @@ fn deviation_d187_valid_hosts_reach_the_handlers() {
         "[fe80::1%eth0]:8080",
         "[fe80::1%5]",
         "[fe80::1%25eth0]",
+        "[fe80::1%25]",
+        "[fe80::1%25en%30]",
+        "[fe80::1%en-0.1_~]",
         "[::ffff:192.0.2.1]:80",
         "example.com:",
         "example.com:0080",

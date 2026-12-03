@@ -1212,15 +1212,28 @@ fn valid_reg_name(name: &[u8]) -> bool {
 }
 
 /// Whether the inside of an IP literal is an IPv6 address, with an optional
-/// zone after the first `%`: escaped (`fe80::1%25eth0`) or as it is
-/// (`fe80::1%eth0`), either way a non-empty name.
+/// zone after the first `%` ([`valid_zone`]).
 fn valid_ipv6_literal(literal: &[u8]) -> bool {
     let (address, zone) = match literal.iter().position(|&b| b == b'%') {
         Some(percent) => (&literal[..percent], Some(&literal[percent + 1..])),
         None => (literal, None),
     };
-    std::str::from_utf8(address).is_ok_and(|a| a.parse::<std::net::Ipv6Addr>().is_ok())
-        && zone.is_none_or(|zone| !zone.is_empty() && valid_reg_name(zone))
+    std::str::from_utf8(address).is_ok_and(|a| a.parse::<std::net::Ipv6Addr>().is_ok()) && zone.is_none_or(valid_zone)
+}
+
+/// Whether `zone`, what follows the `%` of an IPv6 address, is a zone:
+/// escaped as RFC 6874 writes it (`25` then letters, digits, `-._~` and
+/// percent escapes, as in `fe80::1%25eth0`) or as it is (letters, digits and
+/// `-._~`, at least one, as in `fe80::1%eth0`). `fe80::1%25` is the zone `25`
+/// written as it is.
+fn valid_zone(zone: &[u8]) -> bool {
+    let unreserved = |b: &u8| b.is_ascii_alphanumeric() || b"-._~".contains(b);
+    match zone.strip_prefix(b"25") {
+        Some(escaped) if !escaped.is_empty() => {
+            valid_escapes(escaped) && escaped.iter().all(|b| unreserved(b) || *b == b'%')
+        }
+        _ => !zone.is_empty() && zone.iter().all(unreserved),
+    }
 }
 
 /// Go's response to a malformed request: `400 Bad Request[: reason]` as the
