@@ -8,6 +8,18 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [0.6.2] - 2026-12-03
+
+Cabby 0.6.2 changes nothing in the server: it is 0.6.1 with two tests fixed that failed on Linux
+and against the reference server. Upgrading from 0.6.1 is optional.
+
+### Fixed
+
+- Tests: the Redis server the unit tests use sets `TCP_NODELAY`, as Redis does, so a pipelined
+  reply no longer waits for a delayed TCP acknowledgement on Linux.
+- Tests: a pub/sub test that shuts its subscriber down itself is no longer shut down a second
+  time when it ends.
+
 ## [0.6.1] - 2026-12-03
 
 Cabby 0.6.1 is a patch release. CORS responses allow credentials only for origins that
