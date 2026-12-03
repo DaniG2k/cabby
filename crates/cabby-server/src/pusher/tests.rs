@@ -384,6 +384,12 @@ impl App {
     }
 
     fn subscribe(&self, ws: &mut Client, socket_id: &str, channel: &str, channel_data: Option<&str>) -> String {
+        self.send_subscribe(ws, socket_id, channel, channel_data);
+        recv(ws)
+    }
+
+    /// Sends a signed `pusher:subscribe`.
+    fn send_subscribe(&self, ws: &mut Client, socket_id: &str, channel: &str, channel_data: Option<&str>) {
         let verifier = Verifier::new(&self.conf.app_key, &self.conf.secret);
         let auth = match channel_data {
             Some(data) => format!("{}:{}", self.conf.app_key, verifier.sign(&format!("{socket_id}:{channel}:{data}"))),
@@ -394,7 +400,6 @@ impl App {
             data["channel_data"] = json!(d);
         }
         send(ws, &json!({"event": "pusher:subscribe", "data": data}).to_string());
-        recv(ws)
     }
 
     fn api(&self, method: &str, target: &str, body: &[u8]) -> (u16, String) {
@@ -906,4 +911,23 @@ fn a_public_stream_whisper_does_not_reach_pusher_subscribers() {
 
     app.trigger("orders", "marker");
     assert_eq!(r#"{"event":"marker","data":"{}","channel":"orders"}"#, recv(&mut pusher));
+}
+
+/// A presence subscription that the executor verified but that then fails
+/// (its `channel_data` names no user) leaves the session no state for the
+/// channel: the verification and the `channel_data` merged before the
+/// subscribe are for a subscription the session does not hold.
+#[test]
+fn a_failed_presence_subscription_leaves_no_channel_state() {
+    let app = app();
+    let mut a = app.connect("1234.1234");
+    // The failure is logged; the client is sent nothing.
+    app.send_subscribe(&mut a, "1234.1234", "presence-room", Some("null"));
+    // Commands run in order: once this one is confirmed, the failed one is done.
+    let confirmed = app.subscribe(&mut a, "1234.1234", "public-chat", None);
+    assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
+
+    let session = app.node.hub().sessions().into_iter().find(|s| s.get_id() == "1234.1234").expect("the session");
+    let states = session.get_env().channel_states.unwrap_or_default();
+    assert_eq!(None, states.get(&channel_to_identifier("presence-room")), "{states:?}");
 }

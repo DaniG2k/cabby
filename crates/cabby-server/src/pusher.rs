@@ -1054,7 +1054,13 @@ impl NodeExecutor for Executor {
                 subscribe.identifier = channel_to_identifier("");
             }
 
-            return self.app.handle_command(session, &subscribe);
+            let res = self.app.handle_command(session, &subscribe);
+            // The state verified above is for the subscription: a subscribe
+            // that failed or was rejected leaves none for the channel.
+            if !session.subscriptions().has_channel(&msg.identifier) {
+                session.update_env(&mut |env| env.remove_channel_state(&msg.identifier));
+            }
+            return res;
         }
 
         // The node whispers the message data as JSON: pass the client event as its

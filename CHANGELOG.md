@@ -26,12 +26,16 @@ Differences from the AnyCable Go server are listed by ID in
   time limit after the shutdown, which gave up after 5 s.
 - An answer that rejects a subscription no longer changes the session's channel state or presence:
   the channel state and the presence join it carried were kept, so later calls to the application
-  and the session cache carried state for a channel the session was not subscribed to, and the
-  session could join presence there. The answer to an unsubscribe no longer leaves channel state
-  behind for the channel it ends (D-186).
+  (a Disconnect call carries every channel's state) and the session cache carried state for a
+  channel the session was not subscribed to, and the session could join presence there. The answer
+  to an unsubscribe no longer leaves channel state behind for the channel it ends. A Pusher
+  `private-` or `presence-` subscription that fails after its signature is verified no longer
+  leaves the verification and the `channel_data` behind (D-186).
 - A client that leaves during its session restore, before it is welcomed under the new id, no
-  longer gets the application a Disconnect call: its session goes on under the old id, which the
-  client restores with. The session still leaves the server and lets go of its streams (D-187).
+  longer gets the application a Disconnect call: the client restores its session with the old id.
+  The connection that was being restored still leaves the server and lets go of its streams. A
+  restore that a remote disconnect closes before the welcome makes no Disconnect call either
+  (D-187).
 
 ## [0.6.0] - 2026-12-02
 
