@@ -1268,6 +1268,129 @@ fn answers_malformed_requests_like_net_http() {
     server.shutdown();
 }
 
+/// A server with the health endpoint and `/echo`, which answers the request
+/// URL a session's application would get (`RequestInfo::url`).
+fn host_echo_server() -> Arc<HttpServer> {
+    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+    server.setup_handler("/health", health_endpoint());
+    server.setup_handler("/echo", |req: Request| async move {
+        let conn = conn_info(&req);
+        let (parts, _) = req.into_parts();
+        let info = RequestInfo::new(&HttpRequest::from_parts(&parts, &conn), None).unwrap();
+        let mut resp = status_response(200);
+        *resp.body_mut() = full(info.url);
+        resp
+    });
+    server
+}
+
+/// Pins D-190: a `Host` header that is not `host[:port]` is answered
+/// `400 Bad Request: malformed Host header` before any handler sees the
+/// request, on every path and for upgrade requests too; so are several `Host`
+/// headers. Before, the value reached the handlers, and the URL given to the
+/// application was built from it.
+#[test]
+fn deviation_d190_a_malformed_host_is_answered_400() {
+    let server = host_echo_server();
+    let addr = start(&server);
+    let malformed: &[&[u8]] = &[
+        b"a b",
+        b"exa mple.com:80x",
+        b"exa\tmple.com",
+        b"example.com:80x",
+        b"example.com:http",
+        b"example.com:+80",
+        b"example.com:99999",
+        b"example.com:8080:80",
+        b"a:b",
+        b"[::1",
+        b"[::1]x",
+        b"[::1]:80x",
+        b"[]",
+        b"::1",
+        b"[::1%zz",
+        b"ex[ample.com",
+        b"example.com]",
+        b"example.com/path",
+        b"example.com?q",
+        b"example.com#f",
+        b"user@example.com",
+        b"exa%zzmple.com",
+        b"<example.com>",
+        b"\"example.com\"",
+        b"b\xc3\xbccher.example",
+        b"ex\xffample.com",
+    ];
+    for host in malformed {
+        for target in ["/health", "/echo", "/missing"] {
+            let mut raw = format!("GET {target} HTTP/1.1\r\nHost: ").into_bytes();
+            raw.extend_from_slice(host);
+            raw.extend_from_slice(b"\r\n\r\n");
+            let resp = exchange(addr, &raw);
+            let shown = String::from_utf8_lossy(host);
+            assert!(
+                resp.starts_with("HTTP/1.1 400 Bad Request: malformed Host header\r\n"),
+                "{shown:?} {target}: {resp}"
+            );
+            assert!(
+                resp.ends_with("\r\n\r\n400 Bad Request: malformed Host header<EOF>"),
+                "{shown:?} {target}: {resp}"
+            );
+            assert!(resp.contains("\r\nConnection: close\r\n"), "{shown:?} {target}: {resp}");
+        }
+    }
+    let upgrade = exchange(
+        addr,
+        b"GET /echo HTTP/1.1\r\nHost: a b\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    );
+    assert!(upgrade.starts_with("HTTP/1.1 400 Bad Request: malformed Host header\r\n"), "{upgrade}");
+    let several = exchange(addr, b"GET /health HTTP/1.1\r\nHost: example.com\r\nHost: example.com\r\n\r\n");
+    assert!(several.starts_with("HTTP/1.1 400 Bad Request: too many Host headers\r\n"), "{several}");
+    server.shutdown();
+}
+
+/// D-190 turns away no valid `Host`: names (upper case, a trailing dot,
+/// punycode, underscores), IPv4 and IPv6 addresses (with a zone), ports, an
+/// empty port or host, also with an absolute-form request target; the URL
+/// given to the application keeps the host as sent.
+#[test]
+fn deviation_d190_valid_hosts_reach_the_handlers() {
+    let server = host_echo_server();
+    let addr = start(&server);
+    for host in [
+        "example.com",
+        "EXAMPLE.com",
+        "example.com.",
+        "app.example.com:8080",
+        "xn--bcher-kva.example",
+        "my_host.local",
+        "localhost:3000",
+        "127.0.0.1",
+        "127.0.0.1:65535",
+        "[::1]",
+        "[::1]:8080",
+        "[2001:DB8::1]:443",
+        "[fe80::1%25en0]:80",
+        "[fe80::1%eth0]:8080",
+        "[fe80::1%5]",
+        "example.com:",
+        "example.com:0080",
+        "",
+    ] {
+        let echo = request(addr, &format!("GET /echo?x=1 HTTP/1.1\r\nHost: {host}"), b"");
+        assert_eq!(200, echo.status, "{host:?}");
+        assert_eq!(format!("http://{host}/echo?x=1").as_bytes(), &echo.body[..], "{host:?}");
+        assert_eq!(200, request(addr, &format!("GET /health HTTP/1.1\r\nHost: {host}"), b"").status, "{host:?}");
+    }
+    let absolute = request(addr, "GET http://app.example.com:8080/echo HTTP/1.1\r\nHost: app.example.com:8080", b"");
+    assert_eq!(200, absolute.status);
+    assert_eq!(b"http://app.example.com:8080/echo", &absolute.body[..]);
+    // HTTP/1.0 needs no Host.
+    assert!(exchange(addr, b"GET /health HTTP/1.0\r\n\r\n").starts_with("HTTP/1.0 200 OK\r\n"));
+    server.shutdown();
+}
+
 /// A client that shuts down its side after sending a request still gets the
 /// response of a long-running handler, which sees the client go away (Go
 /// cancels the request context). Before, hyper closed the connection without

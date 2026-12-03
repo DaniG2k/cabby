@@ -1141,32 +1141,76 @@ fn has_token(value: Option<&http::HeaderValue>, token: &str) -> bool {
 
 /// Go `net/http` answers some requests before any handler sees them:
 /// `OPTIONS *` (200, `Content-Length: 0`), an HTTP/1.1 request without a
-/// `Host` header or with several, and a request path with an invalid
-/// percent escape (`url.ParseRequestURI` fails), with a plain 400 and
-/// `Connection: close`.
+/// `Host` header or with several, a `Host` header with a byte a host cannot
+/// carry, and a request path with an invalid percent escape
+/// (`url.ParseRequestURI` fails), with a plain 400 and `Connection: close`.
+/// Cabby answers a `Host` header that is not `host[:port]` the same way
+/// (D-190, [`valid_host_header`]).
 fn go_request_check(req: &Request) -> Option<Response> {
     if req.method() == http::Method::OPTIONS && req.uri() == "*" {
         let mut resp = status_response(200);
         resp.headers_mut().insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("0"));
         return Some(resp);
     }
-    let hosts = req.headers().get_all(http::header::HOST).iter().count();
-    if req.version() == http::Version::HTTP_11 && req.method() != http::Method::CONNECT && hosts == 0 {
-        return Some(go_bad_request(Some("missing required Host header")));
+    let mut hosts = req.headers().get_all(http::header::HOST).iter();
+    match (hosts.next(), hosts.next()) {
+        (None, _) if req.version() == http::Version::HTTP_11 && req.method() != http::Method::CONNECT => {
+            return Some(go_bad_request(Some("missing required Host header")));
+        }
+        (Some(_), Some(_)) => return Some(go_bad_request(Some("too many Host headers"))),
+        (Some(host), None) if !valid_host_header(host.as_bytes()) => {
+            return Some(go_bad_request(Some("malformed Host header")));
+        }
+        _ => {}
     }
-    if hosts > 1 {
-        return Some(go_bad_request(Some("too many Host headers")));
-    }
-    let path = req.uri().path().as_bytes();
-    let bad_escape = path.iter().enumerate().any(|(i, &b)| {
-        b == b'%'
-            && !(path.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
-                && path.get(i + 2).is_some_and(u8::is_ascii_hexdigit))
-    });
-    if bad_escape {
+    if !valid_escapes(req.uri().path().as_bytes()) {
         return Some(go_bad_request(None));
     }
     None
+}
+
+/// Whether every `%` in `s` starts a percent escape (two hex digits follow).
+fn valid_escapes(s: &[u8]) -> bool {
+    s.iter().enumerate().all(|(i, &b)| {
+        b != b'%'
+            || (s.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && s.get(i + 2).is_some_and(u8::is_ascii_hexdigit))
+    })
+}
+
+/// Whether a `Host` header value is `host[:port]` (RFC 3986 section 3.2.2):
+/// a name or IPv4 address, or an IP literal in brackets (an IPv6 address,
+/// with a zone, escaped as `%25` or not), then an optional port, digits no
+/// greater than 65535. An empty value or port is valid, as RFC 9110 allows.
+/// An IPv6 address without brackets is not.
+fn valid_host_header(value: &[u8]) -> bool {
+    // The host, the characters it may have besides unreserved and
+    // sub-delimiter characters and `%`, whether a `%` must start a percent
+    // escape, and the port.
+    let (host, extra, escapes, port): (&[u8], &[u8], _, _) = match value.strip_prefix(b"[") {
+        Some(rest) => {
+            let Some(end) = rest.iter().position(|&b| b == b']') else { return false };
+            let port = match &rest[end + 1..] {
+                [] => None,
+                [b':', port @ ..] => Some(port),
+                _ => return false,
+            };
+            if end == 0 {
+                return false;
+            }
+            // A zone may be written as it is (`fe80::1%eth0`).
+            (&rest[..end], b":", false, port)
+        }
+        None => match value.iter().rposition(|&b| b == b':') {
+            Some(colon) => (&value[..colon], b"", true, Some(&value[colon + 1..])),
+            None => (value, b"", true, None),
+        },
+    };
+    (!escapes || valid_escapes(host))
+        && host.iter().all(|&b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=%".contains(&b) || extra.contains(&b))
+        && port.is_none_or(|port| {
+            port.iter().all(u8::is_ascii_digit)
+                && (port.is_empty() || std::str::from_utf8(port).is_ok_and(|p| p.parse::<u16>().is_ok()))
+        })
 }
 
 /// Go's response to a malformed request: `400 Bad Request[: reason]` as the

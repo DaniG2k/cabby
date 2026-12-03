@@ -66,6 +66,15 @@ Differences from the AnyCable Go server are listed by ID in
   `cors_hosts = "https://app.example.com"` under `[api]`). Requests without credentials work as
   before.
 
+### Fixed
+
+- A request whose `Host` header is not `host[:port]` (such as `Host: a b`, `Host: example.com/path`
+  or a port that is not a number up to 65535) is answered `400 Bad Request: malformed Host header`
+  and its connection closed, on every listener and before any endpoint sees it. Before, the value
+  reached the endpoints, and the request URL given to the application was built from it. Names,
+  IPv4 and bracketed IPv6 addresses, ports and absolute-form requests are accepted as before
+  (D-190, [`docs/configuration.md`](docs/configuration.md#connections)).
+
 ## [0.6.0] - 2026-12-02
 
 Cabby 0.6.0 changes some defaults: the server generates every session id, connections to Redis
