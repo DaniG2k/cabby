@@ -1036,39 +1036,44 @@ impl Inner {
 
     /// Runs the calls within the operation timeout; the replies come per call.
     fn run(self: &Arc<Self>, calls: Vec<Call>, mode: Mode) -> Result<Vec<redis::RedisResult<Value>>, Failure> {
-        self.run_within(self.timeout, calls, mode)
+        let expected = calls.len();
+        let values = self.within(self.timeout, |inner, used| inner.exec(calls, mode, used))?;
+        if values.len() != expected {
+            return Err(Failure::Reply(err(format!("expected {expected} replies from Redis, got {}", values.len()))));
+        }
+        Ok(values)
     }
 
-    /// [`Inner::run`] within `timeout`.
-    fn run_within(
+    /// Opens the connection (or waits for the attempt under way) within
+    /// `timeout`.
+    fn open(self: &Arc<Self>, timeout: Duration) -> Result<(), Failure> {
+        self.within(timeout, |inner, used| async move { inner.connection(&used).await.map(drop) })
+    }
+
+    /// Runs the work `task` makes (given the shared state and where it
+    /// records the generation of the connection it uses) on the Redis
+    /// runtime, within `timeout`; a timeout backs off from that connection.
+    fn within<T, F>(
         self: &Arc<Self>,
         timeout: Duration,
-        calls: Vec<Call>,
-        mode: Mode,
-    ) -> Result<Vec<redis::RedisResult<Value>>, Failure> {
+        task: impl FnOnce(Arc<Self>, Arc<AtomicU64>) -> F,
+    ) -> Result<T, Failure>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = Result<T, Failure>> + Send + 'static,
+    {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Failure::Closed);
         }
-        let expected = calls.len();
         let used = Arc::new(AtomicU64::new(0));
-        let task = self.clone().exec(calls, mode, used.clone());
+        let task = task(self.clone(), used.clone());
         let result = connect::wait_on(timeout + REPORT_GRACE, async move { tokio::time::timeout(timeout, task).await });
-        let result = match result {
-            Some(Ok(result)) => result,
-            Some(Err(_)) | None => Err(Failure::Timeout(timeout)),
-        };
-        match result {
-            Ok(values) if values.len() == expected => Ok(values),
-            Ok(values) => {
-                Err(Failure::Reply(err(format!("expected {expected} replies from Redis, got {}", values.len()))))
-            }
-            Err(Failure::Timeout(d)) => {
-                self.back_off(used.load(Ordering::SeqCst));
-                self.count(METRIC_TIMEOUTS);
-                Err(Failure::Timeout(d))
-            }
-            Err(f) => Err(f),
+        let result = result.and_then(Result::ok).unwrap_or(Err(Failure::Timeout(timeout)));
+        if matches!(result, Err(Failure::Timeout(_))) {
+            self.back_off(used.load(Ordering::SeqCst));
+            self.count(METRIC_TIMEOUTS);
         }
+        result
     }
 
     /// Reports a failure: logged, counted, and returned as `<what>, cause:
@@ -1104,20 +1109,8 @@ impl Inner {
         mode: Mode,
         parse: impl FnOnce(&[Value]) -> Result<T, BrokerError>,
     ) -> Result<T, BrokerError> {
-        self.op_within(self.timeout, what, calls, mode, parse)
-    }
-
-    /// [`Inner::op`] within `timeout`.
-    fn op_within<T>(
-        self: &Arc<Self>,
-        timeout: Duration,
-        what: impl FnOnce() -> String,
-        calls: Vec<Call>,
-        mode: Mode,
-        parse: impl FnOnce(&[Value]) -> Result<T, BrokerError>,
-    ) -> Result<T, BrokerError> {
         let started = Instant::now();
-        let result = self.run_within(timeout, calls, mode).and_then(|replies| {
+        let result = self.run(calls, mode).and_then(|replies| {
             let values = replies.into_iter().collect::<redis::RedisResult<Vec<Value>>>().map_err(Failure::Redis)?;
             parse(&values).map_err(Failure::Reply)
         });
@@ -1348,8 +1341,11 @@ impl Drop for RedisBroker {
 }
 
 impl Broker for RedisBroker {
-    /// Loads the scripts and reads the server's version and instance; fails
-    /// when Redis can't be reached within the timeout and the connect timeout.
+    /// Opens the connection, then loads the scripts and reads the server's
+    /// version and instance. Opening the connection may take one connect
+    /// timeout for each step of it that waits for servers
+    /// ([`ConnectSpec::open_timeout`]), with the operation timeout on top;
+    /// the rest gets the operation timeout.
     fn start(&self) -> Result<(), BrokerError> {
         // On a cluster, the version and the instance check come from one
         // node, and the scripts are loaded there: the other nodes get them
@@ -1367,24 +1363,17 @@ impl Broker for RedisBroker {
             info.arg(section);
             calls.push(Call::AnyNode(info));
         }
-        // Opening a cluster connection waits up to the connect timeout for
-        // each node that doesn't answer; the start waits for it on top of
-        // the operation timeout.
-        let timeout = self.inner.timeout + self.inner.spec.connect_timeout();
-        let (digests, info) = self.inner.op_within(
-            timeout,
-            || "failed to start the Redis broker".to_owned(),
-            calls,
-            Mode::RETRY,
-            |v| {
-                let digests = v[..Lua::ALL.len()]
-                    .iter()
-                    .map(|d| text(d).ok_or_else(|| unexpected("SCRIPT LOAD", d)))
-                    .collect::<Result<Vec<String>, _>>()?;
-                let info: String = v[Lua::ALL.len()..].iter().filter_map(text).collect();
-                Ok((digests, info))
-            },
-        )?;
+        let what = || "failed to start the Redis broker".to_owned();
+        let opening = self.inner.spec.open_timeout() + self.inner.timeout;
+        self.inner.open(opening).map_err(|failure| self.inner.failed(what, failure))?;
+        let (digests, info) = self.inner.op(what, calls, Mode::RETRY, |v| {
+            let digests = v[..Lua::ALL.len()]
+                .iter()
+                .map(|d| text(d).ok_or_else(|| unexpected("SCRIPT LOAD", d)))
+                .collect::<Result<Vec<String>, _>>()?;
+            let info: String = v[Lua::ALL.len()..].iter().filter_map(text).collect();
+            Ok((digests, info))
+        })?;
         for (slot, digest) in self.inner.digests.iter().zip(digests) {
             let _ = slot.set(digest);
         }
@@ -1750,6 +1739,47 @@ mod tests {
         redis.url = "redis://localhost:notaport".into();
         let e = RedisBroker::new(None, None, &Config::new(), &redis, &RedisBrokerConfig::new(), None).err().unwrap();
         assert!(e.message.starts_with("failed to configure the Redis broker, cause: "), "{e}");
+    }
+
+    /// A Redis Cluster master that takes connections and never answers,
+    /// both given in the URL and named by the slot map, holds up opening the
+    /// connection for one dial timeout for the given nodes and one for the
+    /// masters of the slot map. The start allows for both, then loads the
+    /// scripts on the healthy master within the operation timeout. It used to
+    /// fail after the operation timeout plus one dial timeout.
+    #[test]
+    fn start_waits_for_each_step_of_opening_a_cluster_connection() {
+        use crate::redis::sentinel_tests::{Fake, Script, bulk, cluster_slots};
+        let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // The stalled master: the system takes its connections.
+        let (listener, stalled_listener) = (bind(), bind());
+        let (healthy, stalled) = (listener.local_addr().unwrap(), stalled_listener.local_addr().unwrap());
+        let master = Fake::serving(
+            listener,
+            Script {
+                replies: vec![
+                    ("CLUSTER SLOTS", cluster_slots(&[healthy, stalled])),
+                    ("SCRIPT LOAD", bulk("0123456789abcdef0123456789abcdef01234567")),
+                    ("INFO", bulk("redis_version:7.2.4\nrun_id:r1\nmaster_replid:m1\n")),
+                ],
+                ..Script::default()
+            },
+        );
+        let mut redis = RedisConfig::new();
+        redis.url = format!("redis://{healthy}?addr={stalled}&dial_timeout=1500ms");
+        let options = RedisBrokerConfig { timeout: 1, ..RedisBrokerConfig::new() };
+        let broker = RedisBroker::new(None, None, &Config::new(), &redis, &options, None).unwrap();
+
+        let started = Instant::now();
+        let result = broker.start().map_err(|e| e.message);
+        let elapsed = started.elapsed();
+        let _ = broker.shutdown();
+
+        assert_eq!(Ok(()), result);
+        assert_eq!(Lua::ALL.len(), master.count("SCRIPT LOAD"));
+        // Longer than the operation timeout plus one dial timeout: the
+        // stalled master held up both steps.
+        assert!(elapsed > Duration::from_millis(2500), "{elapsed:?}");
     }
 
     #[test]

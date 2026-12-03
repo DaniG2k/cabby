@@ -407,12 +407,15 @@ answer in time:
   session with a new join; announcements not yet delivered are lost with it, and so is the leave
   of a member whose sessions were already gone.
 
-At startup, Cabby connects, loads the scripts and reads the Redis version. If that fails within
-the timeout plus the connect timeout (`dial_timeout` in the URL, 5 s by default), the server stops
-with `failed to start broker, cause: failed to start the Redis broker, cause: ...`. On a Redis
-Cluster, the scripts and the version come from one node Cabby is connected to (the other nodes
-get the scripts with `EVAL` on first use), so a master that can't be reached doesn't stop the
-start; opening the connection waits up to the connect timeout for a node that doesn't answer.
+At startup, Cabby connects, loads the scripts and reads the Redis version. Opening the connection
+may take the timeout plus one connect timeout (`dial_timeout` in the URL, 5 s by default) for each
+of its steps that waits for Redis (on a Redis Cluster: the nodes in the URL, then the masters the
+cluster names; more with `client_name`, verified TLS, a single address or Sentinel). Loading the
+scripts and reading the version then get the timeout. If either fails or runs out of time, the
+server stops with `failed to start broker, cause: failed to start the Redis broker, cause: ...`.
+On a Redis Cluster, the scripts and the version come from one node Cabby is connected to (the
+other nodes get the scripts with `EVAL` on first use), so a master that can't be reached doesn't
+stop the start.
 
 When a node's pub/sub connection breaks (Redis pub/sub, or NATS or Postgres pub/sub with this
 broker), the node reads what its streams missed from the broker once it has subscribed again,

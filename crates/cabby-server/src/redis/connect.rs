@@ -533,7 +533,7 @@ pub(crate) struct NodeCheck {
 impl NodeCheck {
     /// A check for `spec`'s cluster, when TLS is verified.
     fn new(spec: &ConnectSpec) -> RedisResult<Option<Arc<Self>>> {
-        let Some(tls) = spec.tls.as_ref().filter(|t| !t.insecure) else { return Ok(None) };
+        let Some(tls) = spec.verified_tls() else { return Ok(None) };
         let tls = spec.tls_client_config(tls, |inner| inner)?;
         Ok(Some(Arc::new(NodeCheck { spec: spec.clone(), tls, running: AtomicBool::new(false) })))
     }
@@ -595,10 +595,40 @@ impl ConnectSpec {
         self.tls.as_ref().map(TlsSpec::mode)
     }
 
+    /// The TLS settings, when certificates are verified.
+    fn verified_tls(&self) -> Option<&TlsSpec> {
+        self.tls.as_ref().filter(|t| !t.insecure)
+    }
+
     /// How long opening a connection to one node may take (the URL's
     /// `dial_timeout`, 5 s by default).
     pub(crate) fn connect_timeout(&self) -> Duration {
         self.dial_timeout.unwrap_or(Duration::from_secs(5))
+    }
+
+    /// The longest opening a commands connection ([`Self::commands`]) may
+    /// take: one connect timeout for each step of it that waits for servers.
+    /// A cluster connection waits for the given nodes, then for the masters
+    /// the slot map names (each set at once), then names the connection;
+    /// with TLS verified, the masters' certificates are checked first (the
+    /// slot map from the given nodes, one after the other, then the masters
+    /// at once). A single address is opened, named and probed for a cluster
+    /// ([`is_cluster_node`]) before that. A Sentinel set is asked one Sentinel
+    /// after the other (connecting, listing the masters; then connecting to
+    /// the master it names and asking its role).
+    pub(crate) fn open_timeout(&self) -> Duration {
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        let named = u32::from(!self.client_name.is_empty());
+        let cluster = |given: usize| {
+            let check = self.verified_tls().map_or(0, |_| count(given).saturating_add(1));
+            (2 + named).saturating_add(check)
+        };
+        let steps = match &self.topology {
+            Topology::Cluster(addrs) => cluster(addrs.len()),
+            Topology::Single(_) => 2 + named + cluster(1),
+            Topology::Sentinel { sentinels, .. } => count(sentinels.len()).saturating_mul(4).saturating_add(named),
+        };
+        self.connect_timeout().saturating_mul(steps)
     }
 
     fn certificates(&self) -> Option<TlsCertificates> {
@@ -1141,6 +1171,27 @@ mod tests {
         assert_eq!("[::1]:7000", Addr::parse("[::1]:7000", false).unwrap().to_string());
         assert_eq!(Addr::Unix("/tmp/r.sock".into()), Addr::parse("/tmp/r.sock", true).unwrap());
         assert!(Addr::parse("nohost", false).is_err());
+    }
+
+    /// One connect timeout per step of opening a connection that waits for
+    /// servers ([`ConnectSpec::open_timeout`]).
+    #[test]
+    fn opening_a_connection_waits_one_connect_timeout_per_step() {
+        let config = |query: &str| {
+            let mut config = super::super::RedisConfig::new();
+            config.url = format!("{query}&dial_timeout=1s");
+            config
+        };
+        let steps = |config: super::super::RedisConfig| config.connect_spec().unwrap().open_timeout().as_secs();
+        assert_eq!(2, steps(config("redis://a:1?addr=b:2&addr=c:3")));
+        assert_eq!(3, steps(config("redis://a:1?addr=b:2&addr=c:3&client_name=n")));
+        assert_eq!(6, steps(config("rediss://a:1?addr=b:2&addr=c:3")));
+        let unverified = super::super::RedisConfig { tls_verify: false, ..config("rediss://a:1?addr=b:2") };
+        assert_eq!(2, steps(unverified));
+        assert_eq!(4, steps(config("redis://a:1?db=0")));
+        assert_eq!(6, steps(config("redis://a:1?client_name=n")));
+        assert_eq!(6, steps(config("rediss://a:1?db=0")));
+        assert_eq!(8, steps(config("redis://a:1?addr=b:2&master_set=m")));
     }
 
     #[test]

@@ -45,6 +45,12 @@ Differences from the AnyCable Go server are listed by ID in
   (`dial_timeout` in the URL, 5 s by default), and the connection serves the other nodes; before,
   the Redis broker and the Redis Streams broadcaster with a block time of 0 waited for the answer
   without a time limit.
+- Redis broker: the start allows the connection the timeout plus one dial timeout for each step
+  of opening it that waits for Redis (on a Redis Cluster: the nodes in the URL, then the masters
+  the cluster names), then gives loading the scripts the timeout; before, a master that takes
+  connections and never answers, in the URL and named by the cluster, failed the start with the
+  defaults, since opening the connection waited for it twice
+  ([`docs/redis-broker.md`](docs/redis-broker.md)).
 - The Redis Streams broadcaster with a block time of 0 (`--redisx_read_block_milliseconds=0`)
   gives its group creation, claims and acknowledgements the write timeout (`write_timeout` in the
   URL), so one that Redis does not answer fails instead of waiting without a time limit. Its
