@@ -1139,16 +1139,16 @@ impl Node {
 
     /// Welcomes the restored session `s` if it is still open; returns
     /// whether it did. Decided, and the welcome queued, under its entry's
-    /// lock, so that its disconnect's write of the entry comes after a
-    /// welcome, never instead of one. Nothing on a frame's way to the
-    /// connection takes that lock again: a disconnect it starts (a slow
+    /// lock, so that its disconnect comes after a welcome, never instead of
+    /// one: after it, the disconnect writes the entry; before it, it finds
+    /// the restore given back (see [`Node::restore_from_cache`]) and the
+    /// session closed, so no welcome follows. Nothing on a frame's way to
+    /// the connection takes that lock again: a disconnect it starts (a slow
     /// client, a failed write) runs on another thread. A welcome its queue
     /// refuses (a client too slow, a connection that failed) is not one: the
-    /// session closes. A session that closed leaves no entry under its id,
-    /// which its client never got: one its disconnect wrote already is
-    /// deleted, and a disconnect still to come writes none.
-    fn welcomes(&self, s: &Session, broker: &dyn Broker) -> bool {
-        let mut released = s.cache_entry();
+    /// session closes, and leaves no entry under the id its client never got.
+    fn welcomes(&self, s: &Session) -> bool {
+        let mut given_back = s.cache_entry();
         if !s.is_closed()
             && s.send_taken(&Reply {
                 kind: WELCOME_TYPE.to_owned(),
@@ -1158,14 +1158,11 @@ impl Node {
                 ..Default::default()
             })
         {
+            // Welcomed: the entry is the session's from now on.
+            *given_back = false;
             return true;
         }
         s.close();
-        if std::mem::replace(&mut *released, true)
-            && let Err(e) = broker.delete_session(&s.get_id())
-        {
-            log_error!(s.logger(), "failed to delete session from cache", "error" => e.message);
-        }
         false
     }
 
@@ -1220,10 +1217,15 @@ impl Node {
 
         // What the entry was authenticated with, to give it back.
         let cache = CacheWrite { identifiers: entry.ids.clone(), authenticated_at: entry.authenticated_at };
+        // Until the session is welcomed, its entry is the one taken here,
+        // given back under the previous id if the session goes before: its
+        // disconnect writes no entry of its own and makes no Disconnect call
+        // (its client comes back with the previous id).
+        *s.cache_entry() = true;
 
         let mut resubscribed = Vec::new();
         {
-            let _reg = s.registration();
+            let reg = s.registration();
             // A session that closed meanwhile is not registered, and holds
             // nothing of the entry.
             if !s.is_closed() {
@@ -1236,6 +1238,9 @@ impl Node {
                     // application authenticates the session instead.
                     self.hub.remove_session(s);
                     s.set_identifiers("");
+                    drop(reg);
+                    // Not restored: the session holds its own entry.
+                    *s.cache_entry() = false;
                     Unrestored::Revoked.log(s, &prev_sid);
                     return false;
                 }
@@ -1279,12 +1284,12 @@ impl Node {
         // connection, the last point the server knows of: one whose
         // connection drops after that, before the welcome reaches it, has
         // used the old id.
-        if !self.welcomes(s, broker.as_ref()) {
+        if !self.welcomes(s) {
             self.put_back(s, broker.as_ref(), &prev_sid, cache, data, &presence);
             // Registered above, then closed: its reader reads no more, so
             // nothing else detaches it when its connection failed before it
             // was registered (a failed write leaves an unregistered session
-            // open).
+            // open). Given back, it makes no Disconnect call.
             s.disconnect_from_node();
             return false;
         }
@@ -1752,10 +1757,10 @@ impl Node {
         }
 
         let sid = s.get_id();
-        {
+        let given_back = {
             // The entry's last write: after a commit still on its way to the
             // broker (it holds the lock), and no later one is made. None for
-            // a restored session that was not welcomed: its restore gave the
+            // a restored session that was not welcomed: its restore gives the
             // entry back under the previous id.
             let mut released = s.cache_entry();
             let given_back = std::mem::replace(&mut *released, true);
@@ -1768,10 +1773,13 @@ impl Node {
                 // failed write would leave it saying so until it expires.
                 self.release_later(s, RELEASE_RETRY, self.clock.now() + self.sessions_ttl());
             }
-        }
+            given_back
+        };
         let _ = broker.touch_presence(&sid);
 
-        if !s.is_disconnectable() {
+        // A restore given back makes no Disconnect call: the session's client
+        // was never welcomed under its id, and comes back with the previous one.
+        if given_back || !s.is_disconnectable() {
             return Ok(());
         }
         if self.is_shutting_down() {

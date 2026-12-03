@@ -138,6 +138,8 @@ struct RecordingBroker {
     /// Stands for a store every server shares (Redis, NATS, Postgres), not
     /// one of this server's own (memory, SQLite).
     shared: bool,
+    /// The node's subscriptions to each stream, less its unsubscriptions.
+    stream_refs: Mutex<HashMap<String, i64>>,
 }
 
 impl RecordingBroker {
@@ -161,6 +163,7 @@ impl RecordingBroker {
             stall: Mutex::new((false, 0)),
             stall_changed: Condvar::new(),
             shared,
+            stream_refs: Mutex::new(HashMap::new()),
         })
     }
 
@@ -208,6 +211,11 @@ impl RecordingBroker {
         lock(&self.failing_commits).extend(stored);
     }
 
+    /// The node's subscriptions to `stream` it has not let go of.
+    fn stream_refs(&self, stream: &str) -> i64 {
+        lock(&self.stream_refs).get(stream).copied().unwrap_or_default()
+    }
+
     fn reads_of(&self, sid: &str) -> usize {
         lock(&self.reads).iter().filter(|s| *s == sid).count()
     }
@@ -248,9 +256,11 @@ impl Broker for RecordingBroker {
         self.memory.handle_command(msg)
     }
     fn subscribe(&self, stream: &str) -> String {
+        *lock(&self.stream_refs).entry(stream.to_owned()).or_default() += 1;
         self.memory.subscribe(stream)
     }
     fn unsubscribe(&self, stream: &str) -> String {
+        *lock(&self.stream_refs).entry(stream.to_owned()).or_default() -= 1;
         self.memory.unsubscribe(stream)
     }
     fn history_from(&self, stream: &str, epoch: &str, offset: u64) -> Result<Vec<StreamMessage>, BrokerError> {
@@ -577,6 +587,15 @@ impl Rig {
 
     fn await_teardown(&self, client: &Client) {
         assert_eq!(client.session.get_id(), self.teardowns.recv_timeout(WAIT).expect("a teardown"));
+    }
+
+    /// What a restore given back leaves, once its session is detached: no
+    /// session in the hub, no subscription to the restored stream, and no
+    /// Disconnect call (the client comes back with the previous id).
+    fn assert_given_back(&self) {
+        assert_eq!(0, self.node.size(), "no session stays registered");
+        assert_eq!(0, self.broker.stream_refs("stream:chat"), "the restored stream is let go");
+        assert_eq!(None, self.teardowns.try_recv().ok(), "a Disconnect call for a client that comes back");
     }
 
     /// `[restored, failed]` restores (D-145).
@@ -1409,6 +1428,31 @@ fn a_restore_whose_client_leaves_while_its_presence_moves_leaves_the_session_res
     assert_eq!([1, 0], rig.restore_counters());
 }
 
+/// A client whose connection closes while its restored session is
+/// registered but not yet welcomed (here while its presence moves) comes
+/// back with the same id: the session is detached as any session that goes,
+/// but the application gets no Disconnect call for it, and its disconnect
+/// writes no entry under the id the client never got. Before, the
+/// application got a Disconnect call for a client that comes back.
+#[test]
+fn a_restore_whose_connection_closes_before_its_welcome_makes_no_disconnect_call() {
+    let rig = rig();
+    alice_present_and_gone(&rig);
+
+    let leaving = rig.client("alice-2", None, Some("alice-1"));
+    let session = leaving.session.clone();
+    // As the end of the connection's reading does.
+    *lock(&rig.broker.on_presence_restore) =
+        Some(Box::new(move || session.disconnect_now("Read closed", CLOSE_NORMAL_CLOSURE)));
+    assert_eq!(None, rig.node.authenticate(&leaving.session, &[]).expect("authenticate"));
+    rig.assert_given_back();
+    assert_eq!(Vec::<String>::new(), rig.broker.writes_for("alice-2"), "an entry under the unsent id");
+
+    let (restored, first) = rig.connect("alice-3", None, Some("alice-1"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-3","restored":true,"restored_ids":["chat"]}"#, first);
+    assert_eq!(ALICE, restored.session.get_identifiers());
+}
+
 /// Deviation D-084: a restore whose client leaves before its welcome does
 /// not give back the entry of identifiers disconnected remotely meanwhile.
 #[test]
@@ -1678,9 +1722,11 @@ impl Connection for Broken {
 /// A restore whose connection fails before the welcome (a frame queued while
 /// the entry is taken cannot be written: the client is gone) leaves nothing
 /// of the session on the server: the session is detached as any session
-/// that goes (it leaves the hub, its streams are let go), and its client
-/// restores the session with its previous id. Before, the session stayed
-/// registered, with its streams, until the server stopped.
+/// that goes (it leaves the hub, its streams are let go), but the
+/// application gets no Disconnect call, and its client restores the session
+/// with its previous id. Before 0.6.0, the session stayed registered, with
+/// its streams, until the server stopped; 0.6.0 detached it with a
+/// Disconnect call for a client that comes back.
 #[test]
 fn a_restore_whose_connection_fails_before_the_welcome_leaves_nothing_behind() {
     let rig = rig();
@@ -1696,8 +1742,7 @@ fn a_restore_whose_connection_fails_before_the_welcome_leaves_nothing_behind() {
     }));
     assert_eq!(None, rig.node.authenticate(&session, &[]).expect("authenticate"));
     assert!(session.is_closed());
-    assert_eq!(Ok("alice-2".to_owned()), rig.teardowns.recv_timeout(WAIT), "the session is detached");
-    assert_eq!(0, rig.node.size(), "no session stays registered");
+    rig.assert_given_back();
     assert_eq!([0, 0], rig.restore_counters(), "a client that left is not counted");
 
     let (restored, first) = rig.connect("alice-3", None, Some("alice-1"));
@@ -1720,7 +1765,10 @@ fn a_restore_whose_welcome_the_connection_refuses_leaves_the_session_restorable(
     let session = Session::new(&rig.node, conn, "/cable", None, "alice-2", cached_opts(Some("alice-1")));
     assert_eq!(None, rig.node.authenticate(&session, &[]).expect("authenticate"));
     assert_eq!([0, 0], rig.restore_counters(), "a client that left is not counted");
-    assert_eq!(Ok("alice-2".to_owned()), rig.teardowns.recv_timeout(WAIT), "the session is detached");
+    // Detached by the restore or by the failed write's disconnect, whichever
+    // comes first.
+    eventually("the session is detached", || rig.node.size() == 0);
+    eventually("the restored stream is let go", || rig.broker.stream_refs("stream:chat") == 0);
 
     let (restored, first) = rig.connect("alice-3", None, Some("alice-1"));
     assert_eq!(r#"{"type":"welcome","sid":"alice-3","restored":true,"restored_ids":["chat"]}"#, first);

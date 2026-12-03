@@ -1325,8 +1325,9 @@ impl Session {
     /// write in progress (a command's commit waiting for the broker) with
     /// its command pool seat given up (D-036). The guard says whether the
     /// entry has had its last write: a write that finds it so is not made.
-    /// The disconnect's write sets it, and so does a restore that does not
-    /// welcome the session (its entry goes back under the previous id).
+    /// The disconnect's write sets it, and a restore keeps it set until the
+    /// session is welcomed (a session that goes before gets no entry of its
+    /// own: the restore gives the entry back under the previous id).
     pub(super) fn cache_entry(&self) -> MutexGuard<'_, bool> {
         cabby_core::utils::blocking::lock(&self.cache_entry)
     }

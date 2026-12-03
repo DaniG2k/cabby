@@ -29,6 +29,9 @@ Differences from the AnyCable Go server are listed by ID in
   and the session cache carried state for a channel the session was not subscribed to, and the
   session could join presence there. The answer to an unsubscribe no longer leaves channel state
   behind for the channel it ends (D-186).
+- A client that leaves during its session restore, before it is welcomed under the new id, no
+  longer gets the application a Disconnect call: its session goes on under the old id, which the
+  client restores with. The session still leaves the server and lets go of its streams (D-187).
 
 ## [0.6.0] - 2026-12-02
 
