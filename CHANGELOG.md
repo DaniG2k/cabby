@@ -29,8 +29,8 @@ Differences from the AnyCable Go server are listed by ID in
   (a Disconnect call carries every channel's state) and the session cache carried state for a
   channel the session was not subscribed to, and the session could join presence there. The answer
   to an unsubscribe no longer leaves channel state behind for the channel it ends. A Pusher
-  `private-` or `presence-` subscription that fails after its signature is verified no longer
-  leaves the verification and the `channel_data` behind (D-186).
+  `private-` or `presence-` subscription that fails no longer leaves channel state for that
+  channel (D-186).
 - A client that leaves during its session restore, before it is welcomed under the new id, no
   longer gets the application a Disconnect call: the client restores its session with the old id.
   The connection that was being restored still leaves the server and lets go of its streams. A

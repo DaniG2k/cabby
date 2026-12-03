@@ -348,6 +348,12 @@ enum Subscription {
     NotHeld,
 }
 
+impl Subscription {
+    fn held_if(held: bool) -> Self {
+        if held { Self::Held } else { Self::NotHeld }
+    }
+}
+
 /// Marks the subscription `id` of `s` as joined to presence by the
 /// application; whether its channel state changed.
 fn set_presence_by_application(s: &Session, id: &str) -> bool {
@@ -1372,8 +1378,7 @@ impl Node {
         let _hold = (confirmed && (msg.history.since > 0 || !msg.history.streams.is_empty())).then(|| s.hold_live(id));
 
         if let Some(res) = &result {
-            let subscription = if confirmed { Subscription::Held } else { Subscription::NotHeld };
-            self.handle_command_reply(s, msg, res, subscription);
+            self.handle_command_reply(s, msg, res, Subscription::held_if(confirmed));
             self.mark_disconnectable(s, res.disconnect_interest);
         }
 
@@ -1468,8 +1473,7 @@ impl Node {
 
         // The subscription ends unless its unsubscribe failed.
         if let Some(res) = &result {
-            let subscription = if error.is_some() { Subscription::Held } else { Subscription::NotHeld };
-            self.handle_command_reply(s, msg, res, subscription);
+            self.handle_command_reply(s, msg, res, Subscription::held_if(error.is_some()));
         }
 
         // The closed session needs its channels to correctly unsubscribe pub/sub on disconnect

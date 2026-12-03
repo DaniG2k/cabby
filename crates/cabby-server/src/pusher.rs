@@ -1055,8 +1055,8 @@ impl NodeExecutor for Executor {
             }
 
             let res = self.app.handle_command(session, &subscribe);
-            // The state verified above is for the subscription: a subscribe
-            // that failed or was rejected leaves none for the channel.
+            // The channel state set above is for the subscription: a
+            // subscribe that failed or was rejected leaves none.
             if !session.subscriptions().has_channel(&msg.identifier) {
                 session.update_env(&mut |env| env.remove_channel_state(&msg.identifier));
             }

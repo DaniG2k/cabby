@@ -913,10 +913,8 @@ fn a_public_stream_whisper_does_not_reach_pusher_subscribers() {
     assert_eq!(r#"{"event":"marker","data":"{}","channel":"orders"}"#, recv(&mut pusher));
 }
 
-/// A presence subscription that the executor verified but that then fails
-/// (its `channel_data` names no user) leaves the session no state for the
-/// channel: the verification and the `channel_data` merged before the
-/// subscribe are for a subscription the session does not hold.
+/// A presence subscription that fails (its `channel_data` names no user)
+/// leaves the session no channel state for that channel.
 #[test]
 fn a_failed_presence_subscription_leaves_no_channel_state() {
     let app = app();
