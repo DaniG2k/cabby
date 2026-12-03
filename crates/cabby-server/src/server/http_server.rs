@@ -1183,10 +1183,7 @@ fn valid_escapes(s: &[u8]) -> bool {
 /// greater than 65535. An empty value or port is valid, as RFC 9110 allows.
 /// An IPv6 address without brackets is not.
 fn valid_host_header(value: &[u8]) -> bool {
-    // The host, the characters it may have besides unreserved and
-    // sub-delimiter characters and `%`, whether a `%` must start a percent
-    // escape, and the port.
-    let (host, extra, escapes, port): (&[u8], &[u8], _, _) = match value.strip_prefix(b"[") {
+    let (valid_host, port) = match value.strip_prefix(b"[") {
         Some(rest) => {
             let Some(end) = rest.iter().position(|&b| b == b']') else { return false };
             let port = match &rest[end + 1..] {
@@ -1194,23 +1191,36 @@ fn valid_host_header(value: &[u8]) -> bool {
                 [b':', port @ ..] => Some(port),
                 _ => return false,
             };
-            if end == 0 {
-                return false;
-            }
-            // A zone may be written as it is (`fe80::1%eth0`).
-            (&rest[..end], b":", false, port)
+            (valid_ipv6_literal(&rest[..end]), port)
         }
         None => match value.iter().rposition(|&b| b == b':') {
-            Some(colon) => (&value[..colon], b"", true, Some(&value[colon + 1..])),
-            None => (value, b"", true, None),
+            Some(colon) => (valid_reg_name(&value[..colon]), Some(&value[colon + 1..])),
+            None => (valid_reg_name(value), None),
         },
     };
-    (!escapes || valid_escapes(host))
-        && host.iter().all(|&b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=%".contains(&b) || extra.contains(&b))
+    valid_host
         && port.is_none_or(|port| {
             port.iter().all(u8::is_ascii_digit)
                 && (port.is_empty() || std::str::from_utf8(port).is_ok_and(|p| p.parse::<u16>().is_ok()))
         })
+}
+
+/// Whether `name` has only unreserved and sub-delimiter characters and
+/// percent escapes, as a name or IPv4 address in a `Host` header may.
+fn valid_reg_name(name: &[u8]) -> bool {
+    valid_escapes(name) && name.iter().all(|&b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=%".contains(&b))
+}
+
+/// Whether the inside of an IP literal is an IPv6 address, with an optional
+/// zone after the first `%`: escaped (`fe80::1%25eth0`) or as it is
+/// (`fe80::1%eth0`), either way a non-empty name.
+fn valid_ipv6_literal(literal: &[u8]) -> bool {
+    let (address, zone) = match literal.iter().position(|&b| b == b'%') {
+        Some(percent) => (&literal[..percent], Some(&literal[percent + 1..])),
+        None => (literal, None),
+    };
+    std::str::from_utf8(address).is_ok_and(|a| a.parse::<std::net::Ipv6Addr>().is_ok())
+        && zone.is_none_or(|zone| !zone.is_empty() && valid_reg_name(zone))
 }
 
 /// Go's response to a malformed request: `400 Bad Request[: reason]` as the
