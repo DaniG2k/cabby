@@ -35,7 +35,9 @@ const STREAM: &str = "room";
 /// `plain...`, enables presence on it; the answer to a channel named
 /// `joined...` also joins the session to presence as `1`, and so does the
 /// answer to a channel named `rejected...`, which rejects the subscription.
-/// Every unsubscribe answer carries the channel state that enables presence.
+/// Every unsubscribe answer carries the channel state that enables presence;
+/// the answer to unsubscribing from a channel named `plain-joined...` also
+/// joins the session to presence as `1`.
 /// A perform answers with the presence event its data names:
 /// `{"join":{"id":...,"info":...}}` or `{"leave":"<id>"}`.
 struct App;
@@ -88,11 +90,14 @@ impl Controller for App {
             error: None,
         }
     }
-    fn unsubscribe(&self, _sid: &str, _env: Option<&SessionEnv>, _ids: &str, _ch: &str) -> Outcome<CommandResult> {
+    fn unsubscribe(&self, _sid: &str, _env: Option<&SessionEnv>, _ids: &str, channel: &str) -> Outcome<CommandResult> {
+        let presence =
+            channel.starts_with("plain-joined").then(|| json!({"join": {"id": "1", "info": {"name": "one"}}}));
         Outcome {
             result: Some(CommandResult {
                 status: Status::Success,
                 istate: Some(presence_enabled()),
+                presence: presence.as_ref().and_then(presence_event),
                 ..Default::default()
             }),
             error: None,
@@ -502,6 +507,20 @@ fn unsubscribing_leaves_no_channel_state() {
 
     rig.unsubscribe(&client, "enabled");
     assert_eq!(None, channel_state(&client, "enabled"));
+}
+
+/// An unsubscribe answer's join changes nothing: the subscription it ends,
+/// on a channel without presence, leaves neither channel state nor a member.
+#[test]
+fn an_unsubscribe_answers_join_leaves_no_presence() {
+    let rig = rig();
+    let (client, _rx) = rig.session("client");
+    rig.subscribe(&client, "plain-joined");
+    assert_eq!(None, channel_state(&client, "plain-joined"));
+
+    rig.unsubscribe(&client, "plain-joined");
+    assert_eq!(None, channel_state(&client, "plain-joined"));
+    assert_eq!(Vec::<(String, Option<Value>)>::new(), rig.members());
 }
 
 /// The subscription keeps presence set by the application only until it ends:

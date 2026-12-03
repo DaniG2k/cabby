@@ -484,6 +484,28 @@ impl Disconnector for Teardowns {
     }
 }
 
+/// The node as a session's executor, telling when the session's detach from
+/// the node is over: its Disconnect call, if it makes one, is enqueued by
+/// then, on whichever thread detached it.
+struct Detaching {
+    node: Arc<Node>,
+    detached: Mutex<Sender<()>>,
+}
+
+impl Executor for Detaching {
+    fn handle_command(&self, session: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
+        Executor::handle_command(self.node.as_ref(), session, msg)
+    }
+    fn disconnect(&self, session: &Arc<Session>) -> Result<(), NodeError> {
+        let res = Executor::disconnect(self.node.as_ref(), session);
+        let _ = lock(&self.detached).send(());
+        res
+    }
+    fn clock(&self) -> Option<Arc<dyn Clock>> {
+        Executor::clock(self.node.as_ref())
+    }
+}
+
 struct Rig {
     node: Arc<Node>,
     broker: Arc<RecordingBroker>,
@@ -587,6 +609,19 @@ impl Rig {
 
     fn await_teardown(&self, client: &Client) {
         assert_eq!(client.session.get_id(), self.teardowns.recv_timeout(WAIT).expect("a teardown"));
+    }
+
+    /// Tells when the detach of `session` from the node is over.
+    fn watch_detach(&self, session: &Session) -> Receiver<()> {
+        let (tx, detached) = channel();
+        session.set_executor(Arc::new(Detaching { node: self.node.clone(), detached: Mutex::new(tx) }));
+        detached
+    }
+
+    /// [`Rig::assert_given_back`] once the detach `detached` tells of is over.
+    fn assert_given_back_after(&self, detached: &Receiver<()>) {
+        detached.recv_timeout(WAIT).expect("the session is detached");
+        self.assert_given_back();
     }
 
     /// What a restore given back leaves, once its session is detached: no
@@ -1455,12 +1490,14 @@ fn a_restore_whose_connection_closes_before_its_welcome_makes_no_disconnect_call
 
 /// Deviation D-084: a restore whose client leaves before its welcome does
 /// not give back the entry of identifiers disconnected remotely meanwhile.
+/// The session, closed before its welcome, makes no Disconnect call either.
 #[test]
 fn deviation_d084_a_restore_left_after_a_remote_disconnect_does_not_give_the_entry_back() {
     let rig = rig();
     alice_present_and_gone(&rig);
 
     let leaving = rig.client("alice-2", None, Some("alice-1"));
+    let detached = rig.watch_detach(&leaving.session);
     let (node, session) = (Arc::downgrade(&rig.node), leaving.session.clone());
     *lock(&rig.broker.on_presence_restore) = Some(Box::new(move || {
         node.upgrade()
@@ -1470,6 +1507,7 @@ fn deviation_d084_a_restore_left_after_a_remote_disconnect_does_not_give_the_ent
     }));
     assert_eq!(None, rig.node.authenticate(&leaving.session, &[]).expect("authenticate"));
     assert_eq!(None, rig.broker.restore_session("alice-1").expect("a read"), "the entry was given back");
+    rig.assert_given_back_after(&detached);
 
     let (_, first) = rig.connect("alice-3", None, Some("alice-1"));
     assert!(!is_restored(&first), "{first}");
@@ -1663,8 +1701,8 @@ impl Connection for Refusing {
 /// A restore whose welcome the session's queue refuses (the client is too
 /// slow: frames over `max_pending_size` wait ahead of it) does not count the
 /// client as welcomed: the client never gets the new id, so the restore
-/// gives the entry back and the client restores the session with its
-/// previous id.
+/// gives the entry back, the application gets no Disconnect call, and the
+/// client restores the session with its previous id.
 #[test]
 fn a_restore_whose_welcome_the_queue_refuses_leaves_the_session_restorable() {
     let rig = rig();
@@ -1673,6 +1711,7 @@ fn a_restore_whose_welcome_the_queue_refuses_leaves_the_session_restorable() {
     let mut opts = cached_opts(Some("alice-1"));
     opts.push(SessionOption::MaxPendingSize(1));
     let slow = Session::new(&rig.node, Arc::new(Refusing), "/cable", None, "alice-2", opts);
+    let detached = rig.watch_detach(&slow);
     let session = slow.clone();
     // Frames ahead of the welcome, while the presence moves: the transport
     // keeps the first, the second waits in the queue.
@@ -1683,6 +1722,7 @@ fn a_restore_whose_welcome_the_queue_refuses_leaves_the_session_restorable() {
     assert_eq!(None, rig.node.authenticate(&slow, &[]).expect("authenticate"));
     assert!(slow.is_closed());
     assert_eq!([0, 0], rig.restore_counters(), "a client that left is not counted");
+    rig.assert_given_back_after(&detached);
 
     let (restored, first) = rig.connect("alice-3", None, Some("alice-1"));
     assert_eq!(r#"{"type":"welcome","sid":"alice-3","restored":true,"restored_ids":["chat"]}"#, first);
@@ -1752,8 +1792,9 @@ fn a_restore_whose_connection_fails_before_the_welcome_leaves_nothing_behind() {
 
 /// A restore whose welcome the connection refuses at once (it has failed:
 /// the client is gone) does not count the client as welcomed: the restore
-/// gives the entry back, and the client restores the session with its
-/// previous id. Before, the welcome counted as queued, and the session's
+/// gives the entry back, the application gets no Disconnect call, and the
+/// client restores the session with its previous id. Before, the welcome
+/// counted as queued, and the session's
 /// disconnect wrote the entry under the id the client never got.
 #[test]
 fn a_restore_whose_welcome_the_connection_refuses_leaves_the_session_restorable() {
@@ -1763,12 +1804,12 @@ fn a_restore_whose_welcome_the_connection_refuses_leaves_the_session_restorable(
 
     let conn = Arc::new(Broken { nonblocking: true, ..Broken::default() });
     let session = Session::new(&rig.node, conn, "/cable", None, "alice-2", cached_opts(Some("alice-1")));
-    assert_eq!(None, rig.node.authenticate(&session, &[]).expect("authenticate"));
-    assert_eq!([0, 0], rig.restore_counters(), "a client that left is not counted");
     // Detached by the restore or by the failed write's disconnect, whichever
     // comes first.
-    eventually("the session is detached", || rig.node.size() == 0);
-    eventually("the restored stream is let go", || rig.broker.stream_refs("stream:chat") == 0);
+    let detached = rig.watch_detach(&session);
+    assert_eq!(None, rig.node.authenticate(&session, &[]).expect("authenticate"));
+    assert_eq!([0, 0], rig.restore_counters(), "a client that left is not counted");
+    rig.assert_given_back_after(&detached);
 
     let (restored, first) = rig.connect("alice-3", None, Some("alice-1"));
     assert_eq!(r#"{"type":"welcome","sid":"alice-3","restored":true,"restored_ids":["chat"]}"#, first);
