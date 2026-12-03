@@ -8,7 +8,15 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [0.6.1] - 2026-12-04
+
+Cabby 0.6.1 is a patch release. CORS responses allow credentials only for origins that
+`allowed_origins` names, so a page on an origin let in by `*` or `https://*` can no longer read
+credentialed responses (marked **Breaking** below, with who is affected and what to set). It
+bounds the remaining Redis Cluster and Redis Streams waits and keeps the entries a Redis Streams
+reader has taken through reconnects and shutdowns. A rejected subscription no longer leaves
+channel state or presence behind, a malformed `Host` header gets a `400`, and an invalid
+`--metrics_tags` entry is a configuration error instead of a crash.
 
 ### Changed
 
