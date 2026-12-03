@@ -283,20 +283,107 @@ pub(crate) enum Commands {
     Cluster(ClusterCommands),
 }
 
-/// A cluster connection, and the check of its nodes' certificates when TLS
-/// is verified.
+/// A cluster connection, the check of its nodes' certificates when TLS is
+/// verified, and how long a reply may take (`None`: without a time limit).
 #[derive(Clone)]
 pub(crate) struct ClusterCommands {
-    conn: ClusterConnection,
+    conn: ClusterConnection<NodeConnection>,
     check: Option<Arc<NodeCheck>>,
+    response_timeout: Option<Duration>,
 }
 
 impl ClusterCommands {
-    /// [`ClusterConnection::route_command`], watched as every command on the
-    /// connection is ([`watched`]).
+    /// [`ClusterConnection::route_command`], as every command on the
+    /// connection ([`Self::guarded`]).
     pub(crate) fn route_command(&mut self, cmd: Cmd, routing: RoutingInfo) -> RedisFuture<'_, Value> {
-        let check = self.check.clone();
-        watched(check, Box::pin(self.conn.route_command(cmd, routing)))
+        let guard = self.guard();
+        guard.wrap(Box::pin(self.conn.route_command(cmd, routing)))
+    }
+
+    fn guard(&self) -> Guard {
+        Guard { check: self.check.clone(), response_timeout: self.response_timeout }
+    }
+}
+
+/// What every command on a cluster connection runs under: the check of the
+/// nodes' certificates when it is slow ([`watched`]) and the response
+/// timeout. The response timeout covers the whole command, retries and
+/// redirections included, as the `redis` crate's own would.
+struct Guard {
+    check: Option<Arc<NodeCheck>>,
+    response_timeout: Option<Duration>,
+}
+
+impl Guard {
+    fn wrap<'a, T: Send + 'a>(self, fut: RedisFuture<'a, T>) -> RedisFuture<'a, T> {
+        let fut = watched(self.check, fut);
+        match self.response_timeout {
+            Some(limit) => Box::pin(within(limit, fut)),
+            None => fut,
+        }
+    }
+}
+
+/// A reply that may take as long as it takes, for the `redis` crate (which
+/// takes no `None` there).
+const NO_TIME_LIMIT: Duration = Duration::from_secs(365 * 24 * 3600);
+
+/// A connection to one node of a cluster. The commands the `redis` crate
+/// sends to open and check it (`PING`, `READONLY`, `CLUSTER SLOTS`) get the
+/// dial timeout, the response timeout of the connection as the crate opens it
+/// ([`ConnectSpec::cluster_commands`]): a node that stops answering them is
+/// given up on its own, and the cluster connection serves the others
+/// (D-069). The other commands have no time limit here; [`Guard`] gives them
+/// the caller's.
+#[derive(Clone)]
+pub(crate) struct NodeConnection {
+    checks: MultiplexedConnection,
+    commands: MultiplexedConnection,
+}
+
+impl NodeConnection {
+    /// Whether `cmd` is one the `redis` crate sends to open or check a node.
+    fn is_check(cmd: &Cmd) -> bool {
+        let mut args = cmd.args_iter().map(|arg| match arg {
+            redis::Arg::Simple(bytes) => bytes,
+            _ => &[],
+        });
+        let is = |arg: Option<&[u8]>, name: &str| arg.is_some_and(|a| a.eq_ignore_ascii_case(name.as_bytes()));
+        let first = args.next();
+        is(first, "PING") || is(first, "READONLY") || (is(first, "CLUSTER") && is(args.next(), "SLOTS"))
+    }
+}
+
+impl redis::cluster_async::Connect for NodeConnection {
+    fn connect_with_config<'a, T>(info: T, config: AsyncConnectionConfig) -> RedisFuture<'a, Self>
+    where
+        T: IntoConnectionInfo + Send + 'a,
+    {
+        Box::pin(async move {
+            let checks = MultiplexedConnection::connect_with_config(info, config).await?;
+            let mut commands = checks.clone();
+            commands.set_response_timeout(NO_TIME_LIMIT);
+            Ok(Self { checks, commands })
+        })
+    }
+}
+
+impl ConnectionLike for NodeConnection {
+    fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+        if Self::is_check(cmd) { self.checks.req_packed_command(cmd) } else { self.commands.req_packed_command(cmd) }
+    }
+
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        cmd: &'a Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> RedisFuture<'a, Vec<Value>> {
+        self.commands.req_packed_commands(cmd, offset, count)
+    }
+
+    fn get_db(&self) -> i64 {
+        self.commands.get_db()
     }
 }
 
@@ -324,7 +411,7 @@ impl ConnectionLike for Commands {
     fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
         match self {
             Commands::Single(c) => c.req_packed_command(cmd),
-            Commands::Cluster(c) => watched(c.check.clone(), c.conn.req_packed_command(cmd)),
+            Commands::Cluster(c) => c.guard().wrap(c.conn.req_packed_command(cmd)),
         }
     }
 
@@ -336,7 +423,7 @@ impl ConnectionLike for Commands {
     ) -> RedisFuture<'a, Vec<Value>> {
         match self {
             Commands::Single(c) => c.req_packed_commands(cmd, offset, count),
-            Commands::Cluster(c) => watched(c.check.clone(), c.conn.req_packed_commands(cmd, offset, count)),
+            Commands::Cluster(c) => c.guard().wrap(c.conn.req_packed_commands(cmd, offset, count)),
         }
     }
 
@@ -789,17 +876,7 @@ impl ConnectSpec {
     /// dial timeout: the connection may wait for replies without a time
     /// limit (`response_timeout: None`).
     async fn within_dial_timeout<T>(&self, step: impl std::future::Future<Output = RedisResult<T>>) -> RedisResult<T> {
-        self.within_dial_timeouts(1, step).await
-    }
-
-    /// [`Self::within_dial_timeout`] for `opening`, which takes `steps` steps
-    /// in a row: a dial timeout for each.
-    async fn within_dial_timeouts<T>(
-        &self,
-        steps: u32,
-        opening: impl std::future::Future<Output = RedisResult<T>>,
-    ) -> RedisResult<T> {
-        within(self.connect_timeout().saturating_mul(steps), opening).await
+        within(self.connect_timeout(), step).await
     }
 
     fn connection_config(&self, response_timeout: Option<Duration>) -> AsyncConnectionConfig {
@@ -886,7 +963,10 @@ impl ConnectSpec {
             addrs.iter().map(|a| self.connection_addr(a).into_connection_info()).collect::<RedisResult<_>>()?;
         let mut builder = ClusterClientBuilder::new(nodes)
             .connection_timeout(self.connect_timeout())
-            .response_timeout(response_timeout.unwrap_or(Duration::from_secs(365 * 24 * 3600)))
+            // Only for the commands that open and check a node
+            // (`NodeConnection`): `ClusterCommands` times the others.
+            .response_timeout(self.connect_timeout())
+            .overall_response_timeout(None)
             .tcp_settings(self.tcp_settings());
         if !self.username.is_empty() {
             builder = builder.username(&self.username);
@@ -902,8 +982,7 @@ impl ConnectSpec {
         }
         let client = builder.build()?;
         let check = NodeCheck::new(self)?;
-        let opening = client.get_async_connection();
-        let mut conn = match self.within_dial_timeouts(CLUSTER_OPENING_STEPS, opening).await {
+        let mut conn = match client.get_async_generic_connection::<NodeConnection>().await {
             Ok(conn) => conn,
             Err(e) => {
                 // A node given in the URL whose certificate is refused, named.
@@ -937,17 +1016,9 @@ impl ConnectSpec {
         // connected to; a node it connects to later is not named.
         self.set_name(&mut conn).await;
         self.reports.0.connected.store(true, Ordering::SeqCst);
-        Ok(Commands::Cluster(ClusterCommands { conn, check }))
+        Ok(Commands::Cluster(ClusterCommands { conn, check, response_timeout }))
     }
 }
-
-/// The steps of opening a cluster connection in the `redis` crate: it
-/// connects to the given nodes, asks them for the slots (`CLUSTER SLOTS`),
-/// then connects to the masters they list. It gives each connection the dial
-/// timeout but no time limit for replies on a connection without a response
-/// timeout, so the whole gets a dial timeout per step: a master that never
-/// answers takes one, and the cluster connection serves the others (D-069).
-const CLUSTER_OPENING_STEPS: u32 = 3;
 
 /// The addresses of the masters of `set` that a Sentinel lists as up (the
 /// `redis` crate's checks: the name, an `ip` and a valid `port`, `master` in
@@ -1178,9 +1249,8 @@ mod tests {
 
     /// Redis Cluster nodes that open a connection but never answer the
     /// commands that set it up (one `PING`, the other `CLUSTER SLOTS`) fail
-    /// the connection after a dial timeout per step of opening it
-    /// ([`CLUSTER_OPENING_STEPS`]), also on a connection that waits for
-    /// replies without a time limit. It used to wait for the answers
+    /// the connection, each after the dial timeout ([`NodeConnection`]),
+    /// also on a connection that waits for replies without a time limit. It used to wait for the answers
     /// without end.
     #[test]
     fn cluster_nodes_that_do_not_answer_fail_the_connection_in_time() {
@@ -1198,15 +1268,18 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
     }
 
-    /// D-069: a given node and a master the cluster lists that never answer
-    /// leave the connection to the others. Connecting to each takes a dial
-    /// timeout, in two of the steps of opening the connection.
+    /// D-069: given nodes and masters the cluster lists that stop answering
+    /// leave the connection to the others: one that never answers the
+    /// connection, one that answers `PING` but not `CLUSTER SLOTS` and one
+    /// that opens the connection but never answers `PING`. Each is given up
+    /// after the dial timeout on its own.
     #[test]
     fn cluster_nodes_that_do_not_answer_leave_the_connection_to_the_others() {
         use super::super::sentinel_tests::{Fake, Script, bulk};
         let silent = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (silent_node, silent_master) = (silent(), silent());
-        let master = Fake::start_with(None, &[]);
+        let (master, no_ping_master) = (Fake::start_with(None, &[]), Fake::start_with(None, &["PING"]));
+        let no_slots_node = Fake::start_with(None, &["CLUSTER SLOTS"]);
         let range = |first: u16, last: u16, node: std::net::SocketAddr| {
             format!(
                 "*3\r\n:{first}\r\n:{last}\r\n*3\r\n{}:{}\r\n{}",
@@ -1215,11 +1288,20 @@ mod tests {
                 bulk("id")
             )
         };
-        let slots =
-            format!("*2\r\n{}{}", range(0, 8191, master.addr), range(8192, 16383, silent_master.local_addr().unwrap()));
+        let slots = format!(
+            "*3\r\n{}{}{}",
+            range(0, 5000, master.addr),
+            range(5001, 10000, silent_master.local_addr().unwrap()),
+            range(10001, 16383, no_ping_master.addr)
+        );
         let node = Fake::scripted(Script { replies: vec![("CLUSTER SLOTS", slots)], ..Script::default() });
         let mut config = super::super::RedisConfig::new();
-        config.url = format!("redis://{}?addr={}&dial_timeout=300ms", node.addr, silent_node.local_addr().unwrap());
+        config.url = format!(
+            "redis://{}?addr={}&addr={}&dial_timeout=300ms",
+            node.addr,
+            silent_node.local_addr().unwrap(),
+            no_slots_node.addr
+        );
         let spec = config.connect_spec().unwrap();
 
         let opened = wait_on(Duration::from_secs(5), async move { spec.commands(None).await.map(drop) });

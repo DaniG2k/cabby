@@ -40,11 +40,11 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Fixed
 
-- Opening a connection to a Redis Cluster gives up after three dial timeouts (`dial_timeout` in
-  the URL, 5 s by default: one each for connecting to the given nodes, asking them for the slots
-  and connecting to the masters they list) when a node opens the connection but does not answer
-  the commands that set it up; before, the Redis broker and the Redis Streams broadcaster with a
-  block time of 0 waited for the answer without a time limit.
+- Opening a connection to a Redis Cluster gives up on a node that opens the connection but does
+  not answer the commands that set it up (`PING`, `CLUSTER SLOTS`) after the dial timeout
+  (`dial_timeout` in the URL, 5 s by default), and the connection serves the other nodes; before,
+  the Redis broker and the Redis Streams broadcaster with a block time of 0 waited for the answer
+  without a time limit.
 - The Redis Streams broadcaster with a block time of 0 (`--redisx_read_block_milliseconds=0`)
   gives its group creation, claims and acknowledgements the write timeout (`write_timeout` in the
   URL), so one that Redis does not answer fails instead of waiting without a time limit. Its
