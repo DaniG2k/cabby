@@ -35,12 +35,14 @@ pub(crate) trait Harness {
     fn wait_subscriptions(&self, channel: &str, count: usize) -> Result<(), String>;
 }
 
-/// `defer subscriber.Shutdown(...)`; skipped while a Rust stub is unwinding.
+/// `defer subscriber.Shutdown(...)`; skipped for a subscriber the test shut
+/// down itself (Go's `Shutdown` panics on a second call), and while a Rust
+/// stub is unwinding.
 pub(crate) struct ShutdownGuard(pub Subscriber);
 
 impl Drop for ShutdownGuard {
     fn drop(&mut self) {
-        if backend() == Backend::Go || !std::thread::panicking() {
+        if !self.0.is_shut_down() && (backend() == Backend::Go || !std::thread::panicking()) {
             let _ = self.0.shutdown();
         }
     }

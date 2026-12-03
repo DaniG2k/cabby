@@ -11,6 +11,7 @@
 //! talk to the same Redis/NATS servers.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -211,21 +212,28 @@ enum SubscriberImpl {
 /// A `pubsub.Subscriber`.
 pub struct Subscriber {
     inner: SubscriberImpl,
+    /// Set by the first [`Subscriber::shutdown`].
+    shut_down: AtomicBool,
 }
 
 fn go_subscriber(op: &str, handler: &TestHandler, config: serde_json::Value) -> Result<Subscriber, String> {
     let p: GoParsed<i64> = bridge::call(op, json!({"Handler": handler.go(), "Config": config}));
-    p.into_result().map(|id| Subscriber { inner: SubscriberImpl::Go(id.expect("subscriber handle")) })
+    p.into_result().map(|id| Subscriber::new(SubscriberImpl::Go(id.expect("subscriber handle"))))
 }
 
 impl Subscriber {
+    fn new(inner: SubscriberImpl) -> Self {
+        Self { inner, shut_down: AtomicBool::new(false) }
+    }
+
     /// Upstream `NewLegacySubscriber(handler)`.
     pub fn legacy(handler: &TestHandler) -> Self {
         match backend() {
-            Backend::Rust => Self { inner: SubscriberImpl::Rust(Box::new(rs::LegacySubscriber::new(handler.rust()))) },
-            Backend::Go => Self {
-                inner: SubscriberImpl::Go(bridge::call("pubsub.NewLegacySubscriber", json!({"Handler": handler.go()}))),
-            },
+            Backend::Rust => Self::new(SubscriberImpl::Rust(Box::new(rs::LegacySubscriber::new(handler.rust())))),
+            Backend::Go => Self::new(SubscriberImpl::Go(bridge::call(
+                "pubsub.NewLegacySubscriber",
+                json!({"Handler": handler.go()}),
+            ))),
         }
     }
 
@@ -233,7 +241,7 @@ impl Subscriber {
     pub fn redis(handler: &TestHandler, config: &RedisConfig) -> Result<Self, String> {
         match backend() {
             Backend::Rust => RedisSubscriber::new(handler.rust(), config)
-                .map(|s| Self { inner: SubscriberImpl::Rust(Box::new(s)) })
+                .map(|s| Self::new(SubscriberImpl::Rust(Box::new(s))))
                 .map_err(|e| e.0),
             Backend::Go => {
                 go_subscriber("pubsub.NewRedisSubscriber", handler, json!(GoPubSubRedisConfig::from(config)))
@@ -263,14 +271,14 @@ impl Subscriber {
         let s = cabby_server::postgres::PostgresSubscriber::new(handler.rust(), config, metrics).map_err(|e| e.0)?;
         let s = tune(s);
         let probe = s.probe();
-        Ok((Self { inner: SubscriberImpl::Rust(Box::new(s)) }, probe))
+        Ok((Self::new(SubscriberImpl::Rust(Box::new(s))), probe))
     }
 
     /// Upstream `NewNATSSubscriber(handler, &config, ...)`.
     pub fn nats(handler: &TestHandler, config: &NatsConfig) -> Result<Self, String> {
         match backend() {
             Backend::Rust => NatsSubscriber::new(handler.rust(), config)
-                .map(|s| Self { inner: SubscriberImpl::Rust(Box::new(s)) })
+                .map(|s| Self::new(SubscriberImpl::Rust(Box::new(s))))
                 .map_err(|e| e.0),
             Backend::Go => go_subscriber("pubsub.NewNATSSubscriber", handler, json!(GoPubSubNatsConfig::from(config))),
         }
@@ -295,10 +303,16 @@ impl Subscriber {
     }
 
     pub fn shutdown(&self) -> Result<(), String> {
+        self.shut_down.store(true, Ordering::SeqCst);
         match &self.inner {
             SubscriberImpl::Rust(s) => s.shutdown().map_err(|e| e.0),
             SubscriberImpl::Go(id) => go_unit("pubsub.Shutdown", json!({"Subscriber": id})),
         }
+    }
+
+    /// Whether [`Subscriber::shutdown`] was called.
+    pub fn is_shut_down(&self) -> bool {
+        self.shut_down.load(Ordering::SeqCst)
     }
 
     pub fn subscribe(&self, stream: &str) {
