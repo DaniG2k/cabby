@@ -395,7 +395,8 @@ pub const CORS_ALLOW_HEADERS: &str =
 /// Upstream `WriteCORSHeaders`: an empty setting allows any origin.
 /// Credentials are allowed only for an origin an entry names (D-186): an
 /// origin allowed through `*` (or an empty setting) is answered as for
-/// requests without cookies or authorization.
+/// requests without cookies or authorization, without a credentials header
+/// the map already had.
 pub fn write_cors_headers(headers: &mut http::HeaderMap, origin: &str, origins: &AllowedOrigins) {
     use http::HeaderValue;
     use http::header::{
@@ -417,6 +418,8 @@ pub fn write_cors_headers(headers: &mut http::HeaderMap, origin: &str, origins: 
     headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static(CORS_ALLOW_METHODS));
     if allowed == OriginMatch::Listed {
         headers.insert(ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
+    } else {
+        headers.remove(ACCESS_CONTROL_ALLOW_CREDENTIALS);
     }
     headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static(CORS_ALLOW_HEADERS));
 }

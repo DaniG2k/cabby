@@ -499,6 +499,23 @@ fn deviation_d186_cors_credentials_only_for_listed_origins() {
     }
 }
 
+/// D-186 holds for a header map that already says
+/// `Access-Control-Allow-Credentials: true`: the header is taken away unless
+/// an entry names the origin.
+#[test]
+fn deviation_d186_cors_credentials_removed_unless_listed() {
+    for (setting, cases) in CORS_CASES {
+        for &(origin, _, credentials) in *cases {
+            let mut headers = ::http::HeaderMap::new();
+            headers.insert("access-control-allow-credentials", ::http::HeaderValue::from_static("true"));
+            write_cors_headers(&mut headers, origin, &AllowedOrigins::new(setting));
+            let want = credentials.then_some("true");
+            let got = headers.get("access-control-allow-credentials").map(|v| v.to_str().unwrap());
+            assert_eq!(want, got, "{setting:?} {origin:?}");
+        }
+    }
+}
+
 #[test]
 fn mounts_metrics_and_the_api() {
     use std::sync::Mutex;
