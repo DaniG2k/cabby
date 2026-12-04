@@ -984,6 +984,79 @@ fn header_timeout_runs_while_a_head_is_read() {
     server.shutdown();
 }
 
+/// A client sends `GET /wait` and, while it is served, `next` (the start of
+/// the next request's head), then nothing more: how long after the response
+/// the connection was closed and what came after the response, or `None` if
+/// it stays open for 10 s.
+fn closed_after_a_pipelined_start(idle_timeout: Option<Duration>, next: &'static str) -> Option<(Duration, Vec<u8>)> {
+    let server = server_with_idle_timeout(idle_timeout);
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let answer = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::clone(&answer);
+    server.setup_handler("/wait", move |_req: Request| {
+        let _ = started_tx.send(());
+        let answer = Arc::clone(&answer);
+        async move {
+            answer.notified().await;
+            status_response(200)
+        }
+    });
+    let addr = start(&server);
+
+    let mut stream = connect(addr);
+    write!(stream, "GET /wait HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    started.recv_timeout(IO_DEADLINE).expect("the request is served");
+    stream.write_all(next.as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(100)); // inherent: `next` is read while the request is served
+    release.notify_one();
+    assert_eq!(200, read_response(&mut stream).status);
+    let closed = closed_within(&mut stream, Duration::from_secs(10));
+    server.shutdown();
+    closed
+}
+
+/// The head of a pipelined request whose first bytes came while the previous
+/// request was served gets the header timeout from the previous response, as
+/// in Go (whose `bufr.Peek(4)` returns at once): a client that stalls in the
+/// middle of it is closed after 5 s without a response, with or without an
+/// idle timeout.
+#[test]
+fn a_stalled_pipelined_head_is_closed_by_the_header_timeout() {
+    let watchers: Vec<_> = [None, Some(Duration::from_secs(60))]
+        .into_iter()
+        .map(|idle| {
+            std::thread::spawn(move || (idle, closed_after_a_pipelined_start(idle, "GET /health HTTP/1.1\r\n")))
+        })
+        .collect();
+    for watcher in watchers {
+        let (idle, closed) = watcher.join().expect("watcher thread");
+        let (after, data) = closed.unwrap_or_else(|| panic!("idle timeout {idle:?}: stays open"));
+        assert!(data.is_empty(), "idle timeout {idle:?}: no response, got {data:?}");
+        let secs = after.as_secs_f64();
+        assert!((4.5..7.0).contains(&secs), "idle timeout {idle:?}: closed {secs:.1} s after the response");
+    }
+}
+
+/// After a pipelined request, a connection with fewer than 4 bytes of the
+/// next head (Go's `bufr.Peek(4)`) is still between requests: the idle
+/// timeout closes it, not the header timeout.
+#[test]
+fn without_the_start_of_a_next_head_a_pipelined_request_leaves_the_connection_idle() {
+    let watchers: Vec<_> = ["", "GET"]
+        .into_iter()
+        .map(|next| std::thread::spawn(move || (next, closed_after_a_pipelined_start(Some(SHORT_IDLE), next))))
+        .collect();
+    for watcher in watchers {
+        let (next, closed) = watcher.join().expect("watcher thread");
+        let (after, data) = closed.unwrap_or_else(|| panic!("{next:?}: stays open"));
+        assert!(data.is_empty(), "{next:?}: no response, got {data:?}");
+        assert!(
+            after >= SHORT_IDLE - Duration::from_millis(50) && after < SHORT_IDLE + PROMPTLY,
+            "{next:?}: closed {after:?} after the response"
+        );
+    }
+}
+
 /// H5: an upgraded connection (WebSocket) is not subject to the header
 /// timeout, however long it stays quiet.
 /// A handler that upgrades the connection and echoes what it reads.

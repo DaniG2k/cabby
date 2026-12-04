@@ -948,6 +948,10 @@ const PHASE_IDLE: u8 = 2;
 /// Upgraded (WebSocket): no timeout.
 const PHASE_UPGRADED: u8 = 3;
 
+/// The bytes of a later request's head that start its header timeout (Go
+/// `bufr.Peek(4)`).
+const HEAD_START_BYTES: usize = 4;
+
 /// What a connection's reader shares with its requests.
 struct ConnState {
     phase: AtomicU8,
@@ -990,9 +994,18 @@ impl ConnState {
         token
     }
 
-    /// The response is done: the connection is between requests.
+    /// The next request's head has started: enough of it was read for its
+    /// header timeout to run.
+    fn head_started(&self) -> bool {
+        self.head_bytes.load(Ordering::Relaxed) >= HEAD_START_BYTES
+    }
+
+    /// The response is done: the connection is between requests, or reading
+    /// the next head if its start came while the request was served (Go's
+    /// `bufr.Peek(4)` returns at once, so its header timeout starts now).
     fn response_done(&self) {
-        let _ = self.phase.compare_exchange(PHASE_REQUEST, PHASE_IDLE, Ordering::AcqRel, Ordering::Acquire);
+        let next = if self.head_started() { PHASE_HEAD } else { PHASE_IDLE };
+        let _ = self.phase.compare_exchange(PHASE_REQUEST, next, Ordering::AcqRel, Ordering::Acquire);
         self.wake_reader();
     }
 
@@ -1044,7 +1057,8 @@ pub(crate) fn abort_connection<B>(req: &http::Request<B>) -> Option<Cancellation
 /// Go `http.Server` with `ReadHeaderTimeout` and no idle or read timeout: the
 /// first request's head must arrive within the timeout from the accept; between
 /// requests the connection may stay idle indefinitely, and the timeout for the
-/// next head starts once its first 4 bytes are received (Go `bufr.Peek(4)`).
+/// next head starts once its first 4 bytes are received (Go `bufr.Peek(4)`), or
+/// when the previous response is done if they came while it was served.
 /// When it expires, reading fails and the connection is closed without a
 /// response, as in Go. (hyper's own `header_read_timeout` also runs while a
 /// keep-alive connection waits for the next request.) With an idle timeout
@@ -1058,8 +1072,6 @@ struct HeaderTimeout<I> {
     idle_timeout: Option<Duration>,
     /// The idle deadline while between requests, when there is an idle timeout.
     idle_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
-    /// Bytes received while idle.
-    idle_bytes: usize,
     /// The client closed its side while a request was served (see
     /// [`ConnState::hide_eof`]): reads wait for the response, then see EOF.
     eof: bool,
@@ -1074,7 +1086,6 @@ impl<I> HeaderTimeout<I> {
             sleep: Some(Box::pin(tokio::time::sleep_until(deadline))),
             idle_timeout,
             idle_sleep: None,
-            idle_bytes: 0,
             eof: false,
         }
     }
@@ -1126,7 +1137,6 @@ impl<I: AsyncRead + Unpin> AsyncRead for HeaderTimeout<I> {
                 }
             }
         } else {
-            this.idle_bytes = 0;
             this.idle_sleep = None;
         }
         let before = buf.filled().len();
@@ -1150,18 +1160,17 @@ impl<I: AsyncRead + Unpin> AsyncRead for HeaderTimeout<I> {
             }
         }
         match (phase, &r) {
-            (PHASE_IDLE, Poll::Ready(Ok(()))) => {
-                this.idle_bytes += buf.filled().len() - before;
-                if this.idle_bytes >= 4
+            // `head_bytes` also counts bytes of this head that came while the
+            // previous request was served (fewer than 4: see `response_done`).
+            (PHASE_IDLE, Poll::Ready(Ok(())))
+                if this.conn.head_started()
                     && this
                         .conn
                         .phase
                         .compare_exchange(PHASE_IDLE, PHASE_HEAD, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                {
-                    this.idle_bytes = 0;
-                    this.arm();
-                }
+                        .is_ok() =>
+            {
+                this.arm();
             }
             (PHASE_HEAD, Poll::Pending) if this.sleep.as_mut().is_some_and(|s| s.as_mut().poll(cx).is_ready()) => {
                 return Poll::Ready(Err(header_timeout_error()));
@@ -1565,6 +1574,20 @@ mod tests {
         assert_eq!(1, counter.0.load(Ordering::SeqCst), "the reader is woken once");
         assert_eq!(1, Arc::strong_count(&counter), "nothing holds the waker any more");
         assert_eq!(PHASE_UPGRADED, state.phase.load(Ordering::Acquire));
+    }
+
+    /// A response done after the first 4 bytes of the next head came leaves
+    /// the connection reading that head (its header timeout runs); with fewer,
+    /// the connection is between requests.
+    #[test]
+    fn a_response_done_with_the_next_head_started_reads_that_head() {
+        for (head_bytes, phase) in [(0, PHASE_IDLE), (3, PHASE_IDLE), (4, PHASE_HEAD), (100, PHASE_HEAD)] {
+            let state = ConnState::default();
+            state.phase.store(PHASE_REQUEST, Ordering::Release);
+            state.head_bytes.store(head_bytes, Ordering::Relaxed);
+            state.response_done();
+            assert_eq!(phase, state.phase.load(Ordering::Acquire), "{head_bytes} bytes");
+        }
     }
 
     /// The listener's queue takes as many connections as the system allows

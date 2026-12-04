@@ -124,6 +124,10 @@ Differences from the AnyCable Go server are listed by ID in
   channel keeps its other streams. A cached session holding a refused stream (written by an
   earlier version) is not restored: its client connects afresh and subscribes again (D-178,
   D-194).
+- HTTP server: a pipelined request whose head started arriving while the previous request was
+  served gets the 5 s header timeout from the previous response, so a client that stops in the
+  middle of that head is closed after 5 s without a response; before, the connection counted as
+  idle and stayed open up to `idle_timeout` (620 s by default), or indefinitely with it off.
 
 ## [0.6.2] - 2026-12-03
 
