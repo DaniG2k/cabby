@@ -116,7 +116,9 @@ Differences from the AnyCable Go server are listed by ID in
   read as valid URLs: one with an `@`, a comma and `redis://` or `nats://`
   (`redis://:a@b,redis://c@host` shows `b`); one with `?client_name=` or `?master_set=` and an
   `@` in a Redis URL (`redis://:pw@h?client_name=x@host` shows the host `h`); and one with a `?`,
-  a `=` and an `@` in an HTTP URL, whose query is the application's own (D-093).
+  a `=` and an `@` in an HTTP URL, whose host and query key names show (`http://u:pw@h/?a=b@host`
+  shows `http://h/?a=***`). An HTTP URL with user info and an `@` in its query shows its query
+  values as `***` in texts; requests send them as given (D-093).
 - NATS pub/sub: a subscription to a stream that NATS pub/sub cannot carry (a subject pattern
   such as `chat.>`, a subject NATS reserves) is now rejected instead of confirmed without
   broadcasts; Pusher, SSE and Durable Streams clients get their usual rejection. A stream named

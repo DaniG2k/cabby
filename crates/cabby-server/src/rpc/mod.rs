@@ -335,13 +335,20 @@ impl fmt::Debug for Controller {
 /// masked (upstream `FilteredURL`), redacted as in error texts first when it
 /// may hold part of a password, has an `@` and no HTTP scheme (another scheme
 /// may be part of a password), or is a `host:port` with an `@`: what follows
-/// its last `@` (D-093). Other `host:port` pairs are shown as given.
+/// its last `@`; with user info and an `@` in its query, its query values are
+/// masked whole (D-093). Other `host:port` pairs are shown as given.
 pub(crate) fn logged_host(host: &str) -> String {
     use cabby_core::utils::{listed_scheme_len, redact_refused_listed_url};
     let schemes = &crate::http_client::SCHEMES;
     let redacted = host.contains('@')
         && (listed_scheme_len(host, schemes).is_none() || crate::http_client::may_hold_part_of_a_password(host));
-    let shown = if redacted { redact_refused_listed_url(host, schemes) } else { host.to_owned() };
+    let shown = if redacted {
+        redact_refused_listed_url(host, schemes)
+    } else if crate::http_client::query_values_masked(host) {
+        crate::http_client::with_masked_query(host)
+    } else {
+        host.to_owned()
+    };
     if !shown.contains("://") {
         return shown;
     }

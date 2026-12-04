@@ -13,14 +13,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use cabby_core::utils::{redact_refused_listed_url, userinfo_may_be_cut};
-
-/// Whether the URL of an origin may hold part of a password after its user
-/// info (D-093): its user info may be cut ([`userinfo_may_be_cut`]), or an `@`
-/// follows its authority other than in a query value. Its query is the
-/// application's own: a value may hold an `@`.
-pub(crate) fn may_hold_part_of_a_password(raw: &str) -> bool {
-    userinfo_may_be_cut(raw) || cabby_core::utils::at_after_authority_outside_query_values(raw, |_| true)
-}
 use http::header::{AUTHORIZATION, HOST, HeaderName, HeaderValue};
 use http::{Method, Request, Uri};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -30,6 +22,40 @@ use rustls::ClientConfig;
 use tokio::time::Instant;
 
 use crate::client_tls::ClientStream;
+
+/// Whether the URL of an origin may hold part of a password after its user
+/// info (D-093): its user info may be cut ([`userinfo_may_be_cut`]), or an `@`
+/// follows its authority other than in a query value. Its query is the
+/// application's own: a value may hold an `@`.
+pub(crate) fn may_hold_part_of_a_password(raw: &str) -> bool {
+    userinfo_may_be_cut(raw) || cabby_core::utils::at_after_authority_outside_query_values(raw, |_| true)
+}
+
+/// A query with every value as `***`, for texts: only the key names show.
+fn masked_query_values(query: &str) -> String {
+    query
+        .split('&')
+        .map(|part| part.split_once('=').map_or_else(|| part.to_owned(), |(key, _)| format!("{key}=***")))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Whether texts mask the query values of `raw`: it has user info and an `@`
+/// in its query, which may end a password with a `?` in it (D-093). Requests
+/// send the query as given.
+pub(crate) fn query_values_masked(raw: &str) -> bool {
+    let rest = &raw[authority_start(raw)..];
+    let (authority, after) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let query = after.split('#').next().unwrap_or_default().split_once('?').map_or("", |(_, q)| q);
+    authority.contains('@') && query.contains('@')
+}
+
+/// `url` with the values of its query masked ([`masked_query_values`]).
+pub(crate) fn with_masked_query(url: &str) -> String {
+    let Some(start) = url.find('?') else { return url.to_owned() };
+    let end = url[start..].find('#').map_or(url.len(), |i| start + i);
+    format!("{}{}{}", &url[..=start], masked_query_values(&url[start + 1..end]), &url[end..])
+}
 
 /// Default maximum HTTP RPC response body size (16 MiB, D-068).
 pub(crate) const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -78,6 +104,10 @@ pub(crate) struct Origin {
     /// The base path without a trailing slash (may be empty).
     base_path: String,
     query: Option<String>,
+    /// The query as texts show it: with its values masked when the URL has
+    /// user info and an `@` in a query value, which may be part of a password
+    /// (D-093).
+    shown_query: Option<String>,
     /// `Basic ...` from URL credentials (Go sends them when no Authorization is set).
     basic_auth: Option<String>,
     /// The URL as given (for error texts).
@@ -103,7 +133,7 @@ impl std::fmt::Debug for Origin {
             .field("port", &self.port)
             .field("authority", &self.authority)
             .field("base_path", &self.base_path)
-            .field("query", &self.query)
+            .field("query", &self.shown_query)
             .field("raw", &self.raw)
             .finish_non_exhaustive()
     }
@@ -145,13 +175,18 @@ impl Origin {
         let port = authority.port_u16().unwrap_or(if https { 443 } else { 80 });
         let basic_auth = credentials.map(|c| format!("Basic {}", base64_encode(&crate::server::percent_decode(c))));
         let base_path = uri.path().trim_end_matches('/').to_owned();
+        let query = uri.query().map(str::to_owned);
+        let masked = query_values_masked(raw);
+        let shown_query = if masked { query.as_deref().map(masked_query_values) } else { query.clone() };
+        let safe = if masked { with_masked_query(&safe) } else { safe };
         Ok(Self {
             https,
             host,
             port,
             authority: host_port.to_owned(),
             base_path,
-            query: uri.query().map(str::to_owned),
+            query,
+            shown_query,
             basic_auth,
             raw: if hidden { refused } else { safe },
             hidden,
@@ -160,6 +195,11 @@ impl Origin {
 
     /// The request target for `path` under the base path (Go `URL.JoinPath`).
     pub(crate) fn target(&self, path: &str) -> String {
+        self.target_with(path, self.query.as_deref())
+    }
+
+    /// [`Self::target`] with `query`.
+    fn target_with(&self, path: &str, query: Option<&str>) -> String {
         let mut target = String::with_capacity(self.base_path.len() + path.len() + 2);
         // `base_path` is empty or starts with a slash, without a trailing one.
         if !self.base_path.is_empty() && !self.base_path.starts_with('/') {
@@ -170,7 +210,7 @@ impl Origin {
             target.push('/');
             target.push_str(path.trim_start_matches('/'));
         }
-        if let Some(q) = &self.query {
+        if let Some(q) = query {
             target.push('?');
             target.push_str(q);
         }
@@ -184,7 +224,7 @@ impl Origin {
         if self.hidden {
             return format!("{}/{}", self.raw.trim_end_matches('/'), path.trim_start_matches('/'));
         }
-        format!("{scheme}://{}{}", self.authority, self.target(path))
+        format!("{scheme}://{}{}", self.authority, self.target_with(path, self.shown_query.as_deref()))
     }
 
     pub(crate) fn raw(&self) -> &str {

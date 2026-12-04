@@ -360,13 +360,55 @@ fn deviation_d093_http_urls_with_an_at_after_the_host() {
         Err(r#"parse "http://host/rpc": invalid port after host"#.to_owned()),
         Origin::parse("http://alice:Qx7m@Zp9L:bad/wK4j@host/rpc").map(|o| o.raw().to_owned())
     );
-    let origin = Origin::parse("http://alice:s3cret@host:3000/rpc?x=a@b").unwrap();
-    assert_eq!("http://host:3000/rpc?x=a@b", origin.raw());
+    // With user info, query values with an `@` may be part of a password:
+    // texts show the key names only, and requests send the query as given.
+    let origin = Origin::parse("http://alice:s3cret@host:3000/rpc?x=a@b&y=1").unwrap();
+    assert_eq!("http://host:3000/rpc?x=***&y=***", origin.raw());
+    assert_eq!("http://host:3000/rpc/connect?x=***&y=***", origin.url("connect"));
+    let debug = format!("{origin:?}");
+    assert!(debug.contains(r#"query: Some("x=***&y=***")"#) && !debug.contains("a@b"), "{debug}");
+    assert_eq!("/rpc/connect?x=a@b&y=1", origin.target("connect"));
+    let origin = Origin::parse("http://host:3000/rpc?x=1&y=2").unwrap();
+    assert_eq!("http://host:3000/rpc?x=1&y=2", origin.raw());
+    assert_eq!("http://host:3000/rpc/connect?x=1&y=2", origin.url("connect"));
 
     assert_eq!("host:3000/rpc", crate::rpc::logged_host("Qx7m://Zp9L@host:3000/rpc"));
     assert_eq!("host:50051", crate::rpc::logged_host("alice:Qx7m@host:50051"));
     assert_eq!("host:50051", crate::rpc::logged_host("host:50051"));
     assert_eq!("dns:///host:50051", crate::rpc::logged_host("dns:///host:50051"));
+}
+
+/// Pins D-093: the cases still shown, as they read as valid URLs. Each text is
+/// what the URL-reading needs (its hosts, key names); under the
+/// password-reading, the host shown is part of the password.
+#[test]
+fn deviation_d093_cases_still_shown() {
+    // A list of two URLs, or one password `a@b,redis://c`.
+    assert_eq!(
+        Ok("Starting Redis pub/sub (cluster): [b:6379 host:6379]".to_owned()),
+        redis_start_log("redis://:a@b,redis://c@host", "")
+    );
+    let nats = NatsConfig { servers: "nats://u:a@b,nats://c@host:4222".to_owned(), ..NatsConfig::new() };
+    assert_eq!("nats://***:***@b, nats://***@host:4222", nats.filtered_servers());
+
+    // A `client_name` with an `@`, or a password with `?client_name=` in it.
+    assert_eq!(
+        Ok("Starting Redis pub/sub: host:6379".to_owned()),
+        redis_start_log("redis://u:s3cret@host/0?client_name=a@b", "")
+    );
+    assert_eq!(
+        Ok("Starting Redis pub/sub: Zp9L:6379".to_owned()),
+        redis_start_log("redis://:Qx7m@Zp9L?client_name=wK4j@host", "")
+    );
+
+    // An HTTP query value with an `@`, or a password with `/?a=` in it: the
+    // host and the key names show.
+    let raw = "http://alice:Qx7m@Zp9L/?a=wK4j@host:3000/rpc";
+    let origin = Origin::parse(raw).unwrap();
+    assert_eq!("http://Zp9L/?a=***", origin.raw());
+    assert_eq!("http://Zp9L/connect?a=***", origin.url("connect"));
+    assert_eq!("/connect?a=wK4j@host:3000/rpc", origin.target("connect"));
+    assert_eq!("http://***:***@Zp9L/?a=***", crate::rpc::logged_host(raw));
 }
 
 /// A `/` and an `@` in a Postgres password: the user info ends at the `@` before
