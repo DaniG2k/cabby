@@ -28,8 +28,8 @@ use cabby_core::{log_debug, log_error, log_info, log_warn};
 use super::call_context::with_close_context;
 use super::disconnect_queue::context_done;
 use super::probe::{
-    PROBE_ACK_TIMEOUT, PROBE_COMMAND, PROBE_MARGIN, PROBE_POLL, PROBE_REPLY_COMMAND, PROBE_TIMEOUT, Probe, ProbeAnswer,
-    ProbeReply, ProbeRequest, ProbeState, SERVER_COMMANDS, decode,
+    PROBE_ACK_TIMEOUT, PROBE_COMMAND, PROBE_HOLDOFF_FLOOR, PROBE_MARGIN, PROBE_POLL, PROBE_REPLY_COMMAND,
+    PROBE_TIMEOUT, Probe, ProbeAnswer, ProbeReply, ProbeRequest, ProbeState, SERVER_COMMANDS, decode,
 };
 use super::revocations::Revocations;
 use super::session::{CacheEntryIn, EntryState, NOT_RECOVERABLE, decode_cache_entry, go_value_text};
@@ -550,9 +550,10 @@ pub struct Node {
     sessions_ttl_ms: AtomicU64,
     /// Session cache touches waiting for the sender thread.
     touches: Touches,
-    /// The probes restores wait for, by the session ID they restore (D-195):
-    /// one restore per session waits.
-    probing: Mutex<HashMap<String, Arc<Probe>>>,
+    /// The sessions restores wait for a probe of, by session ID (D-195): one
+    /// restore per session waits. With the probe when another server makes
+    /// it (created [`ProbeState::Asked`]): only those take its replies.
+    probing: Mutex<HashMap<String, Option<Arc<Probe>>>>,
 }
 
 /// What a session that may write its cache entry was authenticated with
@@ -1389,12 +1390,12 @@ impl Node {
         let probe = if remote {
             Arc::new(Probe::new(ProbeState::Asked))
         } else {
-            match self.hub.find_session(ids, sid).and_then(|s| s.probe(PROBE_TIMEOUT, self.sessions_ttl())) {
+            match self.hub.find_session(ids, sid).and_then(|s| s.probe(PROBE_TIMEOUT, self.probe_holdoff())) {
                 Some(probe) => probe,
                 None => return Some(Probing::Not),
             }
         };
-        probing.insert(sid.to_owned(), probe.clone());
+        probing.insert(sid.to_owned(), remote.then(|| probe.clone()));
         drop(probing);
         let waiter = ProbeWaiter { node: self, sid: sid.to_owned() };
         if remote {
@@ -1431,7 +1432,7 @@ impl Node {
         }
         let broker = self.broker();
         let session = self.hub.find_session(&request.identifiers, &request.sid);
-        let answer = match session.map(|s| (s.probe(PROBE_TIMEOUT, self.sessions_ttl()), s)) {
+        let answer = match session.map(|s| (s.probe(PROBE_TIMEOUT, self.probe_holdoff()), s)) {
             Some((Some(probe), s)) => {
                 log_debug!(s.logger(), "probing the session for a restore on another server");
                 let (broker, alive) = (broker.clone(), request.reply(ProbeAnswer::Alive));
@@ -1442,12 +1443,20 @@ impl Node {
                 }));
                 (probe.state() != ProbeState::Stays).then_some(ProbeAnswer::Pending)
             }
-            Some((None, _)) => Some(ProbeAnswer::Alive),
-            None => Some(ProbeAnswer::Pending),
+            // Connected over a transport that cannot be probed: it stays.
+            Some((None, s)) if s.is_connected() && !s.is_closed() => Some(ProbeAnswer::Alive),
+            // Leaving (or gone): its entry is written once it has gone.
+            Some((None, _)) | None => Some(ProbeAnswer::Pending),
         };
         if let Some(answer) = answer {
             answer_probe(broker, request.reply(answer));
         }
+    }
+
+    /// How long a session that stayed through a probe is not probed again:
+    /// the sessions TTL, at least [`PROBE_HOLDOFF_FLOOR`].
+    fn probe_holdoff(&self) -> Duration {
+        self.sessions_ttl().max(PROBE_HOLDOFF_FLOOR)
     }
 
     /// A [`PROBE_REPLY_COMMAND`] for a restore of this run of the server.
@@ -1462,7 +1471,7 @@ impl Node {
         if reply.to != self.instance {
             return;
         }
-        let Some(probe) = lock(&self.probing).get(&reply.sid).cloned() else { return };
+        let Some(probe) = lock(&self.probing).get(&reply.sid).cloned().flatten() else { return };
         match reply.answer {
             ProbeAnswer::Pending => probe.acknowledge(),
             ProbeAnswer::Alive => {

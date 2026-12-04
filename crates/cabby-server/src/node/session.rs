@@ -63,7 +63,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::live_hold::{HoldGuard, Keep, LiveHolds};
-use super::probe::{Probe, ProbeState};
+use super::probe::{PROBE_MARGIN, Probe, ProbeState};
 use super::{
     CLOSE_ABNORMAL_CLOSURE, CLOSE_GOING_AWAY, CLOSE_NORMAL_CLOSURE, Clock, METRICS_DATA_RECEIVED, METRICS_DATA_SENT,
     METRICS_DISCONNECTED_SLOW_CLIENTS, METRICS_FAILED_COMMAND_RECEIVED, METRICS_FAILED_SENT, METRICS_RECEIVED_MSG,
@@ -139,11 +139,14 @@ pub trait Connection: Send + Sync {
         Ok(())
     }
 
-    /// Whether the transport is not reading the client's frames now (a
-    /// message it handed over is still being handled), so an answer could
-    /// not have been read.
-    fn reading_paused(&self) -> bool {
-        false
+    /// Gives the verdict on a probe whose time is up ([`Session::probe`]):
+    /// `verdict(true)` when the transport was free to read the client's
+    /// frames and nothing had arrived, `false` when an answer could not have
+    /// been read (a message it handed over still being handled, frames being
+    /// written) or something arrived. A transport that answers pings takes it
+    /// where it reads, between its writes.
+    fn probe_verdict(&self, verdict: Box<dyn FnOnce(bool) + Send>) {
+        verdict(true);
     }
 
     /// Queues a text or binary frame without blocking: `Ok(false)` when the
@@ -369,6 +372,8 @@ struct ProbeSlot {
     timeout: Duration,
     /// How long no new probe is made once the session stays.
     holdoff: Duration,
+    /// When it was asked for.
+    asked_at: Instant,
     /// Its timeout, from when the ping is written until the client answers
     /// or it fires.
     timer: Option<Box<dyn Timer>>,
@@ -1255,9 +1260,10 @@ impl Session {
     /// whether the connection is still there. Once the ping has been written
     /// to the socket the client has `timeout` to give a sign of life (a pong,
     /// even after an undecodable message, or any message); then the session
-    /// stays ([`ProbeState::Stays`]). A connection that was not free to read
-    /// at the deadline (a message it handed over still being handled) cannot
-    /// tell: the session stays too. Otherwise the session is disconnected as
+    /// stays ([`ProbeState::Stays`]). A ping written later than
+    /// [`PROBE_MARGIN`] after the probe was asked for, or a connection that
+    /// was not free to read at the deadline ([`Connection::probe_verdict`]),
+    /// cannot tell in time: the session stays too. Otherwise the session is disconnected as
     /// for missing pongs, its disconnect writing its cache entry without the
     /// mark that it is connected ([`ProbeState::Gone`], as when it closes
     /// first). One probe at a time: one asked for while another is pending,
@@ -1284,8 +1290,14 @@ impl Session {
                 return Some(slot.probe.clone());
             }
             let probe = Arc::new(Probe::new(ProbeState::Pending));
-            t.probe =
-                Some(Box::new(ProbeSlot { probe: probe.clone(), timeout, holdoff, timer: None, holdoff_until: None }));
+            t.probe = Some(Box::new(ProbeSlot {
+                probe: probe.clone(),
+                timeout,
+                holdoff,
+                asked_at: now,
+                timer: None,
+                holdoff_until: None,
+            }));
             probe
         };
         log_debug!(self.logger(), "probing the connection");
@@ -1305,28 +1317,36 @@ impl Session {
     }
 
     /// The ping of `probe` has been written: the client's time to answer
-    /// starts.
+    /// starts, unless the write came too late for the restore waiting for it.
     fn probe_written(self: &Arc<Self>, probe: &Arc<Probe>) {
         let clock = self.settings().clock.clone();
-        let mut t = lock(&self.timers);
-        let Some(slot) = t.probe.as_deref_mut().filter(|slot| Arc::ptr_eq(&slot.probe, probe)) else { return };
-        if slot.holdoff_until.is_some() || slot.timer.is_some() || probe.state().is_settled() {
-            return;
-        }
-        let (me, unanswered) = (self.me.clone(), probe.clone());
-        slot.timer = Some(clock.after(
-            slot.timeout,
-            Box::new(move || {
-                if let Some(session) = me.upgrade() {
-                    session.probe_unanswered(&unanswered);
-                }
-            }),
-        ));
+        let now = clock.now();
+        let late = {
+            let mut t = lock(&self.timers);
+            let Some(slot) = t.probe.as_deref_mut().filter(|slot| Arc::ptr_eq(&slot.probe, probe)) else { return };
+            if slot.holdoff_until.is_some() || slot.timer.is_some() || probe.state().is_settled() {
+                return;
+            }
+            if now.saturating_duration_since(slot.asked_at) > PROBE_MARGIN {
+                slot.stays(now)
+            } else {
+                let (me, unanswered) = (self.me.clone(), probe.clone());
+                slot.timer = Some(clock.after(
+                    slot.timeout,
+                    Box::new(move || {
+                        if let Some(session) = me.upgrade() {
+                            session.probe_unanswered(&unanswered);
+                        }
+                    }),
+                ));
+                return;
+            }
+        };
+        log_debug!(self.logger(), "the probe's ping was written too late to tell");
+        settle_stays(late);
     }
 
-    /// The timeout of `probe` fired: unless its client answered meanwhile,
-    /// or the connection was not free to read the answer, the session is
-    /// disconnected.
+    /// The timeout of `probe` fired: the connection gives its verdict.
     fn probe_unanswered(self: &Arc<Self>, probe: &Arc<Probe>) {
         let fired = lock(&self.timers)
             .probe
@@ -1336,16 +1356,37 @@ impl Session {
         if fired.is_none() {
             return;
         }
-        if self.conn.reading_paused() {
+        let (me, unanswered) = (self.me.clone(), probe.clone());
+        self.conn.probe_verdict(Box::new(move |free| {
+            if let Some(session) = me.upgrade() {
+                session.probe_verdict(&unanswered, free);
+            }
+        }));
+    }
+
+    /// The verdict on `probe`, whose time is up (possibly on the transport's
+    /// io loop): unless its client answered meanwhile, a connection that was
+    /// free to read is gone, and the session is disconnected (on the command
+    /// pool); otherwise it stays.
+    fn probe_verdict(self: &Arc<Self>, probe: &Arc<Probe>, free: bool) {
+        if probe.state().is_settled() {
+            return;
+        }
+        if !free {
             log_debug!(self.logger(), "the connection could not read the answer to its probe");
             let now = self.clock_now();
-            let inconclusive = lock(&self.timers).probe.as_deref_mut().and_then(|slot| slot.stays(now));
+            let inconclusive = lock(&self.timers)
+                .probe
+                .as_deref_mut()
+                .filter(|slot| Arc::ptr_eq(&slot.probe, probe))
+                .and_then(|slot| slot.stays(now));
             settle_stays(inconclusive);
             return;
         }
         if probe.settle(ProbeState::Gone) {
             log_debug!(self.logger(), "the connection did not answer its probe");
-            self.disconnect_for_no_pong();
+            let me = self.clone();
+            super::tasks::execute(Box::new(move || me.disconnect_for_no_pong()));
         }
     }
 

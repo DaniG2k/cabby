@@ -23,7 +23,7 @@ use cabby_core::common::{
 use cabby_core::encoders::SentFrame;
 use serde_json::Value;
 
-use super::probe::{PROBE_ACK_TIMEOUT, PROBE_TIMEOUT, ProbeAnswer, ProbeRequest};
+use super::probe::{PROBE_ACK_TIMEOUT, PROBE_MARGIN, PROBE_TIMEOUT, ProbeAnswer, ProbeRequest};
 use super::*;
 
 const SESSIONS_TTL: Duration = Duration::from_secs(300);
@@ -147,6 +147,8 @@ struct RecordingBroker {
     /// The nodes on the broker, which get its remote commands (as through
     /// pub/sub).
     nodes: Mutex<Vec<Weak<Node>>>,
+    /// The remote commands published, in order.
+    commands: Mutex<Vec<RemoteCommandMessage>>,
 }
 
 impl RecordingBroker {
@@ -173,6 +175,7 @@ impl RecordingBroker {
             stream_refs: Mutex::new(HashMap::new()),
             takes: Mutex::new(Vec::new()),
             nodes: Mutex::new(Vec::new()),
+            commands: Mutex::new(Vec::new()),
         })
     }
 
@@ -276,6 +279,7 @@ impl Broker for RecordingBroker {
         self.memory.handle_broadcast(msg)
     }
     fn handle_command(&self, msg: &RemoteCommandMessage) -> Result<(), BrokerError> {
+        lock(&self.commands).push(msg.clone());
         let nodes: Vec<Arc<Node>> = lock(&self.nodes).iter().filter_map(Weak::upgrade).collect();
         nodes.iter().for_each(|node| node.execute_remote_command(msg));
         self.memory.handle_command(msg)
@@ -533,8 +537,8 @@ impl Connection for Wire {
         }
         self.write_ping(Instant::now())
     }
-    fn reading_paused(&self) -> bool {
-        self.socket.as_ref().is_some_and(|socket| socket.paused.load(Ordering::SeqCst))
+    fn probe_verdict(&self, verdict: Box<dyn FnOnce(bool) + Send>) {
+        verdict(!self.socket.as_ref().is_some_and(|socket| socket.paused.load(Ordering::SeqCst)));
     }
 }
 
@@ -1515,24 +1519,78 @@ fn deviation_d195_a_connection_busy_with_a_command_keeps_its_session() {
 }
 
 /// Pins D-195: the client's time to answer starts once the ping has been
-/// written to the socket: a probe whose ping waits behind a slow write does
-/// not end the session however long that takes. Once written, an unanswered
-/// ping does.
+/// written to the socket: a ping that waited behind a slow write, though for
+/// less than the restore's margin, gives the client its full second from
+/// then; unanswered, the session is restored.
 #[test]
 fn deviation_d195_the_time_to_answer_starts_when_the_ping_is_written() {
     let rig = rig();
     let alice = alice_on_websocket(&rig, "alice-1");
     alice.socket.hold_writes();
 
+    let restoring = rig.connect_later("alice-2", None, Some("alice-1"));
+    test_support::wait_until("the probe's ping", || alice.pings() == 1);
+    let held = PROBE_MARGIN / 2;
+    rig.clock.advance(held);
+    alice.socket.release_writes();
+    rig.clock.advance(PROBE_TIMEOUT - Duration::from_millis(1));
+    assert!(!alice.session.is_closed(), "the client's second is not up");
+    rig.clock.advance(Duration::from_millis(1));
+    assert_eq!(vec![r#"{"type":"disconnect","reason":"no_pong","reconnect":true}"#.to_owned()], alice.until_close());
+    assert_eq!(RESTORED_ALICE, restoring.join().expect("restored").1);
+}
+
+/// Pins D-195: a ping written later than the restore's margin (300 ms) after
+/// the probe was asked for cannot tell in time: the session stays, the
+/// waiting restore gets a new session at once, and the session is held off.
+#[test]
+fn deviation_d195_a_ping_written_late_keeps_the_session() {
+    let rig = rig();
+    let alice = alice_on_websocket(&rig, "alice-1");
+    alice.socket.hold_writes();
+
     let restoring = rig.connect_later("mallory-1", Some("mallory"), Some("alice-1"));
     test_support::wait_until("the probe's ping", || alice.pings() == 1);
-    rig.clock.advance(PROBE_TIMEOUT * 2);
-    assert!(!is_restored(&restoring.join().expect("authenticated").1), "the restore waited out the probe");
-    assert!(!alice.session.is_closed(), "the ping was not written");
-
+    rig.clock.advance(PROBE_MARGIN + Duration::from_millis(1));
     alice.socket.release_writes();
-    rig.clock.advance(PROBE_TIMEOUT);
-    assert_eq!(vec![r#"{"type":"disconnect","reason":"no_pong","reconnect":true}"#.to_owned()], alice.until_close());
+    assert!(!is_restored(&restoring.join().expect("authenticated").1));
+    rig.clock.advance(PROBE_TIMEOUT * 2);
+    assert!(!alice.session.is_closed());
+    let (_, first) = restore_while_connected(&rig, "mallory-2", "alice-1");
+    assert!(!is_restored(&first), "{first}");
+    assert_eq!(1, alice.pings(), "held off");
+}
+
+/// Pins D-195: the server a session is connected to answers a probe request
+/// `pending` for a session it probes or one leaving (closed, still in the hub
+/// until its disconnect ends: its entry is written once it has gone), and
+/// `alive` at once for one connected over a transport it cannot probe.
+#[test]
+fn deviation_d195_the_answer_to_a_probe_request() {
+    let rig = rig();
+    let answer = |sid: &str, identifiers: &str| {
+        let before = lock(&rig.broker.commands).len();
+        let request = ProbeRequest {
+            sid: sid.into(),
+            identifiers: identifiers.into(),
+            run: rig.node.instance().to_owned(),
+            from: "another-run".into(),
+        };
+        rig.node.execute_remote_command(&request.command());
+        test_support::wait_until("the answer", || lock(&rig.broker.commands).len() > before);
+        let reply = lock(&rig.broker.commands)[before].clone();
+        super::probe::decode::<super::probe::ProbeReply>(&reply).expect("a reply").answer
+    };
+
+    let alice = alice_on_websocket(&rig, "alice-1");
+    assert_eq!(ProbeAnswer::Pending, answer("alice-1", ALICE));
+    assert_eq!(1, alice.pings());
+
+    let unprobed = alice_subscribed_over(&rig, "alice-2", false);
+    assert_eq!(ProbeAnswer::Alive, answer("alice-2", ALICE));
+
+    unprobed.session.close();
+    assert_eq!(ProbeAnswer::Pending, answer("alice-2", ALICE));
 }
 
 /// Pins D-195: a session that closes while its probe is pending (its client

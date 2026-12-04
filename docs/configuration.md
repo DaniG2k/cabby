@@ -304,7 +304,8 @@ that reconnects with its previous session id gets that session back without the 
   within 1 s of the ping being written, the old session is disconnected (`no_pong`) and the
   session restored, about 1 s after the client connected. A connection that answers, or that was
   still handling a message of the client's when the second ran out, keeps its session, and is not
-  pinged again for `--sessions_ttl`: restores of it meanwhile get new sessions at once. One restore
+  pinged again for `--sessions_ttl` (at least 60 s): restores of it meanwhile get new sessions at
+  once. One restore
   of a session waits for its probe; another at the same moment gets a new session (D-195).
 - With a broker every server shares (Redis, NATS, Postgres), this holds across servers: the server
   the session is connected to pings it, asked through pub/sub, says at once that it does, and says

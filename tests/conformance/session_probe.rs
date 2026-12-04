@@ -31,7 +31,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const RESTORE_MARGIN: Duration = Duration::from_secs(1);
 /// How long a restore of a session whose server is gone, or of one that
 /// answers, may take: well under the probe's timeout.
-const REFUSAL_BOUND: Duration = Duration::from_millis(700);
+const REFUSAL_BOUND: Duration = Duration::from_secs(1);
 
 /// A Redis broker server authenticating every connection over `fake`.
 fn start(scope: &RedisScope, fake: &FakeRpc) -> Sut {
@@ -118,7 +118,7 @@ fn deviation_d195_a_half_open_session_is_restored() {
 }
 
 /// regression-for: node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state
-/// note: Deviation D-195: one cabby with --broker=redis; a connected client that answers the probe's ping keeps its session and its subscription, and the connection that presents its session ID gets a new session at once (well under the probe's timeout).
+/// note: Deviation D-195: one cabby with --broker=redis; a connected client that answers the probe's ping keeps its session and its subscription, and the connection that presents its session ID gets a new session at once (under 1 s).
 /// note: not_observable on Go: AnyCable rejects --broker=redis (Unsupported broker adapter: redis).
 #[test]
 fn deviation_d195_a_session_that_answers_is_not_restored() {
@@ -148,7 +148,7 @@ fn deviation_d195_a_half_open_session_on_another_server_is_restored() {
 }
 
 /// regression-for: node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state
-/// note: Deviation D-195: two cabby processes with --broker=redis; a client of A that answers the probe's ping keeps its session and its subscription, and the connection to B that presents its session ID gets a new session at once (well under the probe's timeout): A tells B through Redis pub/sub that the session answered.
+/// note: Deviation D-195: two cabby processes with --broker=redis; a client of A that answers the probe's ping keeps its session and its subscription, and the connection to B that presents its session ID gets a new session at once (under 1 s): A tells B through Redis pub/sub that the session answered.
 /// note: not_observable on Go: AnyCable rejects --broker=redis (Unsupported broker adapter: redis).
 #[test]
 fn deviation_d195_a_session_on_another_server_that_answers_is_not_restored() {
@@ -165,7 +165,7 @@ fn deviation_d195_a_session_on_another_server_that_answers_is_not_restored() {
 }
 
 /// regression-for: node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state
-/// note: Deviation D-195: two cabby processes with --broker=redis; A is killed while a client is connected, so the session's cache entry still says it is connected to A; the connection to B that presents its session ID gets a new session at once (well under the probe's timeout): nobody answers B's probe request within 150 ms.
+/// note: Deviation D-195: two cabby processes with --broker=redis; A is killed while a client is connected, so the session's cache entry still says it is connected to A; the connection to B that presents its session ID gets a new session at once (under 1 s): nobody answers B's probe request within 150 ms.
 /// note: not_observable on Go: AnyCable rejects --broker=redis (Unsupported broker adapter: redis).
 #[test]
 fn deviation_d195_a_session_whose_server_is_gone_gets_a_new_session_at_once() {

@@ -29,6 +29,10 @@ pub(super) const PROBE_MARGIN: Duration = Duration::from_millis(300);
 /// a server that does not know the command) leaves the session as it is.
 pub(super) const PROBE_ACK_TIMEOUT: Duration = Duration::from_millis(150);
 
+/// The least time a session that stayed through a probe is not probed
+/// again, however short the sessions TTL.
+pub(super) const PROBE_HOLDOFF_FLOOR: Duration = Duration::from_secs(60);
+
 /// How often a restore takes the entry again while a probe is pending.
 pub(super) const PROBE_POLL: Duration = Duration::from_millis(100);
 

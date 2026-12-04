@@ -345,10 +345,23 @@ struct State {
     writable_handler: Option<Arc<dyn Fn() + Send + Sync>>,
     /// A non-blocking write was refused since the last call of the handler.
     want_writable: bool,
-    /// Called once the queued frames, among them a probe's ping, have been
-    /// written ([`Connection::write_probe`]).
-    probe_written: Option<Box<dyn FnOnce() + Send>>,
+    /// A probe's requests to the io loop, boxed: one pointer in the state of
+    /// every connection, probed or not.
+    probe: Option<Box<ProbeHooks>>,
 }
+
+/// What a probe of the connection asks of the io loop (D-195).
+#[derive(Default)]
+struct ProbeHooks {
+    /// Called once the queued frames, among them the probe's ping, have been
+    /// written ([`Connection::write_probe`]).
+    written: Option<Box<dyn FnOnce() + Send>>,
+    /// Called with the verdict on the probe ([`Connection::probe_verdict`]).
+    verdict: Option<Box<dyn FnOnce(bool) + Send>>,
+}
+
+/// The hooks a loop iteration takes ([`State::take_probe_hooks`]).
+type TakenHooks = (Option<Box<dyn FnOnce() + Send>>, Option<Box<dyn FnOnce(bool) + Send>>);
 
 struct Shared {
     state: Mutex<State>,
@@ -366,6 +379,18 @@ impl State {
     /// the inbound slot: the io loop reads no further frame.
     fn reading_paused(&self) -> bool {
         self.inbound.is_some() || self.inflight
+    }
+
+    /// The probe's hooks for a loop iteration: the written one with the batch
+    /// that holds its ping, the verdict only in an iteration with nothing to
+    /// write.
+    fn take_probe_hooks(&mut self, idle: bool) -> TakenHooks {
+        let Some(hooks) = self.probe.as_deref_mut() else { return (None, None) };
+        let taken = (hooks.written.take(), hooks.verdict.take_if(|_| idle));
+        if hooks.written.is_none() && hooks.verdict.is_none() {
+            self.probe = None;
+        }
+        taken
     }
 }
 
@@ -385,12 +410,14 @@ impl Shared {
         state.closing = true;
         state.out.clear();
         let late = state.pong_handler.take();
+        let probe = state.probe.take();
         let inbound = state.inbound_handler.take();
         let writable = state.writable_handler.take();
         let refused = std::mem::take(&mut state.want_writable);
         drop(state);
         self.cond.notify_all();
         drop(late);
+        drop(probe);
         // A writer waiting for space finds out that the connection failed.
         if let Some(handler) = writable.filter(|_| refused) {
             handler();
@@ -608,7 +635,8 @@ impl Connection for WsConnection {
         }
         let was_empty = state.out.is_empty();
         state.out.push_back(Outbound::ping(WriteLimit::within(timeout)));
-        state.probe_written = Some(match state.probe_written.take() {
+        let hooks = state.probe.get_or_insert_default();
+        hooks.written = Some(match hooks.written.take() {
             Some(earlier) => Box::new(move || {
                 earlier();
                 written();
@@ -622,8 +650,18 @@ impl Connection for WsConnection {
         Ok(())
     }
 
-    fn reading_paused(&self) -> bool {
-        self.shared().lock().reading_paused()
+    /// The io loop gives the verdict in its next iteration with nothing to
+    /// write, after one look at the socket: free when it could read and
+    /// nothing had arrived. Dropped when the connection has ended.
+    fn probe_verdict(&self, verdict: Box<dyn FnOnce(bool) + Send>) {
+        let shared = self.shared();
+        let mut state = shared.lock();
+        if state.done.is_some() {
+            return;
+        }
+        state.probe.get_or_insert_default().verdict = Some(verdict);
+        drop(state);
+        shared.wake.notify_one();
     }
 
     /// Queues a shared text or binary frame (`Ok(false)` when the queue is full;
@@ -729,6 +767,8 @@ struct Work {
     notify_cond: bool,
     /// The batch holds a probe's ping: called once it is written.
     probe_written: Option<Box<dyn FnOnce() + Send>>,
+    /// The batch is empty and a probe awaits its verdict.
+    probe_verdict: Option<Box<dyn FnOnce(bool) + Send>>,
 }
 
 /// A connection over an established WebSocket stream: the handle, and the io
@@ -764,12 +804,14 @@ where
         let work = {
             let mut state = shared.lock();
             std::mem::swap(&mut state.out, &mut batch);
+            let (probe_written, probe_verdict) = state.take_probe_hooks(batch.is_empty());
             Work {
                 close: state.close.take(),
                 abandoned: state.abandoned,
                 can_read: !state.reading_paused(),
                 notify_cond: state.cond_waiters > 0,
-                probe_written: state.probe_written.take(),
+                probe_written,
+                probe_verdict,
             }
         };
         // A close requested before the last handle was dropped is still sent,
@@ -807,6 +849,20 @@ where
             break ERR_CLOSE_SENT.to_owned();
         }
         if wrote {
+            continue;
+        }
+        if let Some(verdict) = work.probe_verdict {
+            // One look at the socket: free only if it could read and nothing
+            // had arrived (a pong answers the probe as it is handled).
+            let mut free = work.can_read;
+            if free && let Poll::Ready(msg) = std::future::poll_fn(|cx| Poll::Ready(ws.poll_next_unpin(cx))).await {
+                behind = false;
+                free = false;
+                if let Some(err) = handle_inbound(&shared, &mut ws, msg).await {
+                    break err;
+                }
+            }
+            verdict(free);
             continue;
         }
         tokio::select! {
@@ -2076,22 +2132,65 @@ mod tests {
         assert_eq!([texts(["one", "two"]), b"\x89\x00".to_vec()].concat(), gate.out());
     }
 
-    /// While a message it handed over is being handled, the connection reads no
-    /// further frame: reading is paused, a pong could not be read.
+    /// The verdict on a probe, as the io loop gives it: what happened, in order
+    /// (`pong`, `verdict:<free>`).
+    fn verdict_events(conn: &WsConnection) -> Arc<Mutex<Vec<String>>> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let pongs = events.clone();
+        conn.set_pong_handler(move || pongs.lock().unwrap().push("pong".to_owned()));
+        let verdicts = events.clone();
+        conn.probe_verdict(Box::new(move |free| verdicts.lock().unwrap().push(format!("verdict:{free}"))));
+        events
+    }
+
+    fn seen(events: &Mutex<Vec<String>>) -> Vec<String> {
+        events.lock().unwrap().clone()
+    }
+
+    /// A connection with nothing to write and nothing arrived (half-open) is
+    /// free: the verdict says so.
     #[tokio::test]
-    async fn reading_pauses_while_a_message_is_handled() {
+    async fn an_idle_connection_that_got_nothing_is_free_at_its_verdict() {
+        let gate = Gate::default();
+        gate.allow(usize::MAX);
+        let conn = gate.connection().await;
+        let events = verdict_events(&conn);
+        until("the verdict", || !seen(&events).is_empty()).await;
+        assert_eq!(vec!["verdict:true"], seen(&events));
+    }
+
+    /// Deviation D-195: reading stops while a batch is written, so the verdict
+    /// waits for an iteration with nothing to write, and a pong that came
+    /// during a slow batch is read before it.
+    #[tokio::test]
+    async fn deviation_d195_a_pong_during_a_slow_batch_is_read_before_the_verdict() {
+        let gate = Gate::default();
+        let (conn, _inbox) = behind(&gate).await;
+        let events = verdict_events(&conn);
+        gate.client_sends(10, b"");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(Vec::<String>::new(), seen(&events), "no verdict while a batch is being written");
+
+        gate.allow(usize::MAX);
+        until("the verdict", || seen(&events).iter().any(|e| e.starts_with("verdict"))).await;
+        assert_eq!("pong", seen(&events)[0], "{:?}", seen(&events));
+    }
+
+    /// Deviation D-195: while a message it handed over is being handled, the
+    /// connection reads no further frame: the verdict says it was not free.
+    /// Something that arrived just before it is not "nothing" either.
+    #[tokio::test]
+    async fn deviation_d195_a_connection_busy_or_with_a_frame_is_not_free_at_its_verdict() {
         let gate = Gate::default();
         gate.allow(usize::MAX);
         let conn = gate.connection().await;
         let inbox = Inbox::of(&gate, &conn);
         inbox.busy.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(!conn.reading_paused());
         gate.client_sends(1, b"slow");
         until("the message", || !inbox.messages().is_empty()).await;
-        assert!(conn.reading_paused());
-
-        inbox.permits.lock().unwrap().clear();
-        assert!(!conn.reading_paused());
+        let busy = verdict_events(&conn);
+        until("the verdict", || !seen(&busy).is_empty()).await;
+        assert_eq!(vec!["verdict:false"], seen(&busy));
     }
 
     /// A client that sends without pause does not hold its frames back: between two of
