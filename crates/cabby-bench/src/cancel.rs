@@ -82,3 +82,21 @@ impl Default for CancelToken {
         Self::new()
     }
 }
+
+/// A generation of tasks that end together: each task takes the
+/// [`Generation::current`] token, and [`Generation::renew`] cancels it, ending
+/// every task of the generation, and starts the next one.
+#[derive(Default)]
+pub(crate) struct Generation(Mutex<CancellationToken>);
+
+impl Generation {
+    /// The token of the current generation.
+    pub(crate) fn current(&self) -> CancellationToken {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Ends the current generation; tasks started from now on belong to the next.
+    pub(crate) fn renew(&self) {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner())).cancel();
+    }
+}

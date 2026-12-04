@@ -7,6 +7,10 @@ use tokio_tungstenite::WebSocketStream;
 
 pub(crate) type Ws = WebSocketStream<TcpStream>;
 
+/// The pause after a failed `accept` (out of descriptors, for one) before the
+/// next, so an accept loop does not spin.
+pub(crate) const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// The parts of an `http://` or `ws://` URL the harness needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Target {

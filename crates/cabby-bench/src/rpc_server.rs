@@ -22,8 +22,8 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -35,7 +35,9 @@ use serde::Deserialize;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::cancel::Generation;
 use crate::gojson;
+use crate::net::ACCEPT_BACKOFF;
 use crate::runtime::rt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -132,9 +134,9 @@ struct Shared {
     stop: CancellationToken,
     /// [`RpcServer::set_down`].
     down: watch::Sender<bool>,
-    /// The connections served since the application last went down end when it is
-    /// cancelled; going down puts a new one in its place.
-    generation: Mutex<CancellationToken>,
+    /// The connections served since the application last went down; going down
+    /// ends them.
+    generation: Generation,
     /// [`RpcServer::set_error_share`], as `f64` bits.
     error_share: AtomicU64,
     /// Calls answered with an injected 500.
@@ -159,7 +161,7 @@ impl RpcServer {
             next_id: AtomicI64::new(0),
             stop: CancellationToken::new(),
             down: watch::channel(false).0,
-            generation: Mutex::new(CancellationToken::new()),
+            generation: Generation::default(),
             error_share: AtomicU64::new(0f64.to_bits()),
             injected_errors: AtomicI64::new(0),
         });
@@ -181,11 +183,11 @@ impl RpcServer {
     /// served are dropped, with their calls in flight. Up again: the application
     /// listens on the same port.
     pub fn set_down(&self, down: bool) {
-        if down {
-            let old = std::mem::take(&mut *self.shared.generation.lock().unwrap_or_else(|e| e.into_inner()));
-            old.cancel();
-        }
+        // Down first: a connection accepted meanwhile sees it and is dropped.
         self.shared.down.send_replace(down);
+        if down {
+            self.shared.generation.renew();
+        }
     }
 
     /// From now on, each call is answered with a 500 with probability `share`
@@ -250,10 +252,17 @@ impl Shared {
                 _ = down.wait_for(|d| *d) => continue, // drops the listener
                 c = l.accept() => c,
             };
+            let Ok((stream, _)) = accepted else {
+                listener = Some(l);
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                continue;
+            };
+            if *down.borrow() {
+                continue; // accepted as it went down: dropped, with the listener
+            }
             listener = Some(l);
-            let Ok((stream, _)) = accepted else { continue };
             let _ = stream.set_nodelay(true);
-            let generation = self.generation.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let generation = self.generation.current();
             let s = Arc::clone(&self);
             rt().spawn(async move {
                 let svc = service_fn(|req| {
