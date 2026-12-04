@@ -236,6 +236,16 @@ struct Captured {
     tail: VecDeque<u8>,
     /// Everything forwarded to the harness's stderr ([`ServerLog::Stderr`]).
     forwarded: Vec<u8>,
+    /// Panic messages seen in the output ([`Server::panics`]).
+    panics: u64,
+}
+
+/// What a Rust panic message contains (`thread '..' panicked at <file>`).
+const PANIC_MARK: &[u8] = b"panicked at ";
+
+/// Panic messages in server output.
+pub(crate) fn count_panics(bytes: &[u8]) -> u64 {
+    bytes.windows(PANIC_MARK.len()).filter(|w| *w == PANIC_MARK).count() as u64
 }
 
 /// Server metrics from the Prometheus endpoint.
@@ -262,16 +272,15 @@ impl Metrics {
         Self { values }
     }
 
-    /// Metric `name` (with or without the `anycable_go_` namespace); `None` when the
-    /// server does not report it.
+    /// Metric `name` (in the `anycable_go_` or `cabby_` namespace, or without one);
+    /// `None` when the server does not report it.
     pub fn value(&self, name: &str) -> Option<f64> {
-        self.values.get(&format!("anycable_go_{name}")).or_else(|| self.values.get(name)).copied()
+        ["anycable_go_", "cabby_", ""].iter().find_map(|ns| self.values.get(&format!("{ns}{name}"))).copied()
     }
 
-    /// Metric `name` (with or without the `anycable_go_` namespace); 0 when unknown.
+    /// Metric `name` as [`Metrics::value`] finds it; 0 when unknown.
     pub fn get(&self, name: &str) -> u64 {
-        let v = self.values.get(&format!("anycable_go_{name}")).or_else(|| self.values.get(name)).copied();
-        v.map_or(0, |v| if v.is_finite() && v > 0.0 { v as u64 } else { 0 })
+        self.value(name).map_or(0, |v| if v.is_finite() && v > 0.0 { v as u64 } else { 0 })
     }
 }
 
@@ -339,6 +348,10 @@ fn capture(mut stream: impl Read + Send + 'static, sink: Arc<Mutex<Captured>>, f
             }
             let mut c = sink.lock().unwrap_or_else(|e| e.into_inner());
             c.tail.extend(chunk);
+            // A mark that ends in this chunk, even one that began in the last.
+            let from = c.tail.len().saturating_sub(chunk.len() + PANIC_MARK.len() - 1);
+            let recent: Vec<u8> = c.tail.range(from..).copied().collect();
+            c.panics += count_panics(&recent);
             let excess = c.tail.len().saturating_sub(OUTPUT_TAIL);
             c.tail.drain(..excess);
             if forward {
@@ -542,7 +555,9 @@ impl Server {
         }
     }
 
-    fn output_tail(&self) -> String {
+    /// The last [`OUTPUT_TAIL`] bytes of the server's output (empty with
+    /// [`ServerLog::File`], whose output goes to the file).
+    pub(crate) fn output_tail(&self) -> String {
         let c = self.captured.lock().unwrap_or_else(|e| e.into_inner());
         String::from_utf8_lossy(&c.tail.iter().copied().collect::<Vec<u8>>()).into_owned()
     }
@@ -654,6 +669,12 @@ impl Server {
     /// stderr. Empty unless the log is [`ServerLog::Stderr`].
     pub fn forwarded_output(&self) -> String {
         String::from_utf8_lossy(&self.captured.lock().unwrap_or_else(|e| e.into_inner()).forwarded).into_owned()
+    }
+
+    /// Panic messages in the server's output so far (none are seen with
+    /// [`ServerLog::File`]: the output goes to the file, see [`count_panics`]).
+    pub fn panics(&self) -> u64 {
+        self.captured.lock().unwrap_or_else(|e| e.into_inner()).panics
     }
 }
 
@@ -836,12 +857,19 @@ mod tests {
     }
 
     #[test]
+    fn counts_panics() {
+        assert_eq!(2, count_panics(b"thread 'a' panicked at src/x.rs:1:1:\nboom\nthread 'b' panicked at y.rs"));
+        assert_eq!(0, count_panics(b"no panic here"));
+    }
+
+    #[test]
     fn parses_prometheus_text() {
         let m = Metrics::parse(
             "# HELP anycable_go_clients_num x\n# TYPE anycable_go_clients_num gauge\nanycable_go_clients_num 12\n\
-             anycable_go_rpc_canceled_total 3\nother{a=\"b\"} 4\n",
+             anycable_go_rpc_canceled_total 3\ncabby_rpc_error_total 5\nother{a=\"b\"} 4\n",
         );
         assert_eq!(12, m.get("clients_num"));
+        assert_eq!(Some(5.0), m.value("rpc_error_total"), "the cabby_ namespace");
         assert_eq!(3, m.get("rpc_canceled_total"));
         assert_eq!(0, m.get("missing"));
     }
