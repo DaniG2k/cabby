@@ -1,0 +1,94 @@
+// Runs the `cabby` binary with Pusher enabled, on a free port on 127.0.0.1.
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+export const APP_ID = 'e2e-app';
+export const APP_KEY = 'e2e-key';
+export const APP_SECRET = 'e2e-secret';
+export const HOST = '127.0.0.1';
+
+const BINARY = process.env.CABBY_BIN ?? fileURLToPath(new URL('../../../../target/release/cabby', import.meta.url));
+const START_TIMEOUT_MS = 10_000;
+
+async function freePort() {
+  const server = createServer().listen(0, HOST);
+  await once(server, 'listening');
+  const { port } = server.address();
+  server.close();
+  await once(server, 'close');
+  return port;
+}
+
+export class Cabby {
+  #process = null;
+
+  constructor(port, args) {
+    this.port = port;
+    this.url = `http://${HOST}:${port}`;
+    this.args = [
+      '--norpc',
+      `--host=${HOST}`,
+      `--port=${port}`,
+      '--broker=memory',
+      // HTTP broadcasts on the main port: no Redis, and no second port.
+      '--broadcast_adapter=http',
+      `--http_broadcast_port=${port}`,
+      `--pusher_app_id=${APP_ID}`,
+      `--pusher_app_key=${APP_KEY}`,
+      `--pusher_secret=${APP_SECRET}`,
+      '--shutdown_timeout=1',
+      '--log_level=error',
+      ...args,
+    ];
+  }
+
+  /** Starts a server on a free port; `args` are extra command-line options. */
+  static async start(...args) {
+    const cabby = new Cabby(await freePort(), args);
+    await cabby.start();
+    return cabby;
+  }
+
+  /** Starts the process and waits until its health endpoint answers. */
+  async start() {
+    const child = spawn(BINARY, this.args, { stdio: ['ignore', 'ignore', 'inherit'] });
+    this.#process = child;
+    const exited = once(child, 'exit').then(([code, signal]) => {
+      throw new Error(`cabby exited during startup (code ${code}, signal ${signal})`);
+    });
+    exited.catch(() => {});
+    await Promise.race([this.#healthy(), exited]);
+  }
+
+  async #healthy() {
+    const deadline = Date.now() + START_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      try {
+        if ((await fetch(`${this.url}/health`)).ok) return;
+      } catch {
+        // Not listening yet.
+      }
+      await sleep(25);
+    }
+    throw new Error(`cabby did not answer on ${this.url}/health within ${START_TIMEOUT_MS} ms`);
+  }
+
+  /** Stops the process (SIGTERM) and waits for it to exit. */
+  async stop() {
+    const child = this.#process;
+    this.#process = null;
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    const exited = once(child, 'exit');
+    child.kill('SIGTERM');
+    await exited;
+  }
+
+  /** Stops the server and starts it again on the same port. */
+  async restart() {
+    await this.stop();
+    await this.start();
+  }
+}
