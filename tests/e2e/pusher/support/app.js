@@ -85,9 +85,13 @@ async function rest(cabby, method, path, body) {
   return res.json();
 }
 
-/** Triggers the event `name` with `data` on `channel` through the REST API. */
-export function trigger(cabby, channel, name, data = {}) {
-  return rest(cabby, 'POST', `/apps/${APP_ID}/events`, JSON.stringify({ name, channel, data: JSON.stringify(data) }));
+/**
+ * Triggers the event `name` with `data` on `channel` through the REST API;
+ * with `socketId`, every subscriber but that socket gets it (Laravel's `toOthers()`).
+ */
+export function trigger(cabby, channel, name, data = {}, socketId = undefined) {
+  const event = { name, channel, data: JSON.stringify(data), socket_id: socketId };
+  return rest(cabby, 'POST', `/apps/${APP_ID}/events`, JSON.stringify(event));
 }
 
 /** The sorted user ids of the presence `channel`, from the REST API. */

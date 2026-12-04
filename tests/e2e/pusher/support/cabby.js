@@ -12,7 +12,11 @@ export const HOST = '127.0.0.1';
 
 const BINARY = process.env.CABBY_BIN ?? fileURLToPath(new URL('../../../../target/release/cabby', import.meta.url));
 const START_TIMEOUT_MS = 10_000;
+// More than `--shutdown_timeout` below.
+const STOP_GRACE_MS = 3_000;
 
+// The port is free when this returns, until cabby binds it: the test files run
+// one at a time (`--test-concurrency=1`) so that no other test server takes it.
 async function freePort() {
   const server = createServer().listen(0, HOST);
   await once(server, 'listening');
@@ -52,20 +56,22 @@ export class Cabby {
     return cabby;
   }
 
-  /** Starts the process and waits until its health endpoint answers. */
+  /**
+   * Starts the process and waits until its health endpoint answers. Another
+   * server on the port would answer too, so the process must still be running.
+   */
   async start() {
-    const child = spawn(BINARY, this.args, { stdio: ['ignore', 'ignore', 'inherit'] });
+    const child = spawn(BINARY, this.args, { stdio: ['ignore', 'inherit', 'inherit'] });
     this.#process = child;
-    const exited = once(child, 'exit').then(([code, signal]) => {
-      throw new Error(`cabby exited during startup (code ${code}, signal ${signal})`);
-    });
-    exited.catch(() => {});
-    await Promise.race([this.#healthy(), exited]);
-  }
+    let spawnError;
+    child.on('error', (error) => (spawnError = error));
 
-  async #healthy() {
     const deadline = Date.now() + START_TIMEOUT_MS;
     while (Date.now() < deadline) {
+      if (spawnError || child.exitCode !== null || child.signalCode !== null) {
+        const cause = spawnError?.message ?? `code ${child.exitCode}, signal ${child.signalCode}`;
+        throw new Error(`cabby exited during startup (${cause})`);
+      }
       try {
         if ((await fetch(`${this.url}/health`)).ok) return;
       } catch {
@@ -76,14 +82,16 @@ export class Cabby {
     throw new Error(`cabby did not answer on ${this.url}/health within ${START_TIMEOUT_MS} ms`);
   }
 
-  /** Stops the process (SIGTERM) and waits for it to exit. */
+  /** Stops the process (SIGTERM, then SIGKILL after a grace period) and waits for it to exit. */
   async stop() {
     const child = this.#process;
     this.#process = null;
     if (!child || child.exitCode !== null || child.signalCode !== null) return;
     const exited = once(child, 'exit');
     child.kill('SIGTERM');
+    const kill = setTimeout(() => child.kill('SIGKILL'), STOP_GRACE_MS);
     await exited;
+    clearTimeout(kill);
   }
 
   /** Stops the server and starts it again on the same port. */

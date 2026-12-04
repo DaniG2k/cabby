@@ -2,11 +2,8 @@
   "name": "cabby-pusher-e2e",
   "private": true,
   "type": "module",
-  "engines": {
-    "node": "26.14.0"
-  },
   "scripts": {
-    "test": "node --test --test-timeout=30000"
+    "test": "node --test --test-concurrency=1 --test-timeout=30000"
   },
   "dependencies": {
     "laravel-echo": "2.6.3",

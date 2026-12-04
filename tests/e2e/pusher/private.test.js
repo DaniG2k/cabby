@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { FORBIDDEN_CHANNEL, MISSIGNED_CHANNEL, trigger } from './support/app.js';
-import { connect, nextEvent, subscribe, useServer } from './support/clients.js';
+import { connect, nextEvent, record, subscribe, useServer } from './support/clients.js';
 
 const server = useServer();
 
@@ -31,9 +31,17 @@ test('a bad signature is refused with pusher:error 4009', async (t) => {
   const a = await connect(t, server, '1');
   const error = nextEvent(a.connection, 'error');
   const channel = a.subscribe(MISSIGNED_CHANNEL);
+  const delivered = record(channel, 'x');
 
   assert.deepEqual(await error, { type: 'PusherError', data: { message: 'rejected', code: 4009 } });
-  assert.equal(channel.subscribed, false);
   assert.equal(a.connection.state, 'connected');
-  await subscribe(a, 'private-after-refusal');
+  const after = await subscribe(a, 'private-after-refusal');
+  assert.equal(channel.subscribed, false);
+
+  // The marker, triggered after `x`, bounds the wait for it.
+  const marker = nextEvent(after, 'marker');
+  await trigger(server.cabby, MISSIGNED_CHANNEL, 'x');
+  await trigger(server.cabby, 'private-after-refusal', 'marker');
+  await marker;
+  assert.deepEqual(delivered, []);
 });

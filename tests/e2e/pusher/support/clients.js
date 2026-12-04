@@ -73,7 +73,7 @@ export async function connectEcho(t, { cabby, endpoint }, user) {
 }
 
 /** Resolves once `pusher` is connected. */
-export async function connected(pusher) {
+async function connected(pusher) {
   if (pusher.connection.state !== 'connected') await nextEvent(pusher.connection, 'connected');
 }
 

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { authorize, member, presenceUserIds } from './support/app.js';
+import { authorize, member, presenceUserIds, trigger } from './support/app.js';
 import { connect, EVENT_TIMEOUT_MS, flushed, nextEvent, record, subscribe, useServer } from './support/clients.js';
 
 // A closed socket's presence lasts until `--presence_ttl` passes after its
 // last keepalive; a short TTL keeps the disconnect case quick.
-const PRESENCE_TTL_S = 1;
+const PRESENCE_TTL_S = 2;
 const server = useServer(`--presence_ttl=${PRESENCE_TTL_S}`);
 
 /** The members of a pusher-js presence channel, by user id. */
@@ -44,7 +44,7 @@ test('presence members, member_added and member_removed', async (t) => {
   assert.deepEqual(await presenceUserIds(server.cabby, 'presence-lobby'), ['1']);
 });
 
-test('a duplicate subscribe with other channel_data is refused and keeps the member data', async (t) => {
+test('a duplicate subscribe with other channel_data is ignored and keeps the member data', async (t) => {
   const channel = 'presence-duplicate';
   const [a, b] = await Promise.all([connect(t, server, '10'), connect(t, server, '20')]);
   const roomA = await subscribe(a, channel);
@@ -82,4 +82,34 @@ test('a duplicate subscribe with other channel_data is refused and keeps the mem
   const removed = nextEvent(roomB, 'pusher:member_removed');
   a.unsubscribe(channel);
   assert.equal((await removed).id, '10');
+});
+
+// Pins today's behaviour, pending a decision on numeric user ids: a validly
+// signed subscribe whose `channel_data` has a number as `user_id` gets no
+// frame at all (no confirmation, no error), and the member is not added.
+test('a numeric presence user_id gets no answer (current behaviour)', async (t) => {
+  const channel = 'presence-numeric';
+  const [a, b] = await Promise.all([connect(t, server, '1'), connect(t, server, '2')]);
+  const roomA = await subscribe(a, channel);
+  const added = record(roomA, 'pusher:member_added');
+  const errors = record(b.connection, 'error');
+  const answers = record(b.connection, 'message');
+
+  const numeric = { user_id: 10, user_info: { name: 'User 10' } };
+  b.send_event('pusher:subscribe', {
+    channel,
+    ...authorize(b.connection.socket_id, channel, '10', { channelData: numeric }),
+  });
+  await flushed(b);
+  const marker = nextEvent(roomA, 'marker');
+  await trigger(server.cabby, channel, 'marker');
+  await marker;
+
+  assert.deepEqual(
+    answers.filter((message) => message.channel === channel),
+    [],
+  );
+  assert.deepEqual(errors, []);
+  assert.deepEqual(added, []);
+  assert.deepEqual(await presenceUserIds(server.cabby, channel), ['1']);
 });

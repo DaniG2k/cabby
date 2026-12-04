@@ -113,13 +113,15 @@ jobs:
   pusher-clients:
     name: Pusher clients
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
-      # The dependencies' release builds, kept while the toolchain and Cargo.lock stay the same.
+      # The registry and target/ (the release build), kept while the toolchain and Cargo.lock
+      # stay the same; bump the suffix when the build settings below change.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -127,8 +129,7 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: pusher-clients-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: pusher-clients-${{ runner.os }}-
+          key: pusher-clients-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-v1
       # A release build of the cabby binary (no mruby, as released), without
       # LTO and with parallel codegen so that it builds in about a minute.
       - name: Build cabby (release)
@@ -145,5 +146,5 @@ jobs:
       - name: Pusher JS and Laravel Echo tests
         working-directory: tests/e2e/pusher
         run: |
-          npm ci
+          npm ci --ignore-scripts
           npm test

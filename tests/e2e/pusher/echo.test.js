@@ -5,11 +5,12 @@ import { connectEcho, eventually, useServer } from './support/clients.js';
 
 const server = useServer();
 
-/** Resolves once the Echo `channel` is subscribed. */
-const subscribed = (channel) => eventually((resolve) => channel.subscribed(resolve), 'subscription');
+/** The first value the Echo `channel` passes to the callback of `channel[method](...args, callback)`. */
+const first = (channel, method, ...args) =>
+  eventually((resolve) => channel[method](...args, resolve), `${method}(${args.join(', ')})`);
 
-/** The first value the Echo `channel` passes to the callback of `method(name, callback)`. */
-const first = (channel, method, name) => eventually((resolve) => channel[method](name, resolve), `${method}(${name})`);
+/** Resolves once the Echo `channel` is subscribed. */
+const subscribed = (channel) => first(channel, 'subscribed');
 
 test('Echo.channel listens to a Laravel event triggered through the REST API', async (t) => {
   const echo = await connectEcho(t, server, '1');
@@ -39,19 +40,19 @@ test('Echo.private reports a refused authorization through error()', async (t) =
   const echo = await connectEcho(t, server, '1');
   const channel = echo.private(FORBIDDEN_CHANNEL.replace(/^private-/, ''));
 
-  const error = await eventually((resolve) => channel.error(resolve), 'error()');
+  const error = await first(channel, 'error');
   assert.equal(error.status, 403);
 });
 
 test('Echo.join: here, joining, leaving and whispers', async (t) => {
   const [a, b] = await Promise.all([connectEcho(t, server, '1'), connectEcho(t, server, '2')]);
   const roomA = a.join('room.1');
-  const hereA = eventually((resolve) => roomA.here(resolve), 'here()');
+  const hereA = first(roomA, 'here');
   assert.deepEqual(await hereA, [member('1').user_info]);
 
-  const joining = eventually((resolve) => roomA.joining(resolve), 'joining()');
+  const joining = first(roomA, 'joining');
   const roomB = b.join('room.1');
-  const hereB = eventually((resolve) => roomB.here(resolve), 'here()');
+  const hereB = first(roomB, 'here');
   assert.deepEqual(await hereB, [member('1').user_info, member('2').user_info]);
   assert.deepEqual(await joining, member('2').user_info);
 
@@ -59,7 +60,7 @@ test('Echo.join: here, joining, leaving and whispers', async (t) => {
   roomB.whisper('wave', { from: '2' });
   assert.deepEqual(await wave, { from: '2' });
 
-  const leaving = eventually((resolve) => roomA.leaving(resolve), 'leaving()');
+  const leaving = first(roomA, 'leaving');
   b.leave('room.1');
   assert.deepEqual(await leaving, member('2').user_info);
 });
