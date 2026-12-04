@@ -41,9 +41,9 @@ mruby (D-062), and no artifact contains `nats-server`.
 
 1. **Gates.** CI (`.github/workflows/ci.yml`) runs on every pull request and on `main`; a
    release waits until every job passes on both: "Format and lint", "Unit tests, Rust
-   backend", "mruby binding under AddressSanitizer" and "Translated tests against Go,
-   inventory integrity". Releases are then built and checked locally with
-   `compat/scripts/release.sh`. On an up-to-date `main`, run:
+   backend", "mruby binding under AddressSanitizer", "Translated tests against Go,
+   inventory integrity" and "Pusher clients". Releases are then built and checked
+   locally with `compat/scripts/release.sh`. On an up-to-date `main`, run:
 
    ```sh
    cargo fmt --all -- --check
@@ -56,6 +56,8 @@ mruby (D-062), and no artifact contains `nats-server`.
    eval "$(compat/scripts/services.sh start)"
    cargo xtask test --backend rust
    compat/scripts/services.sh stop
+   cargo build --release -p cabby-server --bin cabby
+   (cd tests/e2e/pusher && npm ci && npm test)                # Node from .nvmrc
    compat/scripts/check-deps.sh
    ```
 
