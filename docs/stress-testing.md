@@ -207,14 +207,16 @@ above the maximums only with `I_KNOW=1`; the guard keeps its ceilings (2000 thre
 the host kills a container that outlives `DURATION` plus 5 minutes (at most 30 minutes without
 `I_KNOW=1`). `DURATION` (default `10m`; `90s`, `2m30s` and `1h` are understood), `CLIENTS` (500, at
 most 1900), `RATE` (broadcasts per second, 50, at most 500; at most 66 while history is recovered,
-so that 150 s of a stream fit the server's default history limit of 100), `SETTLE` (30 s),
+so that 150 s of a stream fit the server's default history limit of 100; checked only when a
+selected scenario has a broker), `SETTLE` (30 s),
 `HISTORY_SHARE` (0.25 of the subscriptions recover through history in the scenarios with a broker)
 and `SOAK_ARGS` (more soak flags; not `-c`, `-r`, `-S` or `--duration`) change a run. Results go
 to `target/faults/<UTC time>/` (`OUT`): `<scenario>.txt` (the summary), `.stderr`, `.csv`
 (samples) and `.guard.json`.
 
 `RSS_CONTROL=1` first runs the same soak without a fault, with the same flags and seed, once per
-load shape (no backend, Redis, Postgres, the Sentinel set: `control-<shape>.*`), and passes its
+load shape (no backend, no backend with the small TCP buffers of `stop-reading`, Redis, Postgres,
+the Sentinel set: `control-<shape>.*`), and passes its
 samples to each scenario of that shape as `--rss-control`. Without it, RSS after a fault is judged
 against RSS when the fault started.
 
@@ -272,12 +274,11 @@ when:
   `rpc_error_total`, `rpc_retries_total` or `rpc_timeout_total` (RPC),
   `disconnected_slow_clients_total` or `timeout_server_msg_total` (`stop-reading`), in the
   `anycable_go_` or `cabby_` namespace;
-- the recovery took at most `--max-recovery` (default 5 s);
-- the server's RSS after the recovery is within 10% of its reference (`fault_<n>_rss_reference`):
-  with `--rss-control`, the median of samples every 2 s over `post`
-  (`fault_<n>_rss_post_median_mb`) against the control run's median over the same span of its load
-  (`fault_<n>_rss_control_mb`), and a repeat of a fault adds at most 10% to the first one's median;
-  without, RSS when the recovery ended against RSS when the fault started
+- the recovery took at most `--max-recovery` (default 5 s, at most `--fault-settle`);
+- the server's median RSS over `post`, from samples every 2 s (`fault_<n>_rss_post_median_mb`), is
+  within 10% of its reference (`fault_<n>_rss_reference`): with `--rss-control`, the control run's
+  median over the same span of its load (`fault_<n>_rss_control_mb`), and a repeat of a fault adds
+  at most 10% to the first one's median; without, RSS when the fault started
   (`fault_<n>_{pre,post,end}_rss_mb`, with threads and descriptors);
 - it holds at most 2 more backend connections through the proxy than when the fault started
   (`fault_<n>_{pre,post}_backend_connections`);

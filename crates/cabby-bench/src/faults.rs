@@ -365,12 +365,11 @@ pub fn median(mut values: Vec<f64>) -> Option<f64> {
 /// What a window's RSS after the recovery is judged against.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum RssReference {
-    /// RSS when the fault started (no `--rss-control`): the RSS when the recovery
-    /// ended is judged.
+    /// RSS when the fault started (no `--rss-control`).
     #[default]
     Pre,
     /// The `--rss-control` run's median RSS over the same span of its load
-    /// (`None`: it has no sample there): the median RSS over `post` is judged.
+    /// (`None`: it has no sample there).
     Control(Option<f64>),
 }
 
@@ -400,8 +399,7 @@ pub struct WindowReport {
     /// subscriber got late or not at all.
     pub recovery: Duration,
     pub rss_pre_mb: f64,
-    /// RSS when the recovery ended, and its median over `post`.
-    pub rss_post_mb: f64,
+    /// The median RSS over `post`, from samples every 2 s.
     pub rss_post_median_mb: Option<f64>,
     pub rss_reference: RssReference,
     /// The median RSS over `post` of the first window with the same fault
@@ -512,25 +510,21 @@ impl WindowReport {
         out
     }
 
-    /// The RSS criterion against [`WindowReport::rss_reference`].
+    /// The RSS criterion: the median over `post` against
+    /// [`WindowReport::rss_reference`].
     fn rss_failure(&self) -> Option<String> {
-        let over = |post: f64, reference: f64| post > reference * (1.0 + RSS_TOLERANCE);
         let tolerance = percent(RSS_TOLERANCE);
-        match (self.rss_reference, self.rss_post_median_mb) {
-            (RssReference::Pre, _) => over(self.rss_post_mb, self.rss_pre_mb).then(|| {
-                format!(
-                    "RSS {:.1} MiB after the recovery, more than {tolerance} above {:.1} MiB when the fault started",
-                    self.rss_post_mb, self.rss_pre_mb
-                )
-            }),
-            (RssReference::Control(None), _) => Some("the control run has no RSS sample over the same span".into()),
-            (RssReference::Control(Some(_)), None) => Some("no RSS sample after the recovery".into()),
-            (RssReference::Control(Some(control)), Some(median)) => over(median, control).then(|| {
-                format!(
-                    "median RSS {median:.1} MiB after the recovery, more than {tolerance} above the control run's {control:.1} MiB"
-                )
-            }),
-        }
+        let (reference, what) = match self.rss_reference {
+            RssReference::Pre => (self.rss_pre_mb, "when the fault started"),
+            RssReference::Control(Some(c)) => (c, "in the control run"),
+            RssReference::Control(None) => return Some("the control run has no RSS sample over the same span".into()),
+        };
+        let Some(median) = self.rss_post_median_mb else { return Some("no RSS sample after the recovery".into()) };
+        (median > reference * (1.0 + RSS_TOLERANCE)).then(|| {
+            format!(
+                "median RSS {median:.1} MiB after the recovery, more than {tolerance} above {reference:.1} MiB {what}"
+            )
+        })
     }
 }
 
@@ -649,15 +643,17 @@ mod tests {
         let ok = WindowReport {
             counter_deltas: vec![("redis_broker_reconnects_total", Some(2.0)), ("redis_broker_errors_total", None)],
             rss_pre_mb: 100.0,
-            rss_post_mb: 109.0,
+            rss_post_median_mb: Some(109.0),
             ..Default::default()
         };
         let fails = |r: &WindowReport, f: &Fault| r.failures(f, &CRITERIA);
         assert_eq!(Vec::<String>::new(), fails(&ok, &freeze));
         let still = WindowReport { counter_deltas: vec![("redis_broker_reconnects_total", Some(0.0))], ..ok.clone() };
         assert!(fails(&still, &freeze)[0].contains("moved"));
-        let grown = WindowReport { rss_post_mb: 111.0, ..ok.clone() };
-        assert!(fails(&grown, &freeze)[0].contains("more than 10% above"));
+        let grown = WindowReport { rss_post_median_mb: Some(111.0), ..ok.clone() };
+        assert!(fails(&grown, &freeze)[0].contains("more than 10% above 100.0 MiB when the fault started"));
+        let unsampled = WindowReport { rss_post_median_mb: None, ..ok.clone() };
+        assert!(fails(&unsampled, &freeze)[0].contains("no RSS sample after the recovery"));
         let pooled = WindowReport { backend_connections: Some((5, 7)), ..ok.clone() };
         assert_eq!(Vec::<String>::new(), fails(&pooled, &freeze));
         let leaked = WindowReport { backend_connections: Some((5, 8)), ..ok.clone() };
@@ -679,7 +675,6 @@ mod tests {
         let base = WindowReport {
             counter_deltas: vec![("redis_broker_reconnects_total", Some(1.0))],
             rss_pre_mb: 50.0,
-            rss_post_mb: 200.0,
             rss_post_median_mb: Some(109.0),
             rss_reference: RssReference::Control(Some(100.0)),
             ..Default::default()
@@ -687,7 +682,7 @@ mod tests {
         let fails = |r: &WindowReport| r.failures(&freeze, &CRITERIA);
         assert_eq!(Vec::<String>::new(), fails(&base), "the control, not pre, is the reference");
         let over = WindowReport { rss_post_median_mb: Some(111.0), ..base.clone() };
-        assert!(fails(&over)[0].contains("above the control run's 100.0 MiB"));
+        assert!(fails(&over)[0].contains("above 100.0 MiB in the control run"));
         let blind = WindowReport { rss_reference: RssReference::Control(None), ..base.clone() };
         assert!(fails(&blind)[0].contains("no RSS sample over the same span"));
         let repeat = WindowReport { rss_first_repeat_mb: Some(90.0), ..base };
@@ -700,7 +695,7 @@ mod tests {
         let slow = WindowReport {
             counter_deltas: vec![("disconnected_slow_clients_total", Some(10.0))],
             rss_pre_mb: 100.0,
-            rss_post_mb: 100.0,
+            rss_post_median_mb: Some(100.0),
             stalled: Some((10, 10)),
             p99_pre_ms: Some(2.0),
             p99_during_ms: Some(3.9),

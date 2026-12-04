@@ -231,7 +231,11 @@ where
             held.clear();
         }
         match from.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => {
+                // A close that comes after a freeze began waits for the thaw too.
+                let _ = frozen.wait_for(|f| !*f).await;
+                break;
+            }
             // Forwarded at once unless a freeze began meanwhile.
             Ok(n) => held.extend_from_slice(&buf[..n]),
         }
@@ -261,26 +265,46 @@ mod tests {
         addr
     }
 
-    /// A server on loopback that counts the bytes it receives.
-    fn sink() -> (SocketAddr, Arc<AtomicU64>) {
+    /// What [`sink`] saw: bytes received and connections that ended.
+    #[derive(Default)]
+    struct Seen {
+        received: AtomicU64,
+        ended: AtomicU64,
+    }
+
+    /// A server on loopback that counts the bytes it receives and the
+    /// connections that end.
+    fn sink() -> (SocketAddr, Arc<Seen>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         listener.set_nonblocking(true).expect("non-blocking");
         let addr = listener.local_addr().expect("addr");
-        let received = Arc::new(AtomicU64::new(0));
-        let r = Arc::clone(&received);
+        let seen = Arc::new(Seen::default());
+        let s = Arc::clone(&seen);
         rt().spawn(async move {
             let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
-            while let Ok((mut s, _)) = listener.accept().await {
-                let r = Arc::clone(&r);
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let s = Arc::clone(&s);
                 rt().spawn(async move {
                     let mut buf = [0u8; 1024];
-                    while let Ok(n @ 1..) = s.read(&mut buf).await {
-                        r.fetch_add(n as u64, Ordering::SeqCst);
+                    while let Ok(n @ 1..) = conn.read(&mut buf).await {
+                        s.received.fetch_add(n as u64, Ordering::SeqCst);
                     }
+                    s.ended.fetch_add(1, Ordering::SeqCst);
                 });
             }
         });
-        (addr, received)
+        (addr, seen)
+    }
+
+    /// Polls `f` every 10 ms for up to 1 s.
+    async fn eventually(f: impl Fn() -> bool) -> bool {
+        for _ in 0..100 {
+            if f() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        f()
     }
 
     async fn round_trip(s: &mut TcpStream, timeout: Duration) -> Option<Vec<u8>> {
@@ -335,22 +359,14 @@ mod tests {
     /// one accepted during it; on a connection still open, it is.
     #[test]
     fn connections_given_up_while_frozen_forward_nothing() {
-        let (upstream, received) = sink();
+        let (upstream, seen) = sink();
+        let received = || seen.received.load(Ordering::SeqCst);
         let proxy = FaultProxy::start(upstream).expect("proxy");
         block_on(async {
             let mut before = TcpStream::connect(proxy.addr()).await.expect("connect");
             let mut kept = TcpStream::connect(proxy.addr()).await.expect("connect");
             before.write_all(b"1").await.expect("write");
-            let settled = async {
-                for _ in 0..100 {
-                    if received.load(Ordering::SeqCst) == 1 {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            };
-            settled.await;
-            assert_eq!(1, received.load(Ordering::SeqCst), "forwarded before the freeze");
+            assert!(eventually(|| received() == 1).await, "forwarded before the freeze");
 
             proxy.freeze();
             let mut during = TcpStream::connect(proxy.addr()).await.expect("accepted while frozen");
@@ -361,16 +377,30 @@ mod tests {
             drop((before, during));
             tokio::time::sleep(Duration::from_millis(100)).await;
             proxy.thaw();
-            for _ in 0..100 {
-                if proxy.open() == 1 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            assert!(eventually(|| proxy.open() == 1).await, "the connections given up on are closed at the thaw");
             tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(1, proxy.open(), "the connections given up on are closed at the thaw");
-            assert_eq!(5, received.load(Ordering::SeqCst), "only the open connection's bytes arrive");
+            assert_eq!(5, received(), "only the open connection's bytes arrive");
             drop(kept);
+        });
+    }
+
+    /// A connection closed during a freeze without sending anything stays open on
+    /// the backend's side until the thaw.
+    #[test]
+    fn a_close_waits_for_the_thaw() {
+        let (upstream, seen) = sink();
+        let proxy = FaultProxy::start(upstream).expect("proxy");
+        block_on(async {
+            let client = TcpStream::connect(proxy.addr()).await.expect("connect");
+            assert!(eventually(|| proxy.open() == 1).await);
+            tokio::time::sleep(Duration::from_millis(100)).await; // connected to the backend
+            proxy.freeze();
+            drop(client);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(0, seen.ended.load(Ordering::SeqCst), "the close is not forwarded while frozen");
+            proxy.thaw();
+            assert!(eventually(|| seen.ended.load(Ordering::SeqCst) == 1).await, "closed at the thaw");
+            assert_eq!(0, seen.received.load(Ordering::SeqCst));
         });
     }
 }

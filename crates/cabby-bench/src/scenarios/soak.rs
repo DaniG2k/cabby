@@ -403,6 +403,8 @@ pub fn parse_flags(args: &[String], stderr: &mut dyn Write) -> Result<RunConfig,
         Some("every fault must end at least two --fault-settle before the end of --duration")
     } else if !cfg.faults.is_empty() && cfg.fault_settle.is_zero() {
         Some("--fault-settle must be > 0")
+    } else if !cfg.faults.is_empty() && cfg.criteria.max_recovery > cfg.fault_settle {
+        Some("--max-recovery must not exceed --fault-settle")
     } else if !(cfg.criteria.p99_floor_ms >= 0.0 && cfg.criteria.p99_floor_ms.is_finite()) {
         Some("--p99-floor-ms must be >= 0")
     } else {
@@ -754,7 +756,6 @@ impl FaultWindow {
             missing_after_clear: get(&self.missing_after_clear),
             recovery: Duration::from_nanos(self.last_late.load(Ordering::Relaxed).saturating_sub(self.end)),
             rss_pre_mb: pre.as_ref().map_or(0.0, |p| mib(p.resources.rss_bytes)),
-            rss_post_mb: post.as_ref().map_or(0.0, |p| mib(p.resources.rss_bytes)),
             rss_post_median_mb,
             rss_reference: control.map_or(RssReference::Pre, |c| RssReference::Control(control_rss(c, from, to))),
             rss_first_repeat_mb: first_repeat.filter(|_| control.is_some()),
@@ -1568,6 +1569,18 @@ fn wait_drained(server: &Server, rpc: &RpcServer, authenticated: u64, stopped: I
     }
 }
 
+/// Waits for the fault threads. Every window has been measured by the end of the
+/// load, the last one possibly at that very moment, so they are cut short
+/// (`stop`) only when the run is (`cut_short`).
+fn finish_windows(stop: &CancelToken, threads: Vec<JoinHandle<()>>, cut_short: bool) {
+    if cut_short {
+        stop.cancel();
+    }
+    for t in threads {
+        let _ = t.join();
+    }
+}
+
 pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let start = Instant::now();
     let ui = Ui::new(cfg.non_interactive, start);
@@ -1692,12 +1705,7 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
         }
     }
     let interrupted = interrupt.is_cancelled();
-    // Every window ends before the load does; this only cuts them short when the
-    // run is.
-    fault_stop.cancel();
-    for t in fault_threads {
-        let _ = t.join();
-    }
+    finish_windows(&fault_stop, fault_threads, interrupted || server_died);
     sampler_stop.cancel();
     let _ = sampler_thread.join();
     let end_sample = sampler.take("end");
@@ -1995,7 +2003,7 @@ fn write_faults(out: &mut String, shared: &Shared, m: &Measured) -> bool {
             .filter_map(|(c, d)| d.filter(|d| *d > 0.0).map(|d| format!("{c}+{d:.0}")))
             .collect();
         digest.push(format!(
-            "{label} {} (missing {}+{}, recovery {} ms, closed {}, errors {}, {}, rss {:.1}->{:.1} MiB, p99 {}/{}/{} ms)",
+            "{label} {} (missing {}+{}, recovery {} ms, closed {}, errors {}, {}, rss {:.1}->{} MiB, p99 {}/{}/{} ms)",
             if window_failures.is_empty() { "pass" } else { "FAIL" },
             r.missing_during,
             r.missing_after_clear,
@@ -2004,7 +2012,7 @@ fn write_faults(out: &mut String, shared: &Shared, m: &Measured) -> bool {
             get(&w.client_errors),
             if moved.is_empty() { "no counter moved".to_owned() } else { moved.join(" ") },
             r.rss_pre_mb,
-            r.rss_post_mb,
+            opt(r.rss_post_median_mb),
             opt(w.p99_ms(0)),
             opt(w.p99_ms(1)),
             opt(w.p99_ms(2)),
@@ -2114,6 +2122,28 @@ mod tests {
         assert!(parse_flags(&args(&["--p99-floor-ms=-1"]), &mut err).is_err());
         let cfg = parse_flags(&args(&["--max-recovery=8s", "--p99-floor-ms=5"]), &mut err).expect("parsed");
         assert_eq!(Criteria { max_recovery: Duration::from_secs(8), p99_floor_ms: 5.0 }, cfg.criteria);
+        let slow = ["--duration=10m", "--warmup=30s", "--fault-schedule=rpc-down@60s+30s", "--max-recovery=31s"];
+        let e = parse_flags(&args(&slow), &mut err).expect_err("longer than the settle");
+        assert!(e.contains("--max-recovery must not exceed --fault-settle"), "{e}");
+    }
+
+    /// A window measured at the very end of the load still completes; an
+    /// interrupted run cuts it short.
+    #[test]
+    fn windows_ending_with_the_load_complete() {
+        for cut_short in [false, true] {
+            let stop = CancelToken::new();
+            let (s, done) = (stop.clone(), Arc::new(AtomicBool::new(false)));
+            let d = Arc::clone(&done);
+            // Like a window's last wait, which ends when the load does.
+            let thread = std::thread::spawn(move || {
+                if s.sleep(Duration::from_millis(200)) {
+                    d.store(true, Ordering::SeqCst);
+                }
+            });
+            finish_windows(&stop, vec![thread], cut_short);
+            assert_eq!(!cut_short, done.load(Ordering::SeqCst), "cut short: {cut_short}");
+        }
     }
 
     #[test]

@@ -81,16 +81,16 @@ print(" ".join(str(s.getsockname()[1]) for s in socks))' "$1"; }
     sentinel=""
     if [ "${2:-}" = sentinel ]; then
       running cabby-svc-redis-sentinel || { docker rm -f cabby-svc-redis-sentinel >/dev/null 2>&1 || true
-      sports=$(free_ports 3)
-      # shellcheck disable=SC2046,SC2086
-      docker run -d --rm --name cabby-svc-redis-sentinel --cpus 1 --memory 256m --label "cabby.ports=$sports" \
-        $(same_ports $sports) --entrypoint sh "$redis" -c '
-        set -- '"$sports"'
-        for node in "$1" "$2 --replicaof 127.0.0.1 $1"; do
-          redis-server --port $node --protected-mode no --save "" --appendonly no --replica-announce-ip 127.0.0.1 --daemonize yes
-        done
-        printf "port %s\nprotected-mode no\nsentinel announce-ip 127.0.0.1\nsentinel monitor mymaster 127.0.0.1 %s 1\nsentinel down-after-milliseconds mymaster 5000\nsentinel failover-timeout mymaster 10000\n" "$3" "$1" >/data/sentinel.conf
-        exec redis-server /data/sentinel.conf --sentinel' >/dev/null; }
+        sports=$(free_ports 3)
+        # shellcheck disable=SC2046,SC2086
+        docker run -d --rm --name cabby-svc-redis-sentinel --cpus 1 --memory 256m --label "cabby.ports=$sports" \
+          $(same_ports $sports) --entrypoint sh "$redis" -c '
+          set -- '"$sports"'
+          for node in "$1" "$2 --replicaof 127.0.0.1 $1"; do
+            redis-server --port $node --protected-mode no --save "" --appendonly no --replica-announce-ip 127.0.0.1 --daemonize yes
+          done
+          printf "port %s\nprotected-mode no\nsentinel announce-ip 127.0.0.1\nsentinel monitor mymaster 127.0.0.1 %s 1\nsentinel down-after-milliseconds mymaster 5000\nsentinel failover-timeout mymaster 10000\n" "$3" "$1" >/data/sentinel.conf
+          exec redis-server /data/sentinel.conf --sentinel' >/dev/null; }
       sports=$(docker inspect -f '{{index .Config.Labels "cabby.ports"}}' cabby-svc-redis-sentinel)
       sentinel=" CABBY_TEST_REDIS_SENTINEL_URL=redis+sentinel://127.0.0.1:${sports##* }/mymaster"
     fi

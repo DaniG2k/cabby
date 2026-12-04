@@ -18,8 +18,9 @@
 # The container limits follow `cargo xtask stress` (tools/xtask/src/stress/limits.rs): a limit may
 # be lowered, never removed, and raised above its maximum only with I_KNOW=1; the host kills a
 # container that outlives DURATION + 5 minutes (at most 30 minutes without I_KNOW=1). RSS_CONTROL=1
-# first runs the soak without a fault for each load shape (plain, redis, postgres, sentinel), with
-# the same flags, and judges each scenario's RSS after the fault against it (`--rss-control`).
+# first runs the soak without a fault for each load shape (no backend, no backend with small TCP
+# buffers, redis, postgres, sentinel), with the same flags, and judges each scenario's RSS after
+# the fault against it (`--rss-control`).
 # Results go to OUT (default target/faults/<UTC time>): <scenario>.txt (the bench's summary),
 # <scenario>.stderr, <scenario>.csv, <scenario>.guard.json. Needs Docker (running; this script does
 # not start it); the binaries come from `cargo xtask stress build`, the services from
@@ -61,8 +62,18 @@ secs() {
 }
 # `$2` must be a whole number from 1 to `$3`; above `$3` only with I_KNOW=1.
 bounded() {
-  [[ "$2" =~ ^[0-9]+$ ]] && (($2 > 0)) || fail "$1=$2: must be a whole number > 0"
-  (($2 <= $3)) || [[ "${I_KNOW}" == 1 ]] || fail "$1=$2 is above the maximum $3; set I_KNOW=1 to raise it"
+  [[ "$2" =~ ^[0-9]+$ ]] && ((10#$2 > 0)) || fail "$1=$2: must be a whole number > 0"
+  ((10#$2 <= $3)) || [[ "${I_KNOW}" == 1 ]] || fail "$1=$2 is above the maximum $3; set I_KNOW=1 to raise it"
+}
+# The load shape a scenario shares with its control run.
+shape() {
+  case "$1" in
+    sentinel-failover) echo sentinel ;;
+    redis-freeze) echo redis ;;
+    postgres-sever) echo postgres ;;
+    stop-reading) echo small ;;
+    *) echo plain ;;
+  esac
 }
 D=$(secs "${DURATION}")
 secs "${SETTLE}" >/dev/null
@@ -70,21 +81,26 @@ AT=$((D / 3))
 # Clients of the soak plus at most 5% that stop reading: at most 2,000 connections on a laptop.
 bounded CLIENTS "${CLIENTS}" 1900
 bounded RATE "${RATE}" 500
-# A history subscription asks for at most 150 s of its stream (a 30 s lifetime, then 120 s of
-# attempts); over the soak's 100 streams that must fit the server's default history limit of
-# 100 broadcasts per stream, or recovered history is cut short.
-if [[ ! "${HISTORY_SHARE}" =~ ^0*\.?0*$ ]] && ((RATE * 150 > 100 * 100)); then
-  fail "RATE=${RATE} with HISTORY_SHARE=${HISTORY_SHARE}: a stream gets more than its history limit (100) within a history subscription's 150 s; use RATE <= 66 or HISTORY_SHARE=0"
-fi
+CLIENTS=$((10#${CLIENTS}))
+RATE=$((10#${RATE}))
 for a in ${EXTRA[@]+"${EXTRA[@]}"}; do
   case "${a%%=*}" in
     -c | --c | -r | --r | -S | --S | -duration | --duration)
       fail "SOAK_ARGS may not set ${a%%=*}: CLIENTS, RATE and DURATION set the size, and they are checked" ;;
   esac
 done
+HISTORY=0
 for s in "${SCENARIOS[@]}"; do
   [[ " ${ALL[*]} " == *" ${s} "* ]] || fail "unknown scenario ${s} (${ALL[*]})"
+  case "$(shape "${s}")" in plain | small) ;; *) HISTORY=1 ;; esac
 done
+# A history subscription asks for at most 150 s of its stream (a 30 s lifetime, then 120 s of
+# attempts); over the soak's 100 streams that must fit the server's default history limit of
+# 100 broadcasts per stream, or recovered history is cut short. Only the scenarios with a broker
+# recover history.
+if ((HISTORY)) && [[ ! "${HISTORY_SHARE}" =~ ^0*\.?0*$ ]] && ((RATE * 150 > 100 * 100)); then
+  fail "RATE=${RATE} with HISTORY_SHARE=${HISTORY_SHARE}: a stream gets more than its history limit (100) within a history subscription's 150 s; use RATE <= 66 or HISTORY_SHARE=0"
+fi
 LIMIT_FLAGS=(--cpus "${CPUS}" --memory-mb "${MEMORY_MB}" --pids-limit "${PIDS}" --timeout "$((D + 300))" --interval-ms 500)
 [[ "${I_KNOW}" != 1 ]] || LIMIT_FLAGS+=(--i-know)
 # Sets LIMIT_DOCKER, LIMIT_GUARD and LIMIT_TIMEOUT, or stops on a limit the rules refuse.
@@ -113,15 +129,6 @@ cleanup() { [[ -z "${NAME}" ]] || docker rm -f "${NAME}" >/dev/null 2>&1 || true
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-# The load shape a scenario shares with its control run.
-shape() {
-  case "$1" in
-    sentinel-failover) echo sentinel ;;
-    redis-freeze) echo redis ;;
-    postgres-sever) echo postgres ;;
-    *) echo plain ;;
-  esac
-}
 # Sets NET (docker network flags) and LOAD (soak flags) of the shape `$1`.
 load() {
   case "$1" in
@@ -131,6 +138,8 @@ load() {
     redis) NET=(--network bridge); LOAD=(--backend-url "${REDIS_URL}" --history-share "${HISTORY_SHARE}") ;;
     postgres) NET=(--network bridge); LOAD=(--backend-url "${POSTGRES_URL}" --history-share "${HISTORY_SHARE}") ;;
     plain) NET=(--network none); LOAD=(--history-share 0) ;;
+    # Small TCP buffers: unread broadcasts fill the server's queue, as on a real network.
+    small) NET=(--network none "${SMALL_BUFFERS[@]}"); LOAD=(--history-share 0) ;;
   esac
 }
 
@@ -187,9 +196,7 @@ for s in "${SCENARIOS[@]}"; do
     postgres-sever)
       run "${s}" "${NET[@]}" -- "${LOAD[@]}" "${CONTROL[@]}" --fault-schedule "postgres-sever@${AT}s+10s" ;;
     stop-reading)
-      # Small TCP buffers: unread broadcasts fill the server's queue, as on a real network.
-      run "${s}" "${NET[@]}" "${SMALL_BUFFERS[@]}" -- "${LOAD[@]}" "${CONTROL[@]}" \
-        --fault-schedule "stop-reading=5%@${AT}s+60s" ;;
+      run "${s}" "${NET[@]}" -- "${LOAD[@]}" "${CONTROL[@]}" --fault-schedule "stop-reading=5%@${AT}s+60s" ;;
   esac
 done
 echo "faults: results in ${OUT}" >&2
