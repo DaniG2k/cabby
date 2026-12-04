@@ -1304,7 +1304,7 @@ fn a_node_that_stays_read_only_starts_the_back_off() {
     assert!(e.message.contains("read only replica"), "{e}");
     for i in 1..20 {
         let e = broker.handle_broadcast(&msg("test", &format!("m{i}"))).unwrap_err();
-        assert!(e.message.contains("read only replica") || e.message.contains("back-off"), "{e}");
+        assert!(e.message.contains("read only replica") || e.message.contains("Redis is unavailable"), "{e}");
     }
     assert!(redis.accepted() <= 3, "{} connections", redis.accepted());
     assert!(metrics.counter("redis_broker_reconnects_total").unwrap().value() <= 2);
