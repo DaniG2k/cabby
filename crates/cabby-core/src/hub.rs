@@ -814,6 +814,17 @@ impl<S: ?Sized + HubSession> Hub<S> {
         keys.iter().find_map(|key| state.sessions.get(key)).map(|info| Arc::clone(&info.session))
     }
 
+    /// The session registered with the connection `identifier` and the id
+    /// `sid`, if any.
+    pub fn find_session(&self, identifier: &str, sid: &str) -> Option<Arc<S>> {
+        let state = read(&self.inner.state);
+        let keys = state.identifiers.get(identifier)?;
+        keys.iter()
+            .filter_map(|key| state.sessions.get(key))
+            .find(|info| info.session.get_id() == sid)
+            .map(|info| Arc::clone(&info.session))
+    }
+
     /// All registered sessions.
     pub fn sessions(&self) -> Vec<Arc<S>> {
         read(&self.inner.state).sessions.values().map(|info| Arc::clone(&info.session)).collect()
@@ -1179,6 +1190,23 @@ mod tests {
         assert!(hub.find_by_identifier("c").is_some());
         hub.remove_session(&session);
         assert_eq!((0, 0), (hub.size(), hub.uniq_size()));
+        hub.shutdown();
+    }
+
+    /// A session is found by its identifiers and its id together.
+    #[test]
+    fn a_session_is_found_by_its_identifiers_and_id() {
+        let hub: Hub = Hub::new(1);
+        let (frames, _) = std::sync::mpsc::channel();
+        let two: SessionRef = Arc::new(Recorder { sid: "2".into(), frames });
+        let one: SessionRef = Arc::new(Renamed(Mutex::new("2")));
+        hub.add_session(Arc::clone(&two));
+        hub.add_session(Arc::clone(&one));
+
+        assert!(hub.find_session("2", "1").is_some_and(|s| Arc::ptr_eq(&s, &one)));
+        assert!(hub.find_session("2", "2").is_some_and(|s| Arc::ptr_eq(&s, &two)));
+        assert!(hub.find_session("2", "3").is_none());
+        assert!(hub.find_session("1", "1").is_none());
         hub.shutdown();
     }
 

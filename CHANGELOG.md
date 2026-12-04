@@ -63,6 +63,14 @@ Differences from the AnyCable Go server are listed by ID in
   commands, so the removal also works on Redis 6.2 with `lua-replicate-commands no`. The warning
   `removed Redis stream consumer had pending entries` is gone (D-188,
   [`docs/redis-broker.md`](docs/redis-broker.md#redis-acl)).
+- A client that presents the session ID of a session still connected no longer gets a new session
+  when the old connection has gone without the server knowing, as when a phone moves to another
+  network: the server pings that connection and, if no pong comes within 1 s, disconnects the old
+  session and restores it for the new connection, about 1 s after it connected. A connection that
+  answers keeps its session, and the new connection gets a new one, as before. With the Redis,
+  NATS and Postgres brokers, the server the session is connected to sends the ping, asked through
+  pub/sub, and a restore that finds the session connected there waits up to 1.3 s for it to go
+  (D-195).
 
 ### Fixed
 

@@ -298,10 +298,18 @@ that reconnects with its previous session id gets that session back without the 
   answer, again after 1 s, 2 s, 4 s, ... until the entry would have expired). A restore that finds
   the session still connected tries again for up to 100 ms, for a client that closed and came
   back at once.
-- With a broker every server shares (Redis, NATS, Postgres), this holds across servers. A server
-  that stops without disconnecting its sessions (killed, or crashed) leaves their entries naming
-  it until they expire (`--sessions_ttl`): those clients get new sessions, and their history
-  requests still bring back the messages they missed. With the memory and SQLite brokers, an
+- A session whose connection has gone without the server knowing (a phone that moved to another
+  network leaves its old connection open on the server's side) is restored: a restore that finds
+  the session connected pings its WebSocket connection, and when no pong or other message comes
+  within 1 s, the old session is disconnected (`no_pong`) and the session restored, about 1 s
+  after the client connected. A connection that answers keeps its session. A connection is pinged
+  at most once a second, however many restores present its session's id (D-195).
+- With a broker every server shares (Redis, NATS, Postgres), this holds across servers: the server
+  the session is connected to pings it, asked through pub/sub, and the restoring server waits up
+  to 1.3 s for the session to go. A server that stops without disconnecting its sessions (killed,
+  or crashed) leaves their entries naming it until they expire (`--sessions_ttl`): those clients
+  get new sessions after that wait, and their history requests still bring back the messages they
+  missed. With the memory and SQLite brokers, an
   entry that names an earlier run of the server (the SQLite file after a restart) is restored.
 
 A rolling restart restores sessions as before: each server disconnects its sessions on

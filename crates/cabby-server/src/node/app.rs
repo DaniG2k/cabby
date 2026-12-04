@@ -26,6 +26,7 @@ use cabby_core::{log_debug, log_error, log_info, log_warn};
 
 use super::call_context::with_close_context;
 use super::disconnect_queue::context_done;
+use super::probe::{PROBE_COMMAND, PROBE_MARGIN, PROBE_POLL, PROBE_TIMEOUT, Probe, ProbeRequest};
 use super::revocations::Revocations;
 use super::session::{CacheEntryIn, EntryState, NOT_RECOVERABLE, decode_cache_entry, go_value_text};
 use super::touches::Touches;
@@ -116,8 +117,12 @@ enum Unrestored {
     Unrecoverable,
     /// Its identifiers were disconnected remotely since (D-084).
     Revoked,
-    /// It is still connected.
-    Connected,
+    /// It is still connected, to the server run `run` (its entry's `live`),
+    /// with the identifiers `ids`.
+    Connected {
+        run: String,
+        ids: String,
+    },
     /// It holds a stream the pub/sub no longer carries (D-178, D-194): an
     /// entry an earlier server wrote.
     RefusedStream(String, &'static str),
@@ -140,7 +145,7 @@ impl Unrestored {
             Unrestored::Revoked => {
                 log_debug!(s.logger(), "session not restored: disconnected remotely", "old_sid" => prev_sid);
             }
-            Unrestored::Connected => {
+            Unrestored::Connected { .. } => {
                 log_debug!(s.logger(), "session not restored: still connected", "old_sid" => prev_sid);
             }
             Unrestored::RefusedStream(stream, reason) => {
@@ -156,8 +161,29 @@ impl Unrestored {
 
 /// How long a restore waits, before each further try, for a session whose
 /// entry still says it is connected: one disconnecting at that moment writes
-/// its entry again within a broker round trip. 100 ms in all.
+/// its entry again within a broker round trip. 100 ms in all; then, while a
+/// probe of the session is pending (D-195), every [`PROBE_POLL`].
 const RELEASE_WAITS: [Duration; 3] = [Duration::from_millis(10), Duration::from_millis(30), Duration::from_millis(60)];
+
+/// A restore's wait for a session found connected ([`Node::await_release`]).
+struct ReleaseWait {
+    waits: std::slice::Iter<'static, Duration>,
+    /// The probe of the session, once asked for.
+    probing: Option<Probing>,
+    /// Until when (the node's clock) a probe may release the session.
+    until: Option<Instant>,
+}
+
+/// How a session found connected is probed (D-195).
+enum Probing {
+    /// It is connected to this server, which pings it.
+    Here(Arc<Probe>),
+    /// It is connected to another server, asked to ping it.
+    Elsewhere,
+    /// It cannot be probed: its transport does not answer pings, or it is no
+    /// longer in the hub (leaving).
+    Not,
+}
 
 /// How long after a failed write of a disconnected session's entry (the
 /// write that releases it for a restore) the node writes it again; the
@@ -888,6 +914,7 @@ impl Node {
                 }
                 Ok(())
             }
+            PubSubMessage::RemoteCommand(c) if self.refuses_from_application(&c) => Ok(()),
             PubSubMessage::RemoteCommand(c) => {
                 log_debug!(self.log, "handle remote command", "command" => c.log_value());
                 broker.handle_command(&c).map_err(broker_error)
@@ -906,8 +933,21 @@ impl Node {
             }
             Ok(PubSubMessage::Stream(m)) => self.broadcast(&m),
             Ok(PubSubMessage::Batch(batch)) => batch.iter().for_each(|m| self.broadcast(m)),
+            Ok(PubSubMessage::RemoteCommand(c)) if self.refuses_from_application(&c) => {}
             Ok(PubSubMessage::RemoteCommand(c)) => self.execute_remote_command(&c),
         }
+    }
+
+    /// Whether `cmd`, a broadcast of the application's, is a command only
+    /// servers send one another ([`PROBE_COMMAND`]): it is dropped, and
+    /// counted as a broadcast that failed.
+    fn refuses_from_application(&self, cmd: &RemoteCommandMessage) -> bool {
+        if cmd.command != PROBE_COMMAND {
+            return false;
+        }
+        self.metrics.counter_increment(METRICS_UNKNOWN_BROADCAST);
+        log_warn!(self.log, "dropped a broadcast command that only servers send", "command" => cmd.log_value());
+        true
     }
 
     /// How long the broker keeps session cache entries (its `sessions_ttl`;
@@ -1133,7 +1173,7 @@ impl Node {
     /// without disconnecting its sessions, until they expire). With a broker
     /// of the server's own, an entry that names another run of the server is
     /// from before a restart.
-    fn restorable(&self, broker: &dyn Broker, entry: CacheEntryIn) -> Result<CacheEntryIn, Unrestored> {
+    fn restorable(&self, broker: &dyn Broker, mut entry: CacheEntryIn) -> Result<CacheEntryIn, Unrestored> {
         if entry.unrecoverable {
             return Err(Unrestored::Unrecoverable);
         }
@@ -1146,8 +1186,8 @@ impl Node {
         {
             return Err(Unrestored::RefusedStream(stream.to_owned(), reason));
         }
-        if entry.live.as_deref().is_some_and(|run| run == self.instance || broker.shares_history()) {
-            return Err(Unrestored::Connected);
+        if let Some(run) = entry.live.take_if(|run| *run == self.instance || broker.shares_history()) {
+            return Err(Unrestored::Connected { run, ids: entry.ids });
         }
         Ok(entry)
     }
@@ -1235,25 +1275,100 @@ impl Node {
         }
     }
 
+    /// Waits before a restore takes the entry of `sid`, found connected to
+    /// the server run `run`, again; `false` when it does not: the session
+    /// stays connected. Its client may have closed and come back at once,
+    /// before the session's disconnect wrote its entry again
+    /// ([`RELEASE_WAITS`]); or its connection may be gone without the server
+    /// knowing yet (a client that moved to another network): the session is
+    /// probed (D-195), and a session whose client does not answer is
+    /// disconnected, which writes its entry again. The restore tries again
+    /// until the probe's timeout and [`PROBE_MARGIN`] have passed, or until
+    /// the client answers a probe made here. Each wait gives the command pool
+    /// seat up, as a broker wait does (D-036).
+    fn await_release(&self, release: &mut ReleaseWait, broker: &dyn Broker, sid: &str, run: &str, ids: &str) -> bool {
+        if release.probing.is_none() {
+            let until = self.clock.now() + PROBE_TIMEOUT + PROBE_MARGIN;
+            let probing = self.probe_connected(broker, sid, run, ids);
+            release.until = (!matches!(probing, Probing::Not)).then_some(until);
+            release.probing = Some(probing);
+        }
+        let left = || release.until.map(|until| until.saturating_duration_since(self.clock.now()));
+        let pause = match release.waits.next() {
+            Some(pause) => *pause,
+            None => match left().filter(|left| !left.is_zero()) {
+                // The last try comes when the probe's time is up.
+                Some(left) => left.min(PROBE_POLL),
+                None => return false,
+            },
+        };
+        match &release.probing {
+            Some(Probing::Here(probe)) => !cabby_core::utils::blocking::wait(|| probe.answered_within(pause)),
+            _ => {
+                cabby_core::utils::blocking::wait(|| std::thread::sleep(pause));
+                true
+            }
+        }
+    }
+
+    /// Probes the session `sid`, found connected to the server run `run`
+    /// (D-195): this server pings it when it is connected here; otherwise
+    /// (a broker that every server shares) the server it is connected to is
+    /// asked to, with a [`PROBE_COMMAND`].
+    fn probe_connected(&self, broker: &dyn Broker, sid: &str, run: &str, ids: &str) -> Probing {
+        if run == self.instance {
+            return self
+                .hub
+                .find_session(ids, sid)
+                .and_then(|s| s.probe(PROBE_TIMEOUT))
+                .map_or(Probing::Not, Probing::Here);
+        }
+        let request = ProbeRequest { sid: sid.to_owned(), identifiers: ids.to_owned(), run: run.to_owned() };
+        match broker.handle_command(&request.command()) {
+            Ok(()) => Probing::Elsewhere,
+            Err(e) => {
+                log_debug!(self.log, "failed to ask for a session probe", "old_sid" => sid, "error" => e.message);
+                Probing::Not
+            }
+        }
+    }
+
+    /// A [`PROBE_COMMAND`] from another server's restore: the session it
+    /// names is probed when it is connected to this run of the server (and
+    /// disconnected if its client does not answer).
+    fn probe_for_restore(&self, cmd: &RemoteCommandMessage) {
+        match ProbeRequest::decode(cmd) {
+            Ok(request) if request.run == self.instance => {
+                if let Some(s) = self.hub.find_session(&request.identifiers, &request.sid) {
+                    log_debug!(s.logger(), "probing the session for a restore on another server");
+                    s.probe(PROBE_TIMEOUT);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log_warn!(self.log, "failed to parse session probe", "data" => cmd.log_value(), "error" => e.to_string());
+            }
+        }
+    }
+
     fn restore_from_cache(&self, s: &Arc<Session>, prev_sid: String) -> bool {
         let sid = s.get_id();
         let broker = self.broker();
-        let mut waits = RELEASE_WAITS.iter();
+        let mut release = ReleaseWait { waits: RELEASE_WAITS.iter(), probing: None, until: None };
         let (entry, data) = loop {
             let why = match self.take_restorable(broker.as_ref(), &prev_sid) {
                 Ok(entry) => break entry,
                 Err(why) => why,
             };
-            // Its client may have closed and come back at once, before the
-            // session's disconnect wrote its entry again.
-            let wait = matches!(why, Unrestored::Connected).then(|| waits.next()).flatten();
-            match wait.filter(|_| !s.is_closed()) {
-                // Its seat is given up meanwhile, as for a broker wait (D-036).
-                Some(wait) => cabby_core::utils::blocking::wait(|| std::thread::sleep(*wait)),
-                None => {
-                    why.log(s, &prev_sid);
-                    return false;
+            let again = match &why {
+                Unrestored::Connected { run, ids } if !s.is_closed() => {
+                    self.await_release(&mut release, broker.as_ref(), &prev_sid, run, ids)
                 }
+                _ => false,
+            };
+            if !again {
+                why.log(s, &prev_sid);
+                return false;
             }
         };
 
@@ -1790,9 +1905,10 @@ impl Node {
     }
 
     pub fn execute_remote_command(&self, msg: &RemoteCommandMessage) {
-        if msg.command == WHISPER_COMMAND {
-            self.deliver_whisper(msg);
-            return;
+        match msg.command.as_str() {
+            WHISPER_COMMAND => return self.deliver_whisper(msg),
+            PROBE_COMMAND => return self.probe_for_restore(msg),
+            _ => {}
         }
         self.metrics.counter_increment(METRICS_REMOTE_COMMANDS);
         if msg.command == "disconnect" {

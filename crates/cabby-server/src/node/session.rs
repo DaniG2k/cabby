@@ -63,6 +63,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::live_hold::{HoldGuard, Keep, LiveHolds};
+use super::probe::Probe;
 use super::{
     CLOSE_ABNORMAL_CLOSURE, CLOSE_GOING_AWAY, CLOSE_NORMAL_CLOSURE, Clock, METRICS_DATA_RECEIVED, METRICS_DATA_SENT,
     METRICS_DISCONNECTED_SLOW_CLIENTS, METRICS_FAILED_COMMAND_RECEIVED, METRICS_FAILED_SENT, METRICS_RECEIVED_MSG,
@@ -119,6 +120,13 @@ pub trait Connection: Send + Sync {
     /// over such transports write from the producer's thread instead of a pool
     /// thread (see the module docs).
     fn nonblocking(&self) -> bool {
+        false
+    }
+
+    /// Whether the client answers [`Connection::write_ping`] (a WebSocket
+    /// client answers each ping frame with a pong), so that a ping left
+    /// unanswered tells that the connection is gone ([`Session::probe`]).
+    fn answers_pings(&self) -> bool {
         false
     }
 
@@ -332,6 +340,19 @@ struct Timers {
     armed: Option<(TimerEvent, Instant)>,
     timer: Option<Box<dyn Timer>>,
     generation: u64,
+    /// The last probe of the connection ([`Session::probe`]); none for a
+    /// session never probed.
+    probe: Option<Box<ProbeSlot>>,
+}
+
+/// A probe of the session's connection, kept while it is pending and, once
+/// its client answered, for the probe timeout after (coalescing probes).
+struct ProbeSlot {
+    probe: Arc<Probe>,
+    /// Its timeout, until the client answers or it fires.
+    timer: Option<Box<dyn Timer>>,
+    /// When the client answered.
+    answered_at: Option<Instant>,
 }
 
 impl Timers {
@@ -354,12 +375,25 @@ impl Timers {
         }
         best
     }
+
+    /// The client gave a sign of life (a pong, any message): a pending probe
+    /// is answered.
+    fn heard_from_client(&mut self, clock: &Arc<dyn Clock>) {
+        if let Some(slot) = self.probe.as_deref_mut()
+            && let Some(timer) = slot.timer.take()
+        {
+            timer.stop();
+            slot.answered_at = Some(clock.now());
+            slot.probe.settle(true);
+        }
+    }
 }
 
 impl Drop for Timers {
     /// A session dropped without having been closed leaves no timer behind.
     fn drop(&mut self) {
-        if let Some(timer) = self.timer.take() {
+        let probe = self.probe.take().and_then(|slot| slot.timer);
+        for timer in self.timer.take().into_iter().chain(probe) {
             timer.stop();
         }
     }
@@ -1133,6 +1167,7 @@ impl Session {
     pub(super) fn keepalive(&self) {
         let clock = self.settings().clock.clone();
         let mut t = lock(&self.timers);
+        t.heard_from_client(&clock);
         if t.pong.take().is_some() {
             self.arm_pong(&mut t, &clock);
         }
@@ -1145,6 +1180,7 @@ impl Session {
             (s.pong_timeout, s.clock.clone())
         };
         let mut t = lock(&self.timers);
+        t.heard_from_client(&clock);
         let Some(pong) = t.pong else { return };
         t.pong = Some(pong.checked_add(pong_timeout).unwrap_or(pong));
         self.arm_pong(&mut t, &clock);
@@ -1160,9 +1196,77 @@ impl Session {
             self.schedule();
             return;
         }
+        self.disconnect_for_no_pong();
+    }
+
+    /// Disconnects the session as one whose client stopped answering pings.
+    fn disconnect_for_no_pong(self: &Arc<Self>) {
         self.logger().log(cabby_core::logger::Level::Warn, "disconnecting session due to no pongs", &[]);
         self.send(&DisconnectMessage::new(NO_PONG_REASON, true));
         self.disconnect("No Pong", CLOSE_NORMAL_CLOSURE);
+    }
+
+    /// Pings the client now (a WebSocket ping frame, which the client does
+    /// not see as a message) to find out whether its connection is still
+    /// there (D-195). The probe answers `true` at the client's next sign of
+    /// life (a pong, any message), or `false` when `timeout` passes without
+    /// one, the session being then disconnected as for missing pongs (its
+    /// disconnect writes its cache entry without the mark that it is
+    /// connected), or when the session closes first. One probe at a time: one
+    /// asked for while another is pending, or within `timeout` of an answer,
+    /// is that one, so the client is pinged at most once per `timeout`.
+    /// `None` when the transport does not answer pings or the session is not
+    /// connected.
+    pub(super) fn probe(self: &Arc<Self>, timeout: Duration) -> Option<Arc<Probe>> {
+        if !self.conn.answers_pings() || !self.is_connected() {
+            return None;
+        }
+        let clock = self.settings().clock.clone();
+        let now = clock.now();
+        let probe = {
+            let mut t = lock(&self.timers);
+            if t.stopped {
+                return None;
+            }
+            if let Some(slot) = t.probe.as_deref()
+                && slot.answered_at.is_none_or(|at| now < at + timeout)
+            {
+                return Some(slot.probe.clone());
+            }
+            let probe = Arc::new(Probe::default());
+            let (me, unanswered) = (self.me.clone(), probe.clone());
+            let timer = clock.after(
+                timeout,
+                Box::new(move || {
+                    if let Some(session) = me.upgrade() {
+                        session.probe_unanswered(&unanswered);
+                    }
+                }),
+            );
+            t.probe = Some(Box::new(ProbeSlot { probe: probe.clone(), timer: Some(timer), answered_at: None }));
+            probe
+        };
+        log_debug!(self.logger(), "probing the connection");
+        if self.conn.write_ping(Instant::now() + timeout).is_err() {
+            self.disconnect("Ping failed", CLOSE_ABNORMAL_CLOSURE);
+        }
+        Some(probe)
+    }
+
+    /// The timeout of `probe` fired: unless its client answered meanwhile,
+    /// the session is disconnected.
+    fn probe_unanswered(self: &Arc<Self>, probe: &Arc<Probe>) {
+        let fired = lock(&self.timers)
+            .probe
+            .as_deref_mut()
+            .filter(|slot| Arc::ptr_eq(&slot.probe, probe))
+            .and_then(|slot| slot.timer.take());
+        if fired.is_none() {
+            return;
+        }
+        probe.settle(false);
+        log_debug!(self.logger(), "the connection did not answer its probe");
+        self.disconnect_for_no_pong();
     }
 
     /// Answers a client ping (upstream `handleClientPing`).
@@ -1767,12 +1871,19 @@ impl Session {
             l.closed = true;
         }
 
-        {
+        let probe = {
             let mut t = lock(&self.timers);
             t.stopped = true;
             if let Some(timer) = t.timer.take() {
                 timer.stop();
             }
+            t.probe.take()
+        };
+        if let Some(slot) = probe {
+            if let Some(timer) = slot.timer {
+                timer.stop();
+            }
+            slot.probe.settle(false);
         }
 
         self.close_token.cancel();

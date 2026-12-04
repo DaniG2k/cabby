@@ -577,6 +577,12 @@ impl Connection for WsConnection {
         true
     }
 
+    /// The client answers a ping frame with a pong (RFC 6455, 5.5.2), which
+    /// reaches the pong handler.
+    fn answers_pings(&self) -> bool {
+        true
+    }
+
     /// Queues a shared text or binary frame (`Ok(false)` when the queue is full;
     /// see the module docs), or requests the close frame without waiting.
     /// `timeout` starts when the io loop starts writing the frame.
