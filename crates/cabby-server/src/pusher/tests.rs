@@ -454,6 +454,12 @@ impl App {
         }
     }
 
+    /// The channel state of `channel` in the session `socket_id`.
+    fn channel_state(&self, socket_id: &str, channel: &str) -> Option<StringMap> {
+        let session = self.node.hub().sessions().into_iter().find(|s| s.get_id() == socket_id).expect("the session");
+        session.get_env().channel_states.unwrap_or_default().get(&channel_to_identifier(channel)).cloned()
+    }
+
     /// Posts the event `name` to `channel` through the REST API.
     fn trigger(&self, channel: &str, name: &str) {
         let body = json!({"name": name, "channel": channel, "data": "{}"}).to_string();
@@ -949,14 +955,6 @@ fn a_failed_presence_subscription_leaves_no_channel_state() {
     assert_eq!(None, app.channel_state("1234.1234", "presence-room"));
 }
 
-impl App {
-    /// The channel state of `channel` in the session `socket_id`.
-    fn channel_state(&self, socket_id: &str, channel: &str) -> Option<StringMap> {
-        let session = self.node.hub().sessions().into_iter().find(|s| s.get_id() == socket_id).expect("the session");
-        session.get_env().channel_states.unwrap_or_default().get(&channel_to_identifier(channel)).cloned()
-    }
-}
-
 /// A validly signed subscribe to a presence channel the socket holds is
 /// refused (the client is sent nothing) and leaves the channel as it was:
 /// its `channel_data`, its members and their info, and no member event for
@@ -968,6 +966,7 @@ fn a_duplicate_presence_subscription_keeps_the_held_channel_data() {
     let mut a = app.connect("1234.1234");
     let confirmed = app.subscribe(&mut a, "1234.1234", "presence-room", Some(x));
     assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
+    app.wait_for_users("presence-room", &["10"]);
     let mut b = app.connect("1234.4321");
     let confirmed = app.subscribe(&mut b, "1234.4321", "presence-room", Some(r#"{"user_id":"42"}"#));
     assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
@@ -979,6 +978,9 @@ fn a_duplicate_presence_subscription_keeps_the_held_channel_data() {
     assert_eq!(member("member_added", "42"), recv(&mut a));
 
     app.send_subscribe(&mut a, "1234.1234", "presence-room", Some(r#"{"user_id":"11","user_info":{"name":"Y"}}"#));
+    // Commands run in order: once this one is confirmed, the duplicate is done.
+    let confirmed = app.subscribe(&mut a, "1234.1234", "public-chat", None);
+    assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
     app.trigger("presence-room", "marker");
     let marker = r#"{"event":"marker","data":"{}","channel":"presence-room"}"#;
     assert_eq!(marker, recv(&mut a));

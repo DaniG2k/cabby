@@ -1003,7 +1003,7 @@ impl Executor {
     /// Checks the signature of a `private-`/`presence-` subscription and
     /// returns the channel state it gives the subscription (none for a public
     /// channel).
-    fn verify_private_channel(&self, sid: &str, msg: &Message) -> Result<Option<StringMap>, String> {
+    fn verify_private_channel(&self, s: &Session, msg: &Message) -> Result<Option<StringMap>, String> {
         let channel = identifier_to_channel(&msg.identifier).map_err(|e| e.0)?;
 
         if !requires_authorization(&channel) {
@@ -1016,11 +1016,12 @@ impl Executor {
             .and_then(|d| d.downcast_ref::<PusherSubscriptionData>())
             .ok_or_else(|| "missing auth data".to_owned())?;
 
+        let sid = s.get_id();
         let presence = channel.starts_with("presence-");
         let verified = if presence {
-            self.verifier.verify_presence_channel(sid, &channel, &data.channel_data, &data.auth)
+            self.verifier.verify_presence_channel(&sid, &channel, &data.channel_data, &data.auth)
         } else {
-            self.verifier.verify_channel(sid, &channel, &data.auth)
+            self.verifier.verify_channel(&sid, &channel, &data.auth)
         };
 
         if !verified {
@@ -1049,7 +1050,7 @@ impl NodeExecutor for Executor {
             let mut subscribe =
                 Message { command: msg.command.clone(), identifier: msg.identifier.clone(), ..Default::default() };
 
-            match self.verify_private_channel(&session.get_id(), msg) {
+            match self.verify_private_channel(session, msg) {
                 // A duplicate leaves the state of the subscription held: the
                 // node refuses it.
                 Ok(Some(state)) if !session.subscriptions().has_channel(&msg.identifier) => {
