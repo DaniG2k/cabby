@@ -182,10 +182,10 @@ as long as a first build.
 
 `compat/scripts/faults.sh` runs short fault scenarios against a `cabby` built from the tree: each
 is a `cabby-bench soak` (RPC-mode connection and subscription churn with broadcasts, see
-[`benchmarks.md`](benchmarks.md)) with one fault a third of the way in, in its own container with
-`--cpus 4 --memory 4g --pids-limit 4096` (`CPUS`, `MEMORY`, `PIDS`) under `cabby-bench guard`. The
-binaries come from `cargo xtask stress build`, the backends from `compat/scripts/services.sh`, which
-the script starts and leaves running.
+[`benchmarks.md`](benchmarks.md)) with one fault a third of the way in, in its own container under
+`cabby-bench guard`. The binaries come from `cargo xtask stress build`, the backends from
+`compat/scripts/services.sh` (with `start sentinel` for the Sentinel set), which the script starts
+and leaves running.
 
 ```sh
 compat/scripts/faults.sh                          # every scenario, 10 minutes each
@@ -198,15 +198,29 @@ DURATION=4m compat/scripts/faults.sh rpc-5xx      # one, shorter
 | `redis-freeze` | Redis broker and pub/sub through the bench's fault proxy | every Redis connection stalls for 30 s |
 | `rpc-restart` | none | the RPC application is down for 20 s: connections refused, open ones dropped |
 | `rpc-5xx` | none | 20% of RPC calls answered with a 500 for 60 s |
-| `postgres-sever` | Postgres broker and pub/sub through the proxy | every Postgres connection closed; new ones refused for 10 s |
+| `postgres-sever` | Postgres broker and pub/sub through the proxy | every Postgres connection closed; new ones closed at once for 10 s |
 | `stop-reading` | none | 5% more clients subscribe to a stream fed with 16 KiB broadcasts (20/s) and stop reading for 60 s |
 
-`DURATION` (default `10m`), `CLIENTS` (500, at most 1900), `RATE` (broadcasts per second, 50),
-`SETTLE` (30 s), `HISTORY_SHARE` (0.25 of the subscriptions recover through history in the
-scenarios with a broker) and `SOAK_ARGS` (more soak flags) change a run. Results go to
-`target/faults/<UTC time>/` (`OUT`): `<scenario>.txt` (the summary), `.stderr`, `.csv` (samples)
-and `.guard.json`. A 24-hour soak is the same soak with a longer `--duration` and a schedule of
-many faults.
+The containers follow the rules of [Limits](#limits), checked by `cargo xtask stress limits`:
+`CPUS` (default 4), `MEMORY_MB` (4096) and `PIDS` (4096) may be lowered, never set to 0, and raised
+above the maximums only with `I_KNOW=1`; the guard keeps its ceilings (2000 threads, 2048 MiB), and
+the host kills a container that outlives `DURATION` plus 5 minutes (at most 30 minutes without
+`I_KNOW=1`). `DURATION` (default `10m`; `90s`, `2m30s` and `1h` are understood), `CLIENTS` (500, at
+most 1900), `RATE` (broadcasts per second, 50, at most 500; at most 66 while history is recovered,
+so that 150 s of a stream fit the server's default history limit of 100), `SETTLE` (30 s),
+`HISTORY_SHARE` (0.25 of the subscriptions recover through history in the scenarios with a broker)
+and `SOAK_ARGS` (more soak flags; not `-c`, `-r`, `-S` or `--duration`) change a run. Results go
+to `target/faults/<UTC time>/` (`OUT`): `<scenario>.txt` (the summary), `.stderr`, `.csv`
+(samples) and `.guard.json`.
+
+`RSS_CONTROL=1` first runs the same soak without a fault, with the same flags and seed, once per
+load shape (no backend, Redis, Postgres, the Sentinel set: `control-<shape>.*`), and passes its
+samples to each scenario of that shape as `--rss-control`. Without it, RSS after a fault is judged
+against RSS when the fault started.
+
+A 24-hour soak is a scenario with `I_KNOW=1 DURATION=24h`: only the host-side timeout rises, to
+the duration plus 5 minutes; the container's CPU, memory and pids limits and the guard's ceilings
+stay as they are.
 
 ### The schedule
 
@@ -217,50 +231,75 @@ example `redis-freeze@60s+30s,rpc-5xx=20%@150s+60s`:
 | Kind | Length | Fault |
 |---|---|---|
 | `redis-freeze`, `postgres-freeze` | required | every backend connection stalls: nothing forwarded either way, sockets open |
-| `redis-sever`, `postgres-sever` | optional | every backend connection closes on both sides; new ones are refused for the length |
+| `redis-sever`, `postgres-sever` | optional | every backend connection closes on both sides; new ones are accepted and closed at once for the length |
 | `redis-failover` | none | `SENTINEL FAILOVER` of the master set |
 | `rpc-down` | required | the fake RPC application closes its listener and drops its connections, then listens again |
 | `rpc-5xx=<p>%` | required | that share of RPC calls is answered with a 500 |
-| `stop-reading=<p>%` | required | that share of `-c` extra clients stop reading a fed stream; the bench closes them at the end |
+| `stop-reading=<p>%` | required | that share of `-c` extra clients (opened over a quarter of the length, at most `--ramp`) stop reading a fed stream; the bench closes them at the end |
+
+Faults run in the order of their starts; each must start once the previous one's window has been
+measured (two `--fault-settle` after its end), so windows never overlap. During a freeze, what the
+server sends is held and forwarded at the thaw, except on a connection the server closed meanwhile:
+that one is closed at the thaw with nothing forwarded.
 
 `--backend-url` names the backend and sets the server's broker and pub/sub: `redis://host:port/db`
 and `postgres://user:pass@host:port/db` are reached through the bench's fault proxy (the freeze and
 sever faults need one of the same kind), `redis+sentinel://host:port/<master set>` (the form of
-`CABBY_TEST_REDIS_SENTINEL_URL`) through the Sentinel. `--history-share` makes that share of
-subscriptions recover like a client that tracks history: when one ends, it asks for its stream's
-history since its confirmation, on its connection or on a new one when the server closed it, every
-2 s until confirmed. `--fault-settle` (30 s) is the recovery time after each fault and the span
-measured before and after it; every fault must end two of them before `--duration`.
+`CABBY_TEST_REDIS_SENTINEL_URL`) through the Sentinel, with no proxy, so backend connections are
+not counted (`backend_proxy=none`). `--history-share` makes that share of subscriptions recover
+like a client that tracks history: when one ends, it asks for its stream's history since its
+confirmation, on its connection or on a new one when the server closed it, every 2 s until
+confirmed. `--fault-settle` (30 s) is the recovery time after each fault and the span measured
+before and after it; every fault must end two of them before `--duration`.
 
 ### Criteria
 
 Each fault has a window: `pre` (the settle time before it), `during` (from its start until a settle
 time after its end) and `post` (the settle time after that). Losses, failed connections,
 subscriptions or broadcasts, and sessions the server closed, between a grace (`--grace`) before the
-start and a settle time after the end count against the window (`fault_<n>_missing`,
-`fault_<n>_client_errors`, `fault_<n>_server_closed`); anywhere else they fail the run as in any
-soak. A window passes (`fault_<n>_result`) when:
+start and a settle time after the end count against the window (`fault_<n>_client_errors`,
+`fault_<n>_server_closed`); anywhere else they fail the run as in any soak. Losses are split by when
+the broadcast was POSTed: before the fault's end (`fault_<n>_missing_during`) or after it
+(`fault_<n>_missing_after_clear`). The recovery time (`fault_<n>_recovery_ms`) runs from the fault's
+end to the POST of the last broadcast that a live subscriber got more than `--grace` late or not at
+all (0 when every broadcast after the end arrived in time). A window passes (`fault_<n>_result`)
+when:
 
 - the fault was applied, and one of its server counters moved between its start and the end of
-  the recovery (`fault_<n>_delta_*`): `redis_broker_reconnects_total`, `redis_broker_errors_total`
-  or `redis_broker_timeouts_total` (Redis faults), `postgres_reconnects_total` or
-  `postgres_errors_total` (Postgres), `rpc_error_total`, `rpc_retries_total` or `rpc_timeout_total`
-  (RPC), `disconnected_slow_clients_total` or `timeout_server_msg_total` (`stop-reading`), in the
+  `post` (`fault_<n>_delta_*`; `unknown` when the metrics could not be read at either end):
+  `redis_broker_reconnects_total`, `redis_broker_errors_total` or `redis_broker_timeouts_total`
+  (Redis faults), `postgres_reconnects_total` or `postgres_errors_total` (Postgres),
+  `rpc_error_total`, `rpc_retries_total` or `rpc_timeout_total` (RPC),
+  `disconnected_slow_clients_total` or `timeout_server_msg_total` (`stop-reading`), in the
   `anycable_go_` or `cabby_` namespace;
-- the server's RSS after the recovery is within 10% of its RSS when the fault started
-  (`fault_<n>_pre_rss_mb`, `fault_<n>_post_rss_mb`, with threads, descriptors and the
-  `goroutines_num` tasks), and it holds at most 2 more backend connections through the proxy
-  than then (`fault_<n>_{pre,post}_backend_connections`);
-- `stop-reading`: the server closed none of the clients that read, closed some of those that
+- the recovery took at most `--max-recovery` (default 5 s);
+- the server's RSS after the recovery is within 10% of its reference (`fault_<n>_rss_reference`):
+  with `--rss-control`, the median of samples every 2 s over `post`
+  (`fault_<n>_rss_post_median_mb`) against the control run's median over the same span of its load
+  (`fault_<n>_rss_control_mb`), and a repeat of a fault adds at most 10% to the first one's median;
+  without, RSS when the recovery ended against RSS when the fault started
+  (`fault_<n>_{pre,post,end}_rss_mb`, with threads and descriptors);
+- it holds at most 2 more backend connections through the proxy than when the fault started
+  (`fault_<n>_{pre,post}_backend_connections`);
+- its tasks (`goroutines_num`) at the end of `post` are at most 10% plus 2 above those when the
+  fault started (`fault_<n>_{pre,end}_tasks`);
+- `stop-reading`: the server closed none of the clients that read and every one of those that
   stopped (`fault_<n>_stalled_closed_by_server`), and the reading clients' p99 delivery latency
-  during the window stayed under twice its `pre` value (`fault_<n>_p99_{pre,during,post}_ms`).
+  during the window stayed under twice its `pre` value (`fault_<n>_p99_{pre,during,post}_ms`); with
+  `--p99-floor-ms`, a p99 that doubled fails only when it also grew by that many milliseconds.
 
 The run passes (`fault_result=pass`, exit code 0; `fault_summary` is one line per run) when every
-window passes, every history subscription got all its broadcasts (`history_missing=0`), nothing
-went missing for regular subscriptions outside the windows (`messages_missing=0`), the server
-printed no panic (`server_panics=0`), and after the clients left its threads, descriptors, sockets
-and tasks are back to their baseline (2 each of slack; connections a backend pool opened under load
-are left out, as the windows check those).
+window passes, every history subscription got all its broadcasts (`history_missing=0`), no client
+task was still running 30 s after the load stopped (`clients_unfinished=0`), nothing went missing
+for regular subscriptions outside the windows (`messages_missing=0`), the server printed no panic
+(`server_panics=0`), and after the clients left its threads, descriptors, sockets and tasks are
+back to their baseline (2 each of slack; connections a backend pool opened under load are left out
+up to those it held when the first fault started plus 2, as the windows check those).
+
+Results depend on where a fault falls relative to the server's 5 s heartbeat on its Redis
+subscription connection (a `PING` every 5 s, answered within 5 s): a freeze is noticed at the next
+`PING` that goes unanswered, so the same fault can move the counters, the losses and the recovery
+time differently from one run to the next. Compare runs with the same timing, or several runs.
 
 ## Larger sizes on a Linux VM
 

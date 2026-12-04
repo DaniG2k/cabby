@@ -9,16 +9,21 @@
 #   rpc-restart        the fake RPC application down for 20 s (connections refused and dropped)
 #   rpc-5xx            20% of RPC calls answered with a 500 for 60 s
 #   postgres-sever     Postgres broker and pub/sub through the proxy; every connection closed,
-#                      new ones refused for 10 s
+#                      new ones closed at once for 10 s
 #   stop-reading       5% of the clients (extra ones) stop reading a fed stream for 60 s
 #
 # Usage: [DURATION=10m] [CLIENTS=500] [RATE=50] [SETTLE=30s] [HISTORY_SHARE=0.25]
-#        [CPUS=4] [MEMORY=4g] [PIDS=4096] [SOAK_ARGS="..."] \
+#        [CPUS=4] [MEMORY_MB=4096] [PIDS=4096] [RSS_CONTROL=0] [I_KNOW=0] [SOAK_ARGS="..."] \
 #        compat/scripts/faults.sh [scenario...]
+# The container limits follow `cargo xtask stress` (tools/xtask/src/stress/limits.rs): a limit may
+# be lowered, never removed, and raised above its maximum only with I_KNOW=1; the host kills a
+# container that outlives DURATION + 5 minutes (at most 30 minutes without I_KNOW=1). RSS_CONTROL=1
+# first runs the soak without a fault for each load shape (plain, redis, postgres, sentinel), with
+# the same flags, and judges each scenario's RSS after the fault against it (`--rss-control`).
 # Results go to OUT (default target/faults/<UTC time>): <scenario>.txt (the bench's summary),
-# <scenario>.stderr, <scenario>.guard.json. Needs Docker (running; this script does not start it);
-# the binaries come from `cargo xtask stress build`, the services from compat/scripts/services.sh
-# (left running: `compat/scripts/services.sh stop`).
+# <scenario>.stderr, <scenario>.csv, <scenario>.guard.json. Needs Docker (running; this script does
+# not start it); the binaries come from `cargo xtask stress build`, the services from
+# compat/scripts/services.sh (left running: `compat/scripts/services.sh stop`).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -32,25 +37,69 @@ RATE="${RATE:-50}"
 SETTLE="${SETTLE:-30s}"
 HISTORY_SHARE="${HISTORY_SHARE:-0.25}"
 CPUS="${CPUS:-4}"
-MEMORY="${MEMORY:-4g}"
+MEMORY_MB="${MEMORY_MB:-4096}"
 PIDS="${PIDS:-4096}"
+RSS_CONTROL="${RSS_CONTROL:-0}"
+I_KNOW="${I_KNOW:-0}"
 EXTRA=(); read -r -a EXTRA <<<"${SOAK_ARGS:-}" || true
 
-# Seconds of a duration written as <n>, <n>s or <n>m.
-secs() { case "$1" in *m) echo $((${1%m} * 60)) ;; *s) echo "${1%s}" ;; *) echo "$1" ;; esac; }
+fail() { echo "faults.sh: $*" >&2; exit 2; }
+# Seconds of a duration written as <n> or with h, m and s parts (90s, 2m30s, 1h).
+secs() {
+  local rest="$1" total=0
+  [[ "${rest}" =~ ^[0-9]+$ ]] && { echo "$((10#${rest}))"; return; }
+  while [[ "${rest}" =~ ^([0-9]+)([hms])(.*)$ ]]; do
+    case "${BASH_REMATCH[2]}" in
+      h) total=$((total + 10#${BASH_REMATCH[1]} * 3600)) ;;
+      m) total=$((total + 10#${BASH_REMATCH[1]} * 60)) ;;
+      s) total=$((total + 10#${BASH_REMATCH[1]})) ;;
+    esac
+    rest="${BASH_REMATCH[3]}"
+  done
+  [[ -z "${rest}" && "$1" != "" ]] || fail "$1 is not a duration (90s, 2m30s, 1h)"
+  echo "${total}"
+}
+# `$2` must be a whole number from 1 to `$3`; above `$3` only with I_KNOW=1.
+bounded() {
+  [[ "$2" =~ ^[0-9]+$ ]] && (($2 > 0)) || fail "$1=$2: must be a whole number > 0"
+  (($2 <= $3)) || [[ "${I_KNOW}" == 1 ]] || fail "$1=$2 is above the maximum $3; set I_KNOW=1 to raise it"
+}
 D=$(secs "${DURATION}")
-S=$(secs "${SETTLE}")
+secs "${SETTLE}" >/dev/null
 AT=$((D / 3))
 # Clients of the soak plus at most 5% that stop reading: at most 2,000 connections on a laptop.
-((CLIENTS <= 1900)) || { echo "faults.sh: CLIENTS=${CLIENTS} is above 1900" >&2; exit 2; }
-for s in "${SCENARIOS[@]}"; do
-  [[ " ${ALL[*]} " == *" ${s} "* ]] || { echo "faults.sh: unknown scenario ${s} (${ALL[*]})" >&2; exit 2; }
+bounded CLIENTS "${CLIENTS}" 1900
+bounded RATE "${RATE}" 500
+# A history subscription asks for at most 150 s of its stream (a 30 s lifetime, then 120 s of
+# attempts); over the soak's 100 streams that must fit the server's default history limit of
+# 100 broadcasts per stream, or recovered history is cut short.
+if [[ ! "${HISTORY_SHARE}" =~ ^0*\.?0*$ ]] && ((RATE * 150 > 100 * 100)); then
+  fail "RATE=${RATE} with HISTORY_SHARE=${HISTORY_SHARE}: a stream gets more than its history limit (100) within a history subscription's 150 s; use RATE <= 66 or HISTORY_SHARE=0"
+fi
+for a in ${EXTRA[@]+"${EXTRA[@]}"}; do
+  case "${a%%=*}" in
+    -c | --c | -r | --r | -S | --S | -duration | --duration)
+      fail "SOAK_ARGS may not set ${a%%=*}: CLIENTS, RATE and DURATION set the size, and they are checked" ;;
+  esac
 done
+for s in "${SCENARIOS[@]}"; do
+  [[ " ${ALL[*]} " == *" ${s} "* ]] || fail "unknown scenario ${s} (${ALL[*]})"
+done
+LIMIT_FLAGS=(--cpus "${CPUS}" --memory-mb "${MEMORY_MB}" --pids-limit "${PIDS}" --timeout "$((D + 300))" --interval-ms 500)
+[[ "${I_KNOW}" != 1 ]] || LIMIT_FLAGS+=(--i-know)
+# Sets LIMIT_DOCKER, LIMIT_GUARD and LIMIT_TIMEOUT, or stops on a limit the rules refuse.
+LIMITS=$(cd "${ROOT}" && cargo xtask stress limits "${LIMIT_FLAGS[@]}") || fail "limits refused (I_KNOW=1 passes --i-know)"
+eval "${LIMITS}"
+# shellcheck disable=SC2154 # set by the eval above
+read -r -a DOCKER_LIMITS <<<"${LIMIT_DOCKER}"
+read -r -a GUARD_LIMITS <<<"${LIMIT_GUARD}"
 
 cargo xtask stress build >&2
 BIN="${ROOT}/target/stress-build/base/release"
 IMAGE="cabby-stress:$(shasum -a 256 "${ROOT}/compat/docker/Dockerfile.stress" | cut -c1-12)"
-eval "$("${ROOT}/compat/scripts/services.sh" start)"
+SERVICES=(start)
+[[ " ${SCENARIOS[*]} " != *" sentinel-failover "* ]] || SERVICES+=(sentinel)
+eval "$("${ROOT}/compat/scripts/services.sh" "${SERVICES[@]}")"
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
 # The Postgres scenario has a database of its own; Redis a database number of its own.
 docker exec cabby-svc-postgres psql -q -U cabby -c 'CREATE DATABASE cabby_faults' >/dev/null 2>&1 || true
@@ -64,52 +113,83 @@ cleanup() { [[ -z "${NAME}" ]] || docker rm -f "${NAME}" >/dev/null 2>&1 || true
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-# run <scenario> <docker network flags...> -- <soak flags...>
+# The load shape a scenario shares with its control run.
+shape() {
+  case "$1" in
+    sentinel-failover) echo sentinel ;;
+    redis-freeze) echo redis ;;
+    postgres-sever) echo postgres ;;
+    *) echo plain ;;
+  esac
+}
+# Sets NET (docker network flags) and LOAD (soak flags) of the shape `$1`.
+load() {
+  case "$1" in
+    # The Sentinel set announces 127.0.0.1: the bench shares its network.
+    sentinel) NET=(--network container:cabby-svc-redis-sentinel)
+      LOAD=(--backend-url "${CABBY_TEST_REDIS_SENTINEL_URL}" --history-share "${HISTORY_SHARE}") ;;
+    redis) NET=(--network bridge); LOAD=(--backend-url "${REDIS_URL}" --history-share "${HISTORY_SHARE}") ;;
+    postgres) NET=(--network bridge); LOAD=(--backend-url "${POSTGRES_URL}" --history-share "${HISTORY_SHARE}") ;;
+    plain) NET=(--network none); LOAD=(--history-share 0) ;;
+  esac
+}
+
+# run <name> <docker flags...> -- <soak flags...>: one soak in a bounded container, killed from
+# the host after LIMIT_TIMEOUT seconds.
 run() {
-  local scenario="$1" net=() soak=()
+  local name="$1" docker_flags=() soak=()
   shift
-  while [[ "$1" != "--" ]]; do net+=("$1"); shift; done
+  while [[ "$1" != "--" ]]; do docker_flags+=("$1"); shift; done
   shift
   soak=("$@")
-  NAME="cabby-faults-${scenario}-$$"
-  echo "faults: ${scenario} (${DURATION})" >&2
+  NAME="cabby-faults-${name}-$$"
+  echo "faults: ${name} (${DURATION})" >&2
   local code=0
-  docker run --rm --name "${NAME}" --init=false --cpus "${CPUS}" --memory "${MEMORY}" --memory-swap "${MEMORY}" \
-    --pids-limit "${PIDS}" --ulimit nofile=65536:65536 "${net[@]}" \
+  docker run --rm --name "${NAME}" --init=false "${DOCKER_LIMITS[@]}" "${docker_flags[@]}" \
     -v "${BIN}:/faults/bin:ro" -v "${OUT}:/out" "${IMAGE}" \
-    /faults/bin/cabby-bench guard --max-threads 2000 --max-rss-mb 2048 --interval 500ms \
-    --timeout "$((D + 300))s" --out "/out/${scenario}.guard.json" -- \
+    /faults/bin/cabby-bench guard "${GUARD_LIMITS[@]}" --out "/out/${name}.guard.json" -- \
     /faults/bin/cabby-bench soak --sut /faults/bin/cabby --non-interactive --duration "${DURATION}" \
     --warmup "$((AT / 2))s" --sample-interval 10s --fault-settle "${SETTLE}" \
-    -c "${CLIENTS}" -r "${RATE}" --samples-out "/out/${scenario}.csv" "${soak[@]}" ${EXTRA[@]+"${EXTRA[@]}"} \
-    >"${OUT}/${scenario}.txt" 2>"${OUT}/${scenario}.stderr" || code=$?
+    -c "${CLIENTS}" -r "${RATE}" --samples-out "/out/${name}.csv" "${soak[@]}" ${EXTRA[@]+"${EXTRA[@]}"} \
+    >"${OUT}/${name}.txt" 2>"${OUT}/${name}.stderr" &
+  local pid=$! deadline=$((SECONDS + LIMIT_TIMEOUT))
+  while kill -0 "${pid}" 2>/dev/null; do
+    if ((SECONDS >= deadline)); then
+      echo "faults: ${name} passed its wall-clock limit of ${LIMIT_TIMEOUT}s; killing it" >&2
+      docker kill "${NAME}" >/dev/null 2>&1 || true
+      break
+    fi
+    sleep 1
+  done
+  wait "${pid}" || code=$?
   NAME=""
   local summary
-  summary=$(sed -n 's/^fault_summary=//p' "${OUT}/${scenario}.txt")
-  echo "${scenario}: exit ${code} ${summary:-(no fault summary: see ${OUT}/${scenario}.stderr)}"
+  summary=$(sed -n 's/^fault_summary=//p' "${OUT}/${name}.txt")
+  [[ -n "${summary}" || "${name}" != control-* ]] || summary="control run (no fault)"
+  echo "${name}: exit ${code} ${summary:-(no fault summary: see ${OUT}/${name}.stderr)}"
   ((code == 0)) || STATUS=1
 }
 
 STATUS=0
 for s in "${SCENARIOS[@]}"; do
+  sh=$(shape "${s}")
+  load "${sh}"
+  CONTROL=(--rss-control "")
+  if [[ "${RSS_CONTROL}" == 1 ]]; then
+    [[ -f "${OUT}/control-${sh}.csv" ]] || run "control-${sh}" "${NET[@]}" -- "${LOAD[@]}"
+    CONTROL=(--rss-control "/out/control-${sh}.csv")
+  fi
   case "${s}" in
-    sentinel-failover)
-      # The Sentinel set announces 127.0.0.1: the bench shares its network.
-      run "${s}" --network container:cabby-svc-redis-sentinel -- --backend-url "${CABBY_TEST_REDIS_SENTINEL_URL}" \
-        --history-share "${HISTORY_SHARE}" --fault-schedule "redis-failover@${AT}s" ;;
-    redis-freeze)
-      run "${s}" --network bridge -- --backend-url "${REDIS_URL}" --history-share "${HISTORY_SHARE}" \
-        --fault-schedule "redis-freeze@${AT}s+30s" ;;
-    rpc-restart)
-      run "${s}" --network none -- --fault-schedule "rpc-down@${AT}s+20s" ;;
-    rpc-5xx)
-      run "${s}" --network none -- --fault-schedule "rpc-5xx=20%@${AT}s+60s" ;;
+    sentinel-failover) run "${s}" "${NET[@]}" -- "${LOAD[@]}" "${CONTROL[@]}" --fault-schedule "redis-failover@${AT}s" ;;
+    redis-freeze) run "${s}" "${NET[@]}" -- "${LOAD[@]}" "${CONTROL[@]}" --fault-schedule "redis-freeze@${AT}s+30s" ;;
+    rpc-restart) run "${s}" "${NET[@]}" -- "${LOAD[@]}" "${CONTROL[@]}" --fault-schedule "rpc-down@${AT}s+20s" ;;
+    rpc-5xx) run "${s}" "${NET[@]}" -- "${LOAD[@]}" "${CONTROL[@]}" --fault-schedule "rpc-5xx=20%@${AT}s+60s" ;;
     postgres-sever)
-      run "${s}" --network bridge -- --backend-url "${POSTGRES_URL}" --history-share "${HISTORY_SHARE}" \
-        --fault-schedule "postgres-sever@${AT}s+10s" ;;
+      run "${s}" "${NET[@]}" -- "${LOAD[@]}" "${CONTROL[@]}" --fault-schedule "postgres-sever@${AT}s+10s" ;;
     stop-reading)
       # Small TCP buffers: unread broadcasts fill the server's queue, as on a real network.
-      run "${s}" --network none "${SMALL_BUFFERS[@]}" -- --fault-schedule "stop-reading=5%@${AT}s+60s" ;;
+      run "${s}" "${NET[@]}" "${SMALL_BUFFERS[@]}" -- "${LOAD[@]}" "${CONTROL[@]}" \
+        --fault-schedule "stop-reading=5%@${AT}s+60s" ;;
   esac
 done
 echo "faults: results in ${OUT}" >&2

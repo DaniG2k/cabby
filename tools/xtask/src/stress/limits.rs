@@ -167,6 +167,38 @@ impl Limits {
             format!("nofile={0}:{0}", self.nofile),
         ]
     }
+
+    /// The flags of `cabby-bench guard` that apply the ceilings, with its own
+    /// timeout a little before the host kills the container.
+    pub fn guard_flags(&self) -> Vec<String> {
+        vec![
+            "--max-threads".into(),
+            self.max_threads.to_string(),
+            "--max-rss-mb".into(),
+            self.max_rss_mb.to_string(),
+            "--interval".into(),
+            format!("{}ms", self.interval_ms),
+            "--timeout".into(),
+            format!("{}s", inner_timeout(self.timeout_seconds)),
+        ]
+    }
+
+    /// For scripts that start their own containers (`cargo xtask stress limits`):
+    /// shell assignments of the `docker run` flags, the guard's flags and the
+    /// host-side timeout in seconds. No value has a space or a quote.
+    pub fn shell(&self) -> String {
+        format!(
+            "LIMIT_DOCKER='{}'\nLIMIT_GUARD='{}'\nLIMIT_TIMEOUT={}\n",
+            self.docker_flags().join(" "),
+            self.guard_flags().join(" "),
+            self.timeout_seconds
+        )
+    }
+}
+
+/// The guard's own timeout: a little before the host kills the container.
+pub fn inner_timeout(timeout: u64) -> u64 {
+    timeout.saturating_sub((timeout / 20).clamp(1, 30)).max(1)
 }
 
 #[cfg(test)]
@@ -265,6 +297,30 @@ mod tests {
         assert!(size("stalled", 3001, 3000, false).unwrap_err().to_string().contains("pass --i-know"));
         assert_eq!(10_000, size("stalled", 10_000, 3000, true).unwrap());
         assert!(size("stalled", 0, 3000, true).is_err());
+    }
+
+    #[test]
+    fn shell_assignments() {
+        let l = with(|a| {
+            a.cpus = 4.0;
+            a.timeout = 900;
+            a.interval_ms = 500;
+        })
+        .unwrap();
+        assert_eq!(
+            "LIMIT_DOCKER='--pids-limit 4096 --memory 4096m --memory-swap 4096m --cpus 4 --ulimit nofile=65536:65536'\n\
+             LIMIT_GUARD='--max-threads 2000 --max-rss-mb 2048 --interval 500ms --timeout 870s'\n\
+             LIMIT_TIMEOUT=900\n",
+            l.shell()
+        );
+    }
+
+    #[test]
+    fn inner_timeouts() {
+        assert_eq!(570, inner_timeout(600));
+        assert_eq!(1770, inner_timeout(1800));
+        assert_eq!(57, inner_timeout(60));
+        assert_eq!(1, inner_timeout(1));
     }
 
     #[test]

@@ -235,6 +235,13 @@ pub enum StressCmd {
         #[command(flatten)]
         run: RunArgs,
     },
+    /// Checks container limits by the rules of every scenario and prints them as
+    /// shell assignments (LIMIT_DOCKER, LIMIT_GUARD, LIMIT_TIMEOUT), for scripts
+    /// that start their own containers (compat/scripts/faults.sh).
+    Limits {
+        #[command(flatten)]
+        limits: LimitArgs,
+    },
     /// Compares two reports: cargo xtask stress compare <a.json> <b.json>.
     Compare { a: PathBuf, b: PathBuf },
     /// Builds the Linux binaries (and the builder image) without running anything.
@@ -595,15 +602,10 @@ pub fn run_args(plan: &Plan, name: &str, image: &str, bin: &Path, out: &Path) ->
         // The guard is the container's first process.
         "/stress/bin/cabby-bench".into(),
         "guard".into(),
-        "--max-threads".into(),
-        l.max_threads.to_string(),
-        "--max-rss-mb".into(),
-        l.max_rss_mb.to_string(),
-        "--interval".into(),
-        format!("{}ms", l.interval_ms),
-        // Before the host-side timeout, so the guard writes its report.
-        "--timeout".into(),
-        format!("{}s", inner_timeout(l.timeout_seconds)),
+    ]);
+    // Its timeout comes before the host-side one, so the guard writes its report.
+    a.extend(l.guard_flags());
+    a.extend([
         "--out".into(),
         "/out/guard.json".into(),
         "--samples".into(),
@@ -613,11 +615,6 @@ pub fn run_args(plan: &Plan, name: &str, image: &str, bin: &Path, out: &Path) ->
     ]);
     a.extend(plan.bench_args.iter().cloned());
     a
-}
-
-/// The guard's own timeout: a little before the host kills the container.
-fn inner_timeout(timeout: u64) -> u64 {
-    timeout.saturating_sub((timeout / 20).clamp(1, 30)).max(1)
 }
 
 /// The builder image's tag: `cabby-stress:<first 12 hex of the Dockerfile's SHA-256>`.
@@ -809,6 +806,10 @@ pub fn main(cmd: StressCmd) -> Result<()> {
             require_docker()?;
             let image = ensure_image(false)?;
             build(&image, source_patch.as_deref(), false).map(|_| ())
+        }
+        StressCmd::Limits { limits } => {
+            print!("{}", limits.validate()?.shell());
+            Ok(())
         }
         StressCmd::Clean => clean(),
         scenario => run_scenario(&scenario),
@@ -1110,14 +1111,6 @@ mod tests {
         assert!(timed_out);
         assert_eq!(None, code, "killed by a signal");
         assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
-    }
-
-    #[test]
-    fn inner_timeouts() {
-        assert_eq!(570, inner_timeout(600));
-        assert_eq!(1770, inner_timeout(1800));
-        assert_eq!(57, inner_timeout(60));
-        assert_eq!(1, inner_timeout(1));
     }
 
     #[test]
