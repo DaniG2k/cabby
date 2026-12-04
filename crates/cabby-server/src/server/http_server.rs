@@ -888,7 +888,11 @@ where
     let io = HeaderTimeout::new(io, Arc::clone(&state), idle_timeout);
     let service = service_fn(move |mut req: Request| {
         state.phase.store(PHASE_REQUEST, Ordering::Release);
-        let large_head = state.head_bytes.load(Ordering::Relaxed) > LARGE_HEAD_BYTES;
+        // What hyper still holds after this head came in the last read: the
+        // next head's count starts from that read, so each head is charged
+        // its own reads and at most one earlier read.
+        let large_head =
+            state.head_bytes.swap(state.last_read.load(Ordering::Relaxed), Ordering::Relaxed) > LARGE_HEAD_BYTES;
         req.extensions_mut().insert(info);
         let bodyless = hyper::body::Body::is_end_stream(req.body());
         req.extensions_mut().insert(ClientClosed(state.next_request(bodyless)));
@@ -909,7 +913,10 @@ where
                 // buffer: hyper drains what it holds, or closes the
                 // connection, when it runs again. Letting it run before the
                 // response is done keeps its reads in the request phase, so
-                // the body is not taken for the start of the next head.
+                // the body is not taken for the start of the next head. (A
+                // body still held once the response is done is drained between
+                // requests, where it counts for the next head; no handler here
+                // holds one that long.)
                 tokio::task::yield_now().await;
             }
             if response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
@@ -969,10 +976,13 @@ struct ConnState {
     /// Bytes read since hyper's read buffer was last empty: hyper reads while
     /// a request is served only with its buffer empty, so each read then
     /// starts the count again. When a head is parsed, what the buffer had to
-    /// hold for it; after a response, what it may hold of the next request.
-    /// Both include bytes read in the same reads: the end of the previous
-    /// request, bytes sent after the head.
+    /// hold for it; the count then starts again from the last read (what
+    /// hyper still holds came in it), and after a response it covers what
+    /// hyper may hold of the next request. Both include bytes read in the
+    /// same reads: the end of the previous request, bytes sent after the head.
     head_bytes: AtomicUsize,
+    /// The size of the last read that returned bytes.
+    last_read: AtomicUsize,
     /// Cancelled when the client closes its side or the connection fails
     /// while the current request is served (Go cancels the request context
     /// when its background read sees EOF).
@@ -991,6 +1001,7 @@ impl Default for ConnState {
         Self {
             phase: AtomicU8::new(PHASE_HEAD),
             head_bytes: AtomicUsize::new(0),
+            last_read: AtomicUsize::new(0),
             closed: Mutex::new(CancellationToken::new()),
             hide_eof: AtomicBool::new(false),
             reader: Mutex::new(None),
@@ -1089,8 +1100,9 @@ pub(crate) fn abort_connection<B>(req: &http::Request<B>) -> Option<Cancellation
 /// is done if they came with or during the previous request. Bytes of that
 /// request read in the same reads count too, so 1 to 3 bytes after it can
 /// start the timeout where Go waits for a fourth (D-160). When it expires,
-/// reading fails and the connection is closed without a response, as in Go. (hyper's own `header_read_timeout` also runs while a
-/// keep-alive connection waits for the next request.) With an idle timeout
+/// reading fails and the connection is closed without a response, as in Go.
+/// (hyper's own `header_read_timeout` also runs while a keep-alive connection
+/// waits for the next request.) With an idle timeout
 /// (Go `IdleTimeout`), waiting between requests is bounded too.
 struct HeaderTimeout<I> {
     io: I,
@@ -1191,8 +1203,10 @@ impl<I: AsyncRead + Unpin> AsyncRead for HeaderTimeout<I> {
         if eof || matches!(r, Poll::Ready(Err(_))) {
             this.conn.client_closed();
         }
-        if phase != PHASE_UPGRADED && matches!(r, Poll::Ready(Ok(()))) {
-            this.conn.head_bytes.fetch_add(buf.filled().len() - before, Ordering::Relaxed);
+        let read = buf.filled().len() - before;
+        if phase != PHASE_UPGRADED && read > 0 {
+            this.conn.last_read.store(read, Ordering::Relaxed);
+            this.conn.head_bytes.fetch_add(read, Ordering::Relaxed);
         }
         if eof && phase == PHASE_REQUEST && this.conn.hide_eof.load(Ordering::Acquire) {
             this.eof = true;

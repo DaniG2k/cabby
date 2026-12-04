@@ -237,10 +237,13 @@ pub(crate) mod support {
     }
 
     /// Reads until the server closes the connection: how long that took and what
-    /// was received, or `None` if it stays open for `within`.
+    /// was received, or `None` if it stays open for `within`. A socket the
+    /// server already reset counts as closed.
     pub(crate) fn closed_within(stream: &mut TcpStream, within: Duration) -> Option<(Duration, Vec<u8>)> {
         let started = std::time::Instant::now();
-        stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        if stream.set_read_timeout(Some(Duration::from_millis(100))).is_err() {
+            return Some((started.elapsed(), Vec::new()));
+        }
         let mut data = Vec::new();
         let mut buf = [0u8; 4096];
         while started.elapsed() < within {
@@ -1645,8 +1648,9 @@ fn deviation_d045_hyper_parser_limits() {
 }
 
 /// Deviation D-046: a response to a request whose body was not read is sent
-/// at once and the connection is closed (Go first reads and discards up to
-/// 256 KiB of the body and keeps the connection), and a client that
+/// at once, and the connection is kept only if the server can finish the
+/// body in one step (Go first reads and discards up to 256 KiB of the body
+/// and keeps the connection), and a client that
 /// half-closes after sending a request with a body gets no response (Go
 /// answers it; a request without a body is answered, see
 /// `responds_after_a_client_half_close`).
@@ -1672,6 +1676,21 @@ fn deviation_d046_unread_bodies_and_half_closed_posts() {
         stream.write_all(post("/ignore", "abcde", false).as_bytes()).unwrap();
         assert_eq!(401, read_response(&mut stream).status);
     }
+
+    // A chunked body with more than its last chunk left: answered, then closed.
+    let chunked = exchange(addr, post("/ignore", "abcde", true).as_bytes());
+    assert!(chunked.starts_with("HTTP/1.1 401 Unauthorized\r\n") && chunked.ends_with("<EOF>"), "{chunked}");
+
+    // A body larger than the server takes in one step: answered, then closed.
+    let mut stream = connect(addr);
+    let mut writer = stream.try_clone().unwrap();
+    let large = post("/ignore", &"a".repeat(300_000), false);
+    let sender = std::thread::spawn(move || {
+        let _ = writer.write_all(large.as_bytes());
+    });
+    assert_eq!(401, read_response(&mut stream).status);
+    assert!(closed_within(&mut stream, IO_DEADLINE).is_some(), "a 300 KB unread body keeps the connection");
+    sender.join().unwrap();
 
     let mut stream = connect(addr);
     stream.write_all(b"POST /slow HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nab").unwrap();
@@ -1996,5 +2015,47 @@ fn deviation_d160_a_few_bytes_read_with_a_request_start_the_header_timeout() {
         let (_, closed) = after_one_write(&server, &bytes, &[200], Duration::from_secs(10));
         assert_header_timeout(closed, &format!("idle timeout {idle:?}"));
         server.shutdown();
+    });
+}
+
+/// Writes `count` pipelined `GET /health` requests of `len` bytes each, in
+/// writes of `piece` bytes `gap` apart (not aligned with the requests), and
+/// reads the answers: how many were 200s, and whether one of them carried
+/// `Connection: close`.
+fn pipeline_of_small_heads(len: usize, count: usize, piece: usize, gap: Duration) -> (usize, bool) {
+    let server = server_with_idle_timeout(None);
+    let mut stream = connect(start(&server));
+    let pad = len - "GET /health HTTP/1.1\r\nHost: x\r\nX-P: \r\n\r\n".len();
+    let requests = format!("GET /health HTTP/1.1\r\nHost: x\r\nX-P: {}\r\n\r\n", "a".repeat(pad)).repeat(count);
+    let mut writer = stream.try_clone().unwrap();
+    let sender = std::thread::spawn(move || {
+        for part in requests.as_bytes().chunks(piece) {
+            if writer.write_all(part).is_err() {
+                break;
+            }
+            std::thread::sleep(gap);
+        }
+    });
+    let mut text = String::new();
+    let mut buf = [0u8; 65536];
+    while text.matches("HTTP/1.1 200").count() < count {
+        match stream.read(&mut buf) {
+            Ok(n) if n > 0 => text.push_str(&String::from_utf8_lossy(&buf[..n])),
+            _ => break,
+        }
+    }
+    sender.join().unwrap();
+    server.shutdown();
+    (text.matches("HTTP/1.1 200").count(), text.contains("Connection: close"))
+}
+
+/// D-150: pipelined small heads that add up past 64 KiB, in reads that do
+/// not end where requests do, keep the connection: about 80 KB written at
+/// once, and about 100 KB in writes of 1000 bytes.
+#[test]
+fn deviation_d150_pipelined_small_heads_adding_up_past_the_limit_keep_the_connection() {
+    each_in_parallel([(41, 2000, usize::MAX, Duration::ZERO), (337, 296, 1000, Duration::from_millis(2))], |case| {
+        let (len, count, piece, gap) = case;
+        assert_eq!((count, false), pipeline_of_small_heads(len, count, piece, gap), "{case:?}");
     });
 }
