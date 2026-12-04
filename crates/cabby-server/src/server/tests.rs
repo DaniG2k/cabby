@@ -1825,10 +1825,23 @@ fn after_one_write(
     stream.set_read_timeout(Some(3 * IO_DEADLINE)).unwrap();
     stream.write_all(bytes.as_bytes()).unwrap();
     for &status in statuses {
-        assert_eq!(status, read_response(&mut stream).status, "{bytes:?}");
+        // Pipelined responses can come in one segment: each is read without
+        // taking any of the next.
+        assert_eq!(status, read_response(&mut ByteAtATime(&mut stream)).status, "{bytes:?}");
     }
     let closed = closed_within(&mut stream, within);
     (stream, closed)
+}
+
+/// Reads one byte at a time, so a buffered reader on top of it takes nothing
+/// past what it parses.
+struct ByteAtATime<'a>(&'a mut TcpStream);
+
+impl Read for ByteAtATime<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let len = buf.len().min(1);
+        self.0.read(&mut buf[..len])
+    }
 }
 
 /// A connection closed by the header timeout (`closed` counted from when it
@@ -1996,9 +2009,9 @@ fn deviation_d150_a_large_head_started_in_the_read_of_the_previous_request_close
     let mut stream = connect(start(&server));
     let large = head_of_len("GET /health HTTP/1.1\r\nHost: x", LARGE_HEAD_BYTES + 4096);
     write!(stream, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n{large}").unwrap();
-    let first = read_response(&mut stream);
+    let first = read_response(&mut ByteAtATime(&mut stream));
     assert_eq!((200, None), (first.status, first.header("connection")));
-    let second = read_response(&mut stream);
+    let second = read_response(&mut ByteAtATime(&mut stream));
     assert_eq!((200, Some("close")), (second.status, second.header("connection")));
     server.shutdown();
 }
@@ -2041,17 +2054,29 @@ fn pipeline(request: &str, count: usize, piece: usize, gap: Duration) -> (usize,
             std::thread::sleep(gap);
         }
     });
-    let mut text = String::new();
+    // Each read is searched with the end of the previous one (one byte
+    // short of a marker), so a marker split across reads is found once.
+    const OK: &[u8] = b"HTTP/1.1 200";
+    const CLOSE: &[u8] = b"Connection: close";
+    let found = |data: &[u8], marker: &[u8]| data.windows(marker.len()).filter(|w| *w == marker).count();
+    let (mut answered, mut closing) = (0, false);
+    let mut data = Vec::new();
     let mut buf = [0u8; 65536];
-    while text.matches("HTTP/1.1 200").count() < count {
+    while answered < count {
         match stream.read(&mut buf) {
-            Ok(n) if n > 0 => text.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Ok(n) if n > 0 => {
+                let before = data.len();
+                data.extend_from_slice(&buf[..n]);
+                answered += found(&data[before.saturating_sub(OK.len() - 1)..], OK);
+                closing |= found(&data[before.saturating_sub(CLOSE.len() - 1)..], CLOSE) > 0;
+                data.drain(..data.len().saturating_sub(CLOSE.len() - 1));
+            }
             _ => break,
         }
     }
     sender.join().unwrap();
     server.shutdown();
-    (text.matches("HTTP/1.1 200").count(), text.contains("Connection: close"))
+    (answered, closing)
 }
 
 /// D-150: pipelined requests with small heads that add up past 64 KiB, in

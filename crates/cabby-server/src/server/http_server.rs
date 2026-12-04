@@ -893,8 +893,8 @@ where
         // What hyper still holds after this head came in the last read: the
         // next head's count starts from that read. With reads of at most
         // `HEAD_READ_BYTES`, a head is charged its size plus less than two
-        // such reads (behind a `Content-Length` body over 64 KiB, plus that
-        // body's last read).
+        // such reads (behind a `Content-Length` body over 64 KiB, plus the
+        // last read made while that request was served).
         let large_head =
             state.head_bytes.swap(state.last_read.load(Ordering::Relaxed), Ordering::Relaxed) > LARGE_HEAD_BYTES;
         req.extensions_mut().insert(info);

@@ -124,12 +124,6 @@ Differences from the AnyCable Go server are listed by ID in
   channel keeps its other streams. A cached session holding a refused stream (written by an
   earlier version) is not restored: its client connects afresh and subscribes again (D-178,
   D-194).
-- HTTP server: a pipelined request whose head started arriving while the previous request was
-  served gets the 5 s header timeout from the previous response, so a client that stops in the
-  middle of that head is closed after 5 s without a response; before, the connection counted as
-  idle and stayed open up to `idle_timeout` (620 s by default), or indefinitely with it off.
-- HTTP server: a pipelined request head whose first bytes came with the previous request, in
-  the same packets, or while it was served gets the 5 s header timeout from the previous
 - HTTP server: a pipelined request head whose first bytes came in the same socket read as the
   previous request (on TLS listeners, the same read of decrypted data), or while it was served,
   gets the 5 s header timeout from the previous response, so a client that stops in the middle
@@ -144,9 +138,9 @@ Differences from the AnyCable Go server are listed by ID in
   arrive, the server reads at most 16 KiB at a time, so a head is charged its own size plus less
   than 32 KiB: heads of up to 32 KiB keep the connection, heads over 64 KiB close it, and between
   those the result can depend on where the socket reads end. A request pipelined directly behind
-  a `Content-Length` body over 64 KiB is also charged that body's last read. Pipelined requests
-  with small heads keep the connection however many there are, and repeated large uploads no
-  longer get `Connection: close`.
+  a `Content-Length` body over 64 KiB is also charged the last read made while that request was
+  served. Pipelined requests with small heads keep the connection however many there are, and
+  repeated large uploads no longer get `Connection: close`.
 
 ## [0.6.2] - 2026-12-03
 
