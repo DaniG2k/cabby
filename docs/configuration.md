@@ -623,6 +623,34 @@ include them, Cabby logs `WRN broadcasts through the redis adapter are delivered
 stored in history; use http or redisx to keep history` (naming the adapters in use). With the
 default list or a preset's, the same line is logged at debug level.
 
+## Memory after backend outages (`MALLOC_ARENA_MAX`)
+
+The image and the `linux-gnu` archives use glibc's allocator. glibc gives threads their own
+memory arenas, up to eight per CPU the host reports, and never frees an arena, returning little
+of its memory after its threads exit. While Redis, NATS or the RPC endpoint is unreachable,
+commands wait and more of them run at once, so more arenas fill; the memory stays with the
+process after the backend is back, and each later outage adds a little. `MALLOC_ARENA_MAX=4`
+caps glibc at four arenas. The image does not set it: pass `-e MALLOC_ARENA_MAX=4`, or add it
+to the deployment's environment. Hosts with fewer CPUs have a lower limit and gain less.
+
+Measured with Redis: six 30-second freezes, two minutes apart, 500 clients and 50 broadcasts/s,
+on an 18-CPU host (`--cpus 4` limits CPU time, not the arena limit, which was 144). RSS in MiB
+60 s after each freeze ends; median and range of 3 runs unset, both runs with the cap; arenas
+holding more than 256 KiB at the end, the main one included:
+
+| `MALLOC_ARENA_MAX` | before | after the first freeze | after the sixth | freezes 4 to 6 add | arenas |
+|---|---|---|---|---|---|
+| unset | 23.9 (23.5-24.6) | 36.0 (35.2-36.1) | 44.4 (43.6-44.5) | +2.9 (2.9-3.5) | 17-22 of 144 |
+| `4` | 21.7, 22.0 | 28.7, 28.8 | 31.5, 31.6 | +0.5, +0.7 | 4 |
+
+Under steady load (1,900 clients, 500 broadcasts/s, 3 minutes, 5 runs each) total CPU and
+latency stay within run-to-run range, and the run ends with less memory:
+
+| `MALLOC_ARENA_MAX` | total cores | p50 | p99 | RSS at the end |
+|---|---|---|---|---|
+| unset | 0.601 (0.588-0.608) | 0.39 ms (0.39-0.41) | 0.78 ms (0.74-0.81) | 37.9 MiB (37.5-38.9) |
+| `4` | 0.601 (0.588-0.611) | 0.41 ms (0.39-0.41) | 0.78 ms (0.74-0.78) | 35.7 MiB (35.5-36.5) |
+
 ## Presence and the broker
 
 Presence (Action Cable's `join`, `leave` and `presence` commands, Pusher presence channels and

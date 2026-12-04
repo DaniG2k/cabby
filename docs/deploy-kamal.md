@@ -78,6 +78,9 @@ The log has a line like `Accept broadcast requests at http://…:8090/_broadcast
   instead, set it to `http,redisx,redis` and add `CABBY_REDIS_URL`. A `CABBY_*` override of an
   image default logs no warning.
 - The image is public: no `docker login` is needed on your hosts.
+- If Redis or the app can be unreachable for a while, add `MALLOC_ARENA_MAX: "4"` under
+  `env: clear:`: Cabby keeps less memory after an outage, and repeated outages add little to it
+  (see [the numbers](configuration.md#memory-after-backend-outages-malloc_arena_max)).
 - `compat/scripts/release.sh` checks this set-up against every release image: with
   `CABBY_SECRET`, `CABBY_HTTP_BROADCAST_PORT=8090` and a broadcast key, an authorized
   `POST /_broadcast` answers 201 on 8090 and 404 on 8080.

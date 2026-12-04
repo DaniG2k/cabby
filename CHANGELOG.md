@@ -10,6 +10,14 @@ Differences from the AnyCable Go server are listed by ID in
 
 ## [Unreleased]
 
+### Added
+
+- The configuration guide and the Kamal guide describe `MALLOC_ARENA_MAX=4` for glibc builds (the
+  image and the `linux-gnu` archives) that see backend outages: across six Redis freezes, RSS
+  after the sixth was 31.5-31.6 MiB with the cap and 44.4 MiB without, and freezes 4 to 6 added
+  0.5-0.7 MiB instead of 2.9 MiB; under steady load total CPU and latency stayed within
+  run-to-run range. The image does not set it.
+
 ### Changed
 
 - **Breaking:** A server listening on `0.0.0.0` (`--host=0.0.0.0`, the Docker image's default,
