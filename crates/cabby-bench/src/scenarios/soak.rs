@@ -1,5 +1,5 @@
-//! `soak` (Cabby addition, no upstream counterpart): a memory-stability run in the
-//! shape of AnyCable issue 265 ("Continuous memory leak"), deviation D-005.
+//! `soak` (Cabby addition, no upstream counterpart): a memory-stability run under
+//! long connection churn, deviation D-005.
 //!
 //! One server runs in RPC mode against the harness's fake RPC application
 //! ([`crate::rpc_server`], `--rpc-latency` per call, default 5 ms) for `--duration`.
@@ -57,14 +57,19 @@
 //!   sets its broker and pub/sub) is reached through the bench's fault proxy
 //!   ([`crate::fault_proxy`]) for freezes and severed connections; a Sentinel set is
 //!   failed over; the fake RPC application goes down or answers 500s; extra clients
-//!   stop reading. Each window reports its losses, the client errors and sessions the
-//!   server closed inside it, the deltas of its server counters, RSS, threads,
-//!   descriptors and tasks (`goroutines_num`) when it started and after its recovery,
-//!   and the p99 delivery latency before, during and after it (`fault_<n>_*`). The
-//!   run passes (`fault_result=pass`, with a one-line `fault_summary`) when every
-//!   window passes and, after the clients left, the threads, descriptors, sockets and
-//!   tasks are back to their baseline (2 each of slack; backend connections a pool
-//!   opened under load are left out, each window checks those).
+//!   stop reading. Each window reports its losses (before the fault's end and
+//!   after it), its recovery time, the client errors and sessions the server closed
+//!   inside it, the deltas of its server counters, RSS, threads, descriptors and
+//!   tasks (`goroutines_num`) when it started, after its recovery and at the end of
+//!   `post` (RSS also every 2 s over `post`), and the p99 delivery latency before,
+//!   during and after it (`fault_<n>_*`). `--rss-control` names the samples CSV of
+//!   a run with the same flags and no fault: the median RSS over each window's
+//!   `post` is then judged against that run's over the same span of the load.
+//!   The run passes (`fault_result=pass`, with a one-line `fault_summary`) when
+//!   every window passes and, after the clients left, the threads, descriptors,
+//!   sockets and tasks are back to their baseline (2 each of slack; backend
+//!   connections a pool opened under load are left out, up to those when the first
+//!   fault started plus 2: each window checks the rest).
 //!
 //! The server's output is searched for panic messages (`server_panics`; with
 //! `--server-log`, the log file): any fails the run.
@@ -73,7 +78,8 @@
 //! duplicate or misrouted delivery, a connection that failed or was refused, an
 //! authentication that did not end as the client asked, a subscription or
 //! broadcast that failed, a session the server closed, no delivery to check while
-//! broadcasting (`-r` above 0), no drain, a panic, or a failed fault window (losses
+//! broadcasting (`-r` above 0), no drain, a panic, a client task still running 30 s
+//! after the load stopped (a history recovery), or a failed fault window (losses
 //! and client errors inside a fault window do not fail the run by themselves), 2
 //! flag error, 130 interrupted (the summary is still printed, with
 //! `interrupted=true`).
@@ -97,7 +103,10 @@ use super::{FlagDef, FlagError, GeneratorMonitor, GeneratorReport, Kind, SUT_FLA
 use crate::cable::{Command, Conn, Route, Sink, SubFlags};
 use crate::cancel::CancelToken;
 use crate::fault_proxy::FaultProxy;
-use crate::faults::{BackendUrl, Fault, FaultKind, WindowReport};
+use crate::faults::{
+    BACKEND_SLACK, BackendUrl, Criteria, Fault, FaultKind, RssReference, WindowReport, median, order_schedule,
+    parse_schedule,
+};
 use crate::gojson;
 use crate::histogram::{Histogram, HistogramSnapshot};
 use crate::net::{self, Target};
@@ -135,6 +144,10 @@ const STALL_RATE: f64 = 20.0;
 const STALL_RCVBUF: u32 = 4096;
 /// Residual threads, descriptors and sockets may exceed the baseline by this much.
 const RESIDUAL_SLACK: u64 = 2;
+/// A fault window samples the server's RSS this often over `post`.
+const RSS_STEP: Duration = Duration::from_secs(2);
+/// How long the client tasks have to finish once the load stopped.
+const CLIENT_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Parsed flags.
 #[derive(Debug, Clone, PartialEq)]
@@ -178,6 +191,10 @@ pub struct RunConfig {
     /// `--fault-settle`: recovery time after a fault, and the span measured before
     /// and after it.
     pub fault_settle: Duration,
+    /// `--max-recovery` and `--p99-floor-ms` ([`Criteria`]).
+    pub criteria: Criteria,
+    /// `--rss-control`: `(elapsed seconds, RSS MiB)` of a run without faults.
+    pub rss_control: Option<Vec<(f64, f64)>>,
 }
 
 const DEFS: &[FlagDef] = &[
@@ -264,6 +281,24 @@ const DEFS: &[FlagDef] = &[
         default: "30s",
         usage: "recovery time after each fault, and the span measured before and after it",
     },
+    FlagDef {
+        name: "max-recovery",
+        kind: Kind::Duration,
+        default: "5s",
+        usage: "after a fault ends, broadcasts may be lost or late for this long",
+    },
+    FlagDef {
+        name: "p99-floor-ms",
+        kind: Kind::Float,
+        default: "0",
+        usage: "stop-reading fails on the p99 only when it doubled and grew by this many ms",
+    },
+    FlagDef {
+        name: "rss-control",
+        kind: Kind::Str,
+        default: "",
+        usage: "samples CSV of a run without faults: RSS after each fault is judged against it",
+    },
     SUT_FLAGS[0],
     SUT_FLAGS[1],
 ];
@@ -302,10 +337,16 @@ pub fn parse_flags(args: &[String], stderr: &mut dyn Write) -> Result<RunConfig,
         "" => None,
         url => Some(BackendUrl::parse(url).map_err(&mut usage)?),
     };
+    let (grace, fault_settle) = (d("grace", Duration::from_secs(1)), d("fault-settle", Duration::from_secs(30)));
     let faults = match p.string("fault-schedule").as_str() {
         "" => Vec::new(),
-        spec => crate::faults::parse_schedule(spec, backend.as_ref().map(|b| b.backend)).map_err(&mut usage)?,
+        spec => {
+            let mut faults = parse_schedule(spec, backend.as_ref().map(|b| b.backend)).map_err(&mut usage)?;
+            order_schedule(&mut faults, grace, fault_settle).map_err(&mut usage)?;
+            faults
+        }
     };
+    let rss_control = optional_path(p.string("rss-control")).map(|p| read_rss_control(&p)).transpose()?;
     let cfg = RunConfig {
         c: usize::try_from(p.int("c", 200)).unwrap_or(0),
         big_s: usize::try_from(p.int("S", 100)).unwrap_or(0),
@@ -324,7 +365,7 @@ pub fn parse_flags(args: &[String], stderr: &mut dyn Write) -> Result<RunConfig,
         pause_max: d("pause-max", Duration::from_secs(5)),
         navigations: u64::try_from(p.int("navigations", 2)).unwrap_or(0),
         clean_close: p.float("clean-close", 0.5),
-        grace: d("grace", Duration::from_secs(1)),
+        grace,
         ramp: d("ramp", Duration::from_secs(10)),
         drain_timeout: d("drain-timeout", Duration::from_secs(120)),
         settle: d("settle", Duration::from_secs(30)),
@@ -336,7 +377,12 @@ pub fn parse_flags(args: &[String], stderr: &mut dyn Write) -> Result<RunConfig,
         history_share: p.float("history-share", 0.0),
         backend,
         faults,
-        fault_settle: d("fault-settle", Duration::from_secs(30)),
+        fault_settle,
+        criteria: Criteria {
+            max_recovery: d("max-recovery", Duration::from_secs(5)),
+            p99_floor_ms: p.float("p99-floor-ms", 0.0),
+        },
+        rss_control,
     };
     let unit = |v: f64| (0.0..=1.0).contains(&v);
     let problem = if cfg.c == 0 || cfg.big_s == 0 || cfg.s == 0 {
@@ -357,6 +403,8 @@ pub fn parse_flags(args: &[String], stderr: &mut dyn Write) -> Result<RunConfig,
         Some("every fault must end at least two --fault-settle before the end of --duration")
     } else if !cfg.faults.is_empty() && cfg.fault_settle.is_zero() {
         Some("--fault-settle must be > 0")
+    } else if !(cfg.criteria.p99_floor_ms >= 0.0 && cfg.criteria.p99_floor_ms.is_finite()) {
+        Some("--p99-floor-ms must be >= 0")
     } else {
         None
     };
@@ -365,6 +413,30 @@ pub fn parse_flags(args: &[String], stderr: &mut dyn Write) -> Result<RunConfig,
         return Err(m.into());
     }
     Ok(cfg)
+}
+
+/// The `(elapsed seconds, RSS MiB)` columns of a samples CSV (`--samples-out`).
+fn read_rss_control(path: &std::path::Path) -> Result<Vec<(f64, f64)>, String> {
+    let bad = |why: String| format!("--rss-control {}: {why}", path.display());
+    let text = std::fs::read_to_string(path).map_err(|e| bad(e.to_string()))?;
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap_or_default().split(',').collect();
+    let column = |name: &str| header.iter().position(|h| *h == name).ok_or_else(|| bad(format!("no {name} column")));
+    let (t, rss) = (column("elapsed_s")?, column("rss_mb")?);
+    lines
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let fields: Vec<&str> = l.split(',').collect();
+            let num = |i: usize| fields.get(i).and_then(|v| v.parse::<f64>().ok());
+            num(t).zip(num(rss)).ok_or_else(|| bad(format!("unreadable row {l:?}")))
+        })
+        .collect()
+}
+
+/// The median RSS of `control` between `from` and `to` (seconds of the load).
+fn control_rss(control: &[(f64, f64)], from: Duration, to: Duration) -> Option<f64> {
+    let span = from.as_secs_f64()..=to.as_secs_f64();
+    median(control.iter().filter(|(t, _)| span.contains(t)).map(|(_, rss)| *rss).collect())
 }
 
 // ------------------------------------------------------------------ shared state
@@ -408,6 +480,9 @@ struct Stats {
     history_failures: AtomicU64,
     /// Broadcasts a history subscription expected and did not get, history included.
     history_missing: AtomicU64,
+    /// Client tasks still running [`CLIENT_STOP_TIMEOUT`] after the load stopped
+    /// (history recoveries): what they would have checked is unknown.
+    clients_unfinished: AtomicU64,
     live_sessions: AtomicI64,
     live_subscriptions: AtomicI64,
     first_error: Mutex<Option<String>>,
@@ -423,18 +498,17 @@ fn get(c: &AtomicU64) -> u64 {
 
 impl Stats {
     fn error(&self, e: String) {
-        let mut first = self.first_error.lock().unwrap_or_else(|e| e.into_inner());
-        if first.is_none() {
-            *first = Some(e);
-        }
+        set_once(&self.first_error, e);
     }
 
     /// The counters of what must not happen: a delivery missing, duplicated or
     /// misrouted, a connection, authentication, subscription or broadcast that did
     /// not go as expected, a session the server closed (outside fault windows), a
-    /// history subscription that did not recover everything.
-    fn error_counters(&self) -> [&AtomicU64; 11] {
+    /// history subscription that did not recover everything, a client task that did
+    /// not finish.
+    fn error_counters(&self) -> [&AtomicU64; 12] {
         [
+            &self.clients_unfinished,
             &self.history_missing,
             &self.history_failures,
             &self.messages_missing,
@@ -474,7 +548,7 @@ struct PublicationLog {
 
 impl PublicationLog {
     fn push(&self, stream: usize, p: Publication) {
-        let mut q = self.streams[stream].lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = lock(&self.streams[stream]);
         q.push_back(p);
         let oldest = p.start.saturating_sub(self.horizon_ns);
         while q.front().is_some_and(|f| f.start < oldest) {
@@ -485,11 +559,21 @@ impl PublicationLog {
     /// The broadcasts on `stream` that started at `lo` or later and completed at
     /// `hi` or earlier.
     fn window(&self, stream: usize, lo: u64, hi: u64) -> Vec<Publication> {
-        let q = self.streams[stream].lock().unwrap_or_else(|e| e.into_inner());
+        let q = lock(&self.streams[stream]);
         let a = q.partition_point(|p| p.start < lo);
         let b = q.partition_point(|p| p.end <= hi);
         q.range(a..b.max(a)).copied().collect()
     }
+}
+
+/// The broadcast endpoint's body: `data` to `stream`.
+fn broadcast_body(stream: &str, data: &str) -> String {
+    let mut body = String::from("{\"stream\":");
+    gojson::push_str(&mut body, stream);
+    body.push_str(",\"data\":");
+    gojson::push_str(&mut body, data);
+    body.push('}');
+    body
 }
 
 fn stream_name(i: usize) -> String {
@@ -555,10 +639,17 @@ struct FaultWindow {
     fault: Fault,
     /// [`Fault::tolerance`].
     tolerance: (u64, u64),
+    /// [`Fault::end`].
+    end: u64,
     /// [`Fault::phases`]: `pre`, `during`, `post`.
     phases: [(u64, u64); 3],
-    /// Broadcasts to regular subscriptions that went missing inside the window.
-    missing: AtomicU64,
+    /// Broadcasts to regular subscriptions that went missing inside the window,
+    /// POSTed before the fault's end and after it.
+    missing_during: AtomicU64,
+    missing_after_clear: AtomicU64,
+    /// The POST of the last broadcast after the fault's end that a live subscriber
+    /// got more than `--grace` late or not at all (0: none).
+    last_late: AtomicU64,
     /// Sessions of regular clients that the server closed inside the window.
     server_closed: AtomicU64,
     /// Failed connections, subscriptions and broadcasts inside the window.
@@ -566,9 +657,13 @@ struct FaultWindow {
     first_error: Mutex<Option<String>>,
     /// Delivery latency of the regular clients in each phase.
     latency: [Histogram; 3],
-    /// Taken when the fault started and when its recovery ended.
+    /// Taken when the fault started, when its recovery ended and at the end of
+    /// `post`.
     pre: Mutex<Option<Snapshot>>,
     post: Mutex<Option<Snapshot>>,
+    end_of_post: Mutex<Option<Snapshot>>,
+    /// RSS (MiB) every [`RSS_STEP`] over `post`.
+    post_rss: Mutex<Vec<f64>>,
     apply_error: Mutex<Option<String>>,
     /// `stop-reading`: the stalled clients and how many the server closed.
     stalled: Mutex<Option<(u64, u64)>>,
@@ -578,8 +673,12 @@ fn ns(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn set_once(slot: &Mutex<Option<String>>, e: String) {
-    slot.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+    lock(slot).get_or_insert(e);
 }
 
 impl FaultWindow {
@@ -589,14 +688,19 @@ impl FaultWindow {
         Self {
             fault,
             tolerance: (at(lo), at(hi)),
+            end: at(fault.end()),
             phases: fault.phases(cfg.fault_settle).map(|(a, b)| (at(a), at(b))),
-            missing: AtomicU64::new(0),
+            missing_during: AtomicU64::new(0),
+            missing_after_clear: AtomicU64::new(0),
+            last_late: AtomicU64::new(0),
             server_closed: AtomicU64::new(0),
             client_errors: AtomicU64::new(0),
             first_error: Mutex::new(None),
             latency: [Histogram::new(), Histogram::new(), Histogram::new()],
             pre: Mutex::new(None),
             post: Mutex::new(None),
+            end_of_post: Mutex::new(None),
+            post_rss: Mutex::new(Vec::new()),
             apply_error: Mutex::new(None),
             stalled: Mutex::new(None),
         }
@@ -606,34 +710,60 @@ impl FaultWindow {
         (self.tolerance.0..self.tolerance.1).contains(&t)
     }
 
+    /// Whether a broadcast POSTed at `t` falls after the fault's end, inside the
+    /// window: one that arrives late or not at all then delays the recovery.
+    fn after_clear(&self, t: u64) -> bool {
+        (self.end..self.tolerance.1).contains(&t)
+    }
+
+    /// A broadcast POSTed at `t` that a live subscriber got late or not at all.
+    fn late(&self, t: u64) {
+        if self.after_clear(t) {
+            self.last_late.fetch_max(t, Ordering::Relaxed);
+        }
+    }
+
+    /// The `pre`, `post` and end-of-`post` snapshots.
+    fn snapshots(&self) -> [(&'static str, Option<Snapshot>); 3] {
+        [("pre", &self.pre), ("post", &self.post), ("end", &self.end_of_post)].map(|(k, m)| (k, lock(m).clone()))
+    }
+
     fn p99_ms(&self, phase: usize) -> Option<f64> {
         let snap = self.latency[phase].snapshot();
         (snap.count > 0).then(|| ms(snap.quantile(0.99)))
     }
 
-    /// What the window measured, for [`WindowReport::failures`].
-    fn report(&self) -> WindowReport {
-        let pre = self.pre.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
-        let post = self.post.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let apply_error = self.apply_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    /// What the window measured, for [`WindowReport::failures`]; `control` is the
+    /// `--rss-control` run and `first_repeat` the median RSS over `post` of the
+    /// first window with the same fault.
+    fn report(&self, settle: Duration, control: Option<&[(f64, f64)]>, first_repeat: Option<f64>) -> WindowReport {
+        let [(_, pre), (_, post), (_, end)] = self.snapshots();
+        let apply_error = lock(&self.apply_error).clone();
+        let metric = |s: &Option<Snapshot>, c: &str| s.as_ref().and_then(|s| s.metric(c));
+        let rss_post_median_mb = median(lock(&self.post_rss).clone());
+        let (from, to) = self.fault.phases(settle)[2];
         WindowReport {
-            apply_error: apply_error.or_else(|| post.is_none().then(|| "the window did not complete".to_owned())),
+            apply_error: apply_error.or_else(|| end.is_none().then(|| "the window did not complete".to_owned())),
             counter_deltas: self
                 .fault
                 .counters()
                 .iter()
-                .map(|&c| {
-                    let delta = post.as_ref().and_then(|p| p.metric(c)).map(|v| v - pre.metric(c).unwrap_or(0.0));
-                    (c, delta)
-                })
+                .map(|&c| (c, metric(&end, c).zip(metric(&pre, c)).map(|(e, p)| e - p)))
                 .collect(),
-            rss_pre_mb: mib(pre.resources.rss_bytes),
+            missing_during: get(&self.missing_during),
+            missing_after_clear: get(&self.missing_after_clear),
+            recovery: Duration::from_nanos(self.last_late.load(Ordering::Relaxed).saturating_sub(self.end)),
+            rss_pre_mb: pre.as_ref().map_or(0.0, |p| mib(p.resources.rss_bytes)),
             rss_post_mb: post.as_ref().map_or(0.0, |p| mib(p.resources.rss_bytes)),
+            rss_post_median_mb,
+            rss_reference: control.map_or(RssReference::Pre, |c| RssReference::Control(control_rss(c, from, to))),
+            rss_first_repeat_mb: first_repeat.filter(|_| control.is_some()),
+            tasks: metric(&pre, "goroutines_num").zip(metric(&end, "goroutines_num")),
             server_closed: get(&self.server_closed),
             p99_pre_ms: self.p99_ms(0),
             p99_during_ms: self.p99_ms(1),
-            stalled: *self.stalled.lock().unwrap_or_else(|e| e.into_inner()),
-            backend_connections: pre.backend.zip(post.as_ref().and_then(|p| p.backend)),
+            stalled: *lock(&self.stalled),
+            backend_connections: pre.and_then(|p| p.backend).zip(post.and_then(|p| p.backend)),
         }
     }
 }
@@ -686,7 +816,7 @@ impl Shared {
             return;
         };
         let now = now_ns();
-        let fresh = sub.seqs.lock().unwrap_or_else(|e| e.into_inner()).insert(seq);
+        let fresh = lock(&sub.seqs).insert(seq);
         if !fresh && !sub.history {
             inc(&self.stats.messages_duplicate);
         }
@@ -699,6 +829,9 @@ impl Shared {
             for w in &self.windows {
                 if let Some(i) = w.phases.iter().position(|(a, b)| (*a..*b).contains(&now)) {
                     w.latency[i].record(latency);
+                }
+                if latency > self.cfg.grace {
+                    w.late(sent);
                 }
             }
         }
@@ -713,7 +846,7 @@ impl Shared {
             return;
         }
         let expected = self.log.window(sub.stream, lo, hi);
-        let got = sub.state.seqs.lock().unwrap_or_else(|e| e.into_inner());
+        let got = lock(&sub.state.seqs);
         let missing: Vec<&Publication> = expected.iter().filter(|p| !got.contains(&p.seq)).collect();
         let n = expected.len() as u64;
         self.stats.deliveries_expected.fetch_add(n, Ordering::Relaxed);
@@ -723,7 +856,11 @@ impl Shared {
             // what was broadcast inside a fault window.
             match self.window_at(p.start) {
                 _ if sub.state.history => inc(&self.stats.history_missing),
-                Some(w) => inc(&w.missing),
+                Some(w) if w.after_clear(p.start) => {
+                    inc(&w.missing_after_clear);
+                    w.late(p.start);
+                }
+                Some(w) => inc(&w.missing_during),
                 None => inc(&self.stats.messages_missing),
             }
         }
@@ -1029,12 +1166,7 @@ impl Shared {
             let stream = rng.below(self.cfg.big_s as u64) as usize;
             let name = stream_name(stream);
             let start = now_ns();
-            let mut body = String::from("{\"stream\":");
-            gojson::push_str(&mut body, &name);
-            body.push_str(",\"data\":");
-            gojson::push_str(&mut body, &format!("{name}|{seq}|{start}"));
-            body.push('}');
-            if poster.post(body).await {
+            if poster.post(broadcast_body(&name, &format!("{name}|{seq}|{start}"))).await {
                 self.log.push(stream, Publication { seq, start, end: now_ns() });
                 inc(&self.stats.publications_ok);
             } else {
@@ -1097,15 +1229,17 @@ struct Stall {
 }
 
 impl Shared {
-    /// Opens `n` clients subscribed to [`STALL_STREAM`] with a small receive buffer;
-    /// they read nothing after the confirmation. Returns those that subscribed, and
-    /// the first error.
-    async fn open_stalled(&self, n: usize, port: u16) -> (Vec<net::Ws>, Option<String>) {
+    /// Opens `n` clients subscribed to [`STALL_STREAM`] with a small receive buffer,
+    /// their starts spread over `ramp`; they read nothing after the confirmation.
+    /// Returns those that subscribed, and the first error.
+    async fn open_stalled(&self, n: usize, port: u16, ramp: Duration) -> (Vec<net::Ws>, Option<String>) {
         let identifier = channel_identifier(STALL_STREAM);
         let tasks: Vec<_> = (0..n)
             .map(|i| {
                 let (url, identifier) = (format!("{}?bench_sid=soak-stall-{i}", self.url), identifier.clone());
+                let delay = ramp.mul_f64(i as f64 / n as f64);
                 rt().spawn(async move {
+                    tokio::time::sleep(delay).await;
                     let (stream, _) =
                         super::slow::tcp(port, STALL_RCVBUF).await.map_err(|e| format!("connect: {e}"))?;
                     tokio::time::timeout(DIAL_TIMEOUT, super::slow::subscribe_ws(stream, &url, &identifier))
@@ -1138,12 +1272,7 @@ impl Shared {
                 () = stop.cancelled() => return,
                 _ = ticks.tick() => {}
             }
-            let mut body = String::from("{\"stream\":");
-            gojson::push_str(&mut body, STALL_STREAM);
-            body.push_str(",\"data\":");
-            gojson::push_str(&mut body, &super::slow::filler(seq, STALL_PAYLOAD));
-            body.push('}');
-            poster.post(body).await;
+            poster.post(broadcast_body(STALL_STREAM, &super::slow::filler(seq, STALL_PAYLOAD))).await;
         }
     }
 }
@@ -1178,25 +1307,43 @@ impl FaultTargets {
     }
 
     /// Runs window `i` on the load's clock (`start`): at the fault's start takes the
-    /// `pre` snapshot and applies the fault, at its end clears it, and when its
-    /// recovery ended takes the `post` snapshot. Returns early on `stop`, clearing
-    /// an applied fault first.
+    /// `pre` snapshot and applies the fault, at its end clears it, when its recovery
+    /// ended takes the `post` snapshot, then samples the RSS every [`RSS_STEP`] over
+    /// `post` and takes the last snapshot at its end. Returns early on `stop`,
+    /// clearing an applied fault first.
     fn run(&self, i: usize, start: Instant, stop: &CancelToken) {
         let w = &self.shared.windows[i];
         let until = |d: Duration| stop.sleep((start + d).saturating_duration_since(Instant::now()));
+        let snapshot = || Snapshot::take(&self.server, self.proxy.as_ref());
         if !until(w.fault.at) {
             return;
         }
-        *w.pre.lock().unwrap_or_else(|e| e.into_inner()) = Some(Snapshot::take(&self.server, self.proxy.as_ref()));
+        *lock(&w.pre) = Some(snapshot());
         let stall = self.apply(&w.fault).unwrap_or_else(|e| {
             set_once(&w.apply_error, e);
             None
         });
         let in_time = until(w.fault.end());
         self.clear(w, stall);
-        if in_time && until(w.fault.end() + self.shared.cfg.fault_settle) {
-            *w.post.lock().unwrap_or_else(|e| e.into_inner()) = Some(Snapshot::take(&self.server, self.proxy.as_ref()));
+        let [_, _, (mut at, measured)] = w.fault.phases(self.shared.cfg.fault_settle);
+        if !(in_time && until(at)) {
+            return;
         }
+        let sample_rss = || {
+            if let Ok(r) = self.server.resources() {
+                lock(&w.post_rss).push(mib(r.rss_bytes));
+            }
+        };
+        *lock(&w.post) = Some(snapshot());
+        sample_rss();
+        while at < measured {
+            at = (at + RSS_STEP).min(measured);
+            if !until(at) {
+                return;
+            }
+            sample_rss();
+        }
+        *lock(&w.end_of_post) = Some(snapshot());
     }
 
     fn apply(&self, f: &Fault) -> Result<Option<Stall>, String> {
@@ -1219,7 +1366,8 @@ impl FaultTargets {
             FaultKind::Rpc5xx(share) => self.rpc.set_error_share(share),
             FaultKind::StopReading(share) => {
                 let n = ((share * self.shared.cfg.c as f64).ceil() as usize).max(1);
-                let (clients, error) = block_on(self.shared.open_stalled(n, self.server.port()));
+                let ramp = (f.length / 4).min(self.shared.cfg.ramp);
+                let (clients, error) = block_on(self.shared.open_stalled(n, self.server.port(), ramp));
                 if clients.len() < n {
                     return Err(format!(
                         "{} of {n} clients that stop reading subscribed: {}",
@@ -1255,7 +1403,7 @@ impl FaultTargets {
                     }
                     closed
                 });
-                *w.stalled.lock().unwrap_or_else(|e| e.into_inner()) = Some((total, closed));
+                *lock(&w.stalled) = Some((total, closed));
             }
         }
     }
@@ -1341,11 +1489,11 @@ impl Sampler {
             harness_subscriptions: st.live_subscriptions.load(Ordering::Relaxed),
             publications: get(&st.publications_ok),
         };
-        if let Some(w) = self.csv.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(w) = lock(&self.csv).as_mut() {
             let _ = writeln!(w, "{}", s.csv_row());
             let _ = w.flush();
         }
-        self.samples.lock().unwrap_or_else(|e| e.into_inner()).push(s.clone());
+        lock(&self.samples).push(s.clone());
         s
     }
 
@@ -1371,7 +1519,7 @@ impl Sampler {
     }
 
     fn all(&self) -> Vec<Sample> {
-        self.samples.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        lock(&self.samples).clone()
     }
 }
 
@@ -1555,11 +1703,21 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
     let end_sample = sampler.take("end");
     ui.log(stderr, "load done: stopping clients...");
     load_stop.cancel();
-    block_on(async move {
-        for t in tasks {
-            let _ = tokio::time::timeout(Duration::from_secs(30), t).await;
+    let unfinished = block_on(async move {
+        let deadline = tokio::time::Instant::now() + CLIENT_STOP_TIMEOUT;
+        let mut unfinished = 0;
+        for mut t in tasks {
+            if tokio::time::timeout_at(deadline, &mut t).await.is_err() {
+                t.abort();
+                unfinished += 1;
+            }
         }
+        unfinished
     });
+    if unfinished > 0 {
+        shared.stats.clients_unfinished.store(unfinished, Ordering::Relaxed);
+        shared.stats.error(format!("{unfinished} client tasks still running {CLIENT_STOP_TIMEOUT:?} after the load"));
+    }
     let stopped = Instant::now();
     let generator = generator.finish();
 
@@ -1737,6 +1895,7 @@ impl Summary {
             ("history_retries", &st.history_retries),
             ("history_failures", &st.history_failures),
             ("history_missing", &st.history_missing),
+            ("clients_unfinished", &st.clients_unfinished),
         ] {
             kv(k, get(c).to_string());
         }
@@ -1746,7 +1905,7 @@ impl Summary {
             kv(&format!("latency_{label}_ms"), format!("{:.2}", ms(lat.quantile(q))));
         }
         kv("latency_max_ms", format!("{:.2}", ms(lat.max)));
-        if let Some(e) = st.first_error.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(e) = lock(&st.first_error).as_ref() {
             kv("first_error", e.replace('\n', " "));
         }
         if in_load.len() <= MAX_INLINE_SAMPLES {
@@ -1772,29 +1931,35 @@ impl Summary {
 /// The `fault_<n>_*` lines of every window, then `fault_result` and
 /// `fault_summary`; whether the faults failed the run.
 fn write_faults(out: &mut String, shared: &Shared, m: &Measured) -> bool {
+    let cfg = &shared.cfg;
     let mut kv = |k: &str, v: String| out.push_str(&format!("{k}={v}\n"));
     let opt = |v: Option<f64>| v.map_or_else(|| "nan".to_owned(), |v| format!("{v:.2}"));
     let mut failures = Vec::new();
     let mut digest = Vec::new();
+    // The median RSS over `post` of the first window of each fault.
+    let mut first_of_kind: Vec<(String, Option<f64>)> = Vec::new();
     for (i, w) in shared.windows.iter().enumerate() {
         let n = format!("fault_{}", i + 1);
-        let r = w.report();
         let label = w.fault.label();
+        let kind = w.fault.kind_label();
+        let first_repeat = first_of_kind.iter().find(|(k, _)| *k == kind).and_then(|(_, rss)| *rss);
+        let r = w.report(cfg.fault_settle, cfg.rss_control.as_deref(), first_repeat);
+        if first_of_kind.iter().all(|(k, _)| *k != kind) {
+            first_of_kind.push((kind, r.rss_post_median_mb));
+        }
         kv(&n, label.clone());
-        kv(&format!("{n}_missing"), get(&w.missing).to_string());
+        kv(&format!("{n}_missing_during"), r.missing_during.to_string());
+        kv(&format!("{n}_missing_after_clear"), r.missing_after_clear.to_string());
+        kv(&format!("{n}_recovery_ms"), r.recovery.as_millis().to_string());
         kv(&format!("{n}_server_closed"), get(&w.server_closed).to_string());
         kv(&format!("{n}_client_errors"), get(&w.client_errors).to_string());
-        if let Some(e) = w.first_error.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(e) = lock(&w.first_error).as_ref() {
             kv(&format!("{n}_first_error"), e.replace('\n', " "));
         }
         for (c, d) in &r.counter_deltas {
             kv(&format!("{n}_delta_{c}"), d.map_or_else(|| "unknown".to_owned(), |d| format!("{d:.0}")));
         }
-        let snaps = [
-            ("pre", w.pre.lock().unwrap_or_else(|e| e.into_inner()).clone()),
-            ("post", w.post.lock().unwrap_or_else(|e| e.into_inner()).clone()),
-        ];
-        for (phase, snap) in &snaps {
+        for (phase, snap) in w.snapshots() {
             let Some(snap) = snap else { continue };
             kv(&format!("{n}_{phase}_rss_mb"), format!("{:.1}", mib(snap.resources.rss_bytes)));
             kv(&format!("{n}_{phase}_threads"), snap.resources.threads.to_string());
@@ -1804,6 +1969,14 @@ fn write_faults(out: &mut String, shared: &Shared, m: &Measured) -> bool {
                 kv(&format!("{n}_{phase}_backend_connections"), b.to_string());
             }
         }
+        kv(&format!("{n}_rss_post_median_mb"), opt(r.rss_post_median_mb));
+        match r.rss_reference {
+            RssReference::Pre => kv(&format!("{n}_rss_reference"), "pre".to_owned()),
+            RssReference::Control(c) => {
+                kv(&format!("{n}_rss_reference"), "control".to_owned());
+                kv(&format!("{n}_rss_control_mb"), opt(c));
+            }
+        }
         for (phase, k) in ["pre", "during", "post"].iter().enumerate() {
             kv(&format!("{n}_p99_{k}_ms"), opt(w.p99_ms(phase)));
         }
@@ -1811,7 +1984,7 @@ fn write_faults(out: &mut String, shared: &Shared, m: &Measured) -> bool {
             kv(&format!("{n}_stalled_clients"), total.to_string());
             kv(&format!("{n}_stalled_closed_by_server"), closed.to_string());
         }
-        let window_failures = r.failures(&w.fault);
+        let window_failures = r.failures(&w.fault, &cfg.criteria);
         kv(&format!("{n}_result"), if window_failures.is_empty() { "pass" } else { "fail" }.to_owned());
         if !window_failures.is_empty() {
             kv(&format!("{n}_failures"), window_failures.join("; "));
@@ -1822,9 +1995,11 @@ fn write_faults(out: &mut String, shared: &Shared, m: &Measured) -> bool {
             .filter_map(|(c, d)| d.filter(|d| *d > 0.0).map(|d| format!("{c}+{d:.0}")))
             .collect();
         digest.push(format!(
-            "{label} {} (missing {}, closed {}, errors {}, {}, rss {:.1}->{:.1} MiB, p99 {}/{}/{} ms)",
+            "{label} {} (missing {}+{}, recovery {} ms, closed {}, errors {}, {}, rss {:.1}->{:.1} MiB, p99 {}/{}/{} ms)",
             if window_failures.is_empty() { "pass" } else { "FAIL" },
-            get(&w.missing),
+            r.missing_during,
+            r.missing_after_clear,
+            r.recovery.as_millis(),
             get(&w.server_closed),
             get(&w.client_errors),
             if moved.is_empty() { "no counter moved".to_owned() } else { moved.join(" ") },
@@ -1837,16 +2012,29 @@ fn write_faults(out: &mut String, shared: &Shared, m: &Measured) -> bool {
         failures.extend(window_failures.into_iter().map(|f| format!("{label}: {f}")));
     }
     // A backend pool that grew under load is judged per window (connections when
-    // a fault started and after its recovery), not against the idle baseline.
+    // a fault started and after its recovery), not against the idle baseline; the
+    // residual may keep what the pool held when the first fault started, plus
+    // BACKEND_SLACK.
     let (b, a) = (m.baseline.server, m.residual.server);
-    let pooled = m.backend_connections.map_or(0, |(before, after)| after.saturating_sub(before));
+    if cfg.backend.as_ref().is_some_and(|u| !u.proxied()) {
+        kv("backend_proxy", "none (redis+sentinel is reached directly: backend connections are not counted)".into());
+    }
+    let first_pre = shared.windows.first().and_then(|w| lock(&w.pre).as_ref().and_then(|s| s.backend));
+    let mut pooled = 0;
     if let Some((before, after)) = m.backend_connections {
         kv("baseline_backend_connections", before.to_string());
         kv("residual_backend_connections", after.to_string());
+        let cap = first_pre.map_or(before, |p| p + BACKEND_SLACK);
+        if after > cap {
+            failures.push(format!(
+                "{after} backend connections after the clients left, more than the {cap} when the first fault started (with {BACKEND_SLACK} of slack)"
+            ));
+        }
+        pooled = after.min(cap).saturating_sub(before);
     }
     let after = ProcessResources {
-        open_fds: a.open_fds - pooled.min(a.open_fds),
-        sockets: a.sockets - pooled.min(a.sockets),
+        open_fds: a.open_fds.saturating_sub(pooled),
+        sockets: a.sockets.saturating_sub(pooled),
         ..a
     };
     if !(crate::resources::Residual { baseline: b, after }).returned_to_baseline(RESIDUAL_SLACK) {
@@ -1920,33 +2108,107 @@ mod tests {
         );
         assert!(parse_flags(&args(&["--fault-schedule=redis-freeze@60s+30s"]), &mut err).is_err(), "no backend");
         assert!(parse_flags(&args(&["--history-share=2"]), &mut err).is_err());
+        let overlapping = ["--duration=10m", "--warmup=30s", "--fault-schedule=rpc-down@60s+30s,rpc-5xx=5%@2m+10s"];
+        let e = parse_flags(&args(&overlapping), &mut err).expect_err("the second starts in the first's post");
+        assert!(e.contains("before the window of rpc-down"), "{e}");
+        assert!(parse_flags(&args(&["--p99-floor-ms=-1"]), &mut err).is_err());
+        let cfg = parse_flags(&args(&["--max-recovery=8s", "--p99-floor-ms=5"]), &mut err).expect("parsed");
+        assert_eq!(Criteria { max_recovery: Duration::from_secs(8), p99_floor_ms: 5.0 }, cfg.criteria);
+    }
+
+    #[test]
+    fn rss_controls() {
+        let path = std::env::temp_dir().join(format!("cabby-soak-control-{}.csv", std::process::id()));
+        let row = |t: f64, rss: f64| {
+            Sample {
+                elapsed: Duration::from_secs_f64(t),
+                phase: "load",
+                server: ProcessResources { rss_bytes: (rss * (1u64 << 20) as f64) as u64, ..Default::default() },
+                ..Default::default()
+            }
+            .csv_row()
+        };
+        let rows: Vec<String> = [(0.0, 10.0), (110.0, 40.0), (120.0, 42.0), (130.0, 60.0), (150.0, 99.0)]
+            .iter()
+            .map(|(t, rss)| row(*t, *rss))
+            .collect();
+        std::fs::write(&path, format!("{}\n{}\n", Sample::csv_header(), rows.join("\n"))).expect("written");
+        let control = read_rss_control(&path).expect("read");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(5, control.len());
+        let secs = Duration::from_secs;
+        assert_eq!(Some(42.0), control_rss(&control, secs(110), secs(140)));
+        assert_eq!(None, control_rss(&control, secs(10), secs(100)));
+        let missing = read_rss_control(std::path::Path::new("/nonexistent/control.csv")).expect_err("no file");
+        assert!(missing.starts_with("--rss-control /nonexistent/control.csv"), "{missing}");
+    }
+
+    /// A run with one stream and `rpc-down@60s+20s` on a load that started at 0.
+    fn one_fault() -> Shared {
+        let cfg = parse_flags(
+            &["--duration=10m", "--warmup=30s", "--fault-schedule=rpc-down@60s+20s"].map(String::from),
+            &mut Vec::new(),
+        )
+        .expect("parsed");
+        Shared {
+            url: String::new(),
+            stats: Stats::default(),
+            log: PublicationLog { streams: vec![Mutex::new(VecDeque::new())], horizon_ns: u64::MAX },
+            latency: Histogram::new(),
+            windows: vec![FaultWindow::new(cfg.faults[0], &cfg, 0)],
+            cfg,
+        }
+    }
+
+    fn s(secs: u64) -> u64 {
+        ns(Duration::from_secs(secs))
     }
 
     /// Losses and client errors inside a fault window count against it; outside,
     /// against the run.
     #[test]
     fn errors_are_attributed_to_windows() {
-        let cfg = parse_flags(
-            &["--duration=10m", "--warmup=30s", "--fault-schedule=rpc-down@60s+20s"].map(String::from),
-            &mut Vec::new(),
-        )
-        .expect("parsed");
-        let w = FaultWindow::new(cfg.faults[0], &cfg, 0);
-        let shared = Shared {
-            url: String::new(),
-            stats: Stats::default(),
-            log: PublicationLog { streams: vec![Mutex::new(VecDeque::new())], horizon_ns: u64::MAX },
-            latency: Histogram::new(),
-            windows: vec![w],
-            cfg,
-        };
-        let s = |secs: u64| ns(Duration::from_secs(secs));
+        let shared = one_fault();
         shared.client_error(&shared.stats.connect_errors, s(70), "in".into());
         shared.client_error(&shared.stats.connect_errors, s(200), "out".into());
         assert_eq!((1, 1), (get(&shared.windows[0].client_errors), get(&shared.stats.connect_errors)));
         assert!(shared.window_at(s(59)).is_some(), "the grace before the start");
         assert!(shared.window_at(s(109)).is_some(), "the settle after the end");
         assert!(shared.window_at(s(110)).is_none());
+    }
+
+    /// Losses before the fault's end and after it are counted apart; those after
+    /// it, and late deliveries, set the recovery time.
+    #[test]
+    fn losses_after_the_clear_set_the_recovery() {
+        let shared = one_fault();
+        for (seq, start) in [(1, 70), (2, 85), (3, 95)] {
+            shared.log.push(0, Publication { seq, start: s(start), end: s(start) + 1 });
+        }
+        let state = Arc::new(SubState {
+            stream: stream_name(0),
+            seqs: Mutex::new(HashSet::from([3])),
+            history: false,
+            replaying: AtomicBool::new(false),
+        });
+        let sub = ActiveSub {
+            stream: 0,
+            identifier: String::new(),
+            state,
+            flags: SubFlags::new(),
+            confirmed_ns: 0,
+            confirmed_unix: 0,
+        };
+        shared.reconcile(&sub, s(200));
+        let w = &shared.windows[0];
+        let report = || w.report(shared.cfg.fault_settle, None, None);
+        let r = report();
+        assert_eq!((1, 1, Duration::from_secs(5)), (r.missing_during, r.missing_after_clear, r.recovery));
+        assert_eq!(0, get(&shared.stats.messages_missing));
+        w.late(s(100));
+        w.late(s(120)); // after the window
+        w.late(s(79)); // before the end
+        assert_eq!(Duration::from_secs(20), report().recovery);
     }
 
     /// Every error counter fails the run, and so does a run that broadcast but

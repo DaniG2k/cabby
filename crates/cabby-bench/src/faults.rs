@@ -9,30 +9,38 @@
 //! | kind | length | what happens |
 //! |---|---|---|
 //! | `redis-freeze`, `postgres-freeze` | required | every connection to the backend stalls (nothing forwarded, sockets open) |
-//! | `redis-sever`, `postgres-sever` | optional | every connection to the backend closes; new ones are refused for the length |
+//! | `redis-sever`, `postgres-sever` | optional | every connection to the backend closes; new ones are accepted and closed at once for the length |
 //! | `redis-failover` | none | `SENTINEL FAILOVER` of the Sentinel set's master |
 //! | `rpc-down` | required | the fake RPC application stops (connections refused and dropped), then comes back |
 //! | `rpc-5xx=<p>%` | required | that share of RPC calls is answered with a 500 |
 //! | `stop-reading=<p>%` | required | that share of `-c` extra clients subscribe to a stream fed with 16 KiB broadcasts, then never read; the bench closes them at the end |
 //!
 //! For example `redis-freeze@60s+30s,rpc-5xx=20%@150s+60s`. The backend faults need
-//! `--backend-url` of the same kind ([`BackendUrl`]).
+//! `--backend-url` of the same kind ([`BackendUrl`]). Faults run in the order of
+//! their starts, and each starts once the previous one's window has been measured
+//! ([`order_schedule`]).
 //!
 //! # Windows
 //!
 //! Each fault has a window: `pre` is the settle time before it starts, `during` runs
 //! from its start until a settle time after it ended (the recovery), `post` is the
-//! settle time after that ([`Fault::phases`]). Losses and client errors are
-//! tolerated inside `[start - grace, end + settle)` ([`Fault::tolerance`]) and
-//! counted against that window; outside every window they fail the run.
+//! settle time after that ([`Fault::phases`]). Losses and client errors inside
+//! `[start - grace, end + settle)` ([`Fault::tolerance`]) count against that window;
+//! outside every window they fail the run. Losses of broadcasts POSTed before the
+//! fault's end are `missing_during`; those POSTed after it are `missing_after_clear`
+//! and, with deliveries more than `--grace` late, set the recovery time: from the
+//! end until the last broadcast that some live subscriber got late or not at all.
 //!
 //! A window passes ([`WindowReport::failures`]) when the fault was applied, one of
-//! its server counters moved ([`Fault::counters`]), the server's RSS after the
-//! recovery is within 10% of its RSS when the fault started, it holds at most
-//! [`BACKEND_SLACK`] more backend connections than then (through the proxy), and, for
-//! `stop-reading`, no other session was closed by the server, the server closed
-//! the stalled sessions, and the p99 delivery latency of the other clients during
-//! the window stayed under twice its `pre` value.
+//! its server counters moved ([`Fault::counters`]), the recovery took at most
+//! `--max-recovery`, the server's RSS after the recovery is within
+//! [`RSS_TOLERANCE`] of its reference ([`RssReference`]), it holds at most
+//! [`BACKEND_SLACK`] more backend connections than when the fault started (through
+//! the proxy), its tasks at the end of `post` are within [`TASK_GROWTH`] (plus
+//! [`TASK_SLACK`]) of those when the fault started, and, for `stop-reading`, no
+//! other session was closed by the server, the server closed every stalled session,
+//! and the p99 delivery latency of the other clients during the window stayed under
+//! [`P99_FACTOR`] times its `pre` value (or within `--p99-floor-ms` of it).
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::Duration;
@@ -165,13 +173,6 @@ const POSTGRES_COUNTERS: &[&str] = &["postgres_reconnects_total", "postgres_erro
 const RPC_COUNTERS: &[&str] = &["rpc_error_total", "rpc_retries_total", "rpc_timeout_total"];
 const SLOW_COUNTERS: &[&str] = &["disconnected_slow_clients_total", "timeout_server_msg_total"];
 
-fn backend_name(b: Backend) -> &'static str {
-    match b {
-        Backend::Redis | Backend::RedisSentinel => "redis",
-        Backend::Postgres => "postgres",
-    }
-}
-
 fn percent(share: f64) -> String {
     format!("{}%", (share * 1e4).round() / 1e2)
 }
@@ -179,19 +180,24 @@ fn percent(share: f64) -> String {
 impl Fault {
     /// The fault as the spec writes it (`rpc-5xx=20%@2m0s+1m0s`).
     pub fn label(&self) -> String {
-        let kind = match self.kind {
-            FaultKind::Freeze(b) => format!("{}-freeze", backend_name(b)),
-            FaultKind::Sever(b) => format!("{}-sever", backend_name(b)),
-            FaultKind::RedisFailover => "redis-failover".to_owned(),
-            FaultKind::RpcDown => "rpc-down".to_owned(),
-            FaultKind::Rpc5xx(s) => format!("rpc-5xx={}", percent(s)),
-            FaultKind::StopReading(s) => format!("stop-reading={}", percent(s)),
-        };
+        let kind = self.kind_label();
         let go = cabby_core::utils::go_duration;
         if self.length.is_zero() {
             format!("{kind}@{}", go(self.at))
         } else {
             format!("{kind}@{}+{}", go(self.at), go(self.length))
+        }
+    }
+
+    /// The fault without its times (`rpc-5xx=20%`), the same for repeats.
+    pub fn kind_label(&self) -> String {
+        match self.kind {
+            FaultKind::Freeze(b) => format!("{}-freeze", b.adapter()),
+            FaultKind::Sever(b) => format!("{}-sever", b.adapter()),
+            FaultKind::RedisFailover => "redis-failover".to_owned(),
+            FaultKind::RpcDown => "rpc-down".to_owned(),
+            FaultKind::Rpc5xx(s) => format!("rpc-5xx={}", percent(s)),
+            FaultKind::StopReading(s) => format!("stop-reading={}", percent(s)),
         }
     }
 
@@ -210,7 +216,8 @@ impl Fault {
     }
 
     /// `[start - grace, end + settle)`: losses and client errors in this span count
-    /// against the window instead of failing the run.
+    /// against the window instead of failing the run; losses after the end also
+    /// count toward the recovery time, which `--max-recovery` bounds.
     pub fn tolerance(&self, grace: Duration, settle: Duration) -> (Duration, Duration) {
         (self.at.saturating_sub(grace), self.end() + settle)
     }
@@ -283,6 +290,24 @@ pub fn parse_schedule(spec: &str, backend: Option<Backend>) -> Result<Vec<Fault>
     Ok(faults)
 }
 
+/// Sorts `faults` by start and checks that each starts after the previous one's
+/// window was measured ([`Fault::measured`]) and outside its tolerance span, so
+/// no two windows overlap.
+pub fn order_schedule(faults: &mut [Fault], grace: Duration, settle: Duration) -> Result<(), String> {
+    faults.sort_by_key(|f| f.at);
+    for pair in faults.windows(2) {
+        let (prev, next) = (&pair[0], &pair[1]);
+        if next.at < prev.measured(settle) || next.tolerance(grace, settle).0 < prev.tolerance(grace, settle).1 {
+            return Err(format!(
+                "--fault-schedule: {} starts before the window of {} has been measured (two --fault-settle after its end)",
+                next.label(),
+                prev.label()
+            ));
+        }
+    }
+    Ok(())
+}
+
 const KINDS: &[&str] = &[
     "redis-freeze",
     "redis-sever",
@@ -326,16 +351,65 @@ pub async fn redis_command(addr: SocketAddr, args: &[&str]) -> Result<String, St
     tokio::time::timeout(Duration::from_secs(5), talk).await.map_err(|_| format!("{addr}: no answer in 5s"))?
 }
 
+/// The median of `values`; `None` when there are none.
+pub fn median(mut values: Vec<f64>) -> Option<f64> {
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    match n {
+        0 => None,
+        _ if n % 2 == 1 => Some(values[n / 2]),
+        _ => Some((values[n / 2 - 1] + values[n / 2]) / 2.0),
+    }
+}
+
+/// What a window's RSS after the recovery is judged against.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum RssReference {
+    /// RSS when the fault started (no `--rss-control`): the RSS when the recovery
+    /// ended is judged.
+    #[default]
+    Pre,
+    /// The `--rss-control` run's median RSS over the same span of its load
+    /// (`None`: it has no sample there): the median RSS over `post` is judged.
+    Control(Option<f64>),
+}
+
+/// The thresholds a window is judged by, from the soak's flags.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Criteria {
+    /// `--max-recovery`.
+    pub max_recovery: Duration,
+    /// `--p99-floor-ms`: `stop-reading`'s p99 also has to grow by this much to fail.
+    pub p99_floor_ms: f64,
+}
+
 /// What one fault window measured ([`WindowReport::failures`] judges it).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WindowReport {
     /// Why the fault could not be applied.
     pub apply_error: Option<String>,
     /// The deltas of [`Fault::counters`] from the fault's start to the end of the
-    /// window; `None` when the server does not report the counter.
+    /// window; `None` when the server does not report the counter, or its value
+    /// could not be read at either end.
     pub counter_deltas: Vec<(&'static str, Option<f64>)>,
+    /// Broadcasts lost to regular subscriptions, POSTed before the fault's end
+    /// and after it.
+    pub missing_during: u64,
+    pub missing_after_clear: u64,
+    /// From the fault's end to the POST of the last broadcast that a live
+    /// subscriber got late or not at all.
+    pub recovery: Duration,
     pub rss_pre_mb: f64,
+    /// RSS when the recovery ended, and its median over `post`.
     pub rss_post_mb: f64,
+    pub rss_post_median_mb: Option<f64>,
+    pub rss_reference: RssReference,
+    /// The median RSS over `post` of the first window with the same fault
+    /// ([`Fault::kind_label`]), for a repeat judged against a control.
+    pub rss_first_repeat_mb: Option<f64>,
+    /// Server tasks (`goroutines_num`) when the fault started and at the end of
+    /// `post`, when the server reports them.
+    pub tasks: Option<(f64, f64)>,
     /// Sessions of the regular clients that the server closed inside the window.
     pub server_closed: u64,
     /// `pre` and `during` p99 delivery latency of the regular clients, when there
@@ -353,26 +427,47 @@ pub struct WindowReport {
 /// than when the fault started.
 pub const BACKEND_SLACK: u64 = 2;
 
-/// RSS after the recovery may exceed RSS at the fault's start by this share.
+/// RSS after the recovery may exceed its reference by this share.
 pub const RSS_TOLERANCE: f64 = 0.10;
+/// Tasks at the end of `post` may exceed those when the fault started by this
+/// share plus [`TASK_SLACK`].
+pub const TASK_GROWTH: f64 = 0.10;
+pub const TASK_SLACK: f64 = 2.0;
 /// `stop-reading`: the regular clients' p99 during the window may reach this
 /// multiple of its `pre` value.
 pub const P99_FACTOR: f64 = 2.0;
 
 impl WindowReport {
     /// The criteria the window failed, empty when it passed.
-    pub fn failures(&self, fault: &Fault) -> Vec<String> {
+    pub fn failures(&self, fault: &Fault, criteria: &Criteria) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(e) = &self.apply_error {
             out.push(format!("the fault was not applied: {e}"));
         }
         if !self.counter_deltas.iter().any(|(_, d)| d.is_some_and(|d| d > 0.0)) {
-            out.push(format!("none of {} moved", fault.counters().join(", ")));
-        }
-        if self.rss_post_mb > self.rss_pre_mb * (1.0 + RSS_TOLERANCE) {
+            let unknown: Vec<&str> = self.counter_deltas.iter().filter(|(_, d)| d.is_none()).map(|(c, _)| *c).collect();
             out.push(format!(
-                "RSS {:.1} MiB after the recovery, more than 10% above {:.1} MiB",
-                self.rss_post_mb, self.rss_pre_mb
+                "none of {} moved{}",
+                fault.counters().join(", "),
+                if unknown.is_empty() { String::new() } else { format!(" (unknown: {})", unknown.join(", ")) }
+            ));
+        }
+        if self.recovery > criteria.max_recovery {
+            out.push(format!(
+                "broadcasts lost or late until {} ms after the fault ended ({} lost after it), more than --max-recovery {} ms",
+                self.recovery.as_millis(),
+                self.missing_after_clear,
+                criteria.max_recovery.as_millis()
+            ));
+        }
+        out.extend(self.rss_failure());
+        if let (Some(first), Some(median)) = (self.rss_first_repeat_mb, self.rss_post_median_mb)
+            && median > first * (1.0 + RSS_TOLERANCE)
+        {
+            out.push(format!(
+                "RSS {median:.1} MiB after this repeat of {}, more than {} above {first:.1} MiB after the first",
+                fault.kind_label(),
+                percent(RSS_TOLERANCE)
             ));
         }
         if let Some((pre, post)) = self.backend_connections
@@ -380,24 +475,62 @@ impl WindowReport {
         {
             out.push(format!("{post} backend connections after the recovery, {pre} when the fault started"));
         }
+        if let Some((pre, end)) = self.tasks
+            && end > pre * (1.0 + TASK_GROWTH) + TASK_SLACK
+        {
+            out.push(format!(
+                "{end:.0} tasks after the window, more than {} (plus {TASK_SLACK:.0}) above {pre:.0} when the fault started",
+                percent(TASK_GROWTH)
+            ));
+        }
         if matches!(fault.kind, FaultKind::StopReading(_)) {
             if self.server_closed > 0 {
                 out.push(format!("the server closed {} sessions of clients that read", self.server_closed));
             }
             match self.stalled {
-                Some((_, closed)) if closed > 0 => {}
-                Some((n, _)) => out.push(format!("the server closed none of the {n} clients that stopped reading")),
+                Some((n, closed)) if n > 0 && closed == n => {}
+                Some((n, closed)) => {
+                    out.push(format!("the server closed {closed} of the {n} clients that stopped reading"));
+                }
                 None => out.push("no client stopped reading".into()),
             }
             match (self.p99_pre_ms, self.p99_during_ms) {
-                (Some(pre), Some(during)) if during >= pre * P99_FACTOR => {
-                    out.push(format!("p99 {during:.2} ms during the window, at least twice the {pre:.2} ms before"));
+                (Some(pre), Some(during)) if during >= pre * P99_FACTOR && during - pre >= criteria.p99_floor_ms => {
+                    out.push(format!(
+                        "p99 {during:.2} ms during the window, at least {P99_FACTOR} times the {pre:.2} ms before{}",
+                        if criteria.p99_floor_ms > 0.0 {
+                            format!(" and {:.2} ms more", criteria.p99_floor_ms)
+                        } else {
+                            String::new()
+                        }
+                    ));
                 }
                 (Some(_), Some(_)) => {}
                 _ => out.push("no deliveries to measure the p99 before or during the window".into()),
             }
         }
         out
+    }
+
+    /// The RSS criterion against [`WindowReport::rss_reference`].
+    fn rss_failure(&self) -> Option<String> {
+        let over = |post: f64, reference: f64| post > reference * (1.0 + RSS_TOLERANCE);
+        let tolerance = percent(RSS_TOLERANCE);
+        match (self.rss_reference, self.rss_post_median_mb) {
+            (RssReference::Pre, _) => over(self.rss_post_mb, self.rss_pre_mb).then(|| {
+                format!(
+                    "RSS {:.1} MiB after the recovery, more than {tolerance} above {:.1} MiB when the fault started",
+                    self.rss_post_mb, self.rss_pre_mb
+                )
+            }),
+            (RssReference::Control(None), _) => Some("the control run has no RSS sample over the same span".into()),
+            (RssReference::Control(Some(_)), None) => Some("no RSS sample after the recovery".into()),
+            (RssReference::Control(Some(control)), Some(median)) => over(median, control).then(|| {
+                format!(
+                    "median RSS {median:.1} MiB after the recovery, more than {tolerance} above the control run's {control:.1} MiB"
+                )
+            }),
+        }
     }
 }
 
@@ -489,6 +622,28 @@ mod tests {
     }
 
     #[test]
+    fn schedules_are_ordered_and_spaced() {
+        let settle = secs(30);
+        let mut f = parse_schedule("rpc-5xx=20%@150s+60s,redis-freeze@60s+30s", Some(Backend::Redis)).expect("ok");
+        order_schedule(&mut f, secs(1), settle).expect("90 s + 2 x 30 s settle = 150 s");
+        assert_eq!(vec![secs(60), secs(150)], f.iter().map(|f| f.at).collect::<Vec<_>>());
+        let mut close = parse_schedule("redis-freeze@60s+30s,rpc-down@149s+5s", Some(Backend::Redis)).expect("ok");
+        let e = order_schedule(&mut close, secs(1), settle).expect_err("overlaps the post phase");
+        assert!(e.contains("rpc-down@2m29s+5s starts before the window of redis-freeze@1m0s+30s"), "{e}");
+        let mut graced = parse_schedule("rpc-down@60s+30s,rpc-5xx=5%@150s+5s", None).expect("ok");
+        assert!(order_schedule(&mut graced, secs(31), settle).is_err(), "the tolerance spans overlap");
+    }
+
+    #[test]
+    fn medians() {
+        assert_eq!(None, median(Vec::new()));
+        assert_eq!(Some(2.0), median(vec![3.0, 1.0, 2.0]));
+        assert_eq!(Some(2.5), median(vec![4.0, 1.0, 2.0, 3.0]));
+    }
+
+    const CRITERIA: Criteria = Criteria { max_recovery: Duration::from_secs(5), p99_floor_ms: 0.0 };
+
+    #[test]
     fn judges_windows() {
         let freeze = Fault { kind: FaultKind::Freeze(Backend::Redis), at: secs(60), length: secs(30) };
         let ok = WindowReport {
@@ -497,26 +652,70 @@ mod tests {
             rss_post_mb: 109.0,
             ..Default::default()
         };
-        assert_eq!(Vec::<String>::new(), ok.failures(&freeze));
+        let fails = |r: &WindowReport, f: &Fault| r.failures(f, &CRITERIA);
+        assert_eq!(Vec::<String>::new(), fails(&ok, &freeze));
         let still = WindowReport { counter_deltas: vec![("redis_broker_reconnects_total", Some(0.0))], ..ok.clone() };
-        assert!(still.failures(&freeze)[0].contains("moved"));
+        assert!(fails(&still, &freeze)[0].contains("moved"));
         let grown = WindowReport { rss_post_mb: 111.0, ..ok.clone() };
-        assert!(grown.failures(&freeze)[0].contains("RSS"));
+        assert!(fails(&grown, &freeze)[0].contains("more than 10% above"));
         let pooled = WindowReport { backend_connections: Some((5, 7)), ..ok.clone() };
-        assert_eq!(Vec::<String>::new(), pooled.failures(&freeze));
+        assert_eq!(Vec::<String>::new(), fails(&pooled, &freeze));
         let leaked = WindowReport { backend_connections: Some((5, 8)), ..ok.clone() };
-        assert!(leaked.failures(&freeze)[0].contains("backend connections"));
+        assert!(fails(&leaked, &freeze)[0].contains("backend connections"));
+        let tasks = WindowReport { tasks: Some((100.0, 112.0)), ..ok.clone() };
+        assert_eq!(Vec::<String>::new(), fails(&tasks, &freeze), "100 x 1.1 + 2");
+        let more = WindowReport { tasks: Some((100.0, 112.5)), ..ok.clone() };
+        assert!(fails(&more, &freeze)[0].contains("tasks after the window"));
 
+        let healed = WindowReport { missing_after_clear: 3, recovery: secs(5), ..ok.clone() };
+        assert_eq!(Vec::<String>::new(), fails(&healed, &freeze), "within --max-recovery");
+        let slow = WindowReport { missing_after_clear: 3, recovery: Duration::from_millis(5001), ..ok.clone() };
+        assert!(fails(&slow, &freeze)[0].contains("until 5001 ms after the fault ended (3 lost after it)"));
+    }
+
+    #[test]
+    fn judges_rss_against_a_control() {
+        let freeze = Fault { kind: FaultKind::Freeze(Backend::Redis), at: secs(60), length: secs(30) };
+        let base = WindowReport {
+            counter_deltas: vec![("redis_broker_reconnects_total", Some(1.0))],
+            rss_pre_mb: 50.0,
+            rss_post_mb: 200.0,
+            rss_post_median_mb: Some(109.0),
+            rss_reference: RssReference::Control(Some(100.0)),
+            ..Default::default()
+        };
+        let fails = |r: &WindowReport| r.failures(&freeze, &CRITERIA);
+        assert_eq!(Vec::<String>::new(), fails(&base), "the control, not pre, is the reference");
+        let over = WindowReport { rss_post_median_mb: Some(111.0), ..base.clone() };
+        assert!(fails(&over)[0].contains("above the control run's 100.0 MiB"));
+        let blind = WindowReport { rss_reference: RssReference::Control(None), ..base.clone() };
+        assert!(fails(&blind)[0].contains("no RSS sample over the same span"));
+        let repeat = WindowReport { rss_first_repeat_mb: Some(90.0), ..base };
+        assert!(fails(&repeat)[0].contains("after this repeat of redis-freeze"));
+    }
+
+    #[test]
+    fn judges_stop_reading() {
         let stall = Fault { kind: FaultKind::StopReading(0.05), at: secs(60), length: secs(60) };
         let slow = WindowReport {
             counter_deltas: vec![("disconnected_slow_clients_total", Some(10.0))],
+            rss_pre_mb: 100.0,
+            rss_post_mb: 100.0,
             stalled: Some((10, 10)),
             p99_pre_ms: Some(2.0),
             p99_during_ms: Some(3.9),
-            ..ok.clone()
+            ..Default::default()
         };
-        assert_eq!(Vec::<String>::new(), slow.failures(&stall));
-        let worse = WindowReport { p99_during_ms: Some(4.0), server_closed: 1, stalled: Some((10, 0)), ..slow };
-        assert_eq!(3, worse.failures(&stall).len(), "{:?}", worse.failures(&stall));
+        assert_eq!(Vec::<String>::new(), slow.failures(&stall, &CRITERIA));
+        let worse = WindowReport { p99_during_ms: Some(4.0), server_closed: 1, stalled: Some((10, 9)), ..slow.clone() };
+        let f = worse.failures(&stall, &CRITERIA);
+        assert_eq!(3, f.len(), "{f:?}");
+        assert!(f[1].contains("closed 9 of the 10"), "{f:?}");
+        // With a floor, doubling a small p99 is not enough.
+        let floored = Criteria { p99_floor_ms: 5.0, ..CRITERIA };
+        let doubled = WindowReport { p99_during_ms: Some(6.9), ..slow.clone() };
+        assert_eq!(Vec::<String>::new(), doubled.failures(&stall, &floored));
+        let much = WindowReport { p99_during_ms: Some(7.0), ..slow };
+        assert!(much.failures(&stall, &floored)[0].contains("and 5.00 ms more"));
     }
 }
