@@ -672,7 +672,7 @@ fn listen_on_all_interfaces_once(
     // held until it listens.
     drop(ipv4_side.any.take());
     let listener = listen(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))?;
-    drop(ipv4_side);
+    drop(ipv4_side.loopback);
     log(
         Level::Info,
         "IPv6 is not available, listening on IPv4 only",
@@ -690,23 +690,23 @@ struct Ipv4Side {
     /// The port, the one the system picked for port 0.
     port: u16,
     any: Option<socket2::Socket>,
-    _loopback: Option<socket2::Socket>,
+    loopback: Option<socket2::Socket>,
 }
 
 /// Holds the IPv4 side of `port` (see [`Ipv4Side`]) with sockets from
 /// `bind`, or fails with `AddrInUse` when another socket listens there; an
 /// address that fails to bind otherwise is not held (macOS lets a user other
-/// than root bind a port below 1024 on the wildcard addresses only). On macOS an IPv6 socket
-/// that takes IPv4 connections binds even while another socket listens on
-/// `0.0.0.0` or `127.0.0.1` with the port, and IPv4 clients then reach that
-/// one; Linux refuses such a bind, and these sockets bind there as the IPv6
-/// one would. `SO_REUSEADDR` lets them bind a port with connections in
+/// than root bind a port below 1024 on the wildcard addresses only). On
+/// macOS an IPv6 socket that takes IPv4 connections binds even while another
+/// socket listens on `0.0.0.0` or `127.0.0.1` with the port, and IPv4
+/// clients then reach that one; Linux refuses such a bind, and these sockets
+/// bind there as the IPv6 one would. `SO_REUSEADDR` lets them bind a port with connections in
 /// `TIME_WAIT`, as listeners do, and a bound socket does not keep the IPv6
 /// one from binding. Off on Windows, where listeners do not set
 /// `SO_REUSEADDR` and a held socket would keep the IPv6 one from binding.
 fn hold_ipv4_side(port: u16, bind: impl Fn(SocketAddr) -> io::Result<socket2::Socket>) -> io::Result<Ipv4Side> {
     if cfg!(windows) {
-        return Ok(Ipv4Side { port, any: None, _loopback: None });
+        return Ok(Ipv4Side { port, any: None, loopback: None });
     }
     let hold = |ip: Ipv4Addr, port: u16| match bind(SocketAddr::new(IpAddr::V4(ip), port)) {
         Ok(socket) => Ok(Some(socket)),
@@ -719,7 +719,7 @@ fn hold_ipv4_side(port: u16, bind: impl Fn(SocketAddr) -> io::Result<socket2::So
     let port = any.as_ref().and_then(|s| s.local_addr().ok()?.as_socket()).map_or(port, |addr| addr.port());
     // Without a port, nothing to hold on the loopback address.
     let loopback = if port == 0 { None } else { hold(Ipv4Addr::LOCALHOST, port)? };
-    Ok(Ipv4Side { port, any, _loopback: loopback })
+    Ok(Ipv4Side { port, any, loopback })
 }
 
 /// Whether binding the IPv6 wildcard address failed because the host has no
@@ -1777,10 +1777,10 @@ mod tests {
         };
         let side = hold_ipv4_side(0, denied(Ipv4Addr::LOCALHOST, io::ErrorKind::PermissionDenied)).unwrap();
         assert_ne!(0, side.port);
-        assert!(side.any.is_some() && side._loopback.is_none());
+        assert!(side.any.is_some() && side.loopback.is_none());
         let side = hold_ipv4_side(0, denied(Ipv4Addr::UNSPECIFIED, io::ErrorKind::PermissionDenied)).unwrap();
         assert_eq!(0, side.port, "no port to hold the loopback address with");
-        assert!(side.any.is_none() && side._loopback.is_none());
+        assert!(side.any.is_none() && side.loopback.is_none());
         for refused in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST] {
             let err = hold_ipv4_side(0, denied(refused, io::ErrorKind::AddrInUse)).err().expect("in use");
             assert_eq!(io::ErrorKind::AddrInUse, err.kind(), "{refused}");
@@ -1803,7 +1803,9 @@ mod tests {
         };
         let listener = bind_with("0.0.0.0", "0", in_use_twice, |_, _, _| {}).unwrap();
         assert_eq!(3, tries.get());
-        assert!(listener.local_addr().unwrap().is_ipv6());
+        if dual_stack_available("port_0_tries_again_while_the_port_is_in_use_for_ipv6") {
+            assert!(listener.local_addr().unwrap().is_ipv6());
+        }
 
         tries.set(0);
         let always = |addr: SocketAddr| {
