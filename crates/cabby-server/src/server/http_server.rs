@@ -12,7 +12,8 @@
 //!   WebSocket upgrade takes the socket over), no per-connection timers except the
 //!   5s header read timeout and the idle timeout. The header timeout is Go's
 //!   `ReadHeaderTimeout: 5s` as upstream sets it: it covers the first request's
-//!   head from the accept, and each later request's head from its first bytes
+//!   head from the accept, and each later request's head from its first 4
+//!   bytes, or from the previous response if they came with or during it
 //!   ([`HeaderTimeout`]). Servers made from [`ServerDefaults`] close a
 //!   keep-alive connection that waits `idle_timeout` for its next request
 //!   (620 s by default); the idle timer never runs while a
@@ -887,11 +888,13 @@ where
     let io = HeaderTimeout::new(io, Arc::clone(&state), idle_timeout);
     let service = service_fn(move |mut req: Request| {
         state.phase.store(PHASE_REQUEST, Ordering::Release);
-        let large_head = state.head_bytes.swap(0, Ordering::Relaxed) > LARGE_HEAD_BYTES;
+        let large_head = state.head_bytes.load(Ordering::Relaxed) > LARGE_HEAD_BYTES;
         req.extensions_mut().insert(info);
         let bodyless = hyper::body::Body::is_end_stream(req.body());
         req.extensions_mut().insert(ClientClosed(state.next_request(bodyless)));
         req.extensions_mut().insert(AbortConnection(state.abort.clone()));
+        #[cfg(test)]
+        req.extensions_mut().insert(TestConn(Arc::clone(&state)));
         let http10_keep_alive = (req.version() == http::Version::HTTP_10)
             .then(|| has_token(req.headers().get(http::header::CONNECTION), "keep-alive"));
         let response = match go_request_check(&req) {
@@ -901,6 +904,14 @@ where
         let conn_state = Arc::clone(&state);
         async move {
             let mut response = response.await;
+            if !bodyless && conn_state.head_started() {
+                // A body the handler dropped unread may still be in hyper's
+                // buffer: hyper drains what it holds, or closes the
+                // connection, when it runs again. Letting it run before the
+                // response is done keeps its reads in the request phase, so
+                // the body is not taken for the start of the next head.
+                tokio::task::yield_now().await;
+            }
             if response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
                 conn_state.upgraded();
                 return Ok::<_, Infallible>(response);
@@ -955,10 +966,12 @@ const HEAD_START_BYTES: usize = 4;
 /// What a connection's reader shares with its requests.
 struct ConnState {
     phase: AtomicU8,
-    /// Bytes read while waiting for or reading a request head, or while a
-    /// request without a body is served, since the last head was parsed: what
-    /// hyper's read buffer had to hold for the next head (it may include bytes
-    /// sent after the head in the same reads).
+    /// Bytes read since hyper's read buffer was last empty: hyper reads while
+    /// a request is served only with its buffer empty, so each read then
+    /// starts the count again. When a head is parsed, what the buffer had to
+    /// hold for it; after a response, what it may hold of the next request.
+    /// Both include bytes read in the same reads: the end of the previous
+    /// request, bytes sent after the head.
     head_bytes: AtomicUsize,
     /// Cancelled when the client closes its side or the connection fails
     /// while the current request is served (Go cancels the request context
@@ -994,18 +1007,15 @@ impl ConnState {
         token
     }
 
-    /// The next request's head has started: enough of it was read for its
-    /// header timeout to run.
+    /// Enough was read since hyper's buffer was last empty for the next
+    /// head's header timeout to run (see [`ConnState::head_bytes`]).
     fn head_started(&self) -> bool {
         self.head_bytes.load(Ordering::Relaxed) >= HEAD_START_BYTES
     }
 
-    /// The response is done: the connection is between requests, or reading
-    /// the next head if its start came while the request was served (Go's
-    /// `bufr.Peek(4)` returns at once, so its header timeout starts now).
+    /// The response is done: the connection is between requests.
     fn response_done(&self) {
-        let next = if self.head_started() { PHASE_HEAD } else { PHASE_IDLE };
-        let _ = self.phase.compare_exchange(PHASE_REQUEST, next, Ordering::AcqRel, Ordering::Acquire);
+        let _ = self.phase.compare_exchange(PHASE_REQUEST, PHASE_IDLE, Ordering::AcqRel, Ordering::Acquire);
         self.wake_reader();
     }
 
@@ -1042,6 +1052,23 @@ pub fn client_closed<B>(req: &http::Request<B>) -> Option<CancellationToken> {
     req.extensions().get::<ClientClosed>().map(|c| c.0.clone())
 }
 
+/// The connection state of a request, for tests: a request extension.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestConn(Arc<ConnState>);
+
+#[cfg(test)]
+impl TestConn {
+    pub(crate) fn of<B>(req: &http::Request<B>) -> Self {
+        req.extensions().get::<Self>().expect("a request from an HttpServer").clone()
+    }
+
+    /// See [`ConnState::head_bytes`].
+    pub(crate) fn head_bytes(&self) -> usize {
+        self.0.head_bytes.load(Ordering::Relaxed)
+    }
+}
+
 /// Cancelling it drops the request's HTTP connection: a request extension (see
 /// [`abort_connection`]).
 #[derive(Debug, Clone)]
@@ -1057,10 +1084,12 @@ pub(crate) fn abort_connection<B>(req: &http::Request<B>) -> Option<Cancellation
 /// Go `http.Server` with `ReadHeaderTimeout` and no idle or read timeout: the
 /// first request's head must arrive within the timeout from the accept; between
 /// requests the connection may stay idle indefinitely, and the timeout for the
-/// next head starts once its first 4 bytes are received (Go `bufr.Peek(4)`), or
-/// when the previous response is done if they came while it was served.
-/// When it expires, reading fails and the connection is closed without a
-/// response, as in Go. (hyper's own `header_read_timeout` also runs while a
+/// next head starts once 4 bytes have been read since hyper's buffer was last
+/// empty (Go `bufr.Peek(4)`): when they arrive, or when the previous response
+/// is done if they came with or during the previous request. Bytes of that
+/// request read in the same reads count too, so 1 to 3 bytes after it can
+/// start the timeout where Go waits for a fourth (D-160). When it expires,
+/// reading fails and the connection is closed without a response, as in Go. (hyper's own `header_read_timeout` also runs while a
 /// keep-alive connection waits for the next request.) With an idle timeout
 /// (Go `IdleTimeout`), waiting between requests is bounded too.
 struct HeaderTimeout<I> {
@@ -1093,6 +1122,18 @@ impl<I> HeaderTimeout<I> {
     fn arm(&mut self) {
         self.sleep = Some(Box::pin(tokio::time::sleep_until(tokio::time::Instant::now() + READ_HEADER_TIMEOUT)));
     }
+
+    /// Between requests with the start of the next head read (see
+    /// [`ConnState::head_started`]): its header timeout starts now, replacing
+    /// any earlier deadline. Whether it did.
+    fn start_head(&mut self) -> bool {
+        let started = self.conn.head_started()
+            && self.conn.phase.compare_exchange(PHASE_IDLE, PHASE_HEAD, Ordering::AcqRel, Ordering::Acquire).is_ok();
+        if started {
+            self.arm();
+        }
+        started
+    }
 }
 
 fn header_timeout_error() -> io::Error {
@@ -1106,7 +1147,7 @@ fn idle_timeout_error() -> io::Error {
 impl<I: AsyncRead + Unpin> AsyncRead for HeaderTimeout<I> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let phase = this.conn.phase.load(Ordering::Acquire);
+        let mut phase = this.conn.phase.load(Ordering::Acquire);
         if this.eof {
             // A half-close: hyper (which would end the connection on an EOF
             // in the middle of a request) sees it once the response is done,
@@ -1119,10 +1160,10 @@ impl<I: AsyncRead + Unpin> AsyncRead for HeaderTimeout<I> {
             }
             return Poll::Ready(Ok(()));
         }
+        if phase == PHASE_IDLE && this.start_head() {
+            phase = PHASE_HEAD;
+        }
         if phase == PHASE_HEAD {
-            if this.sleep.is_none() {
-                this.arm();
-            }
             if this.sleep.as_ref().is_some_and(|s| tokio::time::Instant::now() >= s.deadline()) {
                 return Poll::Ready(Err(header_timeout_error()));
             }
@@ -1139,17 +1180,18 @@ impl<I: AsyncRead + Unpin> AsyncRead for HeaderTimeout<I> {
         } else {
             this.idle_sleep = None;
         }
+        if phase == PHASE_REQUEST {
+            // hyper reads while a request is served only with its buffer
+            // empty: the count starts again.
+            this.conn.head_bytes.store(0, Ordering::Relaxed);
+        }
         let before = buf.filled().len();
         let r = Pin::new(&mut this.io).poll_read(cx, buf);
         let eof = matches!(r, Poll::Ready(Ok(()))) && buf.remaining() > 0 && buf.filled().len() == before;
         if eof || matches!(r, Poll::Ready(Err(_))) {
             this.conn.client_closed();
         }
-        // What is read while a request without a body is served belongs to
-        // the next request's head too (D-150).
-        let next_head = matches!(phase, PHASE_HEAD | PHASE_IDLE)
-            || (phase == PHASE_REQUEST && this.conn.hide_eof.load(Ordering::Acquire));
-        if next_head && matches!(r, Poll::Ready(Ok(()))) {
+        if phase != PHASE_UPGRADED && matches!(r, Poll::Ready(Ok(()))) {
             this.conn.head_bytes.fetch_add(buf.filled().len() - before, Ordering::Relaxed);
         }
         if eof && phase == PHASE_REQUEST && this.conn.hide_eof.load(Ordering::Acquire) {
@@ -1160,18 +1202,7 @@ impl<I: AsyncRead + Unpin> AsyncRead for HeaderTimeout<I> {
             }
         }
         match (phase, &r) {
-            // `head_bytes` also counts bytes of this head that came while the
-            // previous request was served (fewer than 4: see `response_done`).
-            (PHASE_IDLE, Poll::Ready(Ok(())))
-                if this.conn.head_started()
-                    && this
-                        .conn
-                        .phase
-                        .compare_exchange(PHASE_IDLE, PHASE_HEAD, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok() =>
-            {
-                this.arm();
-            }
+            (PHASE_IDLE, Poll::Ready(Ok(()))) if this.start_head() => {}
             (PHASE_HEAD, Poll::Pending) if this.sleep.as_mut().is_some_and(|s| s.as_mut().poll(cx).is_ready()) => {
                 return Poll::Ready(Err(header_timeout_error()));
             }
@@ -1576,17 +1607,31 @@ mod tests {
         assert_eq!(PHASE_UPGRADED, state.phase.load(Ordering::Acquire));
     }
 
-    /// A response done after the first 4 bytes of the next head came leaves
-    /// the connection reading that head (its header timeout runs); with fewer,
-    /// the connection is between requests.
+    /// Between requests, the next head's timeout starts once 4 bytes were
+    /// read since hyper's buffer was last empty, with a new deadline (the
+    /// previous one may have passed while a slow response was written); with
+    /// fewer, the connection stays between requests. A response leaves the
+    /// connection between requests whatever was read.
     #[test]
-    fn a_response_done_with_the_next_head_started_reads_that_head() {
-        for (head_bytes, phase) in [(0, PHASE_IDLE), (3, PHASE_IDLE), (4, PHASE_HEAD), (100, PHASE_HEAD)] {
-            let state = ConnState::default();
+    fn the_next_head_starts_with_4_bytes_and_a_new_deadline() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let _rt = rt.enter();
+        for (head_bytes, started) in [(0, false), (3, false), (4, true), (100, true)] {
+            let state = Arc::new(ConnState::default());
+            let mut reader = HeaderTimeout::new((), Arc::clone(&state), None);
+            reader.sleep = Some(Box::pin(tokio::time::sleep_until(tokio::time::Instant::now())));
             state.phase.store(PHASE_REQUEST, Ordering::Release);
             state.head_bytes.store(head_bytes, Ordering::Relaxed);
             state.response_done();
+            assert_eq!(PHASE_IDLE, state.phase.load(Ordering::Acquire), "{head_bytes} bytes");
+
+            assert_eq!(started, reader.start_head(), "{head_bytes} bytes");
+            let phase = if started { PHASE_HEAD } else { PHASE_IDLE };
             assert_eq!(phase, state.phase.load(Ordering::Acquire), "{head_bytes} bytes");
+            let fresh = reader.sleep.as_ref().is_some_and(|s| {
+                s.deadline() > tokio::time::Instant::now() + READ_HEADER_TIMEOUT - Duration::from_secs(1)
+            });
+            assert_eq!(started, fresh, "{head_bytes} bytes: a new deadline");
         }
     }
 

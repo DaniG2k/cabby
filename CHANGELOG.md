@@ -128,6 +128,14 @@ Differences from the AnyCable Go server are listed by ID in
   served gets the 5 s header timeout from the previous response, so a client that stops in the
   middle of that head is closed after 5 s without a response; before, the connection counted as
   idle and stayed open up to `idle_timeout` (620 s by default), or indefinitely with it off.
+- HTTP server: a pipelined request head whose first bytes came with the previous request, in
+  the same packets, or while it was served gets the 5 s header timeout from the previous
+  response, so a client that stops in the middle of that head is closed after 5 s without a
+  response; before, the connection counted as idle and stayed open up to `idle_timeout` (620 s
+  by default), or indefinitely with it off. Bytes read with the end of a request count toward
+  the 4 that start the timeout (1 to 3 bytes after a request in the same packet start it,
+  D-160), and toward the 64 KiB above which the next request's head closes the connection after
+  its response (D-150).
 
 ## [0.6.2] - 2026-12-03
 
