@@ -840,8 +840,9 @@ const MAX_TIMED_OUT: usize = 64;
 /// connection starts with none. An operation on one slot fails at once
 /// when an operation on that slot alone timed out in the last
 /// [`STALLED_FOR`]: it would wait the timeout too. An operation on several
-/// slots is sent, so its calls on the other masters run; its timeout marks
-/// none of them, since any one may have held it up.
+/// slots is sent: its calls on the other masters run when they are sent at
+/// once, or come before the one that waits. Its timeout marks none of its
+/// slots, since any one may have held it up.
 #[derive(Default)]
 struct TimedOut {
     slots: Vec<SlotTimedOut>,
@@ -899,12 +900,12 @@ impl TimedOut {
         self.slots.iter().map(|t| t.key.clone()).collect()
     }
 
-    /// Whether an operation on `slot` alone ([`single_slot`]) fails at once.
-    /// Once the last mark has passed, it answers without looking at the
-    /// slots.
-    fn stalls(&mut self, slot: Option<ClusterSlot>) -> bool {
+    /// Whether an operation on the one slot `slot` gives ([`single_slot`])
+    /// fails at once. Once the last mark has passed, it answers without
+    /// working out the slot or looking at the slots kept.
+    fn stalls(&mut self, slot: impl FnOnce() -> Option<ClusterSlot>) -> bool {
         match self.stalled_until {
-            Some(until) if Instant::now() < until => slot.is_some_and(|slot| {
+            Some(until) if Instant::now() < until => slot().is_some_and(|slot| {
                 self.slots.iter().any(|t| t.slot == slot && t.alone.is_some_and(|at| at.elapsed() < STALLED_FOR))
             }),
             Some(_) => {
@@ -1124,13 +1125,13 @@ impl Inner {
     /// with it. An operation on one Redis Cluster slot that stalls
     /// ([`TimedOut`]) fails at once.
     async fn connection(self: &Arc<Self>, op: &Operation) -> Result<Conn, Failure> {
-        let (used, alone) = (&op.used, single_slot(&op.calls));
+        let used = &op.used;
         let (generation, attempt) = {
             let mut slot = lock(&self.slot);
             match &mut *slot {
                 Slot::Ready(ready) => {
                     self.paused("ready");
-                    if ready.timed_out.stalls(alone) {
+                    if ready.timed_out.stalls(|| single_slot(&op.calls)) {
                         return Err(Failure::Stalled);
                     }
                     used.set(Use::Holding(ready.generation));
@@ -1338,12 +1339,11 @@ impl Inner {
                 Commands::Cluster(_) => {
                     ready.timed_out.record(named);
                     ready.replacement = ready.replacement.rested();
-                    let probe = ready.timed_out.keys();
-                    if ready.replacement.due() && !probe.is_empty() {
+                    if ready.replacement.due() && !ready.timed_out.slots.is_empty() {
                         let next = self.next_generation();
                         ready.replacement.running = Some(next);
                         // Detached: it records its outcome itself.
-                        drop(self.attempt(next, probe));
+                        drop(self.attempt(next, ready.timed_out.keys()));
                     }
                 }
             },
@@ -2587,10 +2587,10 @@ mod tests {
     /// After a timeout on one slot, operations on that slot alone fail at
     /// once for a second: they would wait the timeout too. Operations on
     /// other slots do not, also of the same master. An operation that names
-    /// the slot among others is sent (its other calls run) and times out;
-    /// such a timeout marks none of its slots, since any one could have held
-    /// it up. After the second the next operation waits again; a candidate
-    /// that replaces the connection ends it.
+    /// the slot among others is sent (its other calls, sent at once, run) and
+    /// times out; such a timeout marks none of its slots, since any one could
+    /// have held it up. After the second the next operation waits again; a
+    /// candidate that replaces the connection ends it.
     #[test]
     fn operations_on_a_slot_that_just_timed_out_fail_at_once() {
         let cluster = FakeCluster::start(None);
@@ -2611,6 +2611,8 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
         let e = cluster.broker.touch_sessions(&[healthy.clone(), sid.clone()]).unwrap_err().first;
         assert!(e.message.ends_with("cause: operation timed out after 1s"), "{e}");
+        let touch = format!("EXPIRE {}", inner.keys.session(&healthy));
+        assert_eq!(1, cluster.masters[0].count(&touch), "the batch's call on the healthy master ran");
         cluster.succeeds(&healthy);
         cluster.times_out(&other);
 

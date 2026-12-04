@@ -416,23 +416,24 @@ answer in time:
   operations on that slot alone fail at once (`the Redis Cluster master of the operation's slot
   timed out less than 1s ago`, logged like the failures above) instead of each waiting the
   full timeout; a replacement of the connection ends this sooner. An operation on several
-  slots is always sent, so its calls on the other masters run; its timeout marks none of its
-  slots, since any one of them may have held it up.
+  slots is always sent: its calls on the other masters run when they are sent at once (a batch
+  of session touches), or come before the one that waits (a presence join runs its calls in
+  order). Its timeout marks none of its slots, since any one of them may have held it up.
   Meanwhile a candidate, a new connection with a fresh slot map, is opened in the background,
   one at a time: the first at the first timeout, the next ones after a wait that doubles from
   1 s up to 30 s, across replacements too; a timeout that comes 30 s or more after the next
   candidate was due starts the wait from 1 s again. A candidate replaces the connection only
   when it serves every slot that timed out on it (up to 64 slots, the latest): a read-only
-  `EXISTS` of a key on each, answered within
-  `--redis_broker_timeout` (after the attempt itself), which finds a master that replaced the
-  silent one, after a failover for example; otherwise it is dropped (logged as a warning) and
-  the connection stays. A replacement is logged and counted in `redis_broker_reconnects_total`.
-  With every master silent, each operation waits the full `--redis_broker_timeout`:
-  there is no back-off on a kept connection. With Redis's defaults, once the cluster marks the
-  silent master as failed (after `cluster-node-timeout`), every node answers `CLUSTERDOWN`, so
-  every operation fails, until a replica is promoted, or for as long as the master is down when
-  it has none; with `cluster-require-full-coverage no` the other masters go on serving. Cabby's
-  tests of a silent master set `cluster-require-full-coverage no`;
+  `EXISTS` of a key on each, answered within `--redis_broker_timeout` (after the attempt
+  itself), which finds a master that replaced the silent one, after a failover for example;
+  otherwise it is dropped (logged as a warning) and the connection stays. A replacement is
+  logged and counted in `redis_broker_reconnects_total`. With every master silent, each
+  operation waits the full `--redis_broker_timeout`: there is no back-off on a kept connection.
+  With Redis's defaults, once the cluster marks the silent master as failed (after
+  `cluster-node-timeout`), every node answers `CLUSTERDOWN`, so every operation fails, until a
+  replica is promoted, or for as long as the master is down when it has none; with
+  `cluster-require-full-coverage no` the other masters go on serving. Cabby's tests of a silent
+  master set `cluster-require-full-coverage no`;
 - presence calls fail with an error, logged as other broker errors: the `presence` command
   answers with type `error`, a Pusher `presence-` subscription fails (`failed to load presence
   info`), and the users endpoints of the API and of the Pusher REST API answer `400`. A failed
