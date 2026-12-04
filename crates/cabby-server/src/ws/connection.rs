@@ -2159,13 +2159,23 @@ mod tests {
         assert_eq!(vec!["verdict:true"], seen(&events));
     }
 
+    /// A connection writing a batch that the socket does not take (a slow
+    /// client), with nothing queued behind it.
+    async fn writing_slowly(gate: &Gate) -> (WsConnection, Arc<Inbox>) {
+        let conn = gate.connection().await;
+        let inbox = Inbox::of(gate, &conn);
+        queue(&conn, "one");
+        until("a write", || gate.wire().writes > 0).await;
+        (conn, inbox)
+    }
+
     /// Deviation D-195: reading stops while a batch is written, so the verdict
     /// waits for an iteration with nothing to write, and a pong that came
-    /// during a slow batch is read before it.
+    /// during a slow batch is read first: the connection was not free of it.
     #[tokio::test]
     async fn deviation_d195_a_pong_during_a_slow_batch_is_read_before_the_verdict() {
         let gate = Gate::default();
-        let (conn, _inbox) = behind(&gate).await;
+        let (conn, _inbox) = writing_slowly(&gate).await;
         let events = verdict_events(&conn);
         gate.client_sends(10, b"");
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -2173,12 +2183,11 @@ mod tests {
 
         gate.allow(usize::MAX);
         until("the verdict", || seen(&events).iter().any(|e| e.starts_with("verdict"))).await;
-        assert_eq!("pong", seen(&events)[0], "{:?}", seen(&events));
+        assert_eq!(vec!["pong", "verdict:false"], seen(&events));
     }
 
     /// Deviation D-195: while a message it handed over is being handled, the
     /// connection reads no further frame: the verdict says it was not free.
-    /// Something that arrived just before it is not "nothing" either.
     #[tokio::test]
     async fn deviation_d195_a_connection_busy_or_with_a_frame_is_not_free_at_its_verdict() {
         let gate = Gate::default();
@@ -2191,6 +2200,32 @@ mod tests {
         let busy = verdict_events(&conn);
         until("the verdict", || !seen(&busy).is_empty()).await;
         assert_eq!(vec!["verdict:false"], seen(&busy));
+    }
+
+    /// Deviation D-195: a message that arrives just before the verdict is
+    /// delivered first, once, and in order with the next one; the connection
+    /// was not free of it.
+    #[tokio::test]
+    async fn deviation_d195_a_message_just_before_the_verdict_is_delivered_and_not_free() {
+        let (a, b) = (Bytes::from_static(b"A"), Bytes::from_static(b"B"));
+        let gate = Gate::default();
+        let (conn, inbox) = writing_slowly(&gate).await;
+        let delivered = || inbox.messages().into_iter().map(|(msg, _)| msg).collect::<Vec<_>>();
+        let (verdicts, seen_then) = (Arc::new(Mutex::new(Vec::new())), inbox.clone());
+        let seen_by_verdict = verdicts.clone();
+        conn.probe_verdict(Box::new(move |free| {
+            let messages = seen_then.messages().into_iter().map(|(msg, _)| msg).collect::<Vec<_>>();
+            seen_by_verdict.lock().unwrap().push((free, messages));
+        }));
+        gate.client_sends(1, &a);
+
+        gate.allow(usize::MAX);
+        until("the verdict", || !verdicts.lock().unwrap().is_empty()).await;
+        assert_eq!(vec![(false, vec![a.clone()])], *verdicts.lock().unwrap());
+        gate.client_sends(1, &b);
+        until("the next message", || delivered().len() >= 2).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(vec![a, b], delivered(), "each message once, in order");
     }
 
     /// A client that sends without pause does not hold its frames back: between two of
