@@ -46,18 +46,42 @@
 //! subscription counts, delivery reconciliation, and generator saturation
 //! (`generator_*`, plus publisher ticks more than 5 ms late).
 //!
+//! * **History.** With `--history-share` (default 0; the server needs a broker), that
+//!   share of subscriptions recovers like a client that tracks history: when it ends,
+//!   it asks for its stream's history since its confirmation (`history` with `since`),
+//!   on its connection or, when the server closed that, on a new one, every 2 s until
+//!   the server confirms (at most 2 minutes). Every broadcast its window expects must
+//!   then have arrived (`history_missing`); duplicates are not counted for these.
+//! * **Faults.** `--fault-schedule` runs faults on a timer ([`crate::faults`] has the
+//!   spec syntax and the criteria): the server's backend (`--backend-url`, which also
+//!   sets its broker and pub/sub) is reached through the bench's fault proxy
+//!   ([`crate::fault_proxy`]) for freezes and severed connections; a Sentinel set is
+//!   failed over; the fake RPC application goes down or answers 500s; extra clients
+//!   stop reading. Each window reports its losses, the client errors and sessions the
+//!   server closed inside it, the deltas of its server counters, RSS, threads,
+//!   descriptors and tasks (`goroutines_num`) when it started and after its recovery,
+//!   and the p99 delivery latency before, during and after it (`fault_<n>_*`). The
+//!   run passes (`fault_result=pass`, with a one-line `fault_summary`) when every
+//!   window passes and, after the clients left, the threads, descriptors and sockets
+//!   are back to their baseline (2 each of slack, `residual_returned_to_baseline`).
+//!
+//! The server's output is searched for panic messages (`server_panics`; with
+//! `--server-log`, the log file): any fails the run.
+//!
 //! Exit codes: 0 delivered as expected and drained, 1 server failure, a missing,
 //! duplicate or misrouted delivery, a connection that failed or was refused, an
 //! authentication that did not end as the client asked, a subscription or
 //! broadcast that failed, a session the server closed, no delivery to check while
-//! broadcasting (`-r` above 0), or no drain, 2 flag error, 130 interrupted (the
-//! summary is still printed, with `interrupted=true`).
+//! broadcasting (`-r` above 0), no drain, a panic, or a failed fault window (losses
+//! and client errors inside a fault window do not fail the run by themselves), 2
+//! flag error, 130 interrupted (the summary is still printed, with
+//! `interrupted=true`).
 
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -71,6 +95,8 @@ use hyper_util::rt::TokioIo;
 use super::{FlagDef, FlagError, GeneratorMonitor, GeneratorReport, Kind, SUT_FLAGS, SignalScope, Ui, mib, ms};
 use crate::cable::{Command, Conn, Route, Sink, SubFlags};
 use crate::cancel::CancelToken;
+use crate::fault_proxy::FaultProxy;
+use crate::faults::{BackendUrl, Fault, FaultKind, WindowReport};
 use crate::gojson;
 use crate::histogram::{Histogram, HistogramSnapshot};
 use crate::net::{self, Target};
@@ -78,7 +104,7 @@ use crate::resources::ProcessResources;
 use crate::rng::Rng;
 use crate::rpc_server::{RpcMethod, RpcServer, RpcServerConfig};
 use crate::runtime::{block_on, now_ns, rt};
-use crate::server::{Server, ServerConfig, ServerLog, ServerTuning};
+use crate::server::{Metrics, Server, ServerConfig, ServerLog, ServerTuning};
 
 const NAME: &str = "soak";
 /// The server's stats refresh interval: gauges are at most this stale.
@@ -95,6 +121,19 @@ const MAX_INLINE_SAMPLES: usize = 120;
 /// How long the Disconnect counters must stand still before the drain is declared
 /// although fewer Disconnect calls than authenticated sessions were seen.
 const DRAIN_QUIET: Duration = Duration::from_secs(5);
+/// A history request's deadline, the pause before the next attempt, and how long a
+/// subscription keeps trying.
+const HISTORY_TIMEOUT: Duration = Duration::from_secs(5);
+const HISTORY_RETRY: Duration = Duration::from_secs(2);
+const HISTORY_DEADLINE: Duration = Duration::from_secs(120);
+/// `stop-reading`: the stream the stalled clients subscribe to, its broadcasts
+/// (size, rate), and the stalled clients' receive buffer.
+const STALL_STREAM: &str = "soak-stall";
+const STALL_PAYLOAD: usize = 16 * 1024;
+const STALL_RATE: f64 = 20.0;
+const STALL_RCVBUF: u32 = 4096;
+/// Residual threads, descriptors and sockets may exceed the baseline by this much.
+const RESIDUAL_SLACK: u64 = 2;
 
 /// Parsed flags.
 #[derive(Debug, Clone, PartialEq)]
@@ -129,6 +168,15 @@ pub struct RunConfig {
     pub server_log: Option<PathBuf>,
     pub sut: Option<PathBuf>,
     pub server_args: Vec<String>,
+    /// `--history-share`: subscriptions that recover through history (0..1).
+    pub history_share: f64,
+    /// `--backend-url`: the backend of the server's broker and pub/sub.
+    pub backend: Option<BackendUrl>,
+    /// `--fault-schedule` ([`crate::faults`]).
+    pub faults: Vec<Fault>,
+    /// `--fault-settle`: recovery time after a fault, and the span measured before
+    /// and after it.
+    pub fault_settle: Duration,
 }
 
 const DEFS: &[FlagDef] = &[
@@ -191,6 +239,30 @@ const DEFS: &[FlagDef] = &[
     FlagDef { name: "seed", kind: Kind::Int, default: "1", usage: "random seed" },
     FlagDef { name: "non-interactive", kind: Kind::Bool, default: "", usage: "no progress output on stderr" },
     FlagDef { name: "server-log", kind: Kind::Str, default: "", usage: "write the server's debug log to this file" },
+    FlagDef {
+        name: "history-share",
+        kind: Kind::Float,
+        default: "0",
+        usage: "share of subscriptions that recover their stream's history when they end (needs a broker)",
+    },
+    FlagDef {
+        name: "backend-url",
+        kind: Kind::Str,
+        default: "",
+        usage: "broker and pub/sub backend: redis://, postgres:// (through the fault proxy) or redis+sentinel://host:port/<master>",
+    },
+    FlagDef {
+        name: "fault-schedule",
+        kind: Kind::Str,
+        default: "",
+        usage: "faults, e.g. redis-freeze@60s+30s,rpc-5xx=20%@150s+60s (docs/stress-testing.md)",
+    },
+    FlagDef {
+        name: "fault-settle",
+        kind: Kind::Duration,
+        default: "30s",
+        usage: "recovery time after each fault, and the span measured before and after it",
+    },
     SUT_FLAGS[0],
     SUT_FLAGS[1],
 ];
@@ -221,6 +293,18 @@ pub fn parse_flags(args: &[String], stderr: &mut dyn Write) -> Result<RunConfig,
         Err(FlagError::Invalid(m)) => return Err(m),
     };
     let d = |name: &str, default: Duration| p.duration(name, default);
+    let mut usage = |m: String| {
+        super::write_usage(stderr, NAME, DEFS);
+        m
+    };
+    let backend = match p.string("backend-url").as_str() {
+        "" => None,
+        url => Some(BackendUrl::parse(url).map_err(&mut usage)?),
+    };
+    let faults = match p.string("fault-schedule").as_str() {
+        "" => Vec::new(),
+        spec => crate::faults::parse_schedule(spec, backend.as_ref().map(|b| b.backend)).map_err(&mut usage)?,
+    };
     let cfg = RunConfig {
         c: usize::try_from(p.int("c", 200)).unwrap_or(0),
         big_s: usize::try_from(p.int("S", 100)).unwrap_or(0),
@@ -248,6 +332,10 @@ pub fn parse_flags(args: &[String], stderr: &mut dyn Write) -> Result<RunConfig,
         server_log: optional_path(p.string("server-log")),
         sut: optional_path(p.string("sut")),
         server_args: p.list("server-arg"),
+        history_share: p.float("history-share", 0.0),
+        backend,
+        faults,
+        fault_settle: d("fault-settle", Duration::from_secs(30)),
     };
     let unit = |v: f64| (0.0..=1.0).contains(&v);
     let problem = if cfg.c == 0 || cfg.big_s == 0 || cfg.s == 0 {
@@ -262,8 +350,12 @@ pub fn parse_flags(args: &[String], stderr: &mut dyn Write) -> Result<RunConfig,
         Some("--warmup must be shorter than --duration")
     } else if cfg.lifetime_min > cfg.lifetime_max || cfg.pause_min > cfg.pause_max {
         Some("--lifetime-min/--pause-min must not exceed --lifetime-max/--pause-max")
-    } else if !unit(cfg.rpc_jitter) || !unit(cfg.reject_auth) || !unit(cfg.clean_close) {
-        Some("--rpc-jitter, --reject-auth and --clean-close must be in 0..1")
+    } else if !unit(cfg.rpc_jitter) || !unit(cfg.reject_auth) || !unit(cfg.clean_close) || !unit(cfg.history_share) {
+        Some("--rpc-jitter, --reject-auth, --clean-close and --history-share must be in 0..1")
+    } else if cfg.faults.iter().any(|f| f.measured(cfg.fault_settle) > cfg.duration) {
+        Some("every fault must end at least two --fault-settle before the end of --duration")
+    } else if !cfg.faults.is_empty() && cfg.fault_settle.is_zero() {
+        Some("--fault-settle must be > 0")
     } else {
         None
     };
@@ -307,6 +399,14 @@ struct Stats {
     publications_failed: AtomicU64,
     publish_ticks: AtomicU64,
     publish_late_ticks: AtomicU64,
+    history_subscriptions: AtomicU64,
+    /// History requests the server confirmed, and attempts that failed.
+    history_recoveries: AtomicU64,
+    history_retries: AtomicU64,
+    /// Subscriptions whose history was never confirmed.
+    history_failures: AtomicU64,
+    /// Broadcasts a history subscription expected and did not get, history included.
+    history_missing: AtomicU64,
     live_sessions: AtomicI64,
     live_subscriptions: AtomicI64,
     first_error: Mutex<Option<String>>,
@@ -330,9 +430,12 @@ impl Stats {
 
     /// The counters of what must not happen: a delivery missing, duplicated or
     /// misrouted, a connection, authentication, subscription or broadcast that did
-    /// not go as expected, a session the server closed.
-    fn error_counters(&self) -> [&AtomicU64; 9] {
+    /// not go as expected, a session the server closed (outside fault windows), a
+    /// history subscription that did not recover everything.
+    fn error_counters(&self) -> [&AtomicU64; 11] {
         [
+            &self.history_missing,
+            &self.history_failures,
             &self.messages_missing,
             &self.messages_duplicate,
             &self.messages_misrouted,
@@ -378,13 +481,13 @@ impl PublicationLog {
         }
     }
 
-    /// Sequence numbers of the broadcasts on `stream` that started at `lo` or later
-    /// and completed at `hi` or earlier.
-    fn window(&self, stream: usize, lo: u64, hi: u64) -> Vec<u64> {
+    /// The broadcasts on `stream` that started at `lo` or later and completed at
+    /// `hi` or earlier.
+    fn window(&self, stream: usize, lo: u64, hi: u64) -> Vec<Publication> {
         let q = self.streams[stream].lock().unwrap_or_else(|e| e.into_inner());
         let a = q.partition_point(|p| p.start < lo);
         let b = q.partition_point(|p| p.end <= hi);
-        q.range(a..b.max(a)).map(|p| p.seq).collect()
+        q.range(a..b.max(a)).copied().collect()
     }
 }
 
@@ -401,6 +504,11 @@ fn channel_identifier(stream: &str) -> String {
 struct SubState {
     stream: String,
     seqs: Mutex<HashSet<u64>>,
+    /// A history subscription: what history replays again is no duplicate.
+    history: bool,
+    /// Set once it asked for its history: what arrives from then on (much of it
+    /// older broadcasts) says nothing about delivery latency.
+    replaying: AtomicBool,
 }
 
 /// A confirmed subscription of a live session.
@@ -408,7 +516,118 @@ struct ActiveSub {
     stream: usize,
     identifier: String,
     state: Arc<SubState>,
+    flags: Arc<SubFlags>,
     confirmed_ns: u64,
+    /// The confirmation's wall-clock time, in Unix seconds (history `since`).
+    confirmed_unix: u64,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// What the server and its counters looked like at one moment.
+#[derive(Clone, Default)]
+struct Snapshot {
+    resources: ProcessResources,
+    metrics: Option<Metrics>,
+}
+
+impl Snapshot {
+    fn take(server: &Server) -> Self {
+        Self { resources: server.resources().unwrap_or_default(), metrics: server.metrics().ok() }
+    }
+
+    fn metric(&self, name: &str) -> Option<f64> {
+        self.metrics.as_ref().and_then(|m| m.value(name))
+    }
+}
+
+/// One fault of the schedule and what its window counted (times in [`now_ns`]).
+struct FaultWindow {
+    fault: Fault,
+    /// [`Fault::tolerance`].
+    tolerance: (u64, u64),
+    /// [`Fault::phases`]: `pre`, `during`, `post`.
+    phases: [(u64, u64); 3],
+    /// Broadcasts to regular subscriptions that went missing inside the window.
+    missing: AtomicU64,
+    /// Sessions of regular clients that the server closed inside the window.
+    server_closed: AtomicU64,
+    /// Failed connections, subscriptions and broadcasts inside the window.
+    client_errors: AtomicU64,
+    first_error: Mutex<Option<String>>,
+    /// Delivery latency of the regular clients in each phase.
+    latency: [Histogram; 3],
+    /// Taken when the fault started and when its recovery ended.
+    pre: Mutex<Option<Snapshot>>,
+    post: Mutex<Option<Snapshot>>,
+    apply_error: Mutex<Option<String>>,
+    /// `stop-reading`: the stalled clients and how many the server closed.
+    stalled: Mutex<Option<(u64, u64)>>,
+}
+
+fn ns(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn set_once(slot: &Mutex<Option<String>>, e: String) {
+    slot.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+}
+
+impl FaultWindow {
+    fn new(fault: Fault, cfg: &RunConfig, start_ns: u64) -> Self {
+        let at = |d: Duration| start_ns + ns(d);
+        let (lo, hi) = fault.tolerance(cfg.grace, cfg.fault_settle);
+        Self {
+            fault,
+            tolerance: (at(lo), at(hi)),
+            phases: fault.phases(cfg.fault_settle).map(|(a, b)| (at(a), at(b))),
+            missing: AtomicU64::new(0),
+            server_closed: AtomicU64::new(0),
+            client_errors: AtomicU64::new(0),
+            first_error: Mutex::new(None),
+            latency: [Histogram::new(), Histogram::new(), Histogram::new()],
+            pre: Mutex::new(None),
+            post: Mutex::new(None),
+            apply_error: Mutex::new(None),
+            stalled: Mutex::new(None),
+        }
+    }
+
+    fn contains(&self, t: u64) -> bool {
+        (self.tolerance.0..self.tolerance.1).contains(&t)
+    }
+
+    fn p99_ms(&self, phase: usize) -> Option<f64> {
+        let snap = self.latency[phase].snapshot();
+        (snap.count > 0).then(|| ms(snap.quantile(0.99)))
+    }
+
+    /// What the window measured, for [`WindowReport::failures`].
+    fn report(&self) -> WindowReport {
+        let pre = self.pre.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+        let post = self.post.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let apply_error = self.apply_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        WindowReport {
+            apply_error: apply_error.or_else(|| post.is_none().then(|| "the window did not complete".to_owned())),
+            counter_deltas: self
+                .fault
+                .counters()
+                .iter()
+                .map(|&c| {
+                    let delta = post.as_ref().and_then(|p| p.metric(c)).map(|v| v - pre.metric(c).unwrap_or(0.0));
+                    (c, delta)
+                })
+                .collect(),
+            rss_pre_mb: mib(pre.resources.rss_bytes),
+            rss_post_mb: post.as_ref().map_or(0.0, |p| mib(p.resources.rss_bytes)),
+            server_closed: get(&self.server_closed),
+            p99_pre_ms: self.p99_ms(0),
+            p99_during_ms: self.p99_ms(1),
+            stalled: *self.stalled.lock().unwrap_or_else(|e| e.into_inner()),
+        }
+    }
 }
 
 struct Shared {
@@ -417,6 +636,7 @@ struct Shared {
     stats: Stats,
     log: PublicationLog,
     latency: Histogram,
+    windows: Vec<FaultWindow>,
 }
 
 fn uniform(rng: &mut Rng, lo: Duration, hi: Duration) -> Duration {
@@ -424,6 +644,26 @@ fn uniform(rng: &mut Rng, lo: Duration, hi: Duration) -> Duration {
 }
 
 impl Shared {
+    /// The fault window whose tolerance span holds `t`.
+    fn window_at(&self, t: u64) -> Option<&FaultWindow> {
+        self.windows.iter().find(|w| w.contains(t))
+    }
+
+    /// Counts a failure of a client operation at `t`: against the fault window that
+    /// holds `t`, or in `counter` (which fails the run).
+    fn client_error(&self, counter: &AtomicU64, t: u64, e: String) {
+        match self.window_at(t) {
+            Some(w) => {
+                inc(&w.client_errors);
+                set_once(&w.first_error, e);
+            }
+            None => {
+                inc(counter);
+                self.stats.error(e);
+            }
+        }
+    }
+
     /// Called by the connection reader for every message of `sub`.
     fn record(&self, sub: &SubState, payload: &str) {
         inc(&self.stats.messages_received);
@@ -437,11 +677,22 @@ impl Shared {
             inc(&self.stats.messages_misrouted);
             return;
         };
-        if let Some(sent) = sent.and_then(|s| s.parse::<u64>().ok()) {
-            self.latency.record(Duration::from_nanos(now_ns().saturating_sub(sent)));
-        }
-        if !sub.seqs.lock().unwrap_or_else(|e| e.into_inner()).insert(seq) {
+        let now = now_ns();
+        let fresh = sub.seqs.lock().unwrap_or_else(|e| e.into_inner()).insert(seq);
+        if !fresh && !sub.history {
             inc(&self.stats.messages_duplicate);
+        }
+        if let Some(sent) = sent.and_then(|s| s.parse::<u64>().ok())
+            && fresh
+            && !sub.replaying.load(Ordering::Relaxed)
+        {
+            let latency = Duration::from_nanos(now.saturating_sub(sent));
+            self.latency.record(latency);
+            for w in &self.windows {
+                if let Some(i) = w.phases.iter().position(|(a, b)| (*a..*b).contains(&now)) {
+                    w.latency[i].record(latency);
+                }
+            }
         }
     }
 
@@ -455,11 +706,19 @@ impl Shared {
         }
         let expected = self.log.window(sub.stream, lo, hi);
         let got = sub.state.seqs.lock().unwrap_or_else(|e| e.into_inner());
-        let matched = expected.iter().filter(|s| got.contains(s)).count() as u64;
+        let missing: Vec<&Publication> = expected.iter().filter(|p| !got.contains(&p.seq)).collect();
         let n = expected.len() as u64;
         self.stats.deliveries_expected.fetch_add(n, Ordering::Relaxed);
-        self.stats.deliveries_matched.fetch_add(matched, Ordering::Relaxed);
-        self.stats.messages_missing.fetch_add(n - matched, Ordering::Relaxed);
+        self.stats.deliveries_matched.fetch_add(n - missing.len() as u64, Ordering::Relaxed);
+        for p in missing {
+            // A history subscription must have everything; a regular one may lose
+            // what was broadcast inside a fault window.
+            match self.window_at(p.start) {
+                _ if sub.state.history => inc(&self.stats.history_missing),
+                Some(w) => inc(&w.missing),
+                None => inc(&self.stats.messages_missing),
+            }
+        }
     }
 
     /// 1..=s distinct random streams.
@@ -475,16 +734,28 @@ impl Shared {
         picked
     }
 
-    /// Subscribes to `streams` (all commands first, then the confirmations).
-    async fn subscribe(self: &Arc<Self>, conn: &Arc<Conn>, streams: &[usize], subs: &mut Vec<ActiveSub>) {
+    /// Subscribes to `streams` (all commands first, then the confirmations); each
+    /// is a history subscription with probability `--history-share`.
+    async fn subscribe(
+        self: &Arc<Self>,
+        conn: &Arc<Conn>,
+        streams: &[usize],
+        subs: &mut Vec<ActiveSub>,
+        rng: &mut Rng,
+    ) {
         let mut waiting = Vec::with_capacity(streams.len());
         for &i in streams {
             let name = stream_name(i);
             let identifier = channel_identifier(&name);
-            let state = Arc::new(SubState { stream: name, seqs: Mutex::new(HashSet::new()) });
+            let history = self.cfg.history_share > 0.0 && rng.unit() < self.cfg.history_share;
+            let state = Arc::new(SubState {
+                stream: name,
+                seqs: Mutex::new(HashSet::new()),
+                history,
+                replaying: AtomicBool::new(false),
+            });
             let flags = SubFlags::new();
-            let (me, st) = (Arc::clone(self), Arc::clone(&state));
-            let sink = Sink::Callback(Arc::new(move |payload: &str| me.record(&st, payload)));
+            let sink = self.record_sink(Arc::clone(&state));
             if conn.register(&identifier, Route { flags: Arc::clone(&flags), sink }).is_err() {
                 return; // connection lost
             }
@@ -500,25 +771,102 @@ impl Shared {
             let resolved = tokio::time::timeout_at(deadline, flags.wait_done()).await.is_ok();
             if resolved && flags.subscribed() && !flags.rejected() {
                 inc(&self.stats.subscriptions_confirmed);
+                if state.history {
+                    inc(&self.stats.history_subscriptions);
+                }
                 self.stats.live_subscriptions.fetch_add(1, Ordering::Relaxed);
-                subs.push(ActiveSub { stream, identifier, state, confirmed_ns: now_ns() });
+                let (confirmed_ns, confirmed_unix) = (now_ns(), unix_now());
+                subs.push(ActiveSub { stream, identifier, state, flags, confirmed_ns, confirmed_unix });
             } else {
                 conn.unregister(&identifier);
                 if conn.ended_ns().is_none() {
-                    inc(&self.stats.subscription_failures);
-                    self.stats.error(format!(
-                        "subscription to {} {}",
-                        stream_name(stream),
-                        if flags.rejected() { "rejected" } else { "not confirmed in 5s" }
-                    ));
+                    let why = if flags.rejected() { "rejected" } else { "not confirmed in 5s" };
+                    let e = format!("subscription to {} {why}", stream_name(stream));
+                    self.client_error(&self.stats.subscription_failures, now_ns(), e);
                 }
             }
         }
     }
 
-    /// Ends `sub` at `end_ns`: stops recording, optionally sends `unsubscribe`, and
+    /// The `history` command (or, with `subscribe`, the subscription that also asks
+    /// for history) of `sub`: everything since a second before its confirmation.
+    fn history_command(command: &str, sub: &ActiveSub) -> String {
+        format!(
+            r#"{{"command":"{command}","identifier":{},"history":{{"since":{}}}}}"#,
+            gojson::string(&sub.identifier),
+            sub.confirmed_unix.saturating_sub(1)
+        )
+    }
+
+    /// Asks for `sub`'s history on `conn`; whether the server confirmed in time.
+    async fn history_on(conn: &Conn, sub: &ActiveSub) -> bool {
+        sub.flags.expect_history();
+        if conn.send_text(Self::history_command("history", sub)).await.is_err() {
+            return false;
+        }
+        tokio::time::timeout(HISTORY_TIMEOUT, sub.flags.history_answer()).await.unwrap_or(false)
+    }
+
+    /// Subscribes to `sub`'s channel again on a new connection, asking for its
+    /// history; whether the server confirmed both in time.
+    async fn history_on_new_connection(self: &Arc<Self>, sub: &ActiveSub, sid: &str) -> bool {
+        let url = format!("{}?bench_sid={sid}", self.url);
+        let Ok(Ok(conn)) = tokio::time::timeout(DIAL_TIMEOUT, Conn::dial(&url)).await else { return false };
+        inc(&self.stats.sessions_attempted);
+        inc(&self.stats.sessions_authenticated);
+        let flags = SubFlags::new();
+        let sink = self.record_sink(Arc::clone(&sub.state));
+        let recovered = conn.register(&sub.identifier, Route { flags: Arc::clone(&flags), sink }).is_ok()
+            && conn.send_text(Self::history_command("subscribe", sub)).await.is_ok()
+            && tokio::time::timeout(HISTORY_TIMEOUT, async {
+                flags.wait_done().await;
+                flags.history_answer().await
+            })
+            .await
+            .unwrap_or(false);
+        conn.close().await;
+        recovered
+    }
+
+    /// A sink that records into `state`.
+    fn record_sink(self: &Arc<Self>, state: Arc<SubState>) -> Sink {
+        let me = Arc::clone(self);
+        Sink::Callback(Arc::new(move |payload: &str| me.record(&state, payload)))
+    }
+
+    /// Recovers `sub`'s history like a client that tracks it: on `conn` while it is
+    /// open, else on a new connection (session id `sid-h<attempt>`), every
+    /// [`HISTORY_RETRY`] until confirmed or [`HISTORY_DEADLINE`].
+    async fn recover_history(self: &Arc<Self>, conn: &Conn, sub: &ActiveSub, sid: &str) {
+        sub.state.replaying.store(true, Ordering::Relaxed);
+        let deadline = tokio::time::Instant::now() + HISTORY_DEADLINE;
+        for attempt in 1.. {
+            let recovered = if conn.ended_ns().is_none() {
+                Self::history_on(conn, sub).await
+            } else {
+                self.history_on_new_connection(sub, &format!("{sid}-h{attempt}")).await
+            };
+            if recovered {
+                inc(&self.stats.history_recoveries);
+                return;
+            }
+            inc(&self.stats.history_retries);
+            if tokio::time::Instant::now() + HISTORY_RETRY >= deadline {
+                break;
+            }
+            tokio::time::sleep(HISTORY_RETRY).await;
+        }
+        inc(&self.stats.history_failures);
+        self.stats.error(format!("no history for {} within {HISTORY_DEADLINE:?}", sub.state.stream));
+    }
+
+    /// Ends `sub` at `end_ns`: recovers its history (a history subscription of
+    /// session `sid`), stops recording, optionally sends `unsubscribe`, and
     /// reconciles it.
-    async fn end_sub(&self, conn: &Conn, sub: ActiveSub, end_ns: u64, unsubscribe: bool) {
+    async fn end_sub(self: &Arc<Self>, conn: &Conn, sub: ActiveSub, end_ns: u64, unsubscribe: bool, sid: &str) {
+        if sub.state.history {
+            self.recover_history(conn, &sub, sid).await;
+        }
         conn.unregister(&sub.identifier);
         if unsubscribe {
             let cmd = Command {
@@ -538,7 +886,8 @@ impl Shared {
     async fn session(self: &Arc<Self>, client: usize, n: u64, rng: &mut Rng, stop: &CancelToken) {
         let cfg = &self.cfg;
         let reject = rng.unit() < cfg.reject_auth;
-        let url = format!("{}?bench_sid=soak-{client}-{n}{}", self.url, if reject { "&bench_reject=1" } else { "" });
+        let sid = format!("soak-{client}-{n}");
+        let url = format!("{}?bench_sid={sid}{}", self.url, if reject { "&bench_reject=1" } else { "" });
         inc(&self.stats.sessions_attempted);
         let conn = match tokio::time::timeout(DIAL_TIMEOUT, Conn::dial(&url)).await {
             Ok(Ok(conn)) => conn,
@@ -547,19 +896,17 @@ impl Shared {
                 if e.0.contains("unexpected message type: disconnect") || e.0.starts_with("error reading message") {
                     inc(&self.stats.auth_rejected);
                 } else {
-                    inc(&self.stats.auth_unexpected_failures);
-                    self.stats.error(format!("rejected connect: {e}"));
+                    let e = format!("rejected connect: {e}");
+                    self.client_error(&self.stats.auth_unexpected_failures, now_ns(), e);
                 }
                 return;
             }
             Ok(Err(e)) => {
-                inc(&self.stats.connect_errors);
-                self.stats.error(format!("connect: {e}"));
+                self.client_error(&self.stats.connect_errors, now_ns(), format!("connect: {e}"));
                 return;
             }
             Err(_) => {
-                inc(&self.stats.connect_errors);
-                self.stats.error("connect: no welcome in 10s".into());
+                self.client_error(&self.stats.connect_errors, now_ns(), "connect: no welcome in 10s".into());
                 return;
             }
         };
@@ -578,7 +925,7 @@ impl Shared {
         visits.sort();
         let mut subs = Vec::new();
         let first = self.page(rng);
-        self.subscribe(&conn, &first, &mut subs).await;
+        self.subscribe(&conn, &first, &mut subs, rng).await;
         let wait = |at: tokio::time::Instant| {
             let conn = Arc::clone(&conn);
             async move {
@@ -601,23 +948,28 @@ impl Shared {
             let (keep, leave): (Vec<ActiveSub>, Vec<ActiveSub>) =
                 std::mem::take(&mut subs).into_iter().partition(|s| next.contains(&s.stream));
             for sub in leave {
-                self.end_sub(&conn, sub, now, true).await;
+                self.end_sub(&conn, sub, now, true, &sid).await;
             }
             let new: Vec<usize> = next.iter().copied().filter(|i| !keep.iter().any(|s| s.stream == *i)).collect();
             subs = keep;
-            self.subscribe(&conn, &new, &mut subs).await;
+            self.subscribe(&conn, &new, &mut subs, rng).await;
         }
         if alive {
             wait(started + lifetime).await;
         }
         let lost = conn.ended_ns();
         let end_ns = lost.unwrap_or_else(now_ns);
-        if lost.is_some() {
-            inc(&self.stats.unexpected_disconnects);
-            self.stats.error("the server closed a session".into());
+        if let Some(t) = lost {
+            match self.window_at(t) {
+                Some(w) => inc(&w.server_closed),
+                None => {
+                    inc(&self.stats.unexpected_disconnects);
+                    self.stats.error("the server closed a session".into());
+                }
+            }
         }
         for sub in std::mem::take(&mut subs) {
-            self.end_sub(&conn, sub, end_ns, false).await;
+            self.end_sub(&conn, sub, end_ns, false, &sid).await;
         }
         if lost.is_some() {
             conn.close().await;
@@ -678,7 +1030,7 @@ impl Shared {
                 self.log.push(stream, Publication { seq, start, end: now_ns() });
                 inc(&self.stats.publications_ok);
             } else {
-                inc(&self.stats.publications_failed);
+                self.client_error(&self.stats.publications_failed, start, format!("broadcast {seq} failed"));
             }
         }
     }
@@ -724,6 +1076,180 @@ impl Poster {
         let status = resp.status();
         resp.into_body().collect().await.map_err(|e| e.to_string())?;
         Ok(status.is_success())
+    }
+}
+
+// ------------------------------------------------------------------ faults
+
+/// Clients that stopped reading, and the task that feeds their stream.
+struct Stall {
+    clients: Vec<net::Ws>,
+    feeding: CancelToken,
+    feeder: tokio::task::JoinHandle<()>,
+}
+
+impl Shared {
+    /// Opens `n` clients subscribed to [`STALL_STREAM`] with a small receive buffer;
+    /// they read nothing after the confirmation. Returns those that subscribed, and
+    /// the first error.
+    async fn open_stalled(&self, n: usize, port: u16) -> (Vec<net::Ws>, Option<String>) {
+        let identifier = channel_identifier(STALL_STREAM);
+        let tasks: Vec<_> = (0..n)
+            .map(|i| {
+                let (url, identifier) = (format!("{}?bench_sid=soak-stall-{i}", self.url), identifier.clone());
+                rt().spawn(async move {
+                    let (stream, _) =
+                        super::slow::tcp(port, STALL_RCVBUF).await.map_err(|e| format!("connect: {e}"))?;
+                    tokio::time::timeout(DIAL_TIMEOUT, super::slow::subscribe_ws(stream, &url, &identifier))
+                        .await
+                        .map_err(|_| "no subscription in 10s".to_owned())?
+                })
+            })
+            .collect();
+        let (mut opened, mut error) = (Vec::with_capacity(n), None);
+        for t in tasks {
+            match t.await.map_err(|e| e.to_string()).and_then(|r| r) {
+                Ok(ws) => opened.push(ws),
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            }
+        }
+        (opened, error)
+    }
+
+    /// Broadcasts [`STALL_PAYLOAD`]-byte messages to [`STALL_STREAM`] at
+    /// [`STALL_RATE`] until `stop`.
+    async fn feed_stall(broadcast_url: String, stop: CancelToken) {
+        let Ok(target) = net::parse_url(&broadcast_url) else { return };
+        let mut poster = Poster { target, conn: None };
+        let mut ticks = tokio::time::interval(Duration::from_secs_f64(1.0 / STALL_RATE));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        for seq in 0u64.. {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                _ = ticks.tick() => {}
+            }
+            let mut body = String::from("{\"stream\":");
+            gojson::push_str(&mut body, STALL_STREAM);
+            body.push_str(",\"data\":");
+            gojson::push_str(&mut body, &super::slow::filler(seq, STALL_PAYLOAD));
+            body.push('}');
+            poster.post(body).await;
+        }
+    }
+}
+
+/// Whether the server closed a client that stopped reading: what it holds is read
+/// until the connection ends (closed) or nothing comes for 2 s (open).
+async fn closed_by_server(mut ws: net::Ws) -> bool {
+    use futures_util::StreamExt;
+    let drain = async {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+                Err(_) => return false,
+                Ok(None | Some(Err(_)) | Some(Ok(tungstenite::Message::Close(_)))) => return true,
+                Ok(Some(Ok(_))) => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), drain).await.unwrap_or(false)
+}
+
+/// What the faults act on.
+struct FaultTargets {
+    server: Arc<Server>,
+    rpc: Arc<RpcServer>,
+    proxy: Option<FaultProxy>,
+    shared: Arc<Shared>,
+}
+
+impl FaultTargets {
+    fn proxy(&self) -> Result<&FaultProxy, String> {
+        self.proxy.as_ref().ok_or_else(|| "the backend is not behind the fault proxy".to_owned())
+    }
+
+    /// Runs window `i` on the load's clock (`start`): at the fault's start takes the
+    /// `pre` snapshot and applies the fault, at its end clears it, and when its
+    /// recovery ended takes the `post` snapshot. Returns early on `stop`, clearing
+    /// an applied fault first.
+    fn run(&self, i: usize, start: Instant, stop: &CancelToken) {
+        let w = &self.shared.windows[i];
+        let until = |d: Duration| stop.sleep((start + d).saturating_duration_since(Instant::now()));
+        if !until(w.fault.at) {
+            return;
+        }
+        *w.pre.lock().unwrap_or_else(|e| e.into_inner()) = Some(Snapshot::take(&self.server));
+        let stall = self.apply(&w.fault).unwrap_or_else(|e| {
+            set_once(&w.apply_error, e);
+            None
+        });
+        let in_time = until(w.fault.end());
+        self.clear(w, stall);
+        if in_time && until(w.fault.end() + self.shared.cfg.fault_settle) {
+            *w.post.lock().unwrap_or_else(|e| e.into_inner()) = Some(Snapshot::take(&self.server));
+        }
+    }
+
+    fn apply(&self, f: &Fault) -> Result<Option<Stall>, String> {
+        match f.kind {
+            FaultKind::Freeze(_) => self.proxy()?.freeze(),
+            FaultKind::Sever(_) => {
+                let proxy = self.proxy()?;
+                proxy.refuse_new(!f.length.is_zero());
+                proxy.sever();
+            }
+            FaultKind::RedisFailover => {
+                let b = self.shared.cfg.backend.as_ref().ok_or("no --backend-url")?;
+                let cmd = ["SENTINEL", "FAILOVER", b.master_set()];
+                let reply = block_on(crate::faults::redis_command(b.socket_addr()?, &cmd))?;
+                if !reply.starts_with('+') {
+                    return Err(format!("SENTINEL FAILOVER: {reply}"));
+                }
+            }
+            FaultKind::RpcDown => self.rpc.set_down(true),
+            FaultKind::Rpc5xx(share) => self.rpc.set_error_share(share),
+            FaultKind::StopReading(share) => {
+                let n = ((share * self.shared.cfg.c as f64).ceil() as usize).max(1);
+                let (clients, error) = block_on(self.shared.open_stalled(n, self.server.port()));
+                if clients.len() < n {
+                    return Err(format!(
+                        "{} of {n} clients that stop reading subscribed: {}",
+                        clients.len(),
+                        error.unwrap_or_default()
+                    ));
+                }
+                let feeding = CancelToken::new();
+                let feeder = rt().spawn(Shared::feed_stall(self.server.broadcast_url(), feeding.clone()));
+                return Ok(Some(Stall { clients, feeding, feeder }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn clear(&self, w: &FaultWindow, stall: Option<Stall>) {
+        match w.fault.kind {
+            FaultKind::Freeze(_) => self.proxy.iter().for_each(FaultProxy::thaw),
+            FaultKind::Sever(_) => self.proxy.iter().for_each(|p| p.refuse_new(false)),
+            FaultKind::RedisFailover => {}
+            FaultKind::RpcDown => self.rpc.set_down(false),
+            FaultKind::Rpc5xx(_) => self.rpc.set_error_share(0.0),
+            FaultKind::StopReading(_) => {
+                let Some(Stall { clients, feeding, feeder }) = stall else { return };
+                feeding.cancel();
+                let total = clients.len() as u64;
+                let closed = block_on(async move {
+                    let _ = feeder.await;
+                    let checks: Vec<_> = clients.into_iter().map(|ws| rt().spawn(closed_by_server(ws))).collect();
+                    let mut closed = 0;
+                    for c in checks {
+                        closed += u64::from(c.await.unwrap_or(false));
+                    }
+                    closed
+                });
+                *w.stalled.lock().unwrap_or_else(|e| e.into_inner()) = Some((total, closed));
+            }
+        }
     }
 }
 
@@ -908,6 +1434,20 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
         None => None,
     };
 
+    let proxy = match cfg.backend.as_ref().filter(|b| b.proxied()) {
+        Some(b) => match b.socket_addr().and_then(|a| FaultProxy::start(a).map_err(|e| e.to_string())) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                let _ = writeln!(stderr, "error: --backend-url: {e}");
+                return super::EXIT_USAGE;
+            }
+        },
+        None => None,
+    };
+    let mut extra_args =
+        cfg.backend.as_ref().map_or_else(Vec::new, |b| b.server_args(proxy.as_ref().map(FaultProxy::addr)));
+    extra_args.extend(cfg.server_args.iter().cloned());
+
     let rpc = Arc::new(RpcServer::new(RpcServerConfig {
         latency: cfg.rpc_latency,
         jitter: cfg.rpc_jitter,
@@ -918,7 +1458,7 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
         log: cfg.server_log.clone().map_or(ServerLog::Discard, ServerLog::File),
         rpc_host: Some(rpc.url()),
         tuning: ServerTuning { stats_refresh_interval: Some(STATS_REFRESH.as_secs() as u32), ..Default::default() },
-        extra_args: cfg.server_args.clone(),
+        extra_args,
         ..ServerConfig::new(&sut)
     }) {
         Ok(s) => Arc::new(s),
@@ -931,18 +1471,20 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
     ui.log(stderr, &format!("server ready at {} (pid {})", server.websocket_url(), server.pid()));
     interrupt.sleep(Duration::from_secs(1));
 
-    let horizon_ns = u64::try_from((cfg.lifetime_max * 2 + Duration::from_secs(600)).as_nanos()).unwrap_or(u64::MAX);
+    let horizon_ns = ns(cfg.lifetime_max * 2 + HISTORY_DEADLINE + Duration::from_secs(600));
+    let (load_start, load_start_ns) = (Instant::now(), now_ns());
     let shared = Arc::new(Shared {
         url: server.websocket_url(),
         stats: Stats::default(),
         log: PublicationLog { streams: (0..cfg.big_s).map(|_| Mutex::new(VecDeque::new())).collect(), horizon_ns },
         latency: Histogram::new(),
+        windows: cfg.faults.iter().map(|f| FaultWindow::new(*f, &cfg, load_start_ns)).collect(),
         cfg: cfg.clone(),
     });
     let sampler = Arc::new(Sampler {
         server: Arc::clone(&server),
         shared: Arc::clone(&shared),
-        start: Instant::now(),
+        start: load_start,
         samples: Mutex::new(Vec::new()),
         csv: Mutex::new(csv),
     });
@@ -963,6 +1505,23 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
         stderr,
         &format!("load: {} clients, {} streams, {} msg/s for {}", cfg.c, cfg.big_s, cfg.r, go_duration(cfg.duration)),
     );
+    let targets = Arc::new(FaultTargets {
+        server: Arc::clone(&server),
+        rpc: Arc::clone(&rpc),
+        proxy,
+        shared: Arc::clone(&shared),
+    });
+    let fault_stop = CancelToken::new();
+    let fault_threads: Vec<JoinHandle<()>> = (0..cfg.faults.len())
+        .map(|i| {
+            let (targets, stop) = (Arc::clone(&targets), fault_stop.clone());
+            ui.log(stderr, &format!("fault {}: {}", i + 1, cfg.faults[i].label()));
+            std::thread::Builder::new()
+                .name(format!("soak-fault-{}", i + 1))
+                .spawn(move || targets.run(i, load_start, &stop))
+                .expect("spawning a fault thread")
+        })
+        .collect();
 
     // The load window, with a progress line every sample interval.
     let load_end = sampler.start + cfg.duration;
@@ -976,6 +1535,12 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
         }
     }
     let interrupted = interrupt.is_cancelled();
+    // Every window ends before the load does; this only cuts them short when the
+    // run is.
+    fault_stop.cancel();
+    for t in fault_threads {
+        let _ = t.join();
+    }
     sampler_stop.cancel();
     let _ = sampler_thread.join();
     let end_sample = sampler.take("end");
@@ -1000,6 +1565,12 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
     let residual = sampler.take("residual");
     // Also after the load window: gone during the drain or the settle.
     let server_died = server_died || server.has_exited();
+    let panics = server.panics()
+        + cfg
+            .server_log
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .map_or(0, |log| crate::server::count_panics(&log));
 
     let samples = sampler.all();
     let summary = Summary::build(
@@ -1007,13 +1578,14 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
         &shared,
         &rpc,
         &samples,
-        Measured { baseline, end: end_sample, residual, drained, drain_seconds, server_died, interrupted },
+        Measured { baseline, end: end_sample, residual, drained, drain_seconds, server_died, interrupted, panics },
         generator,
     );
     let _ = stdout.write_all(summary.text.as_bytes());
 
     let _ = server.shutdown();
     rpc.close();
+    drop(targets);
     if interrupted {
         return super::EXIT_INTERRUPTED;
     }
@@ -1031,6 +1603,8 @@ struct Measured {
     drain_seconds: f64,
     server_died: bool,
     interrupted: bool,
+    /// Panic messages in the server's output.
+    panics: u64,
 }
 
 /// The key=value summary and whether the run failed.
@@ -1135,6 +1709,11 @@ impl Summary {
             ("messages_missing", &st.messages_missing),
             ("messages_duplicate", &st.messages_duplicate),
             ("messages_misrouted", &st.messages_misrouted),
+            ("history_subscriptions", &st.history_subscriptions),
+            ("history_recoveries", &st.history_recoveries),
+            ("history_retries", &st.history_retries),
+            ("history_failures", &st.history_failures),
+            ("history_missing", &st.history_missing),
         ] {
             kv(k, get(c).to_string());
         }
@@ -1156,13 +1735,101 @@ impl Summary {
             kv("series_sessions", series(&|s| s.harness_sessions.to_string()));
         }
         kv("server_died", m.server_died.to_string());
+        kv("server_panics", m.panics.to_string());
         kv("interrupted", m.interrupted.to_string());
         let ticks = get(&st.publish_ticks);
         let saturated = generator.starved() || get(&st.publish_late_ticks) * 100 > ticks;
         generator.write(&mut out, saturated);
-        let failed = m.server_died || !m.drained || st.failed(cfg.r > 0.0);
+        let faults_failed = !shared.windows.is_empty() && write_faults(&mut out, shared, &m);
+        let failed = m.server_died || !m.drained || m.panics > 0 || st.failed(cfg.r > 0.0) || faults_failed;
         Summary { text: out, failed }
     }
+}
+
+/// The `fault_<n>_*` lines of every window, then `fault_result` and
+/// `fault_summary`; whether the faults failed the run.
+fn write_faults(out: &mut String, shared: &Shared, m: &Measured) -> bool {
+    let mut kv = |k: &str, v: String| out.push_str(&format!("{k}={v}\n"));
+    let opt = |v: Option<f64>| v.map_or_else(|| "nan".to_owned(), |v| format!("{v:.2}"));
+    let mut failures = Vec::new();
+    let mut digest = Vec::new();
+    for (i, w) in shared.windows.iter().enumerate() {
+        let n = format!("fault_{}", i + 1);
+        let r = w.report();
+        let label = w.fault.label();
+        kv(&n, label.clone());
+        kv(&format!("{n}_missing"), get(&w.missing).to_string());
+        kv(&format!("{n}_server_closed"), get(&w.server_closed).to_string());
+        kv(&format!("{n}_client_errors"), get(&w.client_errors).to_string());
+        if let Some(e) = w.first_error.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            kv(&format!("{n}_first_error"), e.replace('\n', " "));
+        }
+        for (c, d) in &r.counter_deltas {
+            kv(&format!("{n}_delta_{c}"), d.map_or_else(|| "unknown".to_owned(), |d| format!("{d:.0}")));
+        }
+        let snaps = [
+            ("pre", w.pre.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+            ("post", w.post.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+        ];
+        for (phase, snap) in &snaps {
+            let Some(snap) = snap else { continue };
+            kv(&format!("{n}_{phase}_rss_mb"), format!("{:.1}", mib(snap.resources.rss_bytes)));
+            kv(&format!("{n}_{phase}_threads"), snap.resources.threads.to_string());
+            kv(&format!("{n}_{phase}_fds"), snap.resources.open_fds.to_string());
+            kv(&format!("{n}_{phase}_tasks"), opt(snap.metric("goroutines_num")));
+        }
+        for (phase, k) in ["pre", "during", "post"].iter().enumerate() {
+            kv(&format!("{n}_p99_{k}_ms"), opt(w.p99_ms(phase)));
+        }
+        if let Some((total, closed)) = r.stalled {
+            kv(&format!("{n}_stalled_clients"), total.to_string());
+            kv(&format!("{n}_stalled_closed_by_server"), closed.to_string());
+        }
+        let window_failures = r.failures(&w.fault);
+        kv(&format!("{n}_result"), if window_failures.is_empty() { "pass" } else { "fail" }.to_owned());
+        if !window_failures.is_empty() {
+            kv(&format!("{n}_failures"), window_failures.join("; "));
+        }
+        let moved: Vec<String> = r
+            .counter_deltas
+            .iter()
+            .filter_map(|(c, d)| d.filter(|d| *d > 0.0).map(|d| format!("{c}+{d:.0}")))
+            .collect();
+        digest.push(format!(
+            "{label} {} (missing {}, closed {}, errors {}, {}, rss {:.1}->{:.1} MiB, p99 {}/{}/{} ms)",
+            if window_failures.is_empty() { "pass" } else { "FAIL" },
+            get(&w.missing),
+            get(&w.server_closed),
+            get(&w.client_errors),
+            if moved.is_empty() { "no counter moved".to_owned() } else { moved.join(" ") },
+            r.rss_pre_mb,
+            r.rss_post_mb,
+            opt(w.p99_ms(0)),
+            opt(w.p99_ms(1)),
+            opt(w.p99_ms(2)),
+        ));
+        failures.extend(window_failures.into_iter().map(|f| format!("{label}: {f}")));
+    }
+    let residual = crate::resources::Residual { baseline: m.baseline.server, after: m.residual.server };
+    if !residual.returned_to_baseline(RESIDUAL_SLACK) {
+        let (b, a) = (&m.baseline.server, &m.residual.server);
+        failures.push(format!(
+            "threads/fds/sockets {}/{}/{} after the clients left, baseline {}/{}/{}",
+            a.threads, a.open_fds, a.sockets, b.threads, b.open_fds, b.sockets
+        ));
+    }
+    if let (Some(b), Some(a)) = (m.baseline.goroutines, m.residual.goroutines)
+        && a > b + RESIDUAL_SLACK as f64
+    {
+        failures.push(format!("{a:.0} tasks after the clients left, baseline {b:.0}"));
+    }
+    let failed = !failures.is_empty();
+    kv("fault_result", if failed { "fail" } else { "pass" }.to_owned());
+    if failed {
+        kv("fault_failures", failures.join("; "));
+    }
+    kv("fault_summary", format!("{} {}", if failed { "FAIL" } else { "PASS" }, digest.join(" | ")));
+    failed
 }
 
 #[cfg(test)]
@@ -1183,9 +1850,10 @@ mod tests {
         for (seq, start) in [(1, 10), (2, 20), (3, 30), (4, 40)] {
             log.push(0, Publication { seq, start, end: start + 5 });
         }
-        assert_eq!(vec![2, 3], log.window(0, 20, 35));
-        assert_eq!(Vec::<u64>::new(), log.window(0, 41, 100));
-        assert_eq!(Vec::<u64>::new(), log.window(0, 30, 30));
+        let seqs = |lo, hi| log.window(0, lo, hi).iter().map(|p| p.seq).collect::<Vec<_>>();
+        assert_eq!(vec![2, 3], seqs(20, 35));
+        assert_eq!(Vec::<u64>::new(), seqs(41, 100));
+        assert_eq!(Vec::<u64>::new(), seqs(30, 30));
     }
 
     #[test]
@@ -1197,6 +1865,51 @@ mod tests {
         assert_eq!((100, 3, 20.0), (cfg.big_s, cfg.s, cfg.r));
         assert!(parse_flags(&args(&["--duration=1m", "--warmup=1m"]), &mut err).is_err());
         assert!(parse_flags(&args(&["-s", "5", "-S", "4"]), &mut err).is_err());
+    }
+
+    #[test]
+    fn fault_flags_validate() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut err = Vec::new();
+        let base = ["--duration=3m", "--warmup=30s", "--backend-url=redis://127.0.0.1:6379/"];
+        let cfg = parse_flags(&args(&[&base[..], &["--fault-schedule=redis-freeze@60s+30s"]].concat()), &mut err)
+            .expect("parsed");
+        assert_eq!(1, cfg.faults.len());
+        assert_eq!(Duration::from_secs(30), cfg.fault_settle);
+        // 90 s + 2 x 30 s settle = 150 s fits 3 minutes; 2 minutes do not.
+        let short = ["--duration=2m", "--warmup=30s", "--backend-url=redis://127.0.0.1:6379/"];
+        assert!(
+            parse_flags(&args(&[&short[..], &["--fault-schedule=redis-freeze@60s+30s"]].concat()), &mut err).is_err()
+        );
+        assert!(parse_flags(&args(&["--fault-schedule=redis-freeze@60s+30s"]), &mut err).is_err(), "no backend");
+        assert!(parse_flags(&args(&["--history-share=2"]), &mut err).is_err());
+    }
+
+    /// Losses and client errors inside a fault window count against it; outside,
+    /// against the run.
+    #[test]
+    fn errors_are_attributed_to_windows() {
+        let cfg = parse_flags(
+            &["--duration=10m", "--warmup=30s", "--fault-schedule=rpc-down@60s+20s"].map(String::from),
+            &mut Vec::new(),
+        )
+        .expect("parsed");
+        let w = FaultWindow::new(cfg.faults[0], &cfg, 0);
+        let shared = Shared {
+            url: String::new(),
+            stats: Stats::default(),
+            log: PublicationLog { streams: vec![Mutex::new(VecDeque::new())], horizon_ns: u64::MAX },
+            latency: Histogram::new(),
+            windows: vec![w],
+            cfg,
+        };
+        let s = |secs: u64| ns(Duration::from_secs(secs));
+        shared.client_error(&shared.stats.connect_errors, s(70), "in".into());
+        shared.client_error(&shared.stats.connect_errors, s(200), "out".into());
+        assert_eq!((1, 1), (get(&shared.windows[0].client_errors), get(&shared.stats.connect_errors)));
+        assert!(shared.window_at(s(59)).is_some(), "the grace before the start");
+        assert!(shared.window_at(s(109)).is_some(), "the settle after the end");
+        assert!(shared.window_at(s(110)).is_none());
     }
 
     /// Every error counter fails the run, and so does a run that broadcast but

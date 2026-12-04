@@ -70,7 +70,7 @@ pub(crate) enum Conn {
 
 /// A TCP connection to the server; `rcvbuf` > 0 sets a small receive buffer
 /// before connecting, so few unread bytes fill the connection.
-async fn tcp(port: u16, rcvbuf: u32) -> io::Result<(TcpStream, std::net::TcpStream)> {
+pub(crate) async fn tcp(port: u16, rcvbuf: u32) -> io::Result<(TcpStream, std::net::TcpStream)> {
     let socket = TcpSocket::new_v4()?;
     if rcvbuf > 0 {
         socket.set_recv_buffer_size(rcvbuf)?;
@@ -125,9 +125,14 @@ async fn open_sse(mut stream: TcpStream, port: u16) -> Result<TcpStream, String>
 /// The WebSocket handshake, the welcome, and a confirmed subscription.
 async fn open_ws(stream: TcpStream, port: u16) -> Result<Ws, String> {
     let url = format!("ws://127.0.0.1:{port}/cable");
+    subscribe_ws(stream, &url, &crate::client::stream_identifier(STREAM)).await
+}
+
+/// The WebSocket handshake to `url` on `stream`, the welcome, and a confirmed
+/// subscription to `identifier`.
+pub(crate) async fn subscribe_ws(stream: TcpStream, url: &str, identifier: &str) -> Result<Ws, String> {
     let (mut ws, _) = tokio_tungstenite::client_async(url, stream).await.map_err(|e| format!("ws: {e}"))?;
     wait_for(&mut ws, "welcome").await?;
-    let identifier = crate::client::stream_identifier(STREAM);
     let command = serde_json::json!({"command": "subscribe", "identifier": identifier}).to_string();
     ws.send(Message::text(command)).await.map_err(|e| format!("ws subscribe: {e}"))?;
     wait_for(&mut ws, "confirm_subscription").await?;
