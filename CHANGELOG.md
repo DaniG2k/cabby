@@ -64,10 +64,15 @@ Differences from the AnyCable Go server are listed by ID in
   in `REMOTE_ADDR`, the header RPC gets, instead of `::ffff:192.0.2.1`.
 - Redis broker on a Redis Cluster: a master that stops answering no longer fails the operations
   on the other masters. A timeout keeps the connection; a new connection, opened in the
-  background with a wait that doubles from 1 s to 30 s between tries, replaces it only when it
-  serves the slots that timed out, as after a failover. A connection attempt runs to its end
-  when the operations waiting for it time out, so an attempt on a slow Redis is no longer cut
-  short and started again; reading a single node's instance has the operation timeout (D-069).
+  background with a wait that doubles from 1 s to 30 s between tries (from 1 s again after a
+  quiet 30 s), replaces it only when it serves every slot that timed out, as after a failover.
+  The connection opened after a connection error checks those slots too. For 1 s after an
+  operation on one slot timed out, operations on that slot fail at once instead of waiting the
+  timeout. A connection attempt runs to its end when the operations waiting for it time out,
+  so an attempt on a slow Redis is no longer cut short and started again; reading a single
+  node's instance has the operation timeout. Operations that fail at once after a failure read
+  `Redis is unavailable after a failure; a new connection is being opened or will be shortly`
+  (D-069).
 
 ## [0.6.2] - 2026-12-03
 

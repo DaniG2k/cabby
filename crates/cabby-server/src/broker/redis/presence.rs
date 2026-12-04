@@ -998,10 +998,9 @@ impl Presence {
     ) -> Result<PresenceInfo, BrokerError> {
         let return_records = opts.map_or_else(|| PresenceInfoOptions::new().return_records, |o| o.return_records);
         let key = inner.keys.presence(stream).swap_remove(0);
-        let mut cmd = redis::cmd(if return_records { "HGETALL" } else { "HLEN" });
-        cmd.arg(key);
+        let call = Call::keyed(if return_records { "HGETALL" } else { "HLEN" }, key);
         let what = || format!("failed to read presence from Redis: stream={stream}");
-        inner.op(what, vec![Call::Cmd(cmd)], Mode::RETRY, |v| {
+        inner.op(what, vec![call.into()], Mode::RETRY, |v| {
             let mut info = PresenceInfo { kind: PRESENCE_INFO_TYPE.into(), ..Default::default() };
             if !return_records {
                 info.total =
