@@ -23,6 +23,28 @@ pub(crate) mod support {
         available
     }
 
+    /// Whether a client on `ip` reaches `listener`, seen from the listener:
+    /// another socket may listen on the same port of the other address
+    /// family, so a connection that succeeds may be that socket's.
+    pub(crate) fn reaches(listener: &std::net::TcpListener, ip: impl Into<IpAddr>) -> bool {
+        let addr = SocketAddr::new(ip.into(), listener.local_addr().unwrap().port());
+        let Ok(_client) = TcpStream::connect_timeout(&addr, IO_DEADLINE) else {
+            return false;
+        };
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match listener.accept() {
+                Ok(_) => return true,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return false,
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
+    }
+
     /// Whether this host has dual-stack sockets: the IPv6 wildcard address,
     /// opened as the server opens it, is not IPv6-only and IPv4 and IPv6
     /// loopback clients reach it. A host may have IPv6 loopback yet make
@@ -30,16 +52,18 @@ pub(crate) mod support {
     /// Prints why `test` skips its dual-stack half when it has not.
     pub(crate) fn dual_stack_available(test: &str) -> bool {
         use crate::tcp_keepalive::socket2::SockRef;
-        let missing = match super::http_server::listen(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)) {
+        let listen = |port: &str| {
+            super::http_server::listen(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port.parse().unwrap()))
+        };
+        let missing = match listen("0") {
             Err(e) => Some(format!("[::] does not bind: {e}")),
-            Ok(listener) => {
-                let port = listener.local_addr().unwrap().port();
-                let reaches = |ip: IpAddr| TcpStream::connect_timeout(&SocketAddr::new(ip, port), IO_DEADLINE).is_ok();
+            Ok(_) => {
+                let listener = on_spare_port(listen);
                 if SockRef::from(&listener).only_v6().unwrap_or(true) {
                     Some("IPv6 sockets are IPv6-only here".to_owned())
-                } else if !reaches(IpAddr::V4(Ipv4Addr::LOCALHOST)) {
+                } else if !reaches(&listener, Ipv4Addr::LOCALHOST) {
                     Some("an IPv4 client does not reach [::]".to_owned())
-                } else if !reaches(IpAddr::V6(Ipv6Addr::LOCALHOST)) {
+                } else if !reaches(&listener, Ipv6Addr::LOCALHOST) {
                     Some("an IPv6 client does not reach [::]".to_owned())
                 } else {
                     None
@@ -66,9 +90,12 @@ pub(crate) mod support {
 
     /// What `open` returns for the first port it succeeds on, from ports the
     /// system never assigns for port 0 (below the ephemeral ranges: Linux
-    /// 32768-60999, macOS 49152-65535). Listeners on `0.0.0.0` take one: on
-    /// macOS another test's listener on `127.0.0.1:0` may otherwise be given
-    /// the same port, and IPv4 clients reach that more specific listener.
+    /// 32768-60999, macOS 49152-65535). Listeners on `0.0.0.0` (and an empty
+    /// host) that IPv6 clients connect to take one: on macOS an IPv6 bind on
+    /// port 0 by another test (`[::1]:0`, with `SO_REUSEADDR`) may be given a
+    /// port such a listener holds, and IPv6 clients then reach that more
+    /// specific socket. IPv4 binds on port 0 are never given a port in use,
+    /// so `127.0.0.1` listeners keep port 0.
     pub(crate) fn on_spare_port<T, E: std::fmt::Debug>(open: impl Fn(&str) -> Result<T, E>) -> T {
         use std::sync::atomic::{AtomicU32, Ordering};
         const FIRST: u32 = 20_000;
@@ -83,16 +110,26 @@ pub(crate) mod support {
                 Err(e) => failed = Some(e),
             }
         }
-        panic!("no spare port: {failed:?}");
+        panic!("no spare port: {:?}", failed.expect("ports were tried"));
     }
 
-    /// The server `new` makes for a port, started on a spare port (see
-    /// [`on_spare_port`]).
-    pub(crate) fn start_on_spare_port(new: impl Fn(&str) -> Arc<HttpServer>) -> Arc<HttpServer> {
-        on_spare_port(|port| {
-            let server = new(port);
+    /// A started server on `host` with `ssl` and `max_conn`, set up by
+    /// `configure` before it starts, and its port: a spare one for `0.0.0.0`
+    /// (see [`on_spare_port`]), one the system picks otherwise.
+    pub(crate) fn start_server(
+        host: &str,
+        ssl: Option<&SslConfig>,
+        max_conn: usize,
+        configure: impl Fn(&HttpServer),
+    ) -> (Arc<HttpServer>, u16) {
+        let started = |port: &str| {
+            let server = HttpServer::new(host, port, ssl, max_conn).expect("server");
+            configure(&server);
             server.start().map(|()| server)
-        })
+        };
+        let server = if host == "0.0.0.0" { on_spare_port(started) } else { started("0").expect("server starts") };
+        let port = server.local_addr().expect("bound address").port();
+        (server, port)
     }
 
     /// A started server on an ephemeral port.
@@ -400,7 +437,7 @@ fn conn_info_of(parts: &::http::request::Parts) -> ConnInfo {
 /// header RPC gets. An IPv6 client is reported by its IPv6 address.
 #[test]
 fn ipv4_clients_of_the_ipv4_wildcard_are_reported_as_ipv4() {
-    let server = start_on_spare_port(|port| HttpServer::new("0.0.0.0", port, None, 0).unwrap());
+    let (server, port) = start_server("0.0.0.0", None, 0, |_| {});
     server.setup_handler("/peer", |req: Request| async move {
         let (parts, _) = req.into_parts();
         let req = HttpRequest::from_parts(&parts, &conn_info_of(&parts));
@@ -409,7 +446,6 @@ fn ipv4_clients_of_the_ipv4_wildcard_are_reported_as_ipv4() {
         *resp.body_mut() = full(format!("{}|{}", req.remote_addr, headers[REMOTE_ADDR_HEADER]));
         resp
     });
-    let port = server.local_addr().unwrap().port();
 
     let test = "ipv4_clients_of_the_ipv4_wildcard_are_reported_as_ipv4";
     for (_, ip) in hosts_and_clients(test).into_iter().filter(|(host, _)| *host == "0.0.0.0") {
@@ -432,9 +468,7 @@ fn limits_concurrent_connections() {
         cases.extend([("0.0.0.0", v4, v6), ("0.0.0.0", v6, v4)]);
     }
     for (host, first_ip, second_ip) in cases {
-        let server = start_on_spare_port(|port| HttpServer::new(host, port, None, 1).unwrap());
-        server.setup_handler("/health", health_endpoint());
-        let port = server.local_addr().unwrap().port();
+        let (server, port) = start_server(host, None, 1, |server| server.setup_handler("/health", health_endpoint()));
 
         // The first connection holds the only slot (keep-alive).
         let mut first = connect(SocketAddr::new(first_ip, port));
@@ -534,10 +568,9 @@ fn tls_client(ssl: &SslConfig, alpn: &[&[u8]]) -> rustls::ClientConnection {
 fn serves_over_tls() {
     let ssl = fixture_ssl();
     for (host, ip) in hosts_and_clients("serves_over_tls") {
-        let server = start_on_spare_port(|port| HttpServer::new(host, port, Some(&ssl), 0).unwrap());
-        server.setup_handler("/health", health_endpoint());
-        let port = server.local_addr().unwrap().port();
-        assert_eq!(format!("https://{host}:{port}"), server.address());
+        let (server, port) =
+            start_server(host, Some(&ssl), 0, |server| server.setup_handler("/health", health_endpoint()));
+        assert!(server.address().starts_with(&format!("https://{host}:")), "{}", server.address());
 
         let client = tls_client(&ssl, &[b"h2", b"http/1.1"]);
         let mut tls = rustls::StreamOwned::new(client, connect(SocketAddr::new(ip, port)));
@@ -718,13 +751,11 @@ fn idle_keep_alive_connections_stay_open() {
 #[test]
 fn an_idle_timeout_closes_idle_keep_alive_connections() {
     for (host, ip) in hosts_and_clients("an_idle_timeout_closes_idle_keep_alive_connections") {
-        let server = start_on_spare_port(|port| {
-            let server = HttpServer::new(host, port, None, 0).unwrap();
+        let (server, port) = start_server(host, None, 0, |server| {
             server.set_idle_timeout(Duration::from_millis(300));
-            server
+            server.setup_handler("/health", health_endpoint());
         });
-        server.setup_handler("/health", health_endpoint());
-        let addr = SocketAddr::new(ip, server.local_addr().unwrap().port());
+        let addr = SocketAddr::new(ip, port);
 
         let mut busy = connect(addr);
         for _ in 0..4 {

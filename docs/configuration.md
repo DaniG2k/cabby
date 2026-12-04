@@ -521,7 +521,8 @@ INF IPv6 is not available, listening on IPv4 only context=http addr=0.0.0.0:8080
 
 With IPv6 turned off on the interfaces only (`net.ipv6.conf.all.disable_ipv6=1`), the socket
 still listens and serves IPv4 clients, and nothing is logged. Any other failure to listen stops
-the server: the port being in use, also when another program holds it on `[::]` only. Other
+the server: the port being in use, also when another program holds it on `[::]` only, or listens
+on it at `0.0.0.0` or `127.0.0.1` (on every system, macOS included). Other
 hosts are listened on as given: an IPv4 address (`127.0.0.1`) on IPv4 only, `::1` on IPv6 only,
 `::` on IPv4 and IPv6, a name on its first IPv4 address. Startup lines and `--print-config` show
 the host as configured (`Handle WebSocket connections at http://0.0.0.0:8080/cable`).

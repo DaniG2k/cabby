@@ -18,9 +18,11 @@ Differences from the AnyCable Go server are listed by ID in
   over IPv6 wherever the host has an IPv6 address; to keep IPv4 only, listen on one IPv4 address,
   turn IPv6 off for the container or host (`net.ipv6.conf.all.disable_ipv6=1`), or filter IPv6 at
   the firewall. Such a server now fails to start if another program holds the port on `[::]`
-  (IPv6-only), where 0.6.2 started. On a host without IPv6 the server listens on IPv4 only and,
-  once listening, logs `INF IPv6 is not available, listening on IPv4 only` with the address at
-  startup, once for each listener (D-197). An empty host used to fall back to IPv4 on any error listening on IPv6, and now does
+  (IPv6-only), where 0.6.2 started; on macOS it also fails when another program listens on the
+  port at `127.0.0.1`, where 0.6.2 started and that program got the IPv4 loopback clients. On a
+  host without IPv6 the server listens on IPv4 only and, once listening, logs `INF IPv6 is not
+  available, listening on IPv4 only` with the address it listens on, once for each listener
+  (D-197). An empty host used to fall back to IPv4 on any error listening on IPv6, and now does
   so only without IPv6. Other hosts listen as before.
 - At shutdown the Redis Streams broadcaster removes its consumer with one `EVAL` script that
   checks for pending entries and removes the consumer only when there are none, keyed by the

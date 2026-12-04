@@ -634,12 +634,14 @@ fn bind_with(
 /// IPv4). On a host without IPv6, or whose IPv6 sockets cannot take IPv4
 /// connections, the IPv4 wildcard address, with an info line giving the
 /// address it listens on once it does (D-197); any other failure (such as the
-/// port being in use) is returned.
+/// port being in use, see [`hold_ipv4_side`]) is returned.
 fn listen_on_all_interfaces(
     port: u16,
     listen: impl Fn(SocketAddr) -> io::Result<std::net::TcpListener>,
     log: impl Fn(Level, &str, &[Attr]),
 ) -> io::Result<std::net::TcpListener> {
+    let ipv4_side = hold_ipv4_side(port)?;
+    let port = ipv4_side.port;
     let reason = match listen(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)) {
         Ok(listener) => match socket2::SockRef::from(&listener).only_v6()? {
             false => return Ok(listener),
@@ -648,6 +650,9 @@ fn listen_on_all_interfaces(
         Err(e) if ipv6_unavailable(&e) => e.to_string(),
         Err(e) => return Err(e),
     };
+    // The IPv4 wildcard address is bound below; the loopback address was
+    // found free.
+    drop(ipv4_side);
     let listener = listen(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))?;
     log(
         Level::Info,
@@ -658,6 +663,35 @@ fn listen_on_all_interfaces(
         ],
     );
     Ok(listener)
+}
+
+/// Bound sockets, not listening, on the IPv4 wildcard and loopback addresses
+/// of a port, held while the IPv6 wildcard address binds the same port.
+struct Ipv4Side {
+    /// The port, the one the system picked for port 0.
+    port: u16,
+    _held: Vec<socket2::Socket>,
+}
+
+/// Holds the IPv4 side of `port` (see [`Ipv4Side`]), or fails with
+/// `AddrInUse` when another socket listens there. On macOS an IPv6 socket
+/// that takes IPv4 connections binds even while another socket listens on
+/// `0.0.0.0` or `127.0.0.1` with the port, and IPv4 clients then reach that
+/// one; Linux refuses such a bind, and these sockets bind there as the IPv6
+/// one would. `SO_REUSEADDR` lets them bind a port with connections in
+/// `TIME_WAIT`, as listeners do, and a bound socket does not keep the IPv6
+/// one from binding. Off on Windows, where listeners do not set
+/// `SO_REUSEADDR` and a held socket would keep the IPv6 one from binding.
+fn hold_ipv4_side(port: u16) -> io::Result<Ipv4Side> {
+    if cfg!(windows) {
+        return Ok(Ipv4Side { port, _held: Vec::new() });
+    }
+    // Port 0 takes its port from the IPv4 wildcard address, which the system
+    // never gives a port another socket holds.
+    let any = bound_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))?;
+    let port = any.local_addr()?.as_socket().map_or(port, |addr| addr.port());
+    let loopback = bound_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))?;
+    Ok(Ipv4Side { port, _held: vec![any, loopback] })
 }
 
 /// Whether binding the IPv6 wildcard address failed because the host has no
@@ -698,6 +732,14 @@ const LISTEN_BACKLOG: i32 = i32::MAX;
 /// the system's default, as Go's `net.Listen` sets it), so the IPv6 wildcard
 /// address listens on both; a system that refuses keeps its default.
 pub(super) fn listen(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
+    let socket = bound_socket(addr)?;
+    socket.listen(LISTEN_BACKLOG)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
+/// A TCP socket bound to `addr` with the options of [`listen`].
+fn bound_socket(addr: SocketAddr) -> io::Result<socket2::Socket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     if addr.is_ipv6() {
@@ -706,9 +748,7 @@ pub(super) fn listen(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
     #[cfg(not(windows))]
     socket.set_reuse_address(true)?;
     socket.bind(&addr.into())?;
-    socket.listen(LISTEN_BACKLOG)?;
-    socket.set_nonblocking(true)?;
-    Ok(socket.into())
+    Ok(socket)
 }
 
 fn load_tls(ssl: &SslConfig) -> Result<TlsAcceptor, ServerError> {
@@ -1455,7 +1495,7 @@ pub(crate) fn socket_options_handler() -> impl Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::tests::support::{dual_stack_available, ipv6_available, on_spare_port};
+    use crate::server::tests::support::{dual_stack_available, ipv6_available, on_spare_port, reaches};
 
     /// Counts its wakes; its `Arc` count shows whether a waker is still kept.
     struct CountingWaker(AtomicUsize);
@@ -1552,28 +1592,6 @@ mod tests {
             assert!(!socket2::SockRef::from(&listener).only_v6().unwrap(), "{host:?}");
             let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port());
             std::net::TcpStream::connect_timeout(&v4, Duration::from_secs(5)).expect("an IPv4 client connects");
-        }
-    }
-
-    /// Whether a client on `ip` reaches `listener`, seen from the listener:
-    /// another test may listen on the same port of the other address family,
-    /// so a connection that succeeds may be that test's.
-    fn reaches(listener: &std::net::TcpListener, ip: impl Into<IpAddr>) -> bool {
-        let addr = SocketAddr::new(ip.into(), listener.local_addr().unwrap().port());
-        let Ok(_client) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)) else {
-            return false;
-        };
-        listener.set_nonblocking(true).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        loop {
-            match listener.accept() {
-                Ok(_) => return true,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
-                Err(e) => panic!("accept: {e}"),
-            }
         }
     }
 
@@ -1682,7 +1700,7 @@ mod tests {
             ipv4_tried.set(ipv4_tried.get() || addr.is_ipv4());
             Err(io::Error::from(io::ErrorKind::AddrInUse))
         };
-        let err = bind_with("0.0.0.0", "8080", in_use, record).expect_err("a port in use is reported");
+        let err = bind_with("0.0.0.0", "0", in_use, record).expect_err("a port in use is reported");
         assert_eq!(io::ErrorKind::AddrInUse, err.kind());
         assert!(!ipv4_tried.get(), "no IPv4 fallback for a port in use");
         assert!(lines.take().is_empty());
@@ -1696,9 +1714,46 @@ mod tests {
                 io::ErrorKind::AddrInUse
             }))
         };
-        let err = bind_with("0.0.0.0", "8080", ipv4_in_use, record).expect_err("a port in use is reported");
+        let err = bind_with("0.0.0.0", "0", ipv4_in_use, record).expect_err("a port in use is reported");
         assert_eq!(io::ErrorKind::AddrInUse, err.kind());
         assert!(lines.take().is_empty());
+    }
+
+    /// `0.0.0.0` and an empty host do not start while another socket listens
+    /// on the port's IPv4 side (`0.0.0.0` or `127.0.0.1`), which would get
+    /// the IPv4 clients: on macOS the IPv6 wildcard address binds then.
+    #[test]
+    fn the_ipv4_wildcard_does_not_share_a_port_in_use_on_ipv4() {
+        for other in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST] {
+            let other = std::net::TcpListener::bind((other, 0)).unwrap();
+            let port = other.local_addr().unwrap().port().to_string();
+            for host in ["0.0.0.0", ""] {
+                let err = bind(host, &port).expect_err("the port is in use");
+                assert_eq!(io::ErrorKind::AddrInUse, err.kind(), "{host:?} with {other:?}: {err}");
+            }
+        }
+    }
+
+    /// A restarted server binds its port while connections of the previous
+    /// one are in `TIME_WAIT`.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_restart_binds_a_port_with_connections_in_time_wait() {
+        use std::io::{Read as _, Write as _};
+        for host in ["0.0.0.0", "127.0.0.1"] {
+            let first = bind(host, "0").unwrap();
+            let port = first.local_addr().unwrap().port();
+            let mut client = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            first.set_nonblocking(false).unwrap();
+            let (mut server_side, _) = first.accept().unwrap();
+            server_side.write_all(b"x").unwrap();
+            // The server closes first, so its side is in `TIME_WAIT`.
+            drop(server_side);
+            let mut rest = Vec::new();
+            client.read_to_end(&mut rest).unwrap();
+            drop((client, first));
+            bind(host, &port.to_string()).unwrap_or_else(|e| panic!("{host:?} rebinds {port}: {e}"));
+        }
     }
 
     /// IPv4-mapped peers are reported by their IPv4 address; other peers,
