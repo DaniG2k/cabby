@@ -1,7 +1,8 @@
-//! Redis topologies in Docker for the presence tests (deviation D-143): a
-//! Sentinel group (a master, a replica and a Sentinel) and a Cluster of
-//! three masters. Each runs in one container named `cabby-presence-<tag>-*`
-//! (the image the shared services use, pinned by digest), removed on drop.
+//! Redis topologies in Docker for the presence and broker tests (deviations
+//! D-143, D-069): a Sentinel group (a master, a replica and a Sentinel) and
+//! a Cluster of three masters (and a replica of the first). Each runs in one
+//! container named `cabby-presence-<tag>-*` (the image the shared services
+//! use, pinned by digest), with bounded resources, removed on drop.
 //! The processes share the container's network and announce `127.0.0.1`
 //! and their published ports, so the addresses they hand out work from the
 //! host as between themselves.
@@ -34,7 +35,8 @@ fn docker(args: &[&str]) -> Result<String> {
 /// A running topology.
 pub struct Topology {
     name: String,
-    /// Sentinel: master, replica, Sentinel. Cluster: the three masters.
+    /// Sentinel: master, replica, Sentinel. Cluster: the three masters, then
+    /// the replica of the first, when there is one.
     pub ports: Vec<u16>,
     /// The command line of the server on each port (to start it again).
     servers: Vec<String>,
@@ -48,7 +50,10 @@ impl Topology {
         let name = format!("cabby-presence-{}", unique(tag)).replace('_', "-");
         let leases: Vec<Port> = (0..n).map(|_| ports::reserve()).collect();
         let ports: Vec<u16> = leases.iter().map(Port::get).collect();
-        let mut args = vec!["run".to_owned(), "-d".to_owned(), "--rm".to_owned(), "--name".to_owned(), name.clone()];
+        let mut args: Vec<String> =
+            ["run", "-d", "--rm", "--cpus", "1", "--memory", "512m", "--pids-limit", "512", "--name", &name]
+                .map(str::to_owned)
+                .into();
         for p in &ports {
             args.extend(["-p".to_owned(), format!("127.0.0.1:{p}:{p}")]);
         }
@@ -135,7 +140,14 @@ impl Topology {
 
     /// Three masters, all slots assigned, no replicas.
     pub fn cluster(tag: &str) -> Result<Self> {
-        let mut t = Self::start(tag, 3)?;
+        Self::cluster_with(tag, false, "")
+    }
+
+    /// Three masters, all slots assigned, and with `replica` a replica of
+    /// the first; `options` go to every server (`--cluster-node-timeout
+    /// 2000`, for example).
+    pub fn cluster_with(tag: &str, replica: bool, options: &str) -> Result<Self> {
+        let mut t = Self::start(tag, 3 + usize::from(replica))?;
         // The bus ports (Redis's default, the port plus 10000) lie above the
         // reserved range, so no node's bus port is another node's port.
         t.servers = t
@@ -143,7 +155,7 @@ impl Topology {
             .iter()
             .map(|p| {
                 format!(
-                    "redis-server --port {p} --cluster-enabled yes --cluster-config-file /tmp/nodes-{p}.conf --cluster-port {} --cluster-announce-ip 127.0.0.1 --save '' --appendonly no",
+                    "redis-server --port {p} --cluster-enabled yes --cluster-config-file /tmp/nodes-{p}.conf --cluster-port {} --cluster-announce-ip 127.0.0.1 --save '' --appendonly no --pidfile /tmp/redis-{p}.pid {options}",
                     p + 10000
                 )
             })
@@ -154,13 +166,39 @@ impl Topology {
         for p in t.ports.clone() {
             t.wait_ping(p)?;
         }
-        let nodes: Vec<String> = t.ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+        let nodes: Vec<String> = t.ports[..3].iter().map(|p| format!("127.0.0.1:{p}")).collect();
         let mut args = vec!["--cluster", "create"];
         args.extend(nodes.iter().map(String::as_str));
         args.extend(["--cluster-replicas", "0", "--cluster-yes"]);
         t.cli(t.ports[0], &args)?;
+        if replica {
+            let (master, replica) = (t.ports[0], t.ports[3]);
+            let id = t.cli(master, &["CLUSTER", "MYID"])?.trim().to_owned();
+            let (new, existing) = (format!("127.0.0.1:{replica}"), format!("127.0.0.1:{master}"));
+            t.cli(master, &["--cluster", "add-node", &new, &existing, "--cluster-slave", "--cluster-master-id", &id])?;
+            t.wait("the replica in sync", || {
+                t.cli(replica, &["INFO", "replication"]).is_ok_and(|i| i.contains("master_link_status:up"))
+            })?;
+        }
         t.wait_cluster_ok()?;
         Ok(t)
+    }
+
+    /// Sends `signal` to the cluster server on `port`.
+    fn signal(&self, port: u16, signal: &str) -> Result<()> {
+        let kill = format!("kill -{signal} $(cat /tmp/redis-{port}.pid)");
+        docker(&["exec", &self.name, "sh", "-c", &kill]).map(drop)
+    }
+
+    /// Stops the cluster server on `port` without closing anything
+    /// (`SIGSTOP`): its connections stay open and get no answer.
+    pub fn freeze(&self, port: u16) -> Result<()> {
+        self.signal(port, "STOP")
+    }
+
+    /// Lets the server on `port` go on after [`Topology::freeze`].
+    pub fn thaw(&self, port: u16) -> Result<()> {
+        self.signal(port, "CONT")
     }
 
     fn wait_cluster_ok(&self) -> Result<()> {

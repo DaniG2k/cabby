@@ -398,17 +398,27 @@ answer in time:
   script ... -READONLY ...` form: a demoted master, a replica that is loading or cut off from
   its master) has run nothing, so every operation, broadcasts included, is tried once more on a
   new connection; if that one answers the same, the back-off below starts;
-- operations wait for one connection attempt at a time. The attempt runs to its end even when
-  the operations waiting for it time out; after such a timeout, operations fail at once until
-  the attempt ends. After a failed attempt, or a timeout on a single-node or Sentinel connection
-  (which is then not used again), they fail at once for about a second (`Redis is unavailable
-  after a failure; retrying after a short back-off`) instead of each waiting the full timeout
-  again. These failures are logged at most once a second, with the number not logged since; the
-  metrics count each one;
-- on a Redis Cluster, a master that does not answer holds up only the operations on its slots:
-  a timeout keeps the connection, which goes on serving the other masters, and a new connection
-  is opened in the background (one attempt at a time, at most one per timeout) and replaces it
-  when it opens, with a fresh slot map;
+- operations wait for one connection attempt at a time. An attempt takes at most one connect
+  timeout (the URL's `dial_timeout`, 5 s by default) for each step of opening the connection
+  that waits for Redis, plus `--redis_broker_timeout`; reading a single node's instance, its
+  last step, has `--redis_broker_timeout`. It runs to its end even when the operations waiting
+  for it time out; after such a timeout, operations fail at once until it ends. After a failed
+  attempt, or a timeout on a single-node or Sentinel connection (which is then not used again:
+  the next attempt asks the Sentinels for the master again), they fail at once for about a
+  second (`Redis is unavailable after a failure; retrying after a short back-off`) instead of
+  each waiting the full timeout again. These failures are logged at most once a second, with
+  the number not logged since; the metrics count each one;
+- on a Redis Cluster, a master that does not answer holds up only the operations on its slots;
+  they time out, and the connection is kept: it goes on serving the other masters. An operation
+  that timed out was sent, so it may still run when the master answers again. Meanwhile a
+  candidate, a new connection with a fresh slot map, is opened in the background, one at a time:
+  the first at the first timeout, the next ones after a wait that doubles from 1 s up to 30 s.
+  It replaces the connection only when it serves the slots that timed out: a read-only `EXISTS` of a key on
+  each, answered within `--redis_broker_timeout` (after the attempt itself), which finds a
+  master that replaced the silent one, after a failover for example; otherwise it is dropped
+  (logged as a warning) and the connection stays. A replacement is logged and counted in
+  `redis_broker_reconnects_total`. With every master silent, each operation waits the full
+  `--redis_broker_timeout`: there is no back-off on a kept connection;
 - presence calls fail with an error, logged as other broker errors: the `presence` command
   answers with type `error`, a Pusher `presence-` subscription fails (`failed to load presence
   info`), and the users endpoints of the API and of the Pusher REST API answer `400`. A failed

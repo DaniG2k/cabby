@@ -22,6 +22,7 @@ use cabby_core::common::{StreamMessage, StreamMessageMetadata};
 use cabby_testkit::clock::ManualClock;
 use cabby_testkit::jwt::unix_from_now;
 use cabby_testkit::redis_broker::{self as rb, Recorder, RedisBroker};
+use cabby_testkit::redis_topology::Topology;
 use cabby_testkit::reference::broker::{MockPresenter, PresenterMethod, TestCacheable, new_memory_broker};
 use cabby_testkit::services::{self, RedisScope};
 use cabby_testkit::session_take;
@@ -1002,7 +1003,7 @@ impl SilentRedis {
 }
 
 /// regression-for: broker/nats_test.go#TestNATSBroker_Sessions
-/// note: Deviation D-069: concurrent operations on a Redis that doesn't answer share one connection attempt; after the timeout, operations fail at once for a short back-off (about 1 s) instead of waiting the full timeout again; not_observable on Go: AnyCable rejects --broker=redis.
+/// note: Deviation D-069: concurrent operations on a Redis that doesn't answer share one connection attempt, which goes on after their timeout; operations then fail at once until it ends, and for the 1 s back-off after it failed, instead of waiting the full timeout again; not_observable on Go: AnyCable rejects --broker=redis.
 #[test]
 fn concurrent_callers_share_one_connection_attempt_and_then_fail_fast() {
     rb::rust_only();
@@ -1063,6 +1064,136 @@ fn a_stall_on_an_established_connection_times_out() {
 
     eventually("the broker works again", || broker.handle_broadcast(&msg("test", "c")).is_ok());
     assert_eq!(1, metrics.counter("redis_broker_reconnects_total").unwrap().value());
+}
+
+/// A Redis Cluster in its own container (`replica`: with a replica of the
+/// first master, the one that is frozen), a started broker on it (operation
+/// timeout 1 s), and hash tags whose slots are on the frozen master and on
+/// each other master.
+struct FrozenMaster {
+    topology: Topology,
+    frozen: u16,
+    broker: RedisBroker,
+    metrics: Arc<cabby_server::metrics::Metrics>,
+    frozen_tag: String,
+    healthy_tags: Vec<String>,
+}
+
+impl FrozenMaster {
+    fn start(tag: &str, replica: bool, options: &str) -> Self {
+        let topology = Topology::cluster_with(tag, replica, options).unwrap_or_else(|e| panic!("{e:#}"));
+        let frozen = topology.ports[0];
+        let tag_on = |port: u16| {
+            (0..).map(|i| format!("t{i}")).find(|t| topology.master_of(&format!("{{{t}}}")) == Some(port)).unwrap()
+        };
+        let (frozen_tag, healthy_tags) = (tag_on(frozen), topology.ports[1..3].iter().map(|p| tag_on(*p)).collect());
+        let metrics = rb::metrics();
+        let options = rb::RedisBrokerConfig { key_prefix: tag.into(), timeout: 1 };
+        let broker = rb::try_new_broker(&topology.cluster_url(), &Config::new(), &options, None, Some(metrics.clone()))
+            .expect("broker");
+        broker.start().expect("start");
+        Self { topology, frozen, broker, metrics, frozen_tag, healthy_tags }
+    }
+
+    fn count(&self, name: &str) -> u64 {
+        self.metrics.counter(name).unwrap().value()
+    }
+
+    /// Operations on the other masters' slots (every 20 ms, each must
+    /// succeed within the operation timeout) and, on another thread, on the
+    /// frozen master's (every 200 ms), until `limit` passes or `enough`
+    /// operations on the frozen master's slots succeeded. Returns the
+    /// operations on the other masters' slots and the outcomes on the frozen
+    /// master's.
+    fn traffic(&self, limit: Duration, enough: usize) -> (usize, Vec<Result<(), String>>) {
+        let started = Instant::now();
+        let frozen_outcomes = std::sync::Mutex::new(Vec::new());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let done = || {
+            stop.load(std::sync::atomic::Ordering::SeqCst)
+                || started.elapsed() >= limit
+                || frozen_outcomes.lock().unwrap().iter().filter(|r: &&Result<(), String>| r.is_ok()).count() >= enough
+        };
+        let healthy = thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0.. {
+                    if done() {
+                        break;
+                    }
+                    let op = Instant::now();
+                    let outcome =
+                        self.broker.delete_session(&format!("{{{}}}{i}", self.frozen_tag)).map_err(|e| e.message);
+                    assert!(op.elapsed() < Duration::from_secs(2), "{:?}", op.elapsed());
+                    frozen_outcomes.lock().unwrap().push(outcome);
+                    thread::sleep(Duration::from_millis(200));
+                }
+            });
+            let mut healthy = 0;
+            while !done() {
+                let tag = &self.healthy_tags[healthy % self.healthy_tags.len()];
+                let op = Instant::now();
+                let outcome = self.broker.delete_session(&format!("{{{tag}}}{healthy}"));
+                let elapsed = op.elapsed();
+                if outcome.is_err() || elapsed >= Duration::from_secs(1) {
+                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                    panic!("operation {healthy} at {:?}: {outcome:?} in {elapsed:?}", started.elapsed());
+                }
+                healthy += 1;
+                thread::sleep(Duration::from_millis(20));
+            }
+            healthy
+        });
+        (healthy, frozen_outcomes.into_inner().unwrap())
+    }
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_Sessions
+/// note: Deviation D-069: one master of a Redis Cluster frozen for 30 s (SIGSTOP, its connections open and silent): every operation on the other masters' slots succeeds within the broker timeout the whole time, while candidate connections without the frozen master are checked and dropped; operations on its slots time out, one that timed out runs when the master answers again, and its slots recover; not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn a_frozen_cluster_master_holds_up_only_its_own_slots() {
+    rb::rust_only();
+    // A cluster that does not mark the frozen master as failed.
+    let cluster =
+        FrozenMaster::start("frozen", false, "--cluster-node-timeout 600000 --cluster-require-full-coverage no");
+    cluster.topology.freeze(cluster.frozen).expect("freeze");
+    let late = format!("{{{}}}late", cluster.frozen_tag);
+    let e = cluster.broker.commit_session(&late, &TestCacheable("late".into())).unwrap_err();
+    assert!(e.message.ends_with("cause: operation timed out after 1s"), "{e}");
+
+    let (healthy, frozen) = cluster.traffic(Duration::from_secs(30), usize::MAX);
+    assert!(healthy > 500, "{healthy} operations in 30 s");
+    for outcome in &frozen {
+        assert!(outcome.as_ref().is_err_and(|e| e.ends_with("cause: operation timed out after 1s")), "{outcome:?}");
+    }
+    assert_eq!(0, cluster.count("redis_broker_reconnects_total"), "no candidate replaced the connection");
+
+    cluster.topology.thaw(cluster.frozen).expect("thaw");
+    eventually("the timed-out write runs once the master answers", || {
+        cluster.broker.restore_session(&late) == Ok(Some(b"late".to_vec()))
+    });
+    eventually("the frozen master's slots recover", || {
+        cluster.broker.delete_session(&format!("{{{}}}after", cluster.frozen_tag)).is_ok()
+    });
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_Sessions
+/// note: Deviation D-069: a Redis Cluster master frozen (SIGSTOP) and replaced by its replica: the connection to it stays silent, a candidate connection that serves its slots replaces it, and they recover; operations on the other masters' slots succeed within the broker timeout throughout; not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn a_cluster_master_replaced_behind_a_silent_connection_is_replaced_by_its_replica() {
+    rb::rust_only();
+    let cluster =
+        FrozenMaster::start("replaced", true, "--cluster-node-timeout 2000 --cluster-require-full-coverage no");
+    cluster.topology.freeze(cluster.frozen).expect("freeze");
+
+    let (healthy, frozen) = cluster.traffic(Duration::from_secs(60), 5);
+    let recovered = frozen.iter().filter(|r| r.is_ok()).count();
+    assert!(
+        recovered >= 5,
+        "the replaced master's slots recovered: {recovered} of {} ({healthy} others)",
+        frozen.len()
+    );
+    assert!(cluster.count("redis_broker_reconnects_total") >= 1, "a candidate replaced the connection");
+    cluster.topology.thaw(cluster.frozen).expect("thaw");
 }
 
 /// regression-for: broker/nats_test.go#TestNATSBroker_Sessions

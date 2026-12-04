@@ -39,7 +39,7 @@ mod presence_tests;
 mod revocations;
 mod session;
 #[cfg(test)]
-mod session_cache_tests;
+pub(crate) mod session_cache_tests;
 #[cfg(test)]
 mod slow_client_tests;
 #[cfg(test)]

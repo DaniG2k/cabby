@@ -1346,8 +1346,9 @@ fn a_commit_on_its_way_when_the_session_goes_does_not_leave_it_marked_connected(
     assert_eq!(vec!["chat", "news"], channels);
 }
 
-/// Waits until `done` holds: the node writes again on the command pool.
-fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+/// Waits until `done` holds, for at most 5 s (here: the node writes again
+/// on the command pool).
+pub(crate) fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT;
     while !done() {
         assert!(Instant::now() < deadline, "{what}");

@@ -5,7 +5,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rustls::pki_types::pem::PemObject;
@@ -299,6 +299,12 @@ pub(crate) struct Script {
     /// A command whose reply comes after the delay, as that of a blocking
     /// read on a quiet stream.
     pub(crate) delayed: Option<(&'static str, Duration)>,
+    /// While set, no command gets an answer: each waits until it is cleared.
+    pub(crate) frozen: Option<Arc<AtomicBool>>,
+    /// The Redis Cluster slots (`first..=last`) of another master: a keyed
+    /// command ([`slot_of`]) on one of them gets `MOVED` to it, as from a
+    /// node of a real cluster.
+    pub(crate) moved: Option<((u16, u16), SocketAddr)>,
 }
 
 impl Fake {
@@ -377,6 +383,16 @@ impl Fake {
     }
 }
 
+/// The Redis Cluster slot of a command on one key (its first argument) that
+/// the tests send: `DEL`, `EXISTS`, `GET`, `SET`.
+fn slot_of(args: &[String]) -> Option<u16> {
+    use redis::cluster_routing::Slot;
+    let keyed = ["DEL", "EXISTS", "GET", "SET"].iter().any(|name| names(name, args));
+    let key = args.get(1).filter(|_| keyed)?;
+    let slot = Slot::for_key(key);
+    (0..16384).find(|n| Slot::new(*n) == Some(slot))
+}
+
 /// Whether `args` is the command `name` ([`Script`]).
 fn names(name: &str, args: &[String]) -> bool {
     let mut args = args.iter();
@@ -407,6 +423,15 @@ fn serve(conn: TcpStream, id: usize, script: &Script, seen: &Seen) -> Option<()>
             && names(name, &args)
         {
             std::thread::sleep(*delay);
+        }
+        while script.frozen.as_ref().is_some_and(|frozen| frozen.load(Ordering::SeqCst)) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if let Some(((first, last), master)) = script.moved
+            && let Some(slot) = slot_of(&args).filter(|slot| (first..=last).contains(slot))
+        {
+            writer.write_all(format!("-MOVED {slot} {master}\r\n").as_bytes()).ok()?;
+            continue;
         }
         seen.answered.fetch_add(1, Ordering::SeqCst);
         if let Some((_, reply)) = script.replies.iter().find(|(name, _)| names(name, &args)) {

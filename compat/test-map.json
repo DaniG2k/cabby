@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 412
+      "cases": 414
     },
     "translation": {
       "reviewed": 919,
@@ -28241,6 +28241,15 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::redis_test::a_cluster_master_replaced_behind_a_silent_connection_is_replaced_by_its_replica",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/nats_test.go#TestNATSBroker_Sessions"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::redis_test::a_failover_rotates_the_stream_epoch",
       "relation": "regression",
       "links": [
@@ -28254,6 +28263,15 @@
       "relation": "regression",
       "links": [
         "ef995afb:broker/nats_test.go#TestNATSBroker_HistoryFrom"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::a_frozen_cluster_master_holds_up_only_its_own_slots",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/nats_test.go#TestNATSBroker_Sessions"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
