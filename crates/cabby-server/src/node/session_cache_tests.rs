@@ -23,7 +23,7 @@ use cabby_core::common::{
 use cabby_core::encoders::SentFrame;
 use serde_json::Value;
 
-use super::probe::{PROBE_MARGIN, PROBE_TIMEOUT, ProbeRequest};
+use super::probe::{PROBE_ACK_TIMEOUT, PROBE_TIMEOUT, ProbeAnswer, ProbeRequest};
 use super::*;
 
 const SESSIONS_TTL: Duration = Duration::from_secs(300);
@@ -466,11 +466,39 @@ impl Controller for App {
     }
 }
 
-/// Reports written frames and the close. With `pings`, it stands for a
-/// WebSocket, whose client answers pings: it counts the pings written.
+/// Reports written frames and the close. With a [`Socket`], it stands for a
+/// WebSocket, whose client answers pings.
 struct Wire {
     frames: Mutex<Sender<String>>,
-    pings: Option<Arc<AtomicUsize>>,
+    socket: Option<Arc<Socket>>,
+}
+
+/// The socket under a [`Wire`] that answers pings: it counts the pings
+/// written, can hold the writes back (a slow batch) and stop reading (a
+/// message still being handled).
+#[derive(Default)]
+struct Socket {
+    pings: AtomicUsize,
+    holding: AtomicBool,
+    held: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    paused: AtomicBool,
+}
+
+impl Socket {
+    /// Writes wait until [`Socket::release_writes`].
+    fn hold_writes(&self) {
+        self.holding.store(true, Ordering::SeqCst);
+    }
+
+    fn release_writes(&self) {
+        self.holding.store(false, Ordering::SeqCst);
+        let held = std::mem::take(&mut *lock(&self.held));
+        held.into_iter().for_each(|written| written());
+    }
+
+    fn pause_reading(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+    }
 }
 
 impl Connection for Wire {
@@ -482,8 +510,8 @@ impl Connection for Wire {
         self.write(msg, deadline)
     }
     fn write_ping(&self, _deadline: Instant) -> Result<(), ConnectionError> {
-        if let Some(pings) = &self.pings {
-            pings.fetch_add(1, Ordering::SeqCst);
+        if let Some(socket) = &self.socket {
+            socket.pings.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -494,7 +522,19 @@ impl Connection for Wire {
         let _ = lock(&self.frames).send(format!("close {code}"));
     }
     fn answers_pings(&self) -> bool {
-        self.pings.is_some()
+        self.socket.is_some()
+    }
+    fn write_probe(&self, _timeout: Duration, written: Box<dyn FnOnce() + Send>) -> Result<(), ConnectionError> {
+        // The time to answer starts before the ping is counted, so a test that
+        // saw the ping can let it pass.
+        match &self.socket {
+            Some(socket) if socket.holding.load(Ordering::SeqCst) => lock(&socket.held).push(written),
+            _ => written(),
+        }
+        self.write_ping(Instant::now())
+    }
+    fn reading_paused(&self) -> bool {
+        self.socket.as_ref().is_some_and(|socket| socket.paused.load(Ordering::SeqCst))
     }
 }
 
@@ -552,13 +592,13 @@ struct Rig {
 struct Client {
     session: Arc<Session>,
     frames: Receiver<String>,
-    /// Pings written to a connection that answers them.
-    pings: Arc<AtomicUsize>,
+    /// The socket of a connection that answers pings.
+    socket: Arc<Socket>,
 }
 
 impl Client {
     fn pings(&self) -> usize {
-        self.pings.load(Ordering::SeqCst)
+        self.socket.pings.load(Ordering::SeqCst)
     }
 
     /// The next frame (fails after [`WAIT`]).
@@ -630,10 +670,10 @@ impl Rig {
         if let Some(user) = user {
             headers.insert("x-user".to_owned(), user.to_owned());
         }
-        let pings = Arc::new(AtomicUsize::new(0));
-        let wire = Wire { frames: Mutex::new(tx), pings: answers_pings.then(|| pings.clone()) };
+        let socket = Arc::new(Socket::default());
+        let wire = Wire { frames: Mutex::new(tx), socket: answers_pings.then(|| socket.clone()) };
         let session = Session::new(&self.node, Arc::new(wire), "/cable", Some(headers), sid, opts);
-        Client { session, frames, pings }
+        Client { session, frames, socket }
     }
 
     /// Connects and authenticates (or restores) a client; returns it with its first frame.
@@ -1344,19 +1384,17 @@ fn two_restores_of_one_session_at_the_same_moment_restore_it_once() {
 
 /// With a store that every server shares, a session connected to another
 /// server is not restored either: that server is asked to probe it (D-195),
-/// and its client answers. Once it has disconnected there, it is restored.
+/// its client answers, and that server says so at once. Once it has
+/// disconnected there, it is restored.
 #[test]
 fn a_session_connected_to_another_server_is_not_restored() {
     let broker = RecordingBroker::with_sharing(true);
-    let (one, two) = (rig_on(broker.clone()), rig_on(broker.clone()));
+    let (one, two) = (rig_on(broker.clone()), rig_on(broker));
     let alice = alice_on_websocket(&one, "alice-1");
 
     let restoring = two.connect_later("mallory-1", Some("mallory"), Some("alice-1"));
-    broker.wait_probing("alice-1", 1);
-    assert_eq!(1, alice.pings(), "the other server pings its session");
+    test_support::wait_until("the probe's ping", || alice.pings() == 1);
     alice.session.handle_native_pong();
-    // The restoring server waits out the probe, whose outcome it does not see.
-    two.clock.advance(PROBE_TIMEOUT + PROBE_MARGIN);
     let (_, first) = restoring.join().expect("authenticated");
     assert_eq!(r#"{"type":"welcome","sid":"mallory-1"}"#, first);
     assert_eq!([0, 1], two.restore_counters());
@@ -1369,6 +1407,8 @@ fn a_session_connected_to_another_server_is_not_restored() {
     assert_eq!(ALICE, restored.session.get_identifiers());
     assert_eq!([1, 1], two.restore_counters());
 }
+
+const RESTORED_ALICE: &str = r#"{"type":"welcome","sid":"alice-2","restored":true,"restored_ids":["chat"]}"#;
 
 /// Pins D-195: a restore that finds the session connected to this server
 /// pings its connection; a connection left half-open (its client gone to
@@ -1385,7 +1425,7 @@ fn deviation_d195_a_session_whose_connection_does_not_answer_is_restored() {
     test_support::wait_until("the probe's ping", || alice.pings() == 1);
     rig.clock.advance(PROBE_TIMEOUT);
     let (restored, first) = restoring.join().expect("restored");
-    assert_eq!(r#"{"type":"welcome","sid":"alice-2","restored":true,"restored_ids":["chat"]}"#, first);
+    assert_eq!(RESTORED_ALICE, first);
     assert_eq!(ALICE, restored.session.get_identifiers());
     assert_eq!(1, rig.app.authentications(), "restored without the application");
     assert_eq!([1, 0], rig.restore_counters());
@@ -1419,34 +1459,111 @@ fn deviation_d195_a_session_whose_connection_answers_stays_connected() {
     assert_eq!(1, alice.pings());
 }
 
-/// Pins D-195: restores of one connected session share its probe: one ping
-/// for two restores at once, none for a restore within the probe's timeout
-/// of the answer (any client message answers, a `pong` here), and another
-/// after it.
+/// Pins D-195: one restore waits for the probe of a session; another at the
+/// same moment gets a new session at once, without a ping. Once the session
+/// stayed through a probe (any client message answers, a `pong` here), it is
+/// not probed again for the sessions TTL.
 #[test]
-fn deviation_d195_probes_of_a_session_coalesce() {
+fn deviation_d195_probes_of_a_session_coalesce_and_hold_off() {
     let rig = rig();
     let alice = alice_on_websocket(&rig, "alice-1");
 
-    let restores = ["mallory-1", "mallory-2"].map(|sid| rig.connect_later(sid, Some("mallory"), Some("alice-1")));
-    rig.broker.wait_probing("alice-1", 2);
+    let waiting = rig.connect_later("mallory-1", Some("mallory"), Some("alice-1"));
+    test_support::wait_until("the probe's ping", || alice.pings() == 1);
+    let (_, first) = restore_while_connected(&rig, "mallory-2", "alice-1");
+    assert!(!is_restored(&first), "{first}");
     assert_eq!(1, alice.pings(), "one ping for both restores");
     let pong = Message { command: "pong".into(), ..Default::default() };
     Executor::handle_command(rig.node.as_ref(), &alice.session, &pong).expect("pong");
-    let firsts = restores.map(|r| r.join().expect("authenticated").1);
-    assert!(firsts.iter().all(|f| !is_restored(f)), "{firsts:?}");
+    assert!(!is_restored(&waiting.join().expect("authenticated").1));
 
+    rig.clock.advance(SESSIONS_TTL - Duration::from_secs(1));
     let (_, first) = restore_while_connected(&rig, "mallory-3", "alice-1");
     assert!(!is_restored(&first), "{first}");
-    assert_eq!(1, alice.pings(), "answered within the probe's timeout: no ping");
+    assert_eq!(1, alice.pings(), "within the sessions TTL of the answer: no ping");
 
-    rig.clock.advance(PROBE_TIMEOUT);
+    rig.clock.advance(Duration::from_secs(1));
     let restoring = rig.connect_later("mallory-4", Some("mallory"), Some("alice-1"));
     test_support::wait_until("the next probe's ping", || alice.pings() == 2);
     alice.session.handle_native_pong();
     assert!(!is_restored(&restoring.join().expect("authenticated").1));
     assert_eq!([0, 4], rig.restore_counters());
     assert!(!alice.session.is_closed());
+}
+
+/// Pins D-195: a connection that is not reading when the probe's time is up
+/// (a message it handed over still being handled, as a slow command) could
+/// not have read the answer: the session stays, the restore gets a new
+/// session, and the session is not probed again for the sessions TTL.
+#[test]
+fn deviation_d195_a_connection_busy_with_a_command_keeps_its_session() {
+    let rig = rig();
+    let alice = alice_on_websocket(&rig, "alice-1");
+    alice.socket.pause_reading(true);
+
+    let restoring = rig.connect_later("mallory-1", Some("mallory"), Some("alice-1"));
+    test_support::wait_until("the probe's ping", || alice.pings() == 1);
+    rig.clock.advance(PROBE_TIMEOUT);
+    assert!(!is_restored(&restoring.join().expect("authenticated").1));
+    assert!(!alice.session.is_closed());
+    assert!(marked_connected(&rig, "alice-1"));
+
+    alice.socket.pause_reading(false);
+    let (_, first) = restore_while_connected(&rig, "mallory-2", "alice-1");
+    assert!(!is_restored(&first), "{first}");
+    assert_eq!(1, alice.pings(), "held off");
+}
+
+/// Pins D-195: the client's time to answer starts once the ping has been
+/// written to the socket: a probe whose ping waits behind a slow write does
+/// not end the session however long that takes. Once written, an unanswered
+/// ping does.
+#[test]
+fn deviation_d195_the_time_to_answer_starts_when_the_ping_is_written() {
+    let rig = rig();
+    let alice = alice_on_websocket(&rig, "alice-1");
+    alice.socket.hold_writes();
+
+    let restoring = rig.connect_later("mallory-1", Some("mallory"), Some("alice-1"));
+    test_support::wait_until("the probe's ping", || alice.pings() == 1);
+    rig.clock.advance(PROBE_TIMEOUT * 2);
+    assert!(!is_restored(&restoring.join().expect("authenticated").1), "the restore waited out the probe");
+    assert!(!alice.session.is_closed(), "the ping was not written");
+
+    alice.socket.release_writes();
+    rig.clock.advance(PROBE_TIMEOUT);
+    assert_eq!(vec![r#"{"type":"disconnect","reason":"no_pong","reconnect":true}"#.to_owned()], alice.until_close());
+}
+
+/// Pins D-195: a session that closes while its probe is pending (its client
+/// left) writes its entry, and the waiting restore takes it at once.
+#[test]
+fn deviation_d195_a_session_closing_during_its_probe_is_restored() {
+    let rig = rig();
+    let alice = alice_on_websocket(&rig, "alice-1");
+
+    let restoring = rig.connect_later("alice-2", None, Some("alice-1"));
+    test_support::wait_until("the probe's ping", || alice.pings() == 1);
+    rig.drop_connection(&alice);
+    let (_, first) = restoring.join().expect("restored");
+    assert_eq!(RESTORED_ALICE, first);
+    assert_eq!([1, 0], rig.restore_counters());
+}
+
+/// Pins D-195 with D-084: a remote disconnect of the session's identifiers
+/// while its probe is pending closes it, and its entry is not restored.
+#[test]
+fn deviation_d195_a_remote_disconnect_during_a_probe_is_not_restored() {
+    let rig = rig();
+    let alice = alice_on_websocket(&rig, "alice-1");
+
+    let restoring = rig.connect_later("alice-2", None, Some("alice-1"));
+    test_support::wait_until("the probe's ping", || alice.pings() == 1);
+    remote_disconnect(&rig, ALICE);
+    alice.until_close();
+    let (_, first) = restoring.join().expect("authenticated");
+    assert!(!is_restored(&first), "{first}");
+    assert_eq!([0, 1], rig.restore_counters());
 }
 
 /// Pins D-195: with a store that every server shares, a restore that finds
@@ -1457,33 +1574,56 @@ fn deviation_d195_probes_of_a_session_coalesce() {
 #[test]
 fn deviation_d195_a_session_on_another_server_whose_connection_does_not_answer_is_restored() {
     let broker = RecordingBroker::with_sharing(true);
-    let (one, two) = (rig_on(broker.clone()), rig_on(broker.clone()));
+    let (one, two) = (rig_on(broker.clone()), rig_on(broker));
     let alice = alice_on_websocket(&one, "alice-1");
 
     let restoring = two.connect_later("alice-2", None, Some("alice-1"));
     test_support::wait_until("the probe's ping", || alice.pings() == 1);
     one.clock.advance(PROBE_TIMEOUT);
     let (_, first) = restoring.join().expect("restored");
-    assert_eq!(r#"{"type":"welcome","sid":"alice-2","restored":true,"restored_ids":["chat"]}"#, first);
+    assert_eq!(RESTORED_ALICE, first);
     assert_eq!([1, 0], two.restore_counters());
     assert!(alice.session.is_closed());
     one.await_teardown(&alice);
 }
 
-/// Pins D-195: the probe command is for servers only: from the
-/// application (a broadcast), it is dropped, and the session is not pinged.
+/// Pins D-195: a server that does not confirm the probe within 150 ms (gone,
+/// or one that does not know the command) leaves the session as it is: the
+/// restore gets a new session.
 #[test]
-fn deviation_d195_the_application_cannot_send_the_probe_command() {
+fn deviation_d195_a_probe_no_server_confirms_gives_a_new_session() {
+    let broker = RecordingBroker::with_sharing(true);
+    let (one, two) = (rig_on(broker.clone()), rig_on(broker.clone()));
+    let _alice = alice_on_websocket(&one, "alice-1");
+    lock(&broker.nodes).retain(|node| node.upgrade().is_some_and(|node| Arc::ptr_eq(&node, &two.node)));
+
+    let restoring = two.connect_later("mallory-1", Some("mallory"), Some("alice-1"));
+    broker.wait_probing("alice-1", 1);
+    two.clock.advance(PROBE_ACK_TIMEOUT);
+    assert!(!is_restored(&restoring.join().expect("authenticated").1));
+    assert_eq!([0, 1], two.restore_counters());
+}
+
+/// Pins D-195: the probe commands are for servers only: from the
+/// application (a broadcast), they are dropped and counted as broadcasts
+/// that failed, and the session is not pinged.
+#[test]
+fn deviation_d195_the_application_cannot_send_the_probe_commands() {
     let rig = rig();
     let alice = alice_on_websocket(&rig, "alice-1");
-    let request = ProbeRequest { sid: "alice-1".into(), identifiers: ALICE.into(), run: rig.node.instance().into() };
-    let payload = cabby_core::gojson::to_string(&request.command());
+    let run = rig.node.instance().to_owned();
+    let request = ProbeRequest { sid: "alice-1".into(), identifiers: ALICE.into(), run: run.clone(), from: run };
+    let counter = |name| rig.metrics.counter(name).map_or(0, |c| c.value());
+    let publications = counter(METRICS_PUBLICATIONS);
 
-    rig.node.handle_broadcast(payload.as_bytes()).expect("handled");
-    rig.node.handle_pub_sub(payload.as_bytes());
+    for cmd in [request.command(), request.reply(ProbeAnswer::Alive)] {
+        let payload = cabby_core::gojson::to_string(&cmd);
+        rig.node.handle_broadcast(payload.as_bytes()).expect("handled");
+        rig.node.handle_pub_sub(payload.as_bytes());
+    }
     assert_eq!(0, alice.pings());
-    let failed = rig.metrics.counter(METRICS_UNKNOWN_BROADCAST).expect("counter").value();
-    assert_eq!(2, failed, "counted as broadcasts that failed");
+    assert_eq!(4, counter(METRICS_UNKNOWN_BROADCAST), "counted as broadcasts that failed");
+    assert_eq!(publications, counter(METRICS_PUBLICATIONS), "and only so");
 
     rig.node.execute_remote_command(&request.command());
     assert_eq!(1, alice.pings(), "from another server, it is a probe");

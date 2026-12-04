@@ -63,7 +63,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::live_hold::{HoldGuard, Keep, LiveHolds};
-use super::probe::Probe;
+use super::probe::{Probe, ProbeState};
 use super::{
     CLOSE_ABNORMAL_CLOSURE, CLOSE_GOING_AWAY, CLOSE_NORMAL_CLOSURE, Clock, METRICS_DATA_RECEIVED, METRICS_DATA_SENT,
     METRICS_DISCONNECTED_SLOW_CLIENTS, METRICS_FAILED_COMMAND_RECEIVED, METRICS_FAILED_SENT, METRICS_RECEIVED_MSG,
@@ -127,6 +127,22 @@ pub trait Connection: Send + Sync {
     /// client answers each ping frame with a pong), so that a ping left
     /// unanswered tells that the connection is gone ([`Session::probe`]).
     fn answers_pings(&self) -> bool {
+        false
+    }
+
+    /// Queues a ping for a probe of the connection ([`Session::probe`]) with
+    /// the write limit `timeout`, and calls `written` once it has been
+    /// written to the socket (never, if the connection fails first).
+    fn write_probe(&self, timeout: Duration, written: Box<dyn FnOnce() + Send>) -> Result<(), ConnectionError> {
+        self.write_ping(deadline_after(timeout))?;
+        written();
+        Ok(())
+    }
+
+    /// Whether the transport is not reading the client's frames now (a
+    /// message it handed over is still being handled), so an answer could
+    /// not have been read.
+    fn reading_paused(&self) -> bool {
         false
     }
 
@@ -346,13 +362,33 @@ struct Timers {
 }
 
 /// A probe of the session's connection, kept while it is pending and, once
-/// its client answered, for the probe timeout after (coalescing probes).
+/// the session stays, for the holdoff after (coalescing probes).
 struct ProbeSlot {
     probe: Arc<Probe>,
-    /// Its timeout, until the client answers or it fires.
+    /// How long the client has to answer once the ping is written.
+    timeout: Duration,
+    /// How long no new probe is made once the session stays.
+    holdoff: Duration,
+    /// Its timeout, from when the ping is written until the client answers
+    /// or it fires.
     timer: Option<Box<dyn Timer>>,
-    /// When the client answered.
-    answered_at: Option<Instant>,
+    /// Until when the probe stands for new ones: set once the session stays.
+    holdoff_until: Option<Instant>,
+}
+
+impl ProbeSlot {
+    /// The session stays (now): the probe, to settle outside the lock,
+    /// unless it was settled already.
+    fn stays(&mut self, now: Instant) -> Option<Arc<Probe>> {
+        if self.holdoff_until.is_some() || self.probe.state().is_settled() {
+            return None;
+        }
+        if let Some(timer) = self.timer.take() {
+            timer.stop();
+        }
+        self.holdoff_until = Some(now + self.holdoff);
+        Some(self.probe.clone())
+    }
 }
 
 impl Timers {
@@ -377,15 +413,10 @@ impl Timers {
     }
 
     /// The client gave a sign of life (a pong, any message): a pending probe
-    /// is answered.
-    fn heard_from_client(&mut self, clock: &Arc<dyn Clock>) {
-        if let Some(slot) = self.probe.as_deref_mut()
-            && let Some(timer) = slot.timer.take()
-        {
-            timer.stop();
-            slot.answered_at = Some(clock.now());
-            slot.probe.settle(true);
-        }
+    /// is answered; it is returned, to settle outside the lock.
+    #[must_use]
+    fn heard_from_client(&mut self, clock: &Arc<dyn Clock>) -> Option<Arc<Probe>> {
+        self.probe.as_deref_mut()?.stays(clock.now())
     }
 }
 
@@ -1166,24 +1197,37 @@ impl Session {
     /// A client message arrived: the client is alive (upstream `keepalive`).
     pub(super) fn keepalive(&self) {
         let clock = self.settings().clock.clone();
-        let mut t = lock(&self.timers);
-        t.heard_from_client(&clock);
-        if t.pong.take().is_some() {
-            self.arm_pong(&mut t, &clock);
-        }
+        let answered = {
+            let mut t = lock(&self.timers);
+            if t.pong.take().is_some() {
+                self.arm_pong(&mut t, &clock);
+            }
+            t.heard_from_client(&clock)
+        };
+        settle_stays(answered);
     }
 
     /// Pushes the pong deadline by one timeout (upstream `resetPong`).
     pub(super) fn reset_pong(&self) {
+        self.heard_pong(true);
+    }
+
+    /// A pong (or a command) arrived: it answers a pending probe and, when
+    /// `counts`, pushes the pong deadline by one timeout.
+    fn heard_pong(&self, counts: bool) {
         let (pong_timeout, clock) = {
             let s = self.settings();
             (s.pong_timeout, s.clock.clone())
         };
-        let mut t = lock(&self.timers);
-        t.heard_from_client(&clock);
-        let Some(pong) = t.pong else { return };
-        t.pong = Some(pong.checked_add(pong_timeout).unwrap_or(pong));
-        self.arm_pong(&mut t, &clock);
+        let answered = {
+            let mut t = lock(&self.timers);
+            if counts && let Some(pong) = t.pong {
+                t.pong = Some(pong.checked_add(pong_timeout).unwrap_or(pong));
+                self.arm_pong(&mut t, &clock);
+            }
+            t.heard_from_client(&clock)
+        };
+        settle_stays(answered);
     }
 
     fn handle_no_pong(self: &Arc<Self>) {
@@ -1206,22 +1250,28 @@ impl Session {
         self.disconnect("No Pong", CLOSE_NORMAL_CLOSURE);
     }
 
-    /// Pings the client now (a WebSocket ping frame, which the client does
-    /// not see as a message) to find out whether its connection is still
-    /// there (D-195). The probe answers `true` at the client's next sign of
-    /// life (a pong, any message), or `false` when `timeout` passes without
-    /// one, the session being then disconnected as for missing pongs (its
-    /// disconnect writes its cache entry without the mark that it is
-    /// connected), or when the session closes first. One probe at a time: one
-    /// asked for while another is pending, or within `timeout` of an answer,
-    /// is that one, so the client is pinged at most once per `timeout`.
+    /// Probes the connection (D-195): pings the client (a WebSocket ping
+    /// frame, which the client does not see as a message) to find out
+    /// whether the connection is still there. Once the ping has been written
+    /// to the socket the client has `timeout` to give a sign of life (a pong,
+    /// even after an undecodable message, or any message); then the session
+    /// stays ([`ProbeState::Stays`]). A connection that was not free to read
+    /// at the deadline (a message it handed over still being handled) cannot
+    /// tell: the session stays too. Otherwise the session is disconnected as
+    /// for missing pongs, its disconnect writing its cache entry without the
+    /// mark that it is connected ([`ProbeState::Gone`], as when it closes
+    /// first). One probe at a time: one asked for while another is pending,
+    /// or within `holdoff` of one the session stayed through, is that one.
     /// `None` when the transport does not answer pings or the session is not
     /// connected.
-    pub(super) fn probe(self: &Arc<Self>, timeout: Duration) -> Option<Arc<Probe>> {
+    pub(super) fn probe(self: &Arc<Self>, timeout: Duration, holdoff: Duration) -> Option<Arc<Probe>> {
         if !self.conn.answers_pings() || !self.is_connected() {
             return None;
         }
-        let clock = self.settings().clock.clone();
+        let (clock, write_timeout) = {
+            let s = self.settings();
+            (s.clock.clone(), s.write_timeout)
+        };
         let now = clock.now();
         let probe = {
             let mut t = lock(&self.timers);
@@ -1229,32 +1279,54 @@ impl Session {
                 return None;
             }
             if let Some(slot) = t.probe.as_deref()
-                && slot.answered_at.is_none_or(|at| now < at + timeout)
+                && slot.holdoff_until.is_none_or(|until| now < until)
             {
                 return Some(slot.probe.clone());
             }
-            let probe = Arc::new(Probe::default());
-            let (me, unanswered) = (self.me.clone(), probe.clone());
-            let timer = clock.after(
-                timeout,
-                Box::new(move || {
-                    if let Some(session) = me.upgrade() {
-                        session.probe_unanswered(&unanswered);
-                    }
-                }),
-            );
-            t.probe = Some(Box::new(ProbeSlot { probe: probe.clone(), timer: Some(timer), answered_at: None }));
+            let probe = Arc::new(Probe::new(ProbeState::Pending));
+            t.probe =
+                Some(Box::new(ProbeSlot { probe: probe.clone(), timeout, holdoff, timer: None, holdoff_until: None }));
             probe
         };
         log_debug!(self.logger(), "probing the connection");
-        if self.conn.write_ping(Instant::now() + timeout).is_err() {
-            self.disconnect("Ping failed", CLOSE_ABNORMAL_CLOSURE);
+        let (me, written) = (self.me.clone(), probe.clone());
+        let flushed = Box::new(move || {
+            if let Some(session) = me.upgrade() {
+                session.probe_written(&written);
+            }
+        });
+        if self.conn.write_probe(write_timeout, flushed).is_err() {
+            // The connection failed: the session goes, on the command pool
+            // (the caller may be a pub/sub thread).
+            let me = self.clone();
+            super::tasks::execute(Box::new(move || me.disconnect("Ping failed", CLOSE_ABNORMAL_CLOSURE)));
         }
         Some(probe)
     }
 
+    /// The ping of `probe` has been written: the client's time to answer
+    /// starts.
+    fn probe_written(self: &Arc<Self>, probe: &Arc<Probe>) {
+        let clock = self.settings().clock.clone();
+        let mut t = lock(&self.timers);
+        let Some(slot) = t.probe.as_deref_mut().filter(|slot| Arc::ptr_eq(&slot.probe, probe)) else { return };
+        if slot.holdoff_until.is_some() || slot.timer.is_some() || probe.state().is_settled() {
+            return;
+        }
+        let (me, unanswered) = (self.me.clone(), probe.clone());
+        slot.timer = Some(clock.after(
+            slot.timeout,
+            Box::new(move || {
+                if let Some(session) = me.upgrade() {
+                    session.probe_unanswered(&unanswered);
+                }
+            }),
+        ));
+    }
+
     /// The timeout of `probe` fired: unless its client answered meanwhile,
-    /// the session is disconnected.
+    /// or the connection was not free to read the answer, the session is
+    /// disconnected.
     fn probe_unanswered(self: &Arc<Self>, probe: &Arc<Probe>) {
         let fired = lock(&self.timers)
             .probe
@@ -1264,9 +1336,17 @@ impl Session {
         if fired.is_none() {
             return;
         }
-        probe.settle(false);
-        log_debug!(self.logger(), "the connection did not answer its probe");
-        self.disconnect_for_no_pong();
+        if self.conn.reading_paused() {
+            log_debug!(self.logger(), "the connection could not read the answer to its probe");
+            let now = self.clock_now();
+            let inconclusive = lock(&self.timers).probe.as_deref_mut().and_then(|slot| slot.stays(now));
+            settle_stays(inconclusive);
+            return;
+        }
+        if probe.settle(ProbeState::Gone) {
+            log_debug!(self.logger(), "the connection did not answer its probe");
+            self.disconnect_for_no_pong();
+        }
     }
 
     /// Answers a client ping (upstream `handleClientPing`).
@@ -1883,7 +1963,7 @@ impl Session {
             if let Some(timer) = slot.timer {
                 timer.stop();
             }
-            slot.probe.settle(false);
+            slot.probe.settle(ProbeState::Gone);
         }
 
         self.close_token.cancel();
@@ -1960,10 +2040,10 @@ impl Session {
 
     /// Native pong received (upstream `HandleNativePong`). As upstream, where
     /// nothing reads them, they no longer count after an undecodable message.
+    /// It answers a probe all the same (D-195).
     pub fn handle_native_pong(&self) {
-        if !lock(&self.lifecycle).discarding {
-            self.reset_pong();
-        }
+        let counts = !lock(&self.lifecycle).discarding;
+        self.heard_pong(counts);
     }
 
     pub fn write_internal_state(&self, key: &str, val: Value) {
@@ -1972,6 +2052,14 @@ impl Session {
 
     pub fn read_internal_state(&self, key: &str) -> Option<Value> {
         lock(&self.lifecycle).internal_state.as_ref().and_then(|m| m.get(key).cloned())
+    }
+}
+
+/// Settles a probe the session stays through (taken under the timers lock,
+/// settled outside it: its observers may publish an answer).
+fn settle_stays(probe: Option<Arc<Probe>>) {
+    if let Some(probe) = probe {
+        probe.settle(ProbeState::Stays);
     }
 }
 
@@ -3202,6 +3290,57 @@ mod tests {
             s.handle_native_pong();
             assert_eq!(count, lock(&s.timers).pong.expect("a pong deadline") > deadline);
         }
+    }
+
+    /// A [`Recorder`] whose client answers pings (a WebSocket).
+    struct Pinged(Recorder);
+
+    impl Connection for Pinged {
+        fn write(&self, msg: &[u8], deadline: Instant) -> Result<(), ConnectionError> {
+            self.0.write(msg, deadline)
+        }
+        fn write_binary(&self, msg: &[u8], deadline: Instant) -> Result<(), ConnectionError> {
+            self.0.write(msg, deadline)
+        }
+        fn write_ping(&self, deadline: Instant) -> Result<(), ConnectionError> {
+            self.0.write_ping(deadline)
+        }
+        fn read(&self) -> Result<Vec<u8>, ConnectionError> {
+            self.0.read()
+        }
+        fn close(&self, code: i32, reason: &str) {
+            self.0.close(code, reason);
+        }
+        fn answers_pings(&self) -> bool {
+            true
+        }
+    }
+
+    /// Deviation D-195 with D-074: after an undecodable message a native pong
+    /// no longer pushes the pong deadline, but it still answers a probe: the
+    /// session stays.
+    #[test]
+    fn deviation_d195_a_native_pong_answers_a_probe_after_an_undecodable_message() {
+        let clock = TestClock::new();
+        let (tx, frames) = channel();
+        let s = Session::build(Arc::new(Pinged(Recorder { tx: Mutex::new(tx) })), SessionEnv::new("/cable", None));
+        write(&s.settings).clock = Arc::new(clock.clone());
+        s.send_messages();
+        s.set_connected(true);
+        let reader = s.reader(Box::new(|| {}));
+        reader.message(Bytes::from_static(b"not json"), Box::new(()));
+        let due = Instant::now() + Duration::from_secs(5);
+        while !lock(&reader.inner.state).discarding {
+            assert!(Instant::now() < due, "the message is handled");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let probe = s.probe(Duration::from_secs(1), Duration::from_secs(60)).expect("a probe");
+        s.handle_native_pong();
+        assert_eq!(ProbeState::Stays, probe.state());
+        clock.advance(Duration::from_secs(2));
+        assert!(!s.is_closed());
+        assert!(frames.try_recv().is_err(), "no frame for the session");
     }
 
     /// Handles pongs as the node does, on the transport's thread.

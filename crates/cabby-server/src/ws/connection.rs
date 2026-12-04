@@ -345,6 +345,9 @@ struct State {
     writable_handler: Option<Arc<dyn Fn() + Send + Sync>>,
     /// A non-blocking write was refused since the last call of the handler.
     want_writable: bool,
+    /// Called once the queued frames, among them a probe's ping, have been
+    /// written ([`Connection::write_probe`]).
+    probe_written: Option<Box<dyn FnOnce() + Send>>,
 }
 
 struct Shared {
@@ -356,6 +359,14 @@ struct Shared {
     /// The io loop's task, so a close requested from it does not wait for itself.
     io_task: OnceLock<tokio::task::Id>,
     subprotocol: String,
+}
+
+impl State {
+    /// A message handed over is still being handled (push mode), or waits in
+    /// the inbound slot: the io loop reads no further frame.
+    fn reading_paused(&self) -> bool {
+        self.inbound.is_some() || self.inflight
+    }
 }
 
 impl Shared {
@@ -583,6 +594,38 @@ impl Connection for WsConnection {
         true
     }
 
+    /// Queues the ping as a frame of the session's (its write limit starts
+    /// with its batch's write), even when the queue is full; `written` runs
+    /// on the io loop once its batch is written.
+    fn write_probe(&self, timeout: Duration, written: Box<dyn FnOnce() + Send>) -> Result<(), ConnectionError> {
+        let shared = self.shared();
+        let mut state = shared.lock();
+        if let Some(err) = &state.done {
+            return Err(ConnectionError(err.clone()));
+        }
+        if state.closing {
+            return Err(ConnectionError(ERR_CLOSE_SENT.to_owned()));
+        }
+        let was_empty = state.out.is_empty();
+        state.out.push_back(Outbound::ping(WriteLimit::within(timeout)));
+        state.probe_written = Some(match state.probe_written.take() {
+            Some(earlier) => Box::new(move || {
+                earlier();
+                written();
+            }),
+            None => written,
+        });
+        drop(state);
+        if was_empty {
+            shared.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    fn reading_paused(&self) -> bool {
+        self.shared().lock().reading_paused()
+    }
+
     /// Queues a shared text or binary frame (`Ok(false)` when the queue is full;
     /// see the module docs), or requests the close frame without waiting.
     /// `timeout` starts when the io loop starts writing the frame.
@@ -684,6 +727,8 @@ struct Work {
     abandoned: bool,
     can_read: bool,
     notify_cond: bool,
+    /// The batch holds a probe's ping: called once it is written.
+    probe_written: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// A connection over an established WebSocket stream: the handle, and the io
@@ -722,8 +767,9 @@ where
             Work {
                 close: state.close.take(),
                 abandoned: state.abandoned,
-                can_read: state.inbound.is_none() && !state.inflight,
+                can_read: !state.reading_paused(),
                 notify_cond: state.cond_waiters > 0,
+                probe_written: state.probe_written.take(),
             }
         };
         // A close requested before the last handle was dropped is still sent,
@@ -750,6 +796,9 @@ where
             }
             if let Err(err) = write_batch(&mut ws.get_mut().io, &mut batch).await {
                 break err;
+            }
+            if let Some(written) = work.probe_written {
+                written();
             }
             behind = true;
         }
@@ -2002,6 +2051,47 @@ mod tests {
         inbox.permits.lock().unwrap().clear();
         gate.allow(frame);
         until("the other message", || inbox.messages().len() == 2).await;
+    }
+
+    /// A probe's ping is a frame of the session's: its callback runs once the batch
+    /// that holds it has been written, however long the batch before took.
+    #[tokio::test]
+    async fn a_probe_counts_from_when_its_ping_is_written() {
+        let gate = Gate::default();
+        let (conn, _inbox) = behind(&gate).await;
+        let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = written.clone();
+        conn.write_probe(
+            Duration::from_secs(10),
+            Box::new(move || flag.store(true, std::sync::atomic::Ordering::SeqCst)),
+        )
+        .expect("queued");
+        gate.allow(texts(["one"]).len());
+        until("the first batch", || gate.out() == texts(["one"])).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!written.load(std::sync::atomic::Ordering::SeqCst), "the ping waits behind a slow batch");
+
+        gate.allow(usize::MAX);
+        until("the ping", || written.load(std::sync::atomic::Ordering::SeqCst)).await;
+        assert_eq!([texts(["one", "two"]), b"\x89\x00".to_vec()].concat(), gate.out());
+    }
+
+    /// While a message it handed over is being handled, the connection reads no
+    /// further frame: reading is paused, a pong could not be read.
+    #[tokio::test]
+    async fn reading_pauses_while_a_message_is_handled() {
+        let gate = Gate::default();
+        gate.allow(usize::MAX);
+        let conn = gate.connection().await;
+        let inbox = Inbox::of(&gate, &conn);
+        inbox.busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!conn.reading_paused());
+        gate.client_sends(1, b"slow");
+        until("the message", || !inbox.messages().is_empty()).await;
+        assert!(conn.reading_paused());
+
+        inbox.permits.lock().unwrap().clear();
+        assert!(!conn.reading_paused());
     }
 
     /// A client that sends without pause does not hold its frames back: between two of

@@ -301,15 +301,17 @@ that reconnects with its previous session id gets that session back without the 
 - A session whose connection has gone without the server knowing (a phone that moved to another
   network leaves its old connection open on the server's side) is restored: a restore that finds
   the session connected pings its WebSocket connection, and when no pong or other message comes
-  within 1 s, the old session is disconnected (`no_pong`) and the session restored, about 1 s
-  after the client connected. A connection that answers keeps its session. A connection is pinged
-  at most once a second, however many restores present its session's id (D-195).
+  within 1 s of the ping being written, the old session is disconnected (`no_pong`) and the
+  session restored, about 1 s after the client connected. A connection that answers, or that was
+  still handling a message of the client's when the second ran out, keeps its session, and is not
+  pinged again for `--sessions_ttl`: restores of it meanwhile get new sessions at once. One restore
+  of a session waits for its probe; another at the same moment gets a new session (D-195).
 - With a broker every server shares (Redis, NATS, Postgres), this holds across servers: the server
-  the session is connected to pings it, asked through pub/sub, and the restoring server waits up
-  to 1.3 s for the session to go. A server that stops without disconnecting its sessions (killed,
-  or crashed) leaves their entries naming it until they expire (`--sessions_ttl`): those clients
-  get new sessions after that wait, and their history requests still bring back the messages they
-  missed. With the memory and SQLite brokers, an
+  the session is connected to pings it, asked through pub/sub, says at once that it does, and says
+  when the session stays; the restoring server waits up to 1.3 s for the session to go. A server
+  that stops without disconnecting its sessions (killed, or crashed) leaves their entries naming it
+  until they expire (`--sessions_ttl`): those clients get new sessions once no answer has come
+  within 150 ms, and their history requests still bring back the messages they missed. With the memory and SQLite brokers, an
   entry that names an earlier run of the server (the SQLite file after a restart) is restored.
 
 A rolling restart restores sessions as before: each server disconnects its sessions on
