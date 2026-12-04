@@ -5,6 +5,7 @@
 //! embedded server.
 
 use crate::logger::{LogValue, LogValuer};
+use crate::utils::Shown;
 
 pub mod client;
 
@@ -47,6 +48,39 @@ pub(crate) fn logged_server_url(server: &str) -> String {
     }
 }
 
+/// The schemes of NATS server URLs (nats.go).
+pub const SERVER_SCHEMES: [&str; 4] = ["nats", "tls", "ws", "wss"];
+
+/// The URLs of a comma-separated server list, trimmed, each with how texts
+/// show it when it may hold part of a password (D-093): as
+/// [`crate::utils::url_list`] shows it, or from its last `@` when it has an
+/// `@` and no NATS scheme (the URL filter would read the user name, or part of
+/// a password, as one) or an `@` after its authority (nats.go reads nothing
+/// there, so it may end a password with a `/`, `?` or `#` in it).
+pub(crate) fn listed_servers(servers: &str) -> Vec<(&str, Option<Shown>)> {
+    use crate::utils::{at_after_authority, listed_scheme_len, redact_refused_listed_url};
+    crate::utils::url_list(servers, &SERVER_SCHEMES)
+        .into_iter()
+        .map(|(server, shown)| {
+            let server = server.trim();
+            let at_ends_password = server.contains('@')
+                && (listed_scheme_len(server, &SERVER_SCHEMES).is_none() || at_after_authority(server));
+            let shown = shown
+                .or_else(|| at_ends_password.then(|| Shown::Rest(redact_refused_listed_url(server, &SERVER_SCHEMES))));
+            (server, shown)
+        })
+        .collect()
+}
+
+/// A server URL of a list for logs ([`listed_servers`]).
+pub(crate) fn logged_server(server: &str, shown: Option<&Shown>) -> String {
+    match shown {
+        Some(shown @ Shown::Scheme(_)) => shown.text().into_owned(),
+        Some(Shown::Rest(rest)) => logged_server_url(rest),
+        None => logged_server_url(server),
+    }
+}
+
 /// The NATS client's default server URL (nats.go `DefaultURL`).
 pub const DEFAULT_URL: &str = "nats://127.0.0.1:4222";
 
@@ -76,17 +110,9 @@ impl NatsConfig {
     /// Server list with credentials masked, for logs. A URL that may hold part
     /// of a password is shown as in error texts first (D-093).
     pub fn filtered_servers(&self) -> String {
-        crate::utils::url_list(&self.servers)
-            .into_iter()
-            .map(|(server, shown)| match shown {
-                Some(shown) => logged_server_url(shown.as_str().trim()),
-                // Without a scheme, the URL filter reads the user name as one and
-                // shows the rest as is (D-093).
-                None if !server.contains("://") && server.contains('@') => {
-                    logged_server_url(&crate::utils::redact_refused_url(server.trim()))
-                }
-                None => logged_server_url(server.trim()),
-            })
+        listed_servers(&self.servers)
+            .iter()
+            .map(|(server, shown)| logged_server(server, shown.as_ref()))
             .collect::<Vec<_>>()
             .join(", ")
     }

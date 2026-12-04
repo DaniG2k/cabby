@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
-use cabby_core::utils::{redact_refused_url, userinfo_may_be_cut};
+use cabby_core::utils::{redact_refused_listed_url, userinfo_may_be_cut};
 use http::header::{AUTHORIZATION, HOST, HeaderName, HeaderValue};
 use http::{Method, Request, Uri};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -101,15 +101,21 @@ impl std::fmt::Debug for Origin {
     }
 }
 
+/// The schemes an origin may have.
+pub(crate) const SCHEMES: [&str; 2] = ["http", "https"];
+
 impl Origin {
     pub(crate) fn parse(raw: &str) -> Result<Self, String> {
         let safe = redact_url(raw);
-        let refused = redact_refused_url(raw);
+        let refused = redact_refused_listed_url(raw, &SCHEMES);
         let hidden = userinfo_may_be_cut(raw);
         let uri: Uri = raw.parse().map_err(|e| format!("parse {refused:?}: {e}"))?;
         let https = match uri.scheme_str() {
             Some("https") => true,
             Some("http") => false,
+            // With user info, another scheme may be part of a password in a
+            // URL written without one (D-093).
+            Some(_) if raw.contains('@') => return Err("unsupported protocol scheme".to_owned()),
             Some(other) => return Err(format!("unsupported protocol scheme {other:?}")),
             None => return Err(format!("parse {refused:?}: missing protocol scheme")),
         };

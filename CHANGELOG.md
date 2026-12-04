@@ -97,6 +97,15 @@ Differences from the AnyCable Go server are listed by ID in
   in error texts and logs. A URL with an `@` before a later one with an `@` and no scheme
   (`redis://u:p@s,s@host`) is shown as its scheme only, and the later one from its last `@`
   (D-093).
+- Redis and NATS URLs: a password with an `@` and a comma, with a `/`, `?` or `#` before an
+  `@`, or with a `://` no longer shows in part in error texts and logs. In a list, a URL with an
+  `@` before a later one with an `@` and none of the list's schemes is hidden, and the later one
+  is shown from its last `@`; so lists that carry credentials without a scheme on each entry
+  (`:pw@h1:26379,:pw@h2:26379`) show their last host only: write `redis://` or `nats://` on each
+  entry to keep every host shown. Two passwords still show in part, as they read as a valid
+  URL: one with a `?`, a name, a `=` and an `@` in a Redis URL (`redis://:pw@h?a=b@host` shows
+  the host `h`), and one with an `@`, a comma and `redis://` or `nats://`
+  (`redis://:a@b,redis://c@host` shows `b`) (D-093).
 - NATS pub/sub: a subscription to a stream that NATS pub/sub cannot carry (a subject pattern
   such as `chat.>`, a subject NATS reserves) is now rejected instead of confirmed without
   broadcasts; Pusher, SSE and Durable Streams clients get their usual rejection. Streams named

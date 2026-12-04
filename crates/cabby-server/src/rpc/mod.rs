@@ -340,7 +340,7 @@ pub(crate) fn logged_host(host: &str) -> String {
         return host.to_owned();
     }
     let shown = if cabby_core::utils::userinfo_may_be_cut(host) {
-        cabby_core::utils::redact_refused_url(host)
+        cabby_core::utils::redact_refused_listed_url(host, &crate::http_client::SCHEMES)
     } else {
         host.to_owned()
     };

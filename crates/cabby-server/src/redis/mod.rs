@@ -434,7 +434,7 @@ impl RedisConfig {
 /// the first URL's options.
 fn parse_redis_url(raw: &str) -> Result<(ClientOptions, url::ParsedRedisUrl), RedisError> {
     let mut first: Option<url::ParsedRedisUrl> = None;
-    for (addr, shown) in cabby_core::utils::url_list(raw) {
+    for (addr, shown) in cabby_core::utils::url_list(raw, &url::SCHEMES) {
         let current =
             url::parse_rueidis_listed(chomp_trailing_slash_hostname(&ensure_redis_scheme(addr)), shown.as_ref())
                 .map_err(RedisError)?;

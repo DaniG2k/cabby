@@ -4,9 +4,14 @@
 use std::time::Duration;
 
 use cabby_core::gourl;
-use cabby_core::utils::{Shown, redact_refused_url, userinfo_may_be_cut};
+use cabby_core::utils::{
+    Shown, at_after_authority_outside_query_values, redact_refused_listed_url, redact_refused_url, userinfo_may_be_cut,
+};
 
 use crate::cli::{go_atoi, go_parse_bool};
+
+/// The schemes rueidis accepts.
+pub(crate) const SCHEMES: [&str; 5] = ["redis", "rediss", "valkey", "valkeys", "unix"];
 
 /// The parts of a Go `*url.URL` that rueidis reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -155,7 +160,9 @@ pub(crate) fn parse(raw: &str) -> Result<GoUrl, String> {
 /// show it as `shown` (from `cabby_core::utils::url_list`) and quote nothing
 /// of it (D-093).
 fn parse_listed(raw: &str, shown: Option<&str>) -> Result<GoUrl, String> {
-    let wrap = |e: String| format!("parse {:?}: {e}", shown.map_or_else(|| redact_refused_url(raw), str::to_owned));
+    let wrap = |e: String| {
+        format!("parse {:?}: {e}", shown.map_or_else(|| redact_refused_listed_url(raw, &SCHEMES), str::to_owned))
+    };
     let quote = shown.is_none() && quotable(raw);
     let without_fragment = raw.split_once('#').map_or(raw, |(u, _)| u);
     if without_fragment.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -232,7 +239,8 @@ pub(crate) fn parse_rueidis(raw: &str) -> Result<ParsedRedisUrl, String> {
 
 /// [`parse_rueidis`] of a URL of a list; see [`parse_listed`] (D-093).
 pub(crate) fn parse_rueidis_listed(raw: &str, shown: Option<&Shown>) -> Result<ParsedRedisUrl, String> {
-    let u = parse_listed(raw, shown.map(Shown::as_str))?;
+    let text = shown.map(Shown::text);
+    let u = parse_listed(raw, text.as_deref())?;
     let quote = shown.is_none() && quotable(raw);
     let invalid = |what: &str, value: &str| {
         if quote { format!("redis: invalid {what}: {value}") } else { format!("redis: invalid {what}") }
@@ -265,7 +273,9 @@ pub(crate) fn parse_rueidis_listed(raw: &str, shown: Option<&Shown>) -> Result<P
         }
         "rediss" | "valkeys" => opt.tls = true,
         "redis" | "valkey" => {}
-        _ if shown.is_some() => return Err("redis: invalid URL scheme".to_owned()),
+        // With user info, a scheme Redis does not use may be part of a
+        // password in a URL written without one.
+        _ if shown.is_some() || raw.contains('@') => return Err("redis: invalid URL scheme".to_owned()),
         other => return Err(format!("redis: invalid URL scheme: {other}")),
     }
     if opt.init_address.is_empty() {
@@ -310,8 +320,14 @@ pub(crate) fn parse_rueidis_listed(raw: &str, shown: Option<&Shown>) -> Result<P
     opt.client_name = u.query_get("client_name").unwrap_or("").to_owned();
     opt.master_set = u.query_get("master_set").unwrap_or("").to_owned();
     // The host of a URL that starts with the rest of a password follows its
-    // `@`; a URL shown as its scheme only may have part of one as its host.
-    let hidden = userinfo_may_be_cut(raw) || matches!(shown, Some(Shown::Scheme(_)));
+    // `@`; a URL shown as its scheme only may have part of one as its host,
+    // and so may a URL with an `@` in its path, fragment or a query part
+    // without `=` before it (a password with a `/`, `?` or `#` ended the user
+    // info early). A query value may hold an `@` of its own
+    // (`?client_name=a@b`): the host of such a URL is shown (D-093).
+    let hidden = userinfo_may_be_cut(raw)
+        || matches!(shown, Some(Shown::Scheme(_)))
+        || at_after_authority_outside_query_values(raw);
     opt.hidden = vec![hidden; opt.init_address.len()];
     Ok(opt)
 }

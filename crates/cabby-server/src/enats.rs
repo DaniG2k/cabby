@@ -16,8 +16,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use cabby_core::logger::{Level, Logger};
+use cabby_core::nats::SERVER_SCHEMES;
 use cabby_core::toml_config::{string_list, toml_quote};
-use cabby_core::utils::{nanoid, redact_refused_url};
+use cabby_core::utils::{nanoid, redact_refused_listed_url};
 use cabby_core::{log_at, log_debug, log_error};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,7 +164,7 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(20);
 /// `url.Parse` + `Hostname()`/`Port()`). A missing port is reported as `None`.
 /// Errors name the address without its user and password (D-080).
 fn parse_host_port(addr: &str) -> Result<(String, Option<u16>), EnatsError> {
-    let invalid = |reason: &str| EnatsError(format!("{reason}: {}", redact_refused_url(addr)));
+    let invalid = |reason: &str| EnatsError(format!("{reason}: {}", redact_refused_listed_url(addr, &SERVER_SCHEMES)));
     let rest = addr.split_once("://").map_or(addr, |(_, r)| r);
     let rest = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let hostport = rest.rsplit_once('@').map_or(rest, |(_, h)| h);

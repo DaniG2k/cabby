@@ -47,7 +47,7 @@ use tokio::runtime::Runtime;
 use super::{DEFAULT_URL, NatsConfig, NatsError};
 use crate::logger::Logger;
 use crate::pubsub::CatchUp;
-use crate::utils::{Shown, backpressure, blocking, go_duration, redact_refused_url, url_list};
+use crate::utils::{Shown, backpressure, blocking, go_duration, redact_refused_listed_url};
 use crate::{log_debug, log_error, log_info, log_warn};
 
 /// The process-wide runtime that runs NATS I/O.
@@ -98,25 +98,29 @@ fn reconnect_delay(attempt: usize) -> Duration {
 /// (as Redis pub/sub words it).
 pub const ATTEMPTS_EXCEEDED: &str = "failed to reconnect to NATS: attempts exceeded";
 
-/// The URLs of the comma-separated server list, trimmed, each with how
-/// errors and logs show it ([`url_list`]); [`DEFAULT_URL`] when the list has
-/// none (nats.go connects to its `DefaultURL` then).
+/// The URLs of the comma-separated server list, each with how errors and logs
+/// show it ([`super::listed_servers`]); [`DEFAULT_URL`] when the list has none
+/// (nats.go connects to its `DefaultURL` then).
 fn configured_servers(servers: &str) -> Vec<(&str, Option<Shown>)> {
-    let configured: Vec<_> =
-        url_list(servers).into_iter().map(|(s, shown)| (s.trim(), shown)).filter(|(s, _)| !s.is_empty()).collect();
+    let configured: Vec<_> = super::listed_servers(servers).into_iter().filter(|(s, _)| !s.is_empty()).collect();
     if configured.is_empty() { vec![(DEFAULT_URL, None)] } else { configured }
 }
 
 /// Parses the comma-separated server list (`nats.Connect(servers)`). Errors leave
-/// out credentials (D-080), and all of a URL that may hold part of a password
-/// but its scheme (D-093).
+/// out credentials (D-080); for a URL that may hold part of a password, they
+/// show it as logs do and give no reason, which may quote part of it (D-093).
 pub fn server_addrs(servers: &str) -> Result<Vec<ServerAddr>, NatsError> {
     configured_servers(servers)
         .into_iter()
         .map(|(s, shown)| {
-            with_local_host(s).parse::<ServerAddr>().map_err(|e| {
-                let shown = shown.map_or_else(|| redact_refused_url(s), |t| t.as_str().trim().to_owned());
-                NatsError(format!("nats: invalid server URL {shown:?}: {e}"))
+            with_local_host(s).parse::<ServerAddr>().map_err(|e| match &shown {
+                Some(shown) => {
+                    NatsError(format!("nats: invalid server URL {:?}", super::logged_server(s, Some(shown))))
+                }
+                None => NatsError(format!(
+                    "nats: invalid server URL {:?}: {e}",
+                    redact_refused_listed_url(s, &super::SERVER_SCHEMES)
+                )),
             })
         })
         .collect()
@@ -297,9 +301,8 @@ impl ConnectionEvents {
     fn connected_url(&self) -> String {
         let configured = configured_servers(&self.servers);
         let normalize = |(s, shown): &(&str, Option<Shown>)| match shown {
-            Some(shown) => super::logged_server_url(shown.as_str().trim()),
-            None if s.contains("://") => super::logged_server_url(s),
-            None => super::logged_server_url(&format!("nats://{s}")),
+            None if !s.contains("://") => super::logged_server_url(&format!("nats://{s}")),
+            _ => super::logged_server(s, shown.as_ref()),
         };
         if configured.len() == 1 {
             return normalize(&configured[0]);
@@ -706,39 +709,52 @@ mod tests {
         assert_eq!(vec!["a", "127.0.0.1"], addrs.iter().map(ServerAddr::host).collect::<Vec<_>>());
     }
 
-    /// Pins D-080: errors leave out the user and password, wherever the URL is cut.
+    /// Pins D-080: errors leave out the user and password, wherever the URL is
+    /// cut. A URL that may hold part of a password is shown as logs show it,
+    /// without the reason, which may quote part of it (D-093).
     #[test]
     fn deviation_d080_errors_leave_out_credentials() {
         let invalid_port = "NATS server URL is invalid: invalid port number";
         for (servers, url, reason) in [
-            ("nats://u:s3cret@host:bad", "nats://host:bad", invalid_port),
-            ("nats://u:s3cret/ZQX@host:4222", "nats://host:4222", invalid_port),
-            ("nats://u:s3cret#ZQX@host:4222", "nats://host:4222", invalid_port),
-            ("u:s3cret?ZQX@host:4222", "host:4222", invalid_port),
-            // A URL before the one with the `@` shows its scheme only (D-093).
-            ("nats://ok:4222, nats://u:s3cret,ZQX@host:4222", "nats://", invalid_port),
-            ("bogus://u:s3cret@h:4222", "bogus://h:4222", "invalid scheme for NATS server URL: bogus"),
+            ("nats://u:s3cret@host:bad", "nats://host:bad", Some(invalid_port)),
+            ("nats://u:s3cret/ZQX@host:4222", "nats://host:4222", None),
+            ("nats://u:s3cret#ZQX@host:4222", "nats://host:4222", None),
+            ("u:s3cret?ZQX@host:4222", "host:4222", None),
+            ("nats://ok:4222, nats://u:s3cret,ZQX@host:4222", "***", None),
+            ("bogus://h:4222", "bogus://h:4222", Some("invalid scheme for NATS server URL: bogus")),
+            // With an `@`, a scheme NATS does not use may be part of a password.
+            ("bogus://u:s3cret@h:4222", "h:4222", None),
+            ("Qx7m://s3cret@h:4222", "h:4222", None),
         ] {
             let err = server_addrs(servers).unwrap_err().to_string();
-            assert_eq!(format!("nats: invalid server URL {url:?}: {reason}"), err, "{servers}");
+            let want = format!("nats: invalid server URL {url:?}");
+            assert_eq!(reason.map_or_else(|| want.clone(), |r| format!("{want}: {r}")), err, "{servers}");
             assert!(!err.contains("s3cret") && !err.contains("ZQX"), "{servers}: {err}");
         }
     }
 
     /// Pins D-093: a URL that may hold part of a password (a comma in it made a
-    /// port of its start) shows its scheme only, in errors and logs.
+    /// port of its start) shows its scheme only, then `***`, in errors and
+    /// logs; the URLs after the first of such URLs in a row show `***` only
+    /// (they may start with part of the password).
     #[test]
     fn deviation_d093_a_comma_in_a_password_leaves_no_part_of_it() {
         let err = server_addrs("nats://ok:4222, bogus://u:4821,s3cret@host:4222").unwrap_err().to_string();
-        assert_eq!(r#"nats: invalid server URL "bogus://": invalid scheme for NATS server URL: bogus"#, err);
+        assert_eq!(r#"nats: invalid server URL "***""#, err);
+        let err = server_addrs("nats://alice:,Qx7m,Zp9L://wK4j,@host:4222").unwrap_err().to_string();
+        assert_eq!(r#"nats: invalid server URL "***""#, err);
 
         // A later server with an `@` and no scheme may end a password with an
-        // `@` and a comma in it: all before it shows its scheme only.
+        // `@` and a comma in it: all before it is hidden.
         let servers = "nats://u:4821,s3cret@host:4222, nats://u:4821#s3cret@other:4222, u:s3cret@third:4222";
         let config = NatsConfig { servers: servers.to_owned(), ..NatsConfig::new() };
-        assert_eq!("nats://, , nats://, third:4222", config.filtered_servers());
+        assert_eq!("nats://***, ***, ***, third:4222", config.filtered_servers());
         let config = NatsConfig { servers: "nats://u:48@21,s3cret@host:4222".to_owned(), ..NatsConfig::new() };
-        assert_eq!("nats://, host:4222", config.filtered_servers());
+        assert_eq!("nats://***, host:4222", config.filtered_servers());
+        // So does one whose scheme is not a NATS one.
+        let config =
+            NatsConfig { servers: "nats://alice:Qx7m@Zp9L,ab://wK4j@host:4222".to_owned(), ..NatsConfig::new() };
+        assert_eq!("nats://***, host:4222", config.filtered_servers());
 
         let events = |servers: &str| ConnectionEvents {
             log: Logger::root(),
@@ -747,9 +763,26 @@ mod tests {
             catch_up: None,
         };
         assert_eq!("nats://other:4222", events("nats://u:4821#s3cret@other:4222").connected_url());
-        assert_eq!("nats://", events("nats://u:4821,s3cret@host:4222").connected_url());
+        assert_eq!("nats://***", events("nats://u:4821,s3cret@host:4222").connected_url());
         assert_eq!("nats://***:s***t@host:4222", events("nats://u:s3cret@host:4222").connected_url());
         assert_eq!("nats://host:4222", events("host:4222").connected_url());
+    }
+
+    /// Pins D-093: nats.go reads nothing after a server's host, so an `@` there
+    /// may end a password with a `/`, `?` or `#` in it: the server is shown
+    /// from its last `@`. Servers that may share credentials are hidden as one
+    /// password with an `@` and a comma would be, unless each has a scheme.
+    #[test]
+    fn deviation_d093_an_at_after_the_host_or_without_a_scheme_hides_the_server() {
+        let filtered =
+            |servers: &str| NatsConfig { servers: servers.to_owned(), ..NatsConfig::new() }.filtered_servers();
+        assert_eq!("nats://host:4222", filtered("nats://alice:Qx7m@Zp9L/wK4j@host:4222"));
+        assert_eq!("nats://host:4222", filtered("nats://alice:Qx7m@Zp9L?wK4j@host:4222"));
+        assert_eq!("***, h2:4222", filtered("tok@h1:4222,tok@h2:4222"));
+        assert_eq!(
+            "nats://***:***@h1:4222, nats://***:***@h2:4222",
+            filtered("nats://u:tok@h1:4222,nats://u:tok@h2:4222")
+        );
     }
 
     #[test]

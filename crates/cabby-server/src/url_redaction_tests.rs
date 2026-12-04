@@ -3,7 +3,7 @@
 //! (D-080, D-093).
 
 use cabby_core::nats::NatsConfig;
-use cabby_core::utils::redact_refused_url;
+use cabby_core::utils::redact_refused_listed_url;
 
 use crate::http_client::Origin;
 use crate::redis::url as redis_url;
@@ -87,6 +87,7 @@ const TEMPLATES: &[(Kind, &str)] = &[
     (Kind::Redis, "alice:{p}@host"),
     (Kind::Redis, "alice:{p}@host:6379"),
     (Kind::Redis, ":{p}@host"),
+    (Kind::Redis, "{p}@h1:26379"),
     (Kind::Redis, "bogus://alice:{p}@host"),
     (Kind::Redis, "redis://alice:{p}@h1:26379,redis://alice:{p}@h2:26379"),
     (Kind::Redis, "h1:26379,alice:{p}@h2:26379"),
@@ -102,6 +103,7 @@ const TEMPLATES: &[(Kind, &str)] = &[
     (Kind::Nats, "nats://alice:{p}@[::1]:4222"),
     (Kind::Nats, "nats://alice:{p}@[::1"),
     (Kind::Nats, "alice:{p}@host:4222"),
+    (Kind::Nats, "{p}@host:4222"),
     (Kind::Nats, "bogus://alice:{p}@host"),
     (Kind::Nats, "nats://h1:4222,nats://alice:{p}@h2:4222"),
     (Kind::Nats, "nats://alice:{p}@h1:4222, nats://alice:{p}@h2:4222"),
@@ -114,6 +116,7 @@ const TEMPLATES: &[(Kind, &str)] = &[
     (Kind::Http, "http://alice:{p}@[::1]:3000/rpc"),
     (Kind::Http, "http://alice:{p}@[::1/rpc"),
     (Kind::Http, "alice:{p}@host:3000/rpc"),
+    (Kind::Http, "{p}@host:3000/rpc"),
     (Kind::Http, "ftp://alice:{p}@host"),
     // Postgres.
     (Kind::Postgres, "postgres://alice:{p}@db:5432/app"),
@@ -143,8 +146,14 @@ fn pieces(password: &str) -> Vec<String> {
 /// Every text Cabby makes from `raw`: errors, log values and `Debug` output.
 fn texts(kind: Kind, raw: &str) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
+    let schemes: &[&str] = match kind {
+        Kind::Redis => &redis_url::SCHEMES,
+        Kind::Nats => &cabby_core::nats::SERVER_SCHEMES,
+        Kind::Http => &crate::http_client::SCHEMES,
+        Kind::Postgres => &[],
+    };
     if kind != Kind::Postgres {
-        out.push(("redact_refused_url", redact_refused_url(raw)));
+        out.push(("redact_refused_url", redact_refused_listed_url(raw, schemes)));
     }
     match kind {
         Kind::Redis => {
@@ -247,7 +256,7 @@ fn deviation_d093_texts_of_urls_that_may_hold_part_of_a_password() {
         redis_start_log("redis://alice:4821,s3cr://et@host:bad", "")
     );
     assert_eq!(
-        Err("parse \"redis://\": invalid port after host".to_owned()),
+        Err("parse \"***\": invalid port after host".to_owned()),
         redis_start_log("redis://h1:6379,redis://alice:s3cret,ZQX@host", "")
     );
 
@@ -269,6 +278,59 @@ fn deviation_d093_texts_of_urls_that_may_hold_part_of_a_password() {
         crate::rpc::logged_host("http://alice:s3cret@host:3000/rpc?x=a@b")
     );
     assert_eq!("http://host:3000/rpc", crate::rpc::logged_host("http://host:3000/rpc"));
+}
+
+/// Pins D-093: lists whose URLs may share one password with an `@` and a comma
+/// in it are hidden up to the last URL with an `@`, unless each URL has a
+/// Redis scheme; a later URL whose scheme Redis does not use counts as one
+/// without a scheme (it may be part of the password).
+#[test]
+fn deviation_d093_lists_that_may_share_a_password_are_hidden() {
+    assert_eq!(
+        Ok("Starting Redis pub/sub (sentinels): [*** h2:26379]".to_owned()),
+        redis_start_log("mymaster", ":pw@h1:26379,:pw@h2:26379")
+    );
+    assert_eq!(
+        Ok("Starting Redis pub/sub (cluster): [*** h2:6379]".to_owned()),
+        redis_start_log("redis://:pw@h1,:pw@h2", "")
+    );
+    assert_eq!(
+        Ok("Starting Redis pub/sub (sentinels): [h1:26379 h2:26379]".to_owned()),
+        redis_start_log("mymaster", "redis://:pw@h1:26379,redis://:pw@h2:26379")
+    );
+    assert_eq!(
+        Err("redis: invalid URL scheme".to_owned()),
+        redis_start_log("redis://alice:Qx7m@Zp9L,ab://wK4j@host:6379", "")
+    );
+}
+
+/// Pins D-093: an `@` after the host of a single URL may end a password with a
+/// `/`, `?` or `#` in it. The host is hidden when the `@` is in the path, the
+/// fragment, or a query part before its `=`; an `@` in a query value
+/// (`?client_name=a@b`) leaves the host shown, and the URL connects as given.
+#[test]
+fn deviation_d093_an_at_after_the_host_hides_it_unless_in_a_query_value() {
+    let url = "redis://u:s3cret@host/0?client_name=a@b";
+    let mut c = RedisConfig::new();
+    c.url = url.to_owned();
+    let options = c.to_client_options().unwrap();
+    assert_eq!(vec!["host:6379".to_owned()], options.init_address);
+    assert_eq!("s3cret", options.password);
+    assert_eq!("a@b", redis_url::parse_rueidis(url).unwrap().client_name);
+    assert_eq!(Ok("Starting Redis pub/sub: host:6379".to_owned()), redis_start_log(url, ""));
+
+    for url in
+        ["redis://:Qx7m@Zp9L?wK4j@host", "redis://:Qx7m@Zp9L#wK4j@host", "unix://alice:4821/wK4j@/tmp/redis.sock"]
+    {
+        assert_eq!(Ok("Starting Redis pub/sub: ***".to_owned()), redis_start_log(url, ""), "{url}");
+    }
+    assert_eq!(Err("redis: invalid database number".to_owned()), redis_start_log("redis://:Qx7m@Zp9L/wK4j@host", ""));
+    // A password with `?`, a name and `=` reads as a query value: what follows
+    // the `?` and comes before that `@` (here `Zp9L`) is shown as the host.
+    assert_eq!(
+        Ok("Starting Redis pub/sub: Zp9L:6379".to_owned()),
+        redis_start_log("redis://:Qx7m@Zp9L?a=wK4j@host", "")
+    );
 }
 
 /// A `/` and an `@` in a Postgres password: the user info ends at the `@` before
