@@ -31,8 +31,8 @@ struct State {
     /// The connections opened since the last [`FaultProxy::sever`] end when it is
     /// cancelled; `sever` puts a new one in its place.
     generation: Mutex<CancellationToken>,
-    /// Connections accepted (refused ones included).
-    accepted: AtomicU64,
+    /// Connections open through the proxy ([`FaultProxy::open`]).
+    open: Arc<AtomicU64>,
     stop: CancellationToken,
 }
 
@@ -51,7 +51,7 @@ impl FaultProxy {
             frozen: watch::channel(false).0,
             refusing: AtomicBool::new(false),
             generation: Mutex::new(CancellationToken::new()),
-            accepted: AtomicU64::new(0),
+            open: Arc::default(),
             stop: CancellationToken::new(),
         });
         let s = Arc::clone(&state);
@@ -63,12 +63,12 @@ impl FaultProxy {
                     a = listener.accept() => a,
                 };
                 let Ok((client, _)) = accepted else { continue };
-                s.accepted.fetch_add(1, Ordering::Relaxed);
                 if s.refusing.load(Ordering::SeqCst) {
                     continue; // dropped: closed at once
                 }
                 let generation = s.generation.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                rt().spawn(forward(client, upstream, s.frozen.subscribe(), generation, s.stop.clone()));
+                let open = Open::new(Arc::clone(&s.open));
+                rt().spawn(forward(client, upstream, s.frozen.subscribe(), generation, s.stop.clone(), open));
             }
         });
         Ok(Self { addr, state })
@@ -78,9 +78,9 @@ impl FaultProxy {
         self.addr
     }
 
-    /// Connections accepted so far (refused ones included).
-    pub fn accepted(&self) -> u64 {
-        self.state.accepted.load(Ordering::Relaxed)
+    /// Connections the server holds through the proxy now (held ones included).
+    pub fn open(&self) -> u64 {
+        self.state.open.load(Ordering::SeqCst)
     }
 
     /// Stops forwarding on every connection, both ways, and holds new connections,
@@ -113,6 +113,22 @@ impl Drop for FaultProxy {
     }
 }
 
+/// Counts a connection in [`FaultProxy::open`] while it lives.
+struct Open(Arc<AtomicU64>);
+
+impl Open {
+    fn new(count: Arc<AtomicU64>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Serves one accepted connection until either side closes it, the proxy severs it
 /// or stops.
 async fn forward(
@@ -121,6 +137,7 @@ async fn forward(
     mut frozen: watch::Receiver<bool>,
     generation: CancellationToken,
     stop: CancellationToken,
+    _open: Open,
 ) {
     let run = async {
         if frozen.wait_for(|f| !*f).await.is_err() {
@@ -195,6 +212,7 @@ mod tests {
         block_on(async {
             let mut s = TcpStream::connect(proxy.addr()).await.expect("connect");
             assert_eq!(Some(b"ping".to_vec()), round_trip(&mut s, Duration::from_secs(2)).await);
+            assert_eq!(1, proxy.open());
 
             proxy.freeze();
             assert_eq!(None, round_trip(&mut s, Duration::from_millis(200)).await, "frozen");
@@ -209,6 +227,13 @@ mod tests {
             let mut one = [0u8; 1];
             let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut one)).await.expect("severed");
             assert!(matches!(n, Ok(0) | Err(_)), "the connection ends: {n:?}");
+            for _ in 0..100 {
+                if proxy.open() == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(0, proxy.open());
 
             proxy.refuse_new(true);
             let mut r = TcpStream::connect(proxy.addr()).await.expect("accepted");
@@ -217,7 +242,7 @@ mod tests {
             proxy.refuse_new(false);
             let mut s = TcpStream::connect(proxy.addr()).await.expect("connect");
             assert_eq!(Some(b"ping".to_vec()), round_trip(&mut s, Duration::from_secs(2)).await);
+            assert_eq!(1, proxy.open(), "the refused connection is not counted");
         });
-        assert_eq!(3, proxy.accepted());
     }
 }

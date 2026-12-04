@@ -28,7 +28,8 @@
 //!
 //! A window passes ([`WindowReport::failures`]) when the fault was applied, one of
 //! its server counters moved ([`Fault::counters`]), the server's RSS after the
-//! recovery is within 10% of its RSS when the fault started, and, for
+//! recovery is within 10% of its RSS when the fault started, it holds at most
+//! [`BACKEND_SLACK`] more backend connections than then (through the proxy), and, for
 //! `stop-reading`, no other session was closed by the server, the server closed
 //! the stalled sessions, and the p99 delivery latency of the other clients during
 //! the window stayed under twice its `pre` value.
@@ -343,7 +344,14 @@ pub struct WindowReport {
     pub p99_during_ms: Option<f64>,
     /// `stop-reading`: the stalled clients and how many of them the server closed.
     pub stalled: Option<(u64, u64)>,
+    /// Connections to the backend through the fault proxy when the fault started
+    /// and after the recovery.
+    pub backend_connections: Option<(u64, u64)>,
 }
+
+/// After the recovery the server may hold this many more backend connections
+/// than when the fault started.
+pub const BACKEND_SLACK: u64 = 2;
 
 /// RSS after the recovery may exceed RSS at the fault's start by this share.
 pub const RSS_TOLERANCE: f64 = 0.10;
@@ -366,6 +374,11 @@ impl WindowReport {
                 "RSS {:.1} MiB after the recovery, more than 10% above {:.1} MiB",
                 self.rss_post_mb, self.rss_pre_mb
             ));
+        }
+        if let Some((pre, post)) = self.backend_connections
+            && post > pre + BACKEND_SLACK
+        {
+            out.push(format!("{post} backend connections after the recovery, {pre} when the fault started"));
         }
         if matches!(fault.kind, FaultKind::StopReading(_)) {
             if self.server_closed > 0 {
@@ -489,6 +502,10 @@ mod tests {
         assert!(still.failures(&freeze)[0].contains("moved"));
         let grown = WindowReport { rss_post_mb: 111.0, ..ok.clone() };
         assert!(grown.failures(&freeze)[0].contains("RSS"));
+        let pooled = WindowReport { backend_connections: Some((5, 7)), ..ok.clone() };
+        assert_eq!(Vec::<String>::new(), pooled.failures(&freeze));
+        let leaked = WindowReport { backend_connections: Some((5, 8)), ..ok.clone() };
+        assert!(leaked.failures(&freeze)[0].contains("backend connections"));
 
         let stall = Fault { kind: FaultKind::StopReading(0.05), at: secs(60), length: secs(60) };
         let slow = WindowReport {

@@ -62,8 +62,9 @@
 //!   descriptors and tasks (`goroutines_num`) when it started and after its recovery,
 //!   and the p99 delivery latency before, during and after it (`fault_<n>_*`). The
 //!   run passes (`fault_result=pass`, with a one-line `fault_summary`) when every
-//!   window passes and, after the clients left, the threads, descriptors and sockets
-//!   are back to their baseline (2 each of slack, `residual_returned_to_baseline`).
+//!   window passes and, after the clients left, the threads, descriptors, sockets and
+//!   tasks are back to their baseline (2 each of slack; backend connections a pool
+//!   opened under load are left out, each window checks those).
 //!
 //! The server's output is searched for panic messages (`server_panics`; with
 //! `--server-log`, the log file): any fails the run.
@@ -531,11 +532,17 @@ fn unix_now() -> u64 {
 struct Snapshot {
     resources: ProcessResources,
     metrics: Option<Metrics>,
+    /// Connections to the backend through the fault proxy.
+    backend: Option<u64>,
 }
 
 impl Snapshot {
-    fn take(server: &Server) -> Self {
-        Self { resources: server.resources().unwrap_or_default(), metrics: server.metrics().ok() }
+    fn take(server: &Server, proxy: Option<&FaultProxy>) -> Self {
+        Self {
+            resources: server.resources().unwrap_or_default(),
+            metrics: server.metrics().ok(),
+            backend: proxy.map(FaultProxy::open),
+        }
     }
 
     fn metric(&self, name: &str) -> Option<f64> {
@@ -626,6 +633,7 @@ impl FaultWindow {
             p99_pre_ms: self.p99_ms(0),
             p99_during_ms: self.p99_ms(1),
             stalled: *self.stalled.lock().unwrap_or_else(|e| e.into_inner()),
+            backend_connections: pre.backend.zip(post.as_ref().and_then(|p| p.backend)),
         }
     }
 }
@@ -1179,7 +1187,7 @@ impl FaultTargets {
         if !until(w.fault.at) {
             return;
         }
-        *w.pre.lock().unwrap_or_else(|e| e.into_inner()) = Some(Snapshot::take(&self.server));
+        *w.pre.lock().unwrap_or_else(|e| e.into_inner()) = Some(Snapshot::take(&self.server, self.proxy.as_ref()));
         let stall = self.apply(&w.fault).unwrap_or_else(|e| {
             set_once(&w.apply_error, e);
             None
@@ -1187,7 +1195,7 @@ impl FaultTargets {
         let in_time = until(w.fault.end());
         self.clear(w, stall);
         if in_time && until(w.fault.end() + self.shared.cfg.fault_settle) {
-            *w.post.lock().unwrap_or_else(|e| e.into_inner()) = Some(Snapshot::take(&self.server));
+            *w.post.lock().unwrap_or_else(|e| e.into_inner()) = Some(Snapshot::take(&self.server, self.proxy.as_ref()));
         }
     }
 
@@ -1489,6 +1497,7 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
         csv: Mutex::new(csv),
     });
     let baseline = sampler.take("baseline");
+    let backend_baseline = proxy.as_ref().map(FaultProxy::open);
 
     let generator = GeneratorMonitor::start();
     let load_stop = CancelToken::new();
@@ -1563,6 +1572,7 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
         interrupt.sleep(cfg.settle);
     }
     let residual = sampler.take("residual");
+    let backend_residual = targets.proxy.as_ref().map(FaultProxy::open);
     // Also after the load window: gone during the drain or the settle.
     let server_died = server_died || server.has_exited();
     let panics = server.panics()
@@ -1578,7 +1588,17 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
         &shared,
         &rpc,
         &samples,
-        Measured { baseline, end: end_sample, residual, drained, drain_seconds, server_died, interrupted, panics },
+        Measured {
+            baseline,
+            end: end_sample,
+            residual,
+            drained,
+            drain_seconds,
+            server_died,
+            interrupted,
+            panics,
+            backend_connections: backend_baseline.zip(backend_residual),
+        },
         generator,
     );
     let _ = stdout.write_all(summary.text.as_bytes());
@@ -1605,6 +1625,9 @@ struct Measured {
     interrupted: bool,
     /// Panic messages in the server's output.
     panics: u64,
+    /// Connections to the backend through the fault proxy at the baseline and the
+    /// residual samples.
+    backend_connections: Option<(u64, u64)>,
 }
 
 /// The key=value summary and whether the run failed.
@@ -1777,6 +1800,9 @@ fn write_faults(out: &mut String, shared: &Shared, m: &Measured) -> bool {
             kv(&format!("{n}_{phase}_threads"), snap.resources.threads.to_string());
             kv(&format!("{n}_{phase}_fds"), snap.resources.open_fds.to_string());
             kv(&format!("{n}_{phase}_tasks"), opt(snap.metric("goroutines_num")));
+            if let Some(b) = snap.backend {
+                kv(&format!("{n}_{phase}_backend_connections"), b.to_string());
+            }
         }
         for (phase, k) in ["pre", "during", "post"].iter().enumerate() {
             kv(&format!("{n}_p99_{k}_ms"), opt(w.p99_ms(phase)));
@@ -1810,11 +1836,22 @@ fn write_faults(out: &mut String, shared: &Shared, m: &Measured) -> bool {
         ));
         failures.extend(window_failures.into_iter().map(|f| format!("{label}: {f}")));
     }
-    let residual = crate::resources::Residual { baseline: m.baseline.server, after: m.residual.server };
-    if !residual.returned_to_baseline(RESIDUAL_SLACK) {
-        let (b, a) = (&m.baseline.server, &m.residual.server);
+    // A backend pool that grew under load is judged per window (connections when
+    // a fault started and after its recovery), not against the idle baseline.
+    let (b, a) = (m.baseline.server, m.residual.server);
+    let pooled = m.backend_connections.map_or(0, |(before, after)| after.saturating_sub(before));
+    if let Some((before, after)) = m.backend_connections {
+        kv("baseline_backend_connections", before.to_string());
+        kv("residual_backend_connections", after.to_string());
+    }
+    let after = ProcessResources {
+        open_fds: a.open_fds - pooled.min(a.open_fds),
+        sockets: a.sockets - pooled.min(a.sockets),
+        ..a
+    };
+    if !(crate::resources::Residual { baseline: b, after }).returned_to_baseline(RESIDUAL_SLACK) {
         failures.push(format!(
-            "threads/fds/sockets {}/{}/{} after the clients left, baseline {}/{}/{}",
+            "threads/fds/sockets {}/{}/{} after the clients left ({pooled} more backend connections), baseline {}/{}/{}",
             a.threads, a.open_fds, a.sockets, b.threads, b.open_fds, b.sockets
         ));
     }
