@@ -946,7 +946,74 @@ fn a_failed_presence_subscription_leaves_no_channel_state() {
     let confirmed = app.subscribe(&mut a, "1234.1234", "public-chat", None);
     assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
 
-    let session = app.node.hub().sessions().into_iter().find(|s| s.get_id() == "1234.1234").expect("the session");
-    let states = session.get_env().channel_states.unwrap_or_default();
-    assert_eq!(None, states.get(&channel_to_identifier("presence-room")), "{states:?}");
+    assert_eq!(None, app.channel_state("1234.1234", "presence-room"));
+}
+
+impl App {
+    /// The channel state of `channel` in the session `socket_id`.
+    fn channel_state(&self, socket_id: &str, channel: &str) -> Option<StringMap> {
+        let session = self.node.hub().sessions().into_iter().find(|s| s.get_id() == socket_id).expect("the session");
+        session.get_env().channel_states.unwrap_or_default().get(&channel_to_identifier(channel)).cloned()
+    }
+}
+
+/// A validly signed subscribe to a presence channel the socket holds is
+/// refused (the client is sent nothing) and leaves the channel as it was:
+/// its `channel_data`, its members and their info, and no member event for
+/// the others.
+#[test]
+fn a_duplicate_presence_subscription_keeps_the_held_channel_data() {
+    let app = app();
+    let x = r#"{"user_id":"10","user_info":{"name":"X"}}"#;
+    let mut a = app.connect("1234.1234");
+    let confirmed = app.subscribe(&mut a, "1234.1234", "presence-room", Some(x));
+    assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
+    let mut b = app.connect("1234.4321");
+    let confirmed = app.subscribe(&mut b, "1234.4321", "presence-room", Some(r#"{"user_id":"42"}"#));
+    assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
+    let member = |event: &str, user: &str| {
+        format!(
+            r#"{{"event":"pusher_internal:{event}","data":"{{\"user_id\":\"{user}\"}}","channel":"presence-room"}}"#
+        )
+    };
+    assert_eq!(member("member_added", "42"), recv(&mut a));
+
+    app.send_subscribe(&mut a, "1234.1234", "presence-room", Some(r#"{"user_id":"11","user_info":{"name":"Y"}}"#));
+    app.trigger("presence-room", "marker");
+    let marker = r#"{"event":"marker","data":"{}","channel":"presence-room"}"#;
+    assert_eq!(marker, recv(&mut a));
+    assert_eq!(marker, recv(&mut b));
+
+    let state = app.channel_state("1234.1234", "presence-room").expect("the held channel's state");
+    assert_eq!(Some(x), state.get("channel_data").map(String::as_str), "{state:?}");
+    assert_eq!(vec!["10", "42"], app.users("presence-room"));
+    let mut c = app.connect("1234.5678");
+    let confirmed = app.subscribe(&mut c, "1234.5678", "presence-room", Some(r#"{"user_id":"7"}"#));
+    assert!(confirmed.contains(r#"\"10\":{\"name\":\"X\"}"#), "{confirmed}");
+    assert!(!confirmed.contains(r#"\"11\""#), "{confirmed}");
+    assert_eq!(member("member_added", "7"), recv(&mut b));
+
+    // a leaves as the user it joined as.
+    send(&mut a, r#"{"event":"pusher:unsubscribe","data":{"channel":"presence-room"}}"#);
+    assert_eq!(member("member_removed", "10"), recv(&mut b));
+}
+
+/// A validly signed subscribe to a private channel the socket holds is
+/// refused (the client is sent nothing) and the subscription is kept; one
+/// with a bad signature is rejected.
+#[test]
+fn a_duplicate_private_subscription_is_refused() {
+    let app = app();
+    let mut a = app.connect("1234.1234");
+    let ok = r#"{"event":"pusher_internal:subscription_succeeded","data":"{}","channel":"private-chat"}"#;
+    assert_eq!(ok, app.subscribe(&mut a, "1234.1234", "private-chat", None));
+
+    app.send_subscribe(&mut a, "1234.1234", "private-chat", None);
+    send(&mut a, r#"{"event":"pusher:subscribe","data":{"channel":"private-chat","auth":"bla-bla"}}"#);
+    assert_eq!(r#"{"event":"pusher:error","data":{"message":"rejected","code":4009}}"#, recv(&mut a));
+    app.trigger("private-chat", "marker");
+    assert_eq!(r#"{"event":"marker","data":"{}","channel":"private-chat"}"#, recv(&mut a));
+
+    let state = app.channel_state("1234.1234", "private-chat").expect("the held channel's state");
+    assert_eq!(Some("1"), state.get(VERIFIED_STATE_FIELD).map(String::as_str), "{state:?}");
 }

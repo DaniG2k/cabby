@@ -8,6 +8,17 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Fixed
+
+- A Pusher `pusher:subscribe` to a `presence-` channel the socket is already subscribed to no
+  longer changes that channel's state: it is refused, as before, but its `channel_data` replaced
+  the one the socket joined with, so later calls to the application (a Disconnect call carries
+  every channel's state) and the session cache carried the user and user info of the refused
+  subscription. Who is affected: applications whose Pusher clients may subscribe twice to a
+  presence channel, with a valid signature for different `channel_data`.
+
 ## [0.6.2] - 2026-12-03
 
 Cabby 0.6.2 changes nothing in the server: it is 0.6.1 with two tests fixed that failed on Linux

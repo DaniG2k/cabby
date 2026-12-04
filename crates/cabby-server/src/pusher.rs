@@ -1000,39 +1000,40 @@ impl Executor {
         Self { app, verifier }
     }
 
-    fn verify_private_channel(&self, s: &Arc<Session>, msg: &Message) -> Result<(), String> {
+    /// Checks the signature of a `private-`/`presence-` subscription and
+    /// returns the channel state it gives the subscription (none for a public
+    /// channel).
+    fn verify_private_channel(&self, sid: &str, msg: &Message) -> Result<Option<StringMap>, String> {
         let channel = identifier_to_channel(&msg.identifier).map_err(|e| e.0)?;
 
-        if requires_authorization(&channel) {
-            let data = msg
-                .data
-                .as_ref()
-                .and_then(|d| d.downcast_ref::<PusherSubscriptionData>())
-                .ok_or_else(|| "missing auth data".to_owned())?;
-
-            let verified = if channel.starts_with("presence-") {
-                let verified =
-                    self.verifier.verify_presence_channel(&s.get_id(), &channel, &data.channel_data, &data.auth);
-                if verified {
-                    // The controller triggers the presence join event from this state
-                    // (there is no other way to pass the original Pusher payload through).
-                    let state = StringMap::from([("channel_data".to_owned(), data.channel_data.clone())]);
-                    s.update_env(&mut |env| env.merge_channel_state(&msg.identifier, &state));
-                }
-                verified
-            } else {
-                self.verifier.verify_channel(&s.get_id(), &channel, &data.auth)
-            };
-
-            if !verified {
-                return Err("invalid signature".to_owned());
-            }
-
-            let state = StringMap::from([(VERIFIED_STATE_FIELD.to_owned(), "1".to_owned())]);
-            s.update_env(&mut |env| env.merge_channel_state(&msg.identifier, &state));
+        if !requires_authorization(&channel) {
+            return Ok(None);
         }
 
-        Ok(())
+        let data = msg
+            .data
+            .as_ref()
+            .and_then(|d| d.downcast_ref::<PusherSubscriptionData>())
+            .ok_or_else(|| "missing auth data".to_owned())?;
+
+        let presence = channel.starts_with("presence-");
+        let verified = if presence {
+            self.verifier.verify_presence_channel(sid, &channel, &data.channel_data, &data.auth)
+        } else {
+            self.verifier.verify_channel(sid, &channel, &data.auth)
+        };
+
+        if !verified {
+            return Err("invalid signature".to_owned());
+        }
+
+        let mut state = StringMap::from([(VERIFIED_STATE_FIELD.to_owned(), "1".to_owned())]);
+        if presence {
+            // The controller triggers the presence join event from this state
+            // (there is no other way to pass the original Pusher payload through).
+            state.insert("channel_data".to_owned(), data.channel_data.clone());
+        }
+        Ok(Some(state))
     }
 }
 
@@ -1048,10 +1049,18 @@ impl NodeExecutor for Executor {
             let mut subscribe =
                 Message { command: msg.command.clone(), identifier: msg.identifier.clone(), ..Default::default() };
 
-            if let Err(err) = self.verify_private_channel(session, msg) {
-                // Upstream logs through the session logger (`context=node sid=...`).
-                log_authorization_failed(&session.get_id(), &err);
-                subscribe.identifier = channel_to_identifier("");
+            match self.verify_private_channel(&session.get_id(), msg) {
+                // A duplicate leaves the state of the subscription held: the
+                // node refuses it.
+                Ok(Some(state)) if !session.subscriptions().has_channel(&msg.identifier) => {
+                    session.update_env(&mut |env| env.merge_channel_state(&msg.identifier, &state));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    // Upstream logs through the session logger (`context=node sid=...`).
+                    log_authorization_failed(&session.get_id(), &err);
+                    subscribe.identifier = channel_to_identifier("");
+                }
             }
 
             let res = self.app.handle_command(session, &subscribe);
