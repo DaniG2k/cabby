@@ -338,6 +338,37 @@ fn messages_until(c: &mut CableClient, last: &str, within: Duration) -> Vec<Stri
     got
 }
 
+/// Starts a public server with `args` (a pub/sub and the legacy broadcaster of
+/// the same kind, reading `channel`), and checks that subscriptions to the
+/// `refused` streams are rejected and that a broadcast published to `channel`
+/// through `target` reaches a subscriber of its stream once.
+fn rejects_streams_and_delivers_broadcaster_messages_once(
+    args: &[&str],
+    refused: &[&str],
+    target: &cabby_testkit::publish::Target,
+) {
+    let mut all = vec!["--public"];
+    all.extend_from_slice(args);
+    let sut = Sut::start(&all);
+    let mut c = connect(&sut);
+    for refused in refused {
+        c.send(&json!({"command": "subscribe", "identifier": identifier(refused)}));
+        let reply = c.receive().expect("rejection");
+        assert_eq!(Some("reject_subscription"), reply["type"].as_str(), "{refused}: unexpected reply {reply}");
+    }
+
+    let stream = services::unique("refusedstream");
+    subscribe(&mut c, &stream);
+    assert!(delivered_within(&sut, &mut c, &stream, "warm", Duration::from_secs(15)), "no delivery");
+    target.publish(&json!({"stream": stream, "data": "legacy"}).to_string()).expect("publish to the broadcaster");
+    assert!(received_within(&mut c, "legacy", Duration::from_secs(10)), "the broadcaster's message did not arrive");
+    assert_eq!(Some(201), broadcast(&sut, &stream, "after", Duration::from_secs(5)));
+    // Late copies of the warm-up broadcast aside.
+    let got: Vec<String> =
+        messages_until(&mut c, "after", Duration::from_secs(10)).into_iter().filter(|m| m != "warm").collect();
+    assert_eq!(vec!["after".to_owned()], got, "SUT output:\n{}", sut.process.output());
+}
+
 /// regression-for: pubsub/nats_test.go#TestNATSCommon/Subscribe_-_Broadcast
 /// note: Deviation D-178: a public server with NATS pub/sub and the NATS broadcaster on a subject of its own. A `$pubsub` subscription to a stream named like that subject, like the internal channel, or that NATS takes as a pattern is rejected (`reject_subscription`). A broadcast published on the broadcaster's subject reaches a subscriber of its stream once.
 #[test]
@@ -347,32 +378,38 @@ fn deviation_d178_nats_rejects_streams_it_cannot_carry() {
     }
     let nats = services::nats();
     let channel = services::unique("d178bcast");
-    let sut = Sut::start(&[
-        "--public",
-        "--broadcast_adapter=http,nats",
-        "--pubsub=nats",
-        &format!("--nats_servers={}", nats.url),
-        &format!("--nats_channel={channel}"),
-    ]);
-    let mut c = connect(&sut);
     let pattern = format!("{channel}.>");
-    for refused in [channel.as_str(), "__anycable_internal__", pattern.as_str()] {
-        c.send(&json!({"command": "subscribe", "identifier": identifier(refused)}));
-        let reply = c.receive().expect("rejection");
-        assert_eq!(Some("reject_subscription"), reply["type"].as_str(), "{refused}: unexpected reply {reply}");
-    }
+    rejects_streams_and_delivers_broadcaster_messages_once(
+        &[
+            "--broadcast_adapter=http,nats",
+            "--pubsub=nats",
+            &format!("--nats_servers={}", nats.url),
+            &format!("--nats_channel={channel}"),
+        ],
+        &[&channel, "__anycable_internal__", &pattern],
+        &cabby_testkit::publish::Target::Nats { addr: nats.addr, subject: channel.clone() },
+    );
+}
 
-    let stream = services::unique("d178stream");
-    subscribe(&mut c, &stream);
-    assert!(delivered_within(&sut, &mut c, &stream, "warm", Duration::from_secs(15)), "no delivery");
-    let target = cabby_testkit::publish::Target::Nats { addr: nats.addr, subject: channel.clone() };
-    target.publish(&json!({"stream": stream, "data": "legacy"}).to_string()).expect("publish on NATS");
-    assert!(received_within(&mut c, "legacy", Duration::from_secs(10)), "the broadcaster's message did not arrive");
-    assert_eq!(Some(201), broadcast(&sut, &stream, "after", Duration::from_secs(5)));
-    // Late copies of the warm-up broadcast aside.
-    let got: Vec<String> =
-        messages_until(&mut c, "after", Duration::from_secs(10)).into_iter().filter(|m| m != "warm").collect();
-    assert_eq!(vec!["after".to_owned()], got, "SUT output:\n{}", sut.process.output());
+/// regression-for: pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast
+/// note: Deviation D-194: a public server with Redis pub/sub and the legacy Redis broadcaster on a channel of its own. A `$pubsub` subscription to a stream named like that channel or like the internal channel is rejected (`reject_subscription`). A broadcast published to the broadcaster's channel reaches a subscriber of its stream once.
+#[test]
+fn deviation_d194_redis_rejects_streams_named_like_its_channels() {
+    if backend() == Backend::Go {
+        unimplemented!("not_observable: D-194 is Cabby-only");
+    }
+    let addr = services::redis().addr();
+    let channel = services::unique("d194bcast");
+    rejects_streams_and_delivers_broadcaster_messages_once(
+        &[
+            "--broadcast_adapter=http,redis",
+            "--pubsub=redis",
+            &format!("--redis_url=redis://{addr}"),
+            &format!("--redis_channel={channel}"),
+        ],
+        &[&channel, "__anycable_internal__"],
+        &cabby_testkit::publish::Target::RedisPublish { addr, channel: channel.clone() },
+    );
 }
 
 /// Subscribes to `n` streams, broadcasts to each concurrently and returns the

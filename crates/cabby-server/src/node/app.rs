@@ -2686,7 +2686,7 @@ mod tests {
         }
         // The default broadcaster subject is a stream like any other when the
         // broadcaster reads another one.
-        let confirmed = ["chat.1", crate::broadcast::DEFAULT_NATS_CHANNEL];
+        let confirmed = ["chat.1", crate::broadcast::LEGACY_CHANNEL];
         for stream in confirmed {
             assert_eq!(Status::Success, subscribe(stream).status, "{stream}");
             assert_eq!(1, f.pubsub.subscribe_calls(stream), "{stream}");

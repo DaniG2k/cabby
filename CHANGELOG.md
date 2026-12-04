@@ -103,6 +103,9 @@ Differences from the AnyCable Go server are listed by ID in
   like the internal channel or the NATS broadcaster's subject (`--nats_channel`) are refused
   too, so a broadcast published on that subject no longer reaches its stream's subscribers
   twice (D-178).
+- Redis pub/sub: a subscription to a stream named like the internal channel or the legacy Redis
+  broadcaster's channel (`--redis_channel`) is now rejected, so a broadcast published to that
+  channel no longer reaches its stream's subscribers twice (D-194).
 
 ## [0.6.2] - 2026-12-03
 

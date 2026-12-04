@@ -80,6 +80,10 @@ application, and each of its environments (staging, production), needs one of:
   broadcast input, the `redisx` stream (`--redisx_stream`) or the `redis` broadcast channel
   (`--redis_channel`), with the application publishing there.
 
+With Redis pub/sub, a subscription to a stream whose channel is the internal channel or the
+`redis` broadcast channel is rejected and logged, `ERR failed to subscribe`: every message there
+is a remote command, or a broadcast to any stream (deviation D-194).
+
 | Flag | Variable | `[redis_pubsub]` key | Default | Meaning |
 |---|---|---|---|---|
 | `--redis_pubsub_channel_prefix` | `CABBY_REDIS_PUBSUB_CHANNEL_PREFIX` | `channel_prefix` | none | Prefix of every Redis pub/sub channel: `<prefix>:<stream>`, and `<prefix>:__anycable_internal__` for remote commands |

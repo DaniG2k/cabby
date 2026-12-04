@@ -695,7 +695,9 @@ impl Runner {
                 let inner: Arc<dyn core_pubsub::Subscriber> = match c.pubsub_adapter.as_str() {
                     "" | "none" => Arc::new(core_pubsub::LegacySubscriber::new(handler)),
                     "redis" => Arc::new(
-                        crate::pubsub::RedisSubscriber::new(handler, &c.redis_pubsub).map_err(|e| CliError(e.0))?,
+                        crate::pubsub::RedisSubscriber::new(handler, &c.redis_pubsub)
+                            .map_err(|e| CliError(e.0))?
+                            .with_broadcast_channel(&c.legacy_redis_broadcast.channel),
                     ),
                     "nats" => Arc::new(
                         crate::pubsub::NatsSubscriber::new(handler, &c.nats_pubsub)

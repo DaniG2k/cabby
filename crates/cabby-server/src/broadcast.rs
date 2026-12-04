@@ -462,6 +462,10 @@ impl Broadcaster for RedisBroadcaster {
     }
 }
 
+/// The channel the legacy Redis broadcaster, and the subject the legacy NATS
+/// broadcaster, read by default (`--redis_channel`, `--nats_channel`).
+pub const LEGACY_CHANNEL: &str = "__anycable__";
+
 /// Upstream `broadcast.LegacyRedisConfig`. `Default` is Go's zero value.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LegacyRedisConfig {
@@ -477,7 +481,7 @@ cabby_core::toml_section!(LegacyRedisConfig, "broadcast.LegacyRedisConfig" {
 impl LegacyRedisConfig {
     /// Upstream `broadcast.NewLegacyRedisConfig()`.
     pub fn new() -> Self {
-        Self { channel: "__anycable__".to_owned(), redis: None }
+        Self { channel: LEGACY_CHANNEL.to_owned(), redis: None }
     }
 
     pub fn to_toml(&self) -> String {
@@ -580,9 +584,6 @@ impl Broadcaster for LegacyRedisBroadcaster {
     }
 }
 
-/// The NATS subject the legacy NATS broadcaster reads by default (`--nats_channel`).
-pub const DEFAULT_NATS_CHANNEL: &str = "__anycable__";
-
 /// Upstream `broadcast.LegacyNATSConfig`. `Default` is Go's zero value.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LegacyNatsConfig {
@@ -598,7 +599,7 @@ cabby_core::toml_section!(LegacyNatsConfig, "broadcast.LegacyNATSConfig" {
 impl LegacyNatsConfig {
     /// Upstream `broadcast.NewLegacyNATSConfig()`.
     pub fn new() -> Self {
-        Self { channel: DEFAULT_NATS_CHANNEL.to_owned(), nats: None }
+        Self { channel: LEGACY_CHANNEL.to_owned(), nats: None }
     }
 
     pub fn to_toml(&self) -> String {
