@@ -766,6 +766,8 @@ mod tests {
         assert_eq!("nats://***", events("nats://u:4821,s3cret@host:4222").connected_url());
         assert_eq!("nats://***:s***t@host:4222", events("nats://u:s3cret@host:4222").connected_url());
         assert_eq!("nats://host:4222", events("host:4222").connected_url());
+        // With an `@`, a scheme NATS does not use may be part of a password.
+        assert_eq!("host:4222", events("Qx7m://s3cret@host:4222").connected_url());
     }
 
     /// Pins D-093: nats.go reads nothing after a server's host, so an `@` there

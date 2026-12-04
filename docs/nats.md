@@ -6,6 +6,13 @@ NATS server itself with embedded NATS (`--embed_nats`, [`docs/enats.md`](enats.m
 holds its own connection, set by `--nats_servers` and the `[nats]` section of the configuration
 file. A list without a URL (empty, or only blanks and commas) connects to `nats://127.0.0.1:4222`.
 
+Logs and error texts leave out the credentials of the servers. In a list, a server with
+credentials but no scheme after another server with credentials may be the end of the first one's
+password (an `@` and a comma in it): everything before it is hidden, and `tok@h1:4222,tok@h2:4222`
+is logged as `***, h2:4222` (deviation D-093). Write `nats://` on each entry
+(`nats://tok@h1:4222,nats://tok@h2:4222`) to keep every server shown; how the list connects does
+not change.
+
 ## Losing the connection
 
 A connection that breaks is tried again in the background:

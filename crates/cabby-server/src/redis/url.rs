@@ -321,13 +321,13 @@ pub(crate) fn parse_rueidis_listed(raw: &str, shown: Option<&Shown>) -> Result<P
     opt.master_set = u.query_get("master_set").unwrap_or("").to_owned();
     // The host of a URL that starts with the rest of a password follows its
     // `@`; a URL shown as its scheme only may have part of one as its host,
-    // and so may a URL with an `@` in its path, fragment or a query part
-    // without `=` before it (a password with a `/`, `?` or `#` ended the user
-    // info early). A query value may hold an `@` of its own
-    // (`?client_name=a@b`): the host of such a URL is shown (D-093).
+    // and so may a URL with any other `@` after its authority (a password with
+    // a `/`, `?` or `#` ended the user info early) than in the values of the
+    // keys that may hold one (`?client_name=a@b`): the host of such a URL is
+    // shown (D-093). Only the texts change: the URL connects as given.
     let hidden = userinfo_may_be_cut(raw)
         || matches!(shown, Some(Shown::Scheme(_)))
-        || at_after_authority_outside_query_values(raw);
+        || at_after_authority_outside_query_values(raw, |key| matches!(key, "client_name" | "master_set"));
     opt.hidden = vec![hidden; opt.init_address.len()];
     Ok(opt)
 }

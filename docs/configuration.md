@@ -423,6 +423,24 @@ take whispers, never to a Turbo Streams or CableReady subscriber. Set it on the 
 while 0.5 servers are still running, and remove it once the last one is replaced. It is a
 Cabby-only setting, off by default, and has no `ANYCABLE_*` name.
 
+## Passwords in Redis URLs
+
+Logs and error texts leave out the password of `--redis_url` and `--redis_sentinels`. When a
+password holds characters that end its part of the URL (an `@`, a comma, a `/`, `?` or `#`), the
+URL may read differently than meant, and the hosts that may hold part of it are shown as `***`
+in the `Starting Redis …` records (deviation D-093). How the URL connects does not change.
+
+In a list, a URL with credentials but no scheme after another URL with credentials may be the end
+of the first one's password: everything before it is hidden. `:pw@h1:26379,:pw@h2:26379` is logged
+as `[*** h2:26379]`; write the scheme on each entry to keep every host shown:
+
+```sh
+cabby --redis_sentinels='redis://:pw@h1:26379,redis://:pw@h2:26379' ...
+```
+
+Escape such characters in a password (`%40` for `@`, `%2C` for a comma) and the URL reads as
+meant; Cabby then shows every host.
+
 ## Redis TLS
 
 With `rediss://` (or `valkeys://`) in `--redis_url` or in the first of `--redis_sentinels`,

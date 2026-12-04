@@ -40,16 +40,20 @@ pub fn at_after_authority(raw: &str) -> bool {
     split_authority(raw).1.contains('@')
 }
 
-/// Whether an `@` follows the authority of `raw` other than in a query value
-/// (`?client_name=a@b`): in its path, its fragment, or a query part before any
-/// `=`, where it may end a password with a `/`, `?` or `#` in it.
-pub fn at_after_authority_outside_query_values(raw: &str) -> bool {
+/// Whether an `@` follows the authority of `raw` other than in the value of a
+/// query key that `value_may_hold_at` accepts (`?client_name=a@b`): in its
+/// path, its fragment, a query key, or the value of another key, where it may
+/// end a password with a `/`, `?` or `#` in it.
+pub fn at_after_authority_outside_query_values(raw: &str, value_may_hold_at: impl Fn(&str) -> bool) -> bool {
     let after = split_authority(raw).1;
     let (before_fragment, fragment) = after.split_once('#').unwrap_or((after, ""));
     let (path, query) = before_fragment.split_once('?').unwrap_or((before_fragment, ""));
     path.contains('@')
         || fragment.contains('@')
-        || query.split('&').any(|part| part.split_once('=').map_or(part, |(key, _)| key).contains('@'))
+        || query.split('&').any(|part| match part.split_once('=') {
+            Some((key, value)) => key.contains('@') || (value.contains('@') && !value_may_hold_at(key)),
+            None => part.contains('@'),
+        })
 }
 
 /// The authority of `raw`, and what follows it.
@@ -291,15 +295,21 @@ mod tests {
     /// of a password and is left out.
     #[test]
     fn deviation_d093_an_at_after_the_authority_or_an_unknown_scheme() {
-        for (raw, want) in [
-            ("redis://u:pw@host/0?client_name=a@b", false),
-            ("redis://:Qx7m@Zp9L?wK4j@host", true),
-            ("redis://:Qx7m@Zp9L?a=1&wK4j@host", true),
-            ("redis://:Qx7m@Zp9L/wK4j@host", true),
-            ("redis://:Qx7m@Zp9L#wK4j@host", true),
-            ("redis://:pw@host/0", false),
+        let any_value = |_: &str| true;
+        let client_name = |key: &str| key == "client_name";
+        for (raw, any, named) in [
+            ("redis://u:pw@host/0?client_name=a@b", false, false),
+            ("redis://u:pw@host/0?db=0&client_name=a@b", false, false),
+            ("redis://:Qx7m@Zp9L?a=wK4j@host", false, true),
+            ("redis://:Qx7m@Zp9L?wK4j@host", true, true),
+            ("redis://:Qx7m@Zp9L?a=1&wK4j@host", true, true),
+            ("redis://:Qx7m@Zp9L/wK4j@host", true, true),
+            ("redis://:Qx7m@Zp9L#wK4j@host", true, true),
+            ("redis://:Qx7m@Zp9L?client_name=a#wK4j@host", true, true),
+            ("redis://:pw@host/0", false, false),
         ] {
-            assert_eq!(want, at_after_authority_outside_query_values(raw), "{raw}");
+            assert_eq!(any, at_after_authority_outside_query_values(raw, any_value), "{raw}");
+            assert_eq!(named, at_after_authority_outside_query_values(raw, client_name), "{raw}");
         }
         assert_eq!("h1:26379", redact_refused_listed_url("Qx7m://Zp9Lw@h1:26379", REDIS));
         assert_eq!("redis://h1:26379", redact_refused_listed_url("redis://u:pw@h1:26379", REDIS));

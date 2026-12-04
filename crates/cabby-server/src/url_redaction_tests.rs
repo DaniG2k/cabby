@@ -1,6 +1,7 @@
 //! No part of a password in error texts, log values or `Debug` output derived
-//! from Redis, NATS, HTTP and Postgres URLs, whatever the URL looks like
-//! (D-080, D-093).
+//! from the URLs of the templates below (D-080, D-093): Redis, NATS and HTTP
+//! URLs, apart from the cases D-093 lists as still shown, and the Postgres URLs
+//! of these templates only (other Postgres URLs are not covered here).
 
 use cabby_core::nats::NatsConfig;
 use cabby_core::utils::redact_refused_listed_url;
@@ -304,10 +305,10 @@ fn deviation_d093_lists_that_may_share_a_password_are_hidden() {
     );
 }
 
-/// Pins D-093: an `@` after the host of a single URL may end a password with a
-/// `/`, `?` or `#` in it. The host is hidden when the `@` is in the path, the
-/// fragment, or a query part before its `=`; an `@` in a query value
-/// (`?client_name=a@b`) leaves the host shown, and the URL connects as given.
+/// Pins D-093: an `@` after the host of a single Redis URL may end a password
+/// with a `/`, `?` or `#` in it. The host is hidden unless every such `@` is in
+/// the value of `client_name` or `master_set`, the keys whose values may hold
+/// one (`?client_name=a@b`); the URL connects as given either way.
 #[test]
 fn deviation_d093_an_at_after_the_host_hides_it_unless_in_a_query_value() {
     let url = "redis://u:s3cret@host/0?client_name=a@b";
@@ -319,18 +320,53 @@ fn deviation_d093_an_at_after_the_host_hides_it_unless_in_a_query_value() {
     assert_eq!("a@b", redis_url::parse_rueidis(url).unwrap().client_name);
     assert_eq!(Ok("Starting Redis pub/sub: host:6379".to_owned()), redis_start_log(url, ""));
 
-    for url in
-        ["redis://:Qx7m@Zp9L?wK4j@host", "redis://:Qx7m@Zp9L#wK4j@host", "unix://alice:4821/wK4j@/tmp/redis.sock"]
-    {
+    for url in [
+        "redis://:Qx7m@Zp9L?wK4j@host",
+        "redis://:Qx7m@Zp9L#wK4j@host",
+        "redis://:Qx7m@Zp9L?a=wK4j@host",
+        "redis://:Qx7m@Zp9L?db=0&wK4j@host",
+        "unix://alice:4821/wK4j@/tmp/redis.sock",
+    ] {
         assert_eq!(Ok("Starting Redis pub/sub: ***".to_owned()), redis_start_log(url, ""), "{url}");
     }
     assert_eq!(Err("redis: invalid database number".to_owned()), redis_start_log("redis://:Qx7m@Zp9L/wK4j@host", ""));
-    // A password with `?`, a name and `=` reads as a query value: what follows
-    // the `?` and comes before that `@` (here `Zp9L`) is shown as the host.
+    // A hidden host does not change how the URL connects.
+    let mut c = RedisConfig::new();
+    c.url = "redis://:Qx7m@Zp9L?a=wK4j@host".to_owned();
+    assert_eq!(vec!["Zp9L:6379".to_owned()], c.to_client_options().unwrap().init_address);
+    // A password with `?client_name=` or `?master_set=` and then an `@` reads
+    // as such a value: what follows the `?` and comes before that `@` (here
+    // `Zp9L`) is shown as the host.
     assert_eq!(
         Ok("Starting Redis pub/sub: Zp9L:6379".to_owned()),
-        redis_start_log("redis://:Qx7m@Zp9L?a=wK4j@host", "")
+        redis_start_log("redis://:Qx7m@Zp9L?client_name=wK4j@host", "")
     );
+}
+
+/// Pins D-093: an HTTP URL (`--rpc_host`, the HTTP broadcaster) with an `@`
+/// after its authority other than in a query value is shown from its last `@`
+/// in errors, `Debug` output and the RPC start log; an `@` in a query value
+/// leaves it as it is. A URL with an `@` and no HTTP scheme, and a `host:port`
+/// with an `@`, are logged from their last `@`.
+#[test]
+fn deviation_d093_http_urls_with_an_at_after_the_host() {
+    for raw in ["http://alice:Qx7m@Zp9L/wK4j@host:3000/rpc", "http://alice:Qx7m@Zp9L?wK4j@host:3000/rpc"] {
+        let origin = Origin::parse(raw).unwrap();
+        assert_eq!("http://host:3000/rpc", origin.raw(), "{raw}");
+        assert!(!format!("{origin:?}").contains("Zp9L"), "{raw}");
+        assert_eq!("http://host:3000/rpc", crate::rpc::logged_host(raw), "{raw}");
+    }
+    assert_eq!(
+        Err(r#"parse "http://host/rpc": invalid port after host"#.to_owned()),
+        Origin::parse("http://alice:Qx7m@Zp9L:bad/wK4j@host/rpc").map(|o| o.raw().to_owned())
+    );
+    let origin = Origin::parse("http://alice:s3cret@host:3000/rpc?x=a@b").unwrap();
+    assert_eq!("http://host:3000/rpc?x=a@b", origin.raw());
+
+    assert_eq!("host:3000/rpc", crate::rpc::logged_host("Qx7m://Zp9L@host:3000/rpc"));
+    assert_eq!("host:50051", crate::rpc::logged_host("alice:Qx7m@host:50051"));
+    assert_eq!("host:50051", crate::rpc::logged_host("host:50051"));
+    assert_eq!("dns:///host:50051", crate::rpc::logged_host("dns:///host:50051"));
 }
 
 /// A `/` and an `@` in a Postgres password: the user info ends at the `@` before

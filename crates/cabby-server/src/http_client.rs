@@ -13,6 +13,14 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use cabby_core::utils::{redact_refused_listed_url, userinfo_may_be_cut};
+
+/// Whether the URL of an origin may hold part of a password after its user
+/// info (D-093): its user info may be cut ([`userinfo_may_be_cut`]), or an `@`
+/// follows its authority other than in a query value. Its query is the
+/// application's own: a value may hold an `@`.
+pub(crate) fn may_hold_part_of_a_password(raw: &str) -> bool {
+    userinfo_may_be_cut(raw) || cabby_core::utils::at_after_authority_outside_query_values(raw, |_| true)
+}
 use http::header::{AUTHORIZATION, HOST, HeaderName, HeaderValue};
 use http::{Method, Request, Uri};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -108,7 +116,7 @@ impl Origin {
     pub(crate) fn parse(raw: &str) -> Result<Self, String> {
         let safe = redact_url(raw);
         let refused = redact_refused_listed_url(raw, &SCHEMES);
-        let hidden = userinfo_may_be_cut(raw);
+        let hidden = may_hold_part_of_a_password(raw);
         let uri: Uri = raw.parse().map_err(|e| format!("parse {refused:?}: {e}"))?;
         let https = match uri.scheme_str() {
             Some("https") => true,

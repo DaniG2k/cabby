@@ -1144,6 +1144,9 @@ mod tests {
             let e = parse_host_port(addr).expect_err(addr).0;
             assert!(!e.contains("s3cret"), "{e}");
         }
+        // With an `@`, a scheme NATS does not use may be part of a password (D-093).
+        let e = parse_host_port("s3cr://et@h:42x").expect_err("a bad port").0;
+        assert!(!e.contains("s3cr"), "{e}");
     }
 
     /// The server is found ready on any address its host resolves to:

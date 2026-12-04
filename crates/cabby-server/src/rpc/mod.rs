@@ -332,18 +332,19 @@ impl fmt::Debug for Controller {
 }
 
 /// The RPC host for the start log: a URL with credentials and query values
-/// masked (upstream `FilteredURL`), redacted as in error texts first when it may
-/// hold part of a password (D-093). Bare `host:port` pairs are not valid URLs
-/// and carry no credentials: they are shown as given.
+/// masked (upstream `FilteredURL`), redacted as in error texts first when it
+/// may hold part of a password, has an `@` and no HTTP scheme (another scheme
+/// may be part of a password), or is a `host:port` with an `@`: what follows
+/// its last `@` (D-093). Other `host:port` pairs are shown as given.
 pub(crate) fn logged_host(host: &str) -> String {
-    if !host.contains("://") {
-        return host.to_owned();
+    use cabby_core::utils::{listed_scheme_len, redact_refused_listed_url};
+    let schemes = &crate::http_client::SCHEMES;
+    let redacted = host.contains('@')
+        && (listed_scheme_len(host, schemes).is_none() || crate::http_client::may_hold_part_of_a_password(host));
+    let shown = if redacted { redact_refused_listed_url(host, schemes) } else { host.to_owned() };
+    if !shown.contains("://") {
+        return shown;
     }
-    let shown = if cabby_core::utils::userinfo_may_be_cut(host) {
-        cabby_core::utils::redact_refused_listed_url(host, &crate::http_client::SCHEMES)
-    } else {
-        host.to_owned()
-    };
     cabby_core::logger::LogValuer::log_value(&cabby_core::logger::filtered_url(&shown)).to_string()
 }
 
