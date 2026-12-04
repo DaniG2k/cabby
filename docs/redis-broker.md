@@ -137,11 +137,12 @@ fails with `NOPERM this user has no permissions to publish on the channel <chann
 stream's channel) and is not stored; Redis 6.2 stores it first, then fails it. With another
 pub/sub, the broker publishes nothing and `+publish` and the channels can go.
 
-The `redisx` broadcast adapter's reader needs these commands on its stream (`--redisx_stream`,
-`__anycable__` by default; with `+select` for a database other than 0):
+The `redisx` broadcast adapter's reader needs these commands on its stream, the key
+`<stream>` (the `--redisx_stream` value, `__anycable__` by default; add `+select` for a
+database other than 0):
 
 ```text
-ACL SETUSER cabby ~__anycable__ +xgroup|create +xreadgroup +xautoclaim +xack +xdel +eval +xpending +xgroup|delconsumer
+ACL SETUSER cabby ~<stream> +xgroup|create +xreadgroup +xautoclaim +xack +xdel +eval +xpending +xgroup|delconsumer
 ```
 
 At shutdown the reader removes its consumer with one `EVAL` script, which runs `XPENDING` and

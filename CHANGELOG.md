@@ -30,7 +30,8 @@ Differences from the AnyCable Go server are listed by ID in
 - The Redis Streams broadcaster with a block time of 0 (`--redisx_read_block_milliseconds=0`)
   reads with `BLOCK 2000` instead of `BLOCK 0`, so a claim pass runs every 2 s on a quiet stream
   too: entries left pending by a server that stopped are handled within about 4 s; before, they
-  waited for the next entry published (D-191).
+  waited for the next entry published. A negative block time, which Redis refuses, counts as 0;
+  before, every read failed (D-191).
 - Tests: the shutdown test of the Redis Streams broadcaster with a block time of 0 checks that
   the consumer is removed on another connection than the read and that the reading connection
   closes, instead of the order in which the test's Redis server noticed the two, which its

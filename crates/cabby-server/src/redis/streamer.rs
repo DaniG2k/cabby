@@ -131,7 +131,8 @@ impl Streamer {
                 stream: stream.to_owned(),
                 group: group.to_owned(),
                 consumer: options.consumer_name.unwrap_or_else(|| nanoid(6)),
-                block_ms: options.block_ms.unwrap_or(DEFAULT_BLOCK_MS),
+                // Redis refuses a negative `BLOCK`: it counts as 0.
+                block_ms: options.block_ms.unwrap_or(DEFAULT_BLOCK_MS).max(0),
                 max_reconnect_attempts: config.max_reconnect_attempts,
                 handler,
                 config: config.clone(),
@@ -160,7 +161,7 @@ impl Streamer {
 
         log_debug!(inner.log, "shutting down Redis streamer");
 
-        let block = Duration::from_millis(inner.block_ms.max(0) as u64);
+        let block = Duration::from_millis(inner.block_ms as u64);
         inner.finished.wait(block + SHUTDOWN_GRACE);
 
         // Redis runs a connection's commands in order, and a read cut short
@@ -267,19 +268,14 @@ impl Inner {
         self.block_ms == 0
     }
 
-    /// How long a read blocks: the block time, or [`DEFAULT_BLOCK_MS`] with a
-    /// block time of 0. A read never blocks without a limit (`BLOCK 0`), so
-    /// claim passes run on a quiet stream too (D-191).
+    /// How long a read blocks, how long an entry waits in a consumer's
+    /// pending list before a claim pass takes it, and how often claim passes
+    /// run: the block time, or [`DEFAULT_BLOCK_MS`] with a block time of 0.
+    /// A read never blocks without a limit (`BLOCK 0`), so claim passes run
+    /// on a quiet stream too (D-191), and an idle time of 0 would take the
+    /// entries other consumers are handling (D-147).
     fn read_block_ms(&self) -> i64 {
         if self.without_block_time() { DEFAULT_BLOCK_MS } else { self.block_ms }
-    }
-
-    /// How long an entry waits in a consumer's pending list before a claim
-    /// pass takes it, and how often claim passes run: the read block time,
-    /// or [`DEFAULT_BLOCK_MS`] with a block time of 0, where an idle time of
-    /// 0 would take the entries other consumers are handling (D-147).
-    fn claim_idle_ms(&self) -> i64 {
-        if self.block_ms > 0 { self.block_ms } else { DEFAULT_BLOCK_MS }
     }
 
     /// How long a reply on the streamer's connection may take: a blocking
@@ -287,8 +283,7 @@ impl Inner {
     /// the connection is dead. With a block time of 0 there is none (TCP
     /// keepalive notices a dead connection).
     fn response_timeout(&self) -> Option<Duration> {
-        (!self.without_block_time())
-            .then(|| Duration::from_millis(self.block_ms.max(0) as u64) + Duration::from_secs(10))
+        (!self.without_block_time()).then(|| Duration::from_millis(self.block_ms as u64) + Duration::from_secs(10))
     }
 
     /// Waits for `step` of the reader; `None` if shutdown comes first. Only a
@@ -395,7 +390,7 @@ impl Inner {
                 continue 'connect;
             }
 
-            let claim_every = self.claim_idle_ms();
+            let claim_every = self.read_block_ms();
             let mut last_claimed_at: i64 = 0;
             // Where the next claim pass starts in the group's pending list.
             let mut claim_from = String::from(SCAN_START);
@@ -409,7 +404,9 @@ impl Inner {
                     return;
                 }
 
-                if last_claimed_at + claim_every < now_ms() {
+                // A read returns once the block time has passed, which can be
+                // exactly `claim_every` in whole milliseconds.
+                if last_claimed_at + claim_every <= now_ms() {
                     // Not cut short by shutdown, as acknowledgements aren't
                     // (see `handle_range`): claimed entries are this
                     // consumer's.
@@ -514,7 +511,7 @@ impl Inner {
             .arg(&self.stream)
             .arg(&self.group)
             .arg(&self.consumer)
-            .arg(self.claim_idle_ms().to_string())
+            .arg(self.read_block_ms().to_string())
             .arg(start)
             .to_owned()
     }
@@ -802,8 +799,10 @@ mod tests {
             .collect()
     }
 
-    fn streamer() -> Streamer {
-        let options = StreamerOptions { block_ms: Some(500), consumer_name: Some("c1".to_owned()), handler: None };
+    /// A reader of stream `s` for consumer `c1` of group `g` with a block
+    /// time of `block_ms`, not started.
+    fn streamer(block_ms: i64) -> Streamer {
+        let options = StreamerOptions { block_ms: Some(block_ms), consumer_name: Some("c1".to_owned()), handler: None };
         Streamer::new("s", "g", &RedisConfig::new(), options)
     }
 
@@ -904,9 +903,9 @@ mod tests {
         assert!(streamer.inner.finished.wait(Duration::ZERO), "{what}: the reader is still waiting");
     }
 
-    /// Pins D-147: a reader whose reads block without a limit (a block time
-    /// of 0) stops at once on shutdown while Redis doesn't answer its group
-    /// creation. It used to go on waiting for the answer after the shutdown,
+    /// Pins D-147: a reader with a block time of 0, whose connection has no
+    /// response timeout, stops at once on shutdown while Redis doesn't
+    /// answer its group creation. It used to go on waiting for the answer after the shutdown,
     /// and the shutdown waited 5 s for it.
     #[test]
     fn deviation_d147_shutdown_does_not_wait_for_a_group_creation_without_an_answer() {
@@ -993,7 +992,7 @@ mod tests {
     /// the stream, so that a Redis Cluster runs it on the stream's node.
     #[test]
     fn deviation_d188_shutdown_removes_the_consumer_in_one_script() {
-        let removal = args(&streamer().inner.removal_command());
+        let removal = args(&streamer(500).inner.removal_command());
         assert_eq!(["EVAL", REMOVE_CONSUMER, "1", "s", "g", "c1"], removal.as_slice());
     }
 
@@ -1121,16 +1120,29 @@ mod tests {
     /// The read of [`reader`] with a block time of 0 (D-191).
     const BOUNDED_READ: &str = "XREADGROUP GROUP g c1 COUNT 1000 BLOCK 2000";
 
+    /// A read of [`reader`] without a time limit, which Cabby never sends (D-191).
+    const UNBOUNDED_READ: &str = "XREADGROUP GROUP g c1 COUNT 1000 BLOCK 0";
+
     /// Pins D-191: with a block time of 0, a read blocks for 2 s (`BLOCK
     /// 2000`), never without a limit (`BLOCK 0`).
     #[test]
     fn deviation_d191_a_block_time_of_0_reads_for_2_s() {
-        let options = StreamerOptions { block_ms: Some(0), consumer_name: Some("c1".to_owned()), handler: None };
-        let streamer = Streamer::new("s", "g", &RedisConfig::new(), options);
         assert_eq!(
             ["XREADGROUP", "GROUP", "g", "c1", "COUNT", "1000", "BLOCK", "2000", "STREAMS", "s", ">"],
-            args(&streamer.inner.read_command()).as_slice()
+            args(&streamer(0).inner.read_command()).as_slice()
         );
+    }
+
+    /// A negative block time, which Redis refuses in `XREADGROUP`, counts
+    /// as 0: reads block for 2 s on a connection without a response timeout.
+    /// It used to be sent as it was, and every read failed.
+    #[test]
+    fn a_negative_block_time_counts_as_0() {
+        let inner = &streamer(-5).inner;
+        assert!(inner.without_block_time());
+        assert_eq!(None, inner.response_timeout());
+        assert_eq!(args(&streamer(0).inner.read_command()), args(&inner.read_command()));
+        assert_eq!(args(&streamer(0).inner.claim_command("0-0")), args(&inner.claim_command("0-0")));
     }
 
     /// Pins D-191: with a block time of 0, a reader on a quiet stream runs a
@@ -1141,18 +1153,21 @@ mod tests {
     /// an entry.
     #[test]
     fn deviation_d191_claim_passes_run_on_a_quiet_stream() {
-        let mut script = script(&["XREADGROUP GROUP g c1 COUNT 1000 BLOCK 0"], 0, 0);
+        let mut script = script(&[UNBOUNDED_READ], 0, 0);
         script.replies.insert(0, (BOUNDED_READ, "*-1\r\n".to_owned()));
         let delayed = Some((BOUNDED_READ, Duration::from_millis(DEFAULT_BLOCK_MS as u64)));
         let server = Fake::scripted(Script { delayed, ..script });
         let streamer = reader(&server, "write_timeout=30s", Arc::new(|_| Ok(())));
 
-        let until = std::time::Instant::now() + Duration::from_secs(4);
+        // The second pass comes after one read: within two block times and a
+        // margin of 1 s.
+        let deadline = Duration::from_millis(2 * DEFAULT_BLOCK_MS as u64) + Duration::from_secs(1);
+        let until = std::time::Instant::now() + deadline;
         while server.count("XAUTOCLAIM") < 2 && std::time::Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert_eq!(2, server.count("XAUTOCLAIM"), "claim passes within 4 s");
-        assert!(!server.received("XREADGROUP GROUP g c1 COUNT 1000 BLOCK 0"), "a read blocks without a limit");
+        assert_eq!(2, server.count("XAUTOCLAIM"), "claim passes within {deadline:?}");
+        assert!(!server.received(UNBOUNDED_READ), "a read blocks without a limit");
         shuts_down_at_once(&streamer, "quiet stream");
     }
 
@@ -1210,26 +1225,21 @@ mod tests {
     fn deviation_d109_reads_are_bounded() {
         assert_eq!(
             ["XREADGROUP", "GROUP", "g", "c1", "COUNT", "1000", "BLOCK", "500", "STREAMS", "s", ">"],
-            args(&streamer().inner.read_command()).as_slice()
+            args(&streamer(500).inner.read_command()).as_slice()
         );
     }
 
-    /// A claim pass takes entries idle for the read block time; with reads
-    /// that block without a limit (a block time of 0), entries idle for 2 s,
-    /// and passes run at most every 2 s. An idle time of 0 took the entries
-    /// other consumers were handling, before every read.
+    /// A claim pass takes entries idle for the read block time; with a block
+    /// time of 0, entries idle for 2 s, and passes run at most every 2 s. An
+    /// idle time of 0 took the entries other consumers were handling, before
+    /// every read.
     #[test]
     fn claims_with_reads_without_a_time_limit_take_idle_entries_only() {
-        let with = |block_ms| {
-            let options =
-                StreamerOptions { block_ms: Some(block_ms), consumer_name: Some("c1".to_owned()), handler: None };
-            Streamer::new("s", "g", &RedisConfig::new(), options)
-        };
-        let claim = |block_ms| args(&with(block_ms).inner.claim_command("0-0"));
+        let claim = |block_ms| args(&streamer(block_ms).inner.claim_command("0-0"));
         assert_eq!(["XAUTOCLAIM", "s", "g", "c1", "2000", "0-0"], claim(0).as_slice());
-        assert_eq!(2000, with(0).inner.claim_idle_ms());
+        assert_eq!(2000, streamer(0).inner.read_block_ms());
         assert_eq!(["XAUTOCLAIM", "s", "g", "c1", "500", "0-0"], claim(500).as_slice());
-        assert_eq!(500, with(500).inner.claim_idle_ms());
+        assert_eq!(500, streamer(500).inner.read_block_ms());
     }
 
     /// Pins D-110: the cursor of a claim pass is where the next one starts;
