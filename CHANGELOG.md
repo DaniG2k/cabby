@@ -74,6 +74,15 @@ Differences from the AnyCable Go server are listed by ID in
   read `Redis is unavailable after a failure; a new connection is being opened or will be shortly`
   (D-069).
 
+### Tests
+
+- Fault scenarios: `compat/scripts/faults.sh` runs `cabby-bench soak --fault-schedule` in bounded
+  containers (a Redis freeze, a Postgres sever, a Sentinel failover, the RPC application down or
+  answering 500s, clients that stop reading). Each fault window reports its losses during and
+  after the fault, its recovery time, server counters, RSS, tasks and backend connections, and
+  passes or fails on its own ([`docs/stress-testing.md`](docs/stress-testing.md#fault-scenarios)).
+  `compat/scripts/services.sh start sentinel` also starts the Redis Sentinel set they use.
+
 ## [0.6.2] - 2026-12-03
 
 Cabby 0.6.2 changes nothing in the server: it is 0.6.1 with two tests fixed that failed on Linux
