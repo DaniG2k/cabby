@@ -398,10 +398,17 @@ answer in time:
   script ... -READONLY ...` form: a demoted master, a replica that is loading or cut off from
   its master) has run nothing, so every operation, broadcasts included, is tried once more on a
   new connection; if that one answers the same, the back-off below starts;
-- operations wait for one connection attempt at a time. After a timeout or a failed attempt,
-  they fail at once for about a second (`Redis is unavailable after a failure; retrying after a
-  short back-off`) instead of each waiting the full timeout again. These failures are logged at
-  most once a second, with the number not logged since; the metrics count each one;
+- operations wait for one connection attempt at a time. The attempt runs to its end even when
+  the operations waiting for it time out; after such a timeout, operations fail at once until
+  the attempt ends. After a failed attempt, or a timeout on a single-node or Sentinel connection
+  (which is then not used again), they fail at once for about a second (`Redis is unavailable
+  after a failure; retrying after a short back-off`) instead of each waiting the full timeout
+  again. These failures are logged at most once a second, with the number not logged since; the
+  metrics count each one;
+- on a Redis Cluster, a master that does not answer holds up only the operations on its slots:
+  a timeout keeps the connection, which goes on serving the other masters, and a new connection
+  is opened in the background (one attempt at a time, at most one per timeout) and replaces it
+  when it opens, with a fresh slot map;
 - presence calls fail with an error, logged as other broker errors: the `presence` command
   answers with type `error`, a Pusher `presence-` subscription fails (`failed to load presence
   info`), and the users endpoints of the API and of the Pusher REST API answer `400`. A failed

@@ -63,6 +63,11 @@ Differences from the AnyCable Go server are listed by ID in
 - With `--host=::` or an empty host, an IPv4 client is reported by its IPv4 address (`192.0.2.1`)
   in `REMOTE_ADDR`, the header RPC gets, instead of `::ffff:192.0.2.1`.
 
+- Redis broker on a Redis Cluster: a master that stops answering no longer fails the operations
+  on the other masters. A timeout keeps the connection, and a new one replaces it in the
+  background. A connection attempt also runs to its end when the operations waiting for it
+  time out, so an attempt on a slow Redis is no longer cut short and started again (D-069).
+
 ## [0.6.2] - 2026-12-03
 
 Cabby 0.6.2 changes nothing in the server: it is 0.6.1 with two tests fixed that failed on Linux
