@@ -580,6 +580,9 @@ impl Broadcaster for LegacyRedisBroadcaster {
     }
 }
 
+/// The NATS subject the legacy NATS broadcaster reads by default (`--nats_channel`).
+pub const DEFAULT_NATS_CHANNEL: &str = "__anycable__";
+
 /// Upstream `broadcast.LegacyNATSConfig`. `Default` is Go's zero value.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LegacyNatsConfig {
@@ -595,7 +598,7 @@ cabby_core::toml_section!(LegacyNatsConfig, "broadcast.LegacyNATSConfig" {
 impl LegacyNatsConfig {
     /// Upstream `broadcast.NewLegacyNATSConfig()`.
     pub fn new() -> Self {
-        Self { channel: "__anycable__".to_owned(), nats: None }
+        Self { channel: DEFAULT_NATS_CHANNEL.to_owned(), nats: None }
     }
 
     pub fn to_toml(&self) -> String {

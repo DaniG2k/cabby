@@ -20,7 +20,7 @@ use cabby_core::common::{
 };
 use cabby_core::encoders::{EncodedMessage, EncodedMessageJson};
 use cabby_core::logger::{LogValue, LogValuer, Logger, compact_value_bytes, error_value, filtered_map, filtered_url};
-use cabby_core::pubsub::Activations;
+use cabby_core::pubsub::{Activations, Subscriber as PubSubSubscriber};
 use cabby_core::utils::GoPool;
 use cabby_core::{log_debug, log_error, log_info, log_warn};
 
@@ -475,6 +475,8 @@ pub struct Node {
     clock: Arc<dyn Clock>,
     hub: Hub,
     broker: RwLock<Arc<dyn Broker>>,
+    /// The pub/sub subscriber, asked which streams it cannot carry (D-178).
+    subscriber: RwLock<Option<Arc<dyn PubSubSubscriber>>>,
     controller: RwLock<Arc<dyn Controller>>,
     disconnector: RwLock<Option<Arc<dyn Disconnector>>>,
     lifecycle: Mutex<Lifecycle>,
@@ -539,6 +541,7 @@ impl Node {
             clock,
             hub,
             broker: RwLock::new(Arc::new(UnsetBroker)),
+            subscriber: RwLock::new(None),
             controller: RwLock::new(controller),
             disconnector: RwLock::new(None),
             lifecycle: Mutex::new(Lifecycle::default()),
@@ -794,6 +797,11 @@ impl Node {
 
     pub fn set_broker(&self, b: Arc<dyn Broker>) {
         replace(&self.broker, b);
+    }
+
+    /// The pub/sub subscriber whose refused streams reject subscriptions (D-178).
+    pub fn set_subscriber(&self, s: Arc<dyn PubSubSubscriber>) {
+        replace(&self.subscriber, Some(s));
     }
 
     /// Replaces the controller (upstream tests assign the unexported `controller` field).
@@ -1344,6 +1352,7 @@ impl Node {
                 self.controller().subscribe(&s.get_id(), Some(&env), &env.identifiers, id)
             })
         };
+        let result = result.map(|res| self.reject_refused_streams(s, id, res));
 
         if s.is_closed() {
             log_debug!(s.logger(), "skip subscribe result: closed");
@@ -1404,6 +1413,31 @@ impl Node {
         }
 
         Ok(result)
+    }
+
+    /// A successful subscription as a rejection when the pub/sub subscriber
+    /// cannot carry one of its streams (D-178): the client is told, rather than
+    /// confirmed on a stream that gets no broadcasts. What the application
+    /// answered for the connection (its state, broadcasts) still applies.
+    fn reject_refused_streams(&self, s: &Session, id: &str, res: CommandResult) -> CommandResult {
+        if res.status != Status::Success || res.streams.is_empty() {
+            return res;
+        }
+        let Some(subscriber) = read(&self.subscriber) else { return res };
+        let Some((stream, reason)) =
+            res.streams.iter().find_map(|stream| subscriber.stream_refusal(stream).map(|reason| (stream, reason)))
+        else {
+            return res;
+        };
+        log_error!(s.logger(), "failed to subscribe", "stream" => stream.as_str(), "error" => reason);
+        CommandResult {
+            status: Status::Failure,
+            transmissions: vec![rejection_message(id)],
+            streams: Vec::new(),
+            istate: None,
+            presence: None,
+            ..res
+        }
     }
 
     /// Reserves `$pusher` for the Pusher endpoint: once called (when
@@ -2621,6 +2655,52 @@ mod tests {
             StreamMessage { stream: "b".into(), data: "\"x\"".into(), ..Default::default() },
         ];
         assert_eq!("[[stream=a data=1] [stream=b data=\"x\"]]", batch_log_value(&batch).to_string());
+    }
+
+    /// Pins D-178: a subscription that would stream from a stream the pub/sub
+    /// subscriber cannot carry is rejected, as the application rejects one;
+    /// the NATS subscriber refuses subject patterns, reserved subjects and the
+    /// subjects of the internal channel and of the NATS broadcaster. Other
+    /// streams are confirmed.
+    #[test]
+    fn deviation_d178_streams_pubsub_cannot_carry_reject_the_subscription() {
+        let f = super::super::test_support::Fixture::new();
+        let config = crate::pubsub::NatsConfig::new();
+        let nats = crate::pubsub::NatsSubscriber::new(f.node.weak(), &config).unwrap().with_broadcast_channel("bcast");
+        f.node.set_subscriber(Arc::new(nats));
+        let s = f.session("s1");
+        let subscribe = |stream: &str| {
+            // Active at once: the subscription does not wait for pub/sub (D-105).
+            f.pubsub.deliver(stream);
+            let msg = Message { command: "subscribe".into(), identifier: stream.to_owned(), ..Default::default() };
+            f.node.subscribe(&s, &msg).unwrap().expect("a result")
+        };
+
+        let refused = ["chat.>", "$JS.API.INFO", config.channel.as_str(), "bcast"];
+        for stream in refused {
+            let res = subscribe(stream);
+            assert_eq!(Status::Failure, res.status, "{stream}");
+            assert_eq!(vec![rejection_message(stream)], res.transmissions, "{stream}");
+            assert!(!s.subscriptions().has_channel(stream), "{stream}");
+            assert_eq!(0, f.pubsub.subscribe_calls(stream), "{stream}");
+        }
+        // The default broadcaster subject is a stream like any other when the
+        // broadcaster reads another one.
+        let confirmed = ["chat.1", crate::broadcast::DEFAULT_NATS_CHANNEL];
+        for stream in confirmed {
+            assert_eq!(Status::Success, subscribe(stream).status, "{stream}");
+            assert_eq!(1, f.pubsub.subscribe_calls(stream), "{stream}");
+        }
+
+        let frames: Vec<String> = refused
+            .iter()
+            .map(|id| format!("reject_subscription:{id}"))
+            .chain(confirmed.iter().map(|id| format!("confirm_subscription:{id}")))
+            .collect();
+        let conn = f.conn("s1");
+        // Frames are written on the session's own thread.
+        conn.wait_frames(frames.len());
+        assert_eq!(frames, conn.frames());
     }
 
     #[test]

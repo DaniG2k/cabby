@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 414
+      "cases": 415
     },
     "translation": {
       "reviewed": 919,
@@ -28246,8 +28246,8 @@
       "links": [
         "ef995afb:broker/nats_test.go#TestNATSBroker_Sessions"
       ],
-      "reference_status": "not_observable",
-      "rust_status": "pass"
+      "reference_status": "unverified",
+      "rust_status": "pending"
     },
     {
       "rust_case": "broker::redis_test::a_failover_rotates_the_stream_epoch",
@@ -28273,8 +28273,8 @@
       "links": [
         "ef995afb:broker/nats_test.go#TestNATSBroker_Sessions"
       ],
-      "reference_status": "not_observable",
-      "rust_status": "pass"
+      "reference_status": "unverified",
+      "rust_status": "pending"
     },
     {
       "rust_case": "broker::redis_test::a_lost_stream_state_gets_a_new_epoch",
@@ -28884,6 +28884,15 @@
         "ef995afb:api/publish_test.go#TestPublishHandler/Rejects_non-POST_requests"
       ],
       "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::brokers::deviation_d178_nats_rejects_streams_it_cannot_carry",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/nats_test.go#TestNATSCommon/Subscribe_-_Broadcast"
+      ],
+      "reference_status": "unverified",
       "rust_status": "pass"
     },
     {

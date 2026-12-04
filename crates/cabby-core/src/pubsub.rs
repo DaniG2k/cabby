@@ -92,6 +92,13 @@ pub trait Subscriber: Send + Sync {
     fn subscribe(&self, stream: &str);
     fn unsubscribe(&self, stream: &str);
     fn is_multi_node(&self) -> bool;
+
+    /// Why this subscriber cannot carry `stream`, if it cannot: the node
+    /// rejects subscriptions that would stream from it. `None` (the
+    /// default): every stream can be carried.
+    fn stream_refusal(&self, _stream: &str) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Single-node subscriber used with legacy broadcasters (upstream

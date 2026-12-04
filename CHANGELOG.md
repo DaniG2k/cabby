@@ -97,6 +97,12 @@ Differences from the AnyCable Go server are listed by ID in
   in error texts and logs. A URL with an `@` before a later one with an `@` and no scheme
   (`redis://u:p@s,s@host`) is shown as its scheme only, and the later one from its last `@`
   (D-093).
+- NATS pub/sub: a subscription to a stream that NATS pub/sub cannot carry (a subject pattern
+  such as `chat.>`, a subject NATS reserves) is now rejected instead of confirmed without
+  broadcasts; Pusher, SSE and Durable Streams clients get their usual rejection. Streams named
+  like the internal channel or the NATS broadcaster's subject (`--nats_channel`) are refused
+  too, so a broadcast published on that subject no longer reaches its stream's subscribers
+  twice (D-178).
 
 ## [0.6.2] - 2026-12-03
 

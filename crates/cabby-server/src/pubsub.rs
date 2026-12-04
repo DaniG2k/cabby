@@ -340,11 +340,11 @@ fn refused_subject(stream: &str) -> Option<&'static str> {
 }
 
 /// NATS subscriber (upstream `pubsub.NATSSubscriber`): streams are NATS
-/// subjects, remote commands go to the internal channel subject, which stays
-/// subscribed when a stream of its name loses its last subscriber. A stream
-/// whose name is not used as a subject ([`refused_subject`]) is neither
-/// subscribed to (logged as an error) nor published on (logged at debug
-/// level).
+/// subjects, remote commands go to the internal channel subject. A stream it
+/// cannot carry ([`NatsSubscriber::refusal`]: a name not used as a subject,
+/// or the subject of the internal channel or of the NATS broadcaster) is
+/// neither subscribed to (logged as an error) nor published on (logged at
+/// debug level), and the node rejects subscriptions that stream from it.
 ///
 /// Calls before `start` (and after `shutdown`) are ignored; upstream requires
 /// `Start` first.
@@ -352,6 +352,8 @@ pub struct NatsSubscriber {
     /// The node, through the catch-up (D-146).
     catch_up: Arc<CatchUp>,
     config: NatsConfig,
+    /// The subject the NATS broadcaster reads (`--nats_channel`).
+    broadcast_channel: String,
     conn: std::sync::Mutex<Option<Arc<Connection>>>,
     log: Logger,
 }
@@ -363,8 +365,30 @@ impl NatsSubscriber {
         Ok(Self {
             catch_up: CatchUp::new(node, log.clone()),
             config: config.clone(),
+            broadcast_channel: crate::broadcast::DEFAULT_NATS_CHANNEL.to_owned(),
             conn: std::sync::Mutex::new(None),
             log,
+        })
+    }
+
+    /// The subject the NATS broadcaster reads, when it is not the default.
+    pub fn with_broadcast_channel(self, channel: &str) -> Self {
+        Self { broadcast_channel: channel.to_owned(), ..self }
+    }
+
+    /// Why `stream` is not carried, if it is not: its name is not used as a
+    /// subject ([`refused_subject`]), or it names the subject of the internal
+    /// channel or of the NATS broadcaster, where every message is a remote
+    /// command or a broadcast to any stream.
+    fn refusal(&self, stream: &str) -> Option<&'static str> {
+        refused_subject(stream).or_else(|| {
+            if stream == self.config.channel {
+                Some("the internal channel's subject carries remote commands")
+            } else if stream == self.broadcast_channel {
+                Some("the NATS broadcaster's subject carries broadcasts to every stream")
+            } else {
+                None
+            }
         })
     }
 
@@ -412,7 +436,7 @@ impl Subscriber for NatsSubscriber {
     }
 
     fn broadcast(&self, msg: &StreamMessage) {
-        if let Some(reason) = refused_subject(&msg.stream) {
+        if let Some(reason) = self.refusal(&msg.stream) {
             log_debug!(self.log, "failed to publish message", "channel" => &msg.stream, "error" => reason);
             return;
         }
@@ -425,7 +449,7 @@ impl Subscriber for NatsSubscriber {
 
     fn subscribe(&self, stream: &str) {
         if let Some(c) = self.conn() {
-            if let Some(reason) = refused_subject(stream) {
+            if let Some(reason) = self.refusal(stream) {
                 log_error!(self.log, "failed to subscribe", "stream" => stream, "error" => reason);
                 return;
             }
@@ -436,17 +460,21 @@ impl Subscriber for NatsSubscriber {
 
     fn unsubscribe(&self, stream: &str) {
         if let Some(c) = self.conn() {
-            // A stream named like the internal channel shares its subject: the
-            // subject stays subscribed for the remote commands it carries.
-            if stream != self.config.channel {
+            // A stream not carried was not subscribed to (the internal
+            // channel's subject stays subscribed for the remote commands).
+            if self.refusal(stream).is_none() {
                 c.unsubscribe(stream);
+                self.catch_up.unsubscribed(stream);
             }
-            self.catch_up.unsubscribed(stream);
         }
     }
 
     fn is_multi_node(&self) -> bool {
         true
+    }
+
+    fn stream_refusal(&self, stream: &str) -> Option<&'static str> {
+        self.refusal(stream)
     }
 }
 
@@ -730,7 +758,8 @@ mod stream_name_tests {
         s.shutdown().unwrap();
     }
 
-    /// Nor is anything published on such a subject, a whisper included.
+    /// Nor is anything published on such a subject, a whisper included, or on
+    /// the subjects of the internal channel and the NATS broadcaster.
     #[test]
     fn nats_does_not_publish_on_wildcard_or_reserved_subjects() {
         let Some(server) = NatsServer::start() else { return };
@@ -750,7 +779,8 @@ mod stream_name_tests {
         server.subjects_with(">");
 
         let (s, _) = nats_subscriber(&server.url);
-        for name in WILDCARD_NAMES.into_iter().chain(RESERVED_NAMES) {
+        let channels = [INTERNAL_CHANNEL, crate::broadcast::DEFAULT_NATS_CHANNEL];
+        for name in WILDCARD_NAMES.into_iter().chain(RESERVED_NAMES).chain(channels) {
             s.broadcast(&message(name, "1"));
             s.broadcast(&whisper(name, "2"));
         }
@@ -758,6 +788,64 @@ mod stream_name_tests {
         assert_eq!(Ok("chat".to_owned()), seen.recv_timeout(Duration::from_secs(10)));
         s.shutdown().unwrap();
         observer.close();
+    }
+
+    /// The NATS subscriber carries no stream named like the internal channel
+    /// or the NATS broadcaster's subject (the default one, or the one set),
+    /// nor one whose name is not used as a subject.
+    #[test]
+    fn nats_refuses_the_internal_and_broadcaster_channels() {
+        let (node, _) = recorder();
+        let s = NatsSubscriber::new(node.clone(), &NatsConfig::new()).unwrap();
+        let internal = Some("the internal channel's subject carries remote commands");
+        let broadcaster = Some("the NATS broadcaster's subject carries broadcasts to every stream");
+        assert_eq!(internal, s.stream_refusal(INTERNAL_CHANNEL));
+        assert_eq!(broadcaster, s.stream_refusal(crate::broadcast::DEFAULT_NATS_CHANNEL));
+        for name in WILDCARD_NAMES.into_iter().chain(RESERVED_NAMES) {
+            assert_eq!(super::refused_subject(name), s.stream_refusal(name), "{name}");
+        }
+        assert_eq!(None, s.stream_refusal("chat"));
+
+        let config = NatsConfig { channel: "commands".into(), ..NatsConfig::new() };
+        let s = NatsSubscriber::new(node, &config).unwrap().with_broadcast_channel("broadcasts");
+        assert_eq!(internal, s.stream_refusal("commands"));
+        assert_eq!(broadcaster, s.stream_refusal("broadcasts"));
+        for name in [INTERNAL_CHANNEL, crate::broadcast::DEFAULT_NATS_CHANNEL] {
+            assert_eq!(None, s.stream_refusal(name), "{name}");
+        }
+    }
+
+    /// A stream named like the NATS broadcaster's subject is not subscribed
+    /// to: the broadcasts published there do not reach the node through the
+    /// subscriber (the broadcaster hands them over), so a subscriber of their
+    /// stream gets each once.
+    #[test]
+    fn nats_does_not_hand_broadcaster_payloads_to_the_node() {
+        let Some(server) = NatsServer::start() else { return };
+        let (s, rx) = nats_subscriber(&server.url);
+        let broadcaster = crate::broadcast::DEFAULT_NATS_CHANNEL;
+        s.subscribe(broadcaster);
+        s.subscribe(INTERNAL_CHANNEL);
+        s.subscribe("chat");
+        let subjects = server.subjects_with("chat");
+        assert_eq!(1, subjects.iter().filter(|s| *s == INTERNAL_CHANNEL).count(), "{subjects:?}");
+        assert!(!subjects.iter().any(|s| s == broadcaster), "{subjects:?}");
+
+        let publisher = cabby_core::nats::client::Connection::open(
+            &nats_client_config(&server.url),
+            "cabby-test-publisher",
+            cabby_core::logger::Logger::root(),
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+        publisher.publish(broadcaster, br#"{"stream":"chat","data":"legacy"}"#.to_vec()).unwrap();
+        s.broadcast(&message("chat", "after"));
+        assert_eq!(Ok(Got::Message("chat".into(), "after".into())), rx.recv_timeout(Duration::from_secs(10)));
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "the node got another message");
+        s.unsubscribe(INTERNAL_CHANNEL);
+        s.shutdown().unwrap();
+        publisher.close();
     }
 
     /// Stream names with dots, and with `*` or `>` inside a token (not a

@@ -65,11 +65,13 @@ With NATS pub/sub, a stream's name is its NATS subject, and dots are fine (`chat
 NATS would take as a pattern, `*` or `>` as a whole dot-separated token (`chat.>`, `*.updates`), is
 not used, and neither is one that starts with `$` (the subjects NATS reserves: JetStream's API,
 key-value buckets, the system account) or with `_ac_` (the NATS broker's stream history), nor one
-that is no subject at all (a blank, an empty token: `a..b`, `a.`): a subscription to such a stream
-is logged, `ERR failed to subscribe` with the reason, its clients get no broadcasts, and broadcasts
-to it are not published (deviation D-178). Inside a token, `*` and `>` are ordinary characters
-(`a*`, `b>`). The internal channel (`__anycable_internal__`) stays subscribed whatever streams
-clients use (deviation D-177). A publication NATS refuses (larger than the server's
+that is no subject at all (a blank, an empty token: `a..b`, `a.`), nor the subject of the internal
+channel (`__anycable_internal__`) or of the NATS broadcaster (`--nats_channel`, `__anycable__` by
+default): a subscription to such a stream is rejected (`reject_subscription`; Pusher, SSE and
+Durable Streams clients get their usual rejection) and logged, `ERR failed to subscribe` with the
+reason, and broadcasts to it are not published (deviation D-178). Inside a token, `*` and `>` are
+ordinary characters (`a*`, `b>`). The internal channel stays subscribed whatever streams clients
+use (deviation D-177). A publication NATS refuses (larger than the server's
 `max_payload`, 1 MB by default) is logged, `ERR failed to publish message` with the error.
 
 The NATS broker keeps a stream's history in the JetStream stream `_ac_<stream>`, and JetStream

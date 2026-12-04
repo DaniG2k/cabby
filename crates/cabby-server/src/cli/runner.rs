@@ -698,7 +698,9 @@ impl Runner {
                         crate::pubsub::RedisSubscriber::new(handler, &c.redis_pubsub).map_err(|e| CliError(e.0))?,
                     ),
                     "nats" => Arc::new(
-                        crate::pubsub::NatsSubscriber::new(handler, &c.nats_pubsub).map_err(|e| CliError(e.0))?,
+                        crate::pubsub::NatsSubscriber::new(handler, &c.nats_pubsub)
+                            .map_err(|e| CliError(e.0))?
+                            .with_broadcast_channel(&c.nats_broadcast.channel),
                     ),
                     // Cabby only (D-070).
                     "postgres" => Arc::new(
@@ -711,6 +713,7 @@ impl Runner {
                     ),
                     other => return Err(illegal_argument(&format!("Unsupported subscriber adapter: {other}"))),
                 };
+                node.set_subscriber(inner.clone());
                 let redis =
                     (c.pubsub_adapter == "redis").then(|| crate::redis::or_defaults(c.redis_pubsub.redis.as_ref()));
                 let core = Arc::new(CoreSubscriber { inner, events: self.events.clone() });

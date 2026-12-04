@@ -317,6 +317,64 @@ fn nats_server_exits_once_its_reconnect_attempts_run_out() {
     }
 }
 
+/// The data of the broadcasts the client receives until one is `last`, and
+/// for 300 ms after it.
+fn messages_until(c: &mut CableClient, last: &str, within: Duration) -> Vec<String> {
+    let mut deadline = Instant::now() + within;
+    let mut got = Vec::new();
+    while Instant::now() < deadline {
+        match c.receive_within(Duration::from_millis(100)) {
+            Ok(m) => {
+                let Some(text) = m["message"].as_str() else { continue };
+                if text == last {
+                    deadline = deadline.min(Instant::now() + Duration::from_millis(300));
+                }
+                got.push(text.to_owned());
+            }
+            Err(ClientError::Timeout) => {}
+            Err(e) => panic!("client error while waiting for delivery: {e}"),
+        }
+    }
+    got
+}
+
+/// regression-for: pubsub/nats_test.go#TestNATSCommon/Subscribe_-_Broadcast
+/// note: Deviation D-178: a public server with NATS pub/sub and the NATS broadcaster on a subject of its own. A `$pubsub` subscription to a stream named like that subject, like the internal channel, or that NATS takes as a pattern is rejected (`reject_subscription`). A broadcast published on the broadcaster's subject reaches a subscriber of its stream once.
+#[test]
+fn deviation_d178_nats_rejects_streams_it_cannot_carry() {
+    if backend() == Backend::Go {
+        unimplemented!("not_observable: D-178 is Cabby-only");
+    }
+    let nats = services::nats();
+    let channel = services::unique("d178bcast");
+    let sut = Sut::start(&[
+        "--public",
+        "--broadcast_adapter=http,nats",
+        "--pubsub=nats",
+        &format!("--nats_servers={}", nats.url),
+        &format!("--nats_channel={channel}"),
+    ]);
+    let mut c = connect(&sut);
+    let pattern = format!("{channel}.>");
+    for refused in [channel.as_str(), "__anycable_internal__", pattern.as_str()] {
+        c.send(&json!({"command": "subscribe", "identifier": identifier(refused)}));
+        let reply = c.receive().expect("rejection");
+        assert_eq!(Some("reject_subscription"), reply["type"].as_str(), "{refused}: unexpected reply {reply}");
+    }
+
+    let stream = services::unique("d178stream");
+    subscribe(&mut c, &stream);
+    assert!(delivered_within(&sut, &mut c, &stream, "warm", Duration::from_secs(15)), "no delivery");
+    let target = cabby_testkit::publish::Target::Nats { addr: nats.addr, subject: channel.clone() };
+    target.publish(&json!({"stream": stream, "data": "legacy"}).to_string()).expect("publish on NATS");
+    assert!(received_within(&mut c, "legacy", Duration::from_secs(10)), "the broadcaster's message did not arrive");
+    assert_eq!(Some(201), broadcast(&sut, &stream, "after", Duration::from_secs(5)));
+    // Late copies of the warm-up broadcast aside.
+    let got: Vec<String> =
+        messages_until(&mut c, "after", Duration::from_secs(10)).into_iter().filter(|m| m != "warm").collect();
+    assert_eq!(vec!["after".to_owned()], got, "SUT output:\n{}", sut.process.output());
+}
+
 /// Subscribes to `n` streams, broadcasts to each concurrently and returns the
 /// streams whose broadcast never arrived.
 fn missing_cluster_deliveries(sut: &Sut, prefix: &str, n: usize) -> Vec<String> {
