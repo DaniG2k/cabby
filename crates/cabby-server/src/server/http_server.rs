@@ -28,7 +28,9 @@
 //!   header count limit (see `MAX_HEADERS`). A connection whose request head
 //!   took more than [`LARGE_HEAD_BYTES`] to read is closed after its response,
 //!   so that hyper's read buffer, which keeps the size the head needed, does
-//!   not stay that large on an idle keep-alive connection.
+//!   not stay that large on an idle keep-alive connection. Reads that may
+//!   hold a head take at most a quarter of that, so the count stays close to
+//!   the head's own size.
 //! * **Routing.** Exact paths, plus `prefix/*` patterns (chi's wildcard). The route
 //!   table is copy-on-write behind an `ArcSwap`: registering takes a lock,
 //!   dispatching a request is a lock-free load. Unknown paths get Go's
@@ -68,7 +70,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
@@ -889,12 +891,20 @@ where
     let service = service_fn(move |mut req: Request| {
         state.phase.store(PHASE_REQUEST, Ordering::Release);
         // What hyper still holds after this head came in the last read: the
-        // next head's count starts from that read, so each head is charged
-        // its own reads and at most one earlier read.
+        // next head's count starts from that read. With reads of at most
+        // `HEAD_READ_BYTES`, a head is charged its size plus less than two
+        // such reads (behind a `Content-Length` body over 64 KiB, plus that
+        // body's last read).
         let large_head =
             state.head_bytes.swap(state.last_read.load(Ordering::Relaxed), Ordering::Relaxed) > LARGE_HEAD_BYTES;
         req.extensions_mut().insert(info);
         let bodyless = hyper::body::Body::is_end_stream(req.body());
+        // A body of unknown size (chunked), or one no larger than a large
+        // head, is read in short reads too: a head that follows it is then
+        // charged little of it.
+        let short_body =
+            hyper::body::Body::size_hint(req.body()).upper().is_none_or(|len| len <= LARGE_HEAD_BYTES as u64);
+        state.short_reads.store(short_body, Ordering::Relaxed);
         req.extensions_mut().insert(ClientClosed(state.next_request(bodyless)));
         req.extensions_mut().insert(AbortConnection(state.abort.clone()));
         #[cfg(test)]
@@ -970,6 +980,9 @@ const PHASE_UPGRADED: u8 = 3;
 /// `bufr.Peek(4)`).
 const HEAD_START_BYTES: usize = 4;
 
+/// The most one read takes when it may hold the start of a request head.
+const HEAD_READ_BYTES: u64 = (LARGE_HEAD_BYTES / 4) as u64;
+
 /// What a connection's reader shares with its requests.
 struct ConnState {
     phase: AtomicU8,
@@ -983,6 +996,10 @@ struct ConnState {
     head_bytes: AtomicUsize,
     /// The size of the last read that returned bytes.
     last_read: AtomicUsize,
+    /// Reads while the current request is served take at most
+    /// [`HEAD_READ_BYTES`]: its body is absent, chunked or no larger than
+    /// [`LARGE_HEAD_BYTES`].
+    short_reads: AtomicBool,
     /// Cancelled when the client closes its side or the connection fails
     /// while the current request is served (Go cancels the request context
     /// when its background read sees EOF).
@@ -1002,6 +1019,7 @@ impl Default for ConnState {
             phase: AtomicU8::new(PHASE_HEAD),
             head_bytes: AtomicUsize::new(0),
             last_read: AtomicUsize::new(0),
+            short_reads: AtomicBool::new(true),
             closed: Mutex::new(CancellationToken::new()),
             hide_eof: AtomicBool::new(false),
             reader: Mutex::new(None),
@@ -1198,7 +1216,19 @@ impl<I: AsyncRead + Unpin> AsyncRead for HeaderTimeout<I> {
             this.conn.head_bytes.store(0, Ordering::Relaxed);
         }
         let before = buf.filled().len();
-        let r = Pin::new(&mut this.io).poll_read(cx, buf);
+        // A read that may hold the start of a head takes at most
+        // `HEAD_READ_BYTES`; a `Content-Length` body over 64 KiB and an
+        // upgraded stream are read in full-size reads.
+        let short = match phase {
+            PHASE_HEAD | PHASE_IDLE => true,
+            PHASE_REQUEST => this.conn.short_reads.load(Ordering::Relaxed),
+            _ => false,
+        };
+        let r = if short {
+            Pin::new(&mut (&mut this.io).take(HEAD_READ_BYTES)).poll_read(cx, buf)
+        } else {
+            Pin::new(&mut this.io).poll_read(cx, buf)
+        };
         let eof = matches!(r, Poll::Ready(Ok(()))) && buf.remaining() > 0 && buf.filled().len() == before;
         if eof || matches!(r, Poll::Ready(Err(_))) {
             this.conn.client_closed();

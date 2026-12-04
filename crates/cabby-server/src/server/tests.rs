@@ -2018,15 +2018,20 @@ fn deviation_d160_a_few_bytes_read_with_a_request_start_the_header_timeout() {
     });
 }
 
-/// Writes `count` pipelined `GET /health` requests of `len` bytes each, in
-/// writes of `piece` bytes `gap` apart (not aligned with the requests), and
-/// reads the answers: how many were 200s, and whether one of them carried
-/// `Connection: close`.
-fn pipeline_of_small_heads(len: usize, count: usize, piece: usize, gap: Duration) -> (usize, bool) {
-    let server = server_with_idle_timeout(None);
-    let mut stream = connect(start(&server));
+/// A `GET /health` of `len` bytes.
+fn get_of_len(len: usize) -> String {
     let pad = len - "GET /health HTTP/1.1\r\nHost: x\r\nX-P: \r\n\r\n".len();
-    let requests = format!("GET /health HTTP/1.1\r\nHost: x\r\nX-P: {}\r\n\r\n", "a".repeat(pad)).repeat(count);
+    format!("GET /health HTTP/1.1\r\nHost: x\r\nX-P: {}\r\n\r\n", "a".repeat(pad))
+}
+
+/// Writes `count` copies of `request` pipelined, in writes of `piece` bytes
+/// `gap` apart (not aligned with the requests), to a [`pipelining_server`],
+/// and reads the answers: how many were 200s, and whether one of them
+/// carried `Connection: close`.
+fn pipeline(request: &str, count: usize, piece: usize, gap: Duration) -> (usize, bool) {
+    let (server, _) = pipelining_server(None, Duration::ZERO);
+    let mut stream = connect(start(&server));
+    let requests = request.repeat(count);
     let mut writer = stream.try_clone().unwrap();
     let sender = std::thread::spawn(move || {
         for part in requests.as_bytes().chunks(piece) {
@@ -2049,13 +2054,42 @@ fn pipeline_of_small_heads(len: usize, count: usize, piece: usize, gap: Duration
     (text.matches("HTTP/1.1 200").count(), text.contains("Connection: close"))
 }
 
-/// D-150: pipelined small heads that add up past 64 KiB, in reads that do
-/// not end where requests do, keep the connection: about 80 KB written at
-/// once, and about 100 KB in writes of 1000 bytes.
+/// D-150: pipelined requests with small heads that add up past 64 KiB, in
+/// reads that do not end where requests do, are all answered and keep the
+/// connection: `GET`s of 41 B written at once, 110 KB to 1 MB of them, 1 MB
+/// of 500 B `GET`s, 100 KB of 337 B `GET`s in writes of 1000 B, and 1 MB of
+/// `POST`s with 2000 B bodies.
 #[test]
 fn deviation_d150_pipelined_small_heads_adding_up_past_the_limit_keep_the_connection() {
-    each_in_parallel([(41, 2000, usize::MAX, Duration::ZERO), (337, 296, 1000, Duration::from_millis(2))], |case| {
-        let (len, count, piece, gap) = case;
-        assert_eq!((count, false), pipeline_of_small_heads(len, count, piece, gap), "{case:?}");
+    const AT_ONCE: (usize, Duration) = (usize::MAX, Duration::ZERO);
+    let gets = [(41, 110_000, AT_ONCE), (41, 100_000, AT_ONCE), (41, 150_000, AT_ONCE), (41, 400_000, AT_ONCE)]
+        .into_iter()
+        .chain([(41, 1_000_000, AT_ONCE), (500, 1_000_000, AT_ONCE), (337, 100_000, (1000, Duration::from_millis(2)))])
+        .map(|(len, total, (piece, gap))| (get_of_len(len), total / len, piece, gap));
+    let posts = std::iter::once(post("/echo", &"b".repeat(2000), false)).map(|p| {
+        let count = 1_000_000 / p.len();
+        (p, count, AT_ONCE.0, AT_ONCE.1)
+    });
+    each_in_parallel(gets.chain(posts), |(request, count, piece, gap)| {
+        let case = format!("{count} x {} B", request.len());
+        assert_eq!((count, false), pipeline(&request, count, piece, gap), "{case}");
+    });
+}
+
+/// D-150: large uploads one after another on a connection (`Content-Length`
+/// bodies of 256 KB and 1 MB, read whole by the handler) get no
+/// `Connection: close`.
+#[test]
+fn deviation_d150_sequential_large_uploads_keep_the_connection() {
+    each_in_parallel([256_000, 1_000_000], |len| {
+        let (server, _) = pipelining_server(None, Duration::ZERO);
+        let mut stream = connect(start(&server));
+        let request = post("/echo", &"b".repeat(len), false);
+        for i in 0..3 {
+            stream.write_all(request.as_bytes()).unwrap();
+            let resp = read_response(&mut stream);
+            assert_eq!((200, None), (resp.status, resp.header("connection")), "upload {i} of {len} B");
+        }
+        server.shutdown();
     });
 }

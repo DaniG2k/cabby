@@ -132,15 +132,21 @@ Differences from the AnyCable Go server are listed by ID in
   the same packets, or while it was served gets the 5 s header timeout from the previous
 - HTTP server: a pipelined request head whose first bytes came in the same socket read as the
   previous request (on TLS listeners, the same read of decrypted data), or while it was served,
-  gets the 5 s header timeout from the previous response, so a client that stops in the middle of that head is closed after 5 s without a
-  response; before, the connection counted as idle and stayed open up to `idle_timeout` (620 s
-  by default), or indefinitely with it off. A completed request with no bytes after it keeps the
-  usual keep-alive behaviour, and the time spent serving a slow response does not count toward
-  the next request's 5 s. Bytes in the same socket read as the end of a request count toward the
-  4 that start the timeout (1 to 3 such bytes start it, D-160), and toward the 64 KiB above which
-  the next request's head closes the connection after its response (D-150); of the reads before
-  a head, only the last one counts, so a burst of small pipelined requests keeps the connection
-  unless two successive reads together exceed 64 KiB.
+  gets the 5 s header timeout from the previous response, so a client that stops in the middle
+  of that head is closed after 5 s without a response; before, the connection counted as idle
+  and stayed open up to `idle_timeout` (620 s by default), or indefinitely with it off. A
+  completed request with no bytes after it keeps the usual keep-alive behaviour, and the time
+  spent serving a slow response does not count toward the next request's 5 s. Bytes in the same
+  socket read as the end of a request count toward the 4 that start the timeout (1 to 3 such
+  bytes start it, D-160).
+- HTTP server: the 64 KiB above which a request head closes the connection after its response
+  (D-150) now counts the bytes read with the end of the previous request too. While a head can
+  arrive, the server reads at most 16 KiB at a time, so a head is charged its own size plus less
+  than 32 KiB: heads of up to 32 KiB keep the connection, heads over 64 KiB close it, and between
+  those the result can depend on where the socket reads end. A request pipelined directly behind
+  a `Content-Length` body over 64 KiB is also charged that body's last read. Pipelined requests
+  with small heads keep the connection however many there are, and repeated large uploads no
+  longer get `Connection: close`.
 
 ## [0.6.2] - 2026-12-03
 
