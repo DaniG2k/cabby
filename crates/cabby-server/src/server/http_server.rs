@@ -1719,11 +1719,12 @@ mod tests {
         assert!(lines.take().is_empty());
     }
 
-    /// `0.0.0.0` and an empty host do not start while another socket listens
-    /// on the port's IPv4 side (`0.0.0.0` or `127.0.0.1`), which would get
-    /// the IPv4 clients: on macOS the IPv6 wildcard address binds then.
+    /// Pins D-197: `0.0.0.0` and an empty host do not start while another
+    /// socket listens on the port's IPv4 side (`0.0.0.0` or `127.0.0.1`),
+    /// which would get the IPv4 clients: on macOS the IPv6 wildcard address
+    /// binds then.
     #[test]
-    fn the_ipv4_wildcard_does_not_share_a_port_in_use_on_ipv4() {
+    fn deviation_d197_the_ipv4_wildcard_does_not_share_a_port_in_use_on_ipv4() {
         for other in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST] {
             let other = std::net::TcpListener::bind((other, 0)).unwrap();
             let port = other.local_addr().unwrap().port().to_string();
