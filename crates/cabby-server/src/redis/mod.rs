@@ -546,6 +546,11 @@ impl ChannelPrefix {
         if self.0.is_empty() { name.into() } else { format!("{}{name}", self.0).into() }
     }
 
+    /// The name whose channel is `channel`, if there is one.
+    pub(crate) fn name_of<'a>(&self, channel: &'a str) -> Option<&'a str> {
+        channel.strip_prefix(&self.0)
+    }
+
     /// The name whose channel is `channel`.
     pub(crate) fn name<'a>(&self, channel: &'a str) -> &'a str {
         channel.strip_prefix(&self.0).unwrap_or(channel)

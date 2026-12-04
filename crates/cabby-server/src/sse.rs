@@ -1382,6 +1382,39 @@ mod tests {
         }
     }
 
+    /// The endpoint mounted at `/events` on a started server, for a node whose
+    /// application confirms subscriptions to stream `s1` ([`App`]); `prepare`
+    /// runs on the node before it starts.
+    fn served(prepare: impl FnOnce(&Arc<Node>)) -> (Arc<Node>, Arc<server::HttpServer>, std::net::SocketAddr) {
+        let node = Node::new(node::Config::new(), vec![node::NodeOption::Controller(Arc::new(App::new(true)))]);
+        let subscriber = Arc::new(node::LegacySubscriber::new(node.clone()));
+        node.set_broker(Arc::new(cabby_core::broker::Legacy::new(subscriber)));
+        prepare(&node);
+        node.start().unwrap();
+
+        let srv = server::HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+        srv.setup_handler("/events", handler(node.clone(), None, srv.shutdown_token(), None, &Config::new()));
+        srv.start().unwrap();
+        let addr = srv.local_addr().unwrap();
+        (node, srv, addr)
+    }
+
+    /// Pins D-178: a request whose stream the pub/sub cannot carry is answered
+    /// 400, as one whose subscription the application rejects.
+    #[test]
+    fn deviation_d178_a_stream_pubsub_cannot_carry_is_answered_400() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let (node, _srv, addr) = served(|node| crate::pubsub::refuse_stream(node, "s1"));
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(s, "GET /events?stream=s1 HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let mut status = String::new();
+        BufReader::new(s).read_line(&mut status).unwrap();
+        assert!(status.to_lowercase().starts_with("http/1.1 400"), "{status}");
+        assert_eq!(0, node.hub().streams_size());
+    }
+
     /// The mounted endpoint over a real socket: headers on an early 400, then a
     /// streamed response with protocol events, a broadcast, and cleanup when the
     /// client goes away.
@@ -1389,15 +1422,7 @@ mod tests {
     fn serves_on_the_http_server() {
         use std::io::{BufRead, BufReader, Write};
 
-        let node = Node::new(node::Config::new(), vec![node::NodeOption::Controller(Arc::new(App::new(true)))]);
-        let subscriber = Arc::new(node::LegacySubscriber::new(node.clone()));
-        node.set_broker(Arc::new(cabby_core::broker::Legacy::new(subscriber)));
-        node.start().unwrap();
-
-        let srv = server::HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
-        srv.setup_handler("/events", handler(node.clone(), None, srv.shutdown_token(), None, &Config::new()));
-        srv.start().unwrap();
-        let addr = srv.local_addr().unwrap();
+        let (node, srv, addr) = served(|_| {});
 
         let open = |target: &str| {
             let mut s = std::net::TcpStream::connect(addr).unwrap();

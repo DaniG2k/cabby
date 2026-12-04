@@ -694,12 +694,16 @@ impl Runner {
                 let c = &self.config;
                 let inner: Arc<dyn core_pubsub::Subscriber> = match c.pubsub_adapter.as_str() {
                     "" | "none" => Arc::new(core_pubsub::LegacySubscriber::new(handler)),
-                    "redis" => Arc::new(
+                    // The pub/subs that refuse streams: the node asks them
+                    // which (D-178, D-194).
+                    "redis" => refusing(
+                        node,
                         crate::pubsub::RedisSubscriber::new(handler, &c.redis_pubsub)
                             .map_err(|e| CliError(e.0))?
                             .with_broadcast_channel(&c.legacy_redis_broadcast.channel),
                     ),
-                    "nats" => Arc::new(
+                    "nats" => refusing(
+                        node,
                         crate::pubsub::NatsSubscriber::new(handler, &c.nats_pubsub)
                             .map_err(|e| CliError(e.0))?
                             .with_broadcast_channel(&c.nats_broadcast.channel),
@@ -715,7 +719,6 @@ impl Runner {
                     ),
                     other => return Err(illegal_argument(&format!("Unsupported subscriber adapter: {other}"))),
                 };
-                node.set_subscriber(inner.clone());
                 let redis =
                     (c.pubsub_adapter == "redis").then(|| crate::redis::or_defaults(c.redis_pubsub.redis.as_ref()));
                 let core = Arc::new(CoreSubscriber { inner, events: self.events.clone() });
@@ -1344,6 +1347,13 @@ fn check_pusher_secret(c: &Config) -> Result<(), CliError> {
         return Err(illegal_argument("Pusher requires a secret (--pusher_secret or --secret)"));
     }
     Ok(())
+}
+
+/// A subscriber that refuses streams, given to the node too.
+fn refusing<S: core_pubsub::Subscriber + 'static>(node: &Node, subscriber: S) -> Arc<dyn core_pubsub::Subscriber> {
+    let subscriber: Arc<dyn core_pubsub::Subscriber> = Arc::new(subscriber);
+    node.set_subscriber(subscriber.clone());
+    subscriber
 }
 
 #[cfg(test)]

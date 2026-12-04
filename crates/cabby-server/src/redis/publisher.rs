@@ -86,6 +86,18 @@ impl Publisher {
     }
 }
 
+#[cfg(test)]
+impl Publisher {
+    /// A publisher that hands its publications to the receiver instead of
+    /// sending them to Redis.
+    pub(crate) fn recording() -> (Self, Receiver<Publication>) {
+        let (tx, rx) = channel(QUEUE_CAPACITY);
+        let finished = Arc::new(Signal::default());
+        finished.set();
+        (Self { tx, drain: CancellationToken::new(), stop: CancellationToken::new(), finished }, rx)
+    }
+}
+
 impl Drop for Publisher {
     fn drop(&mut self) {
         self.stop.cancel();

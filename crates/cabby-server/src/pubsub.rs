@@ -114,7 +114,7 @@ impl NatsConfig {
 /// Streams map to Redis channels of the same name, under the channel prefix
 /// when one is set; the internal channel (prefixed too) carries remote
 /// commands. A stream whose channel is the internal channel or the legacy
-/// Redis broadcaster's ([`refused_channel`]) is neither subscribed to (logged
+/// Redis broadcaster's ([`RefusedStreams`]) is neither subscribed to (logged
 /// as an error) nor published on (logged at debug level), and the node
 /// rejects subscriptions that stream from it. Subscriptions are kept alive by
 /// [`crate::redis::subscription`] (heartbeat, resubscription after unsolicited
@@ -125,8 +125,7 @@ pub struct RedisSubscriber {
     catch_up: Arc<CatchUp>,
     /// The internal channel, prefixed.
     channel: String,
-    /// The channel the legacy Redis broadcaster reads (`--redis_channel`).
-    broadcast_channel: String,
+    refused: RefusedStreams,
     prefix: ChannelPrefix,
     redis: RedisClientConfig,
     spec: crate::redis::connect::ConnectSpec,
@@ -201,28 +200,26 @@ impl RedisSubscriber {
             prefix: prefix.clone(),
             catch_up: Some(catch_up.clone()),
         });
-        Ok(Self {
+        let refused = RefusedStreams { internal: config.channel.clone(), broadcaster: None };
+        let s = Self {
             catch_up,
             channel,
-            broadcast_channel: crate::broadcast::LEGACY_CHANNEL.to_owned(),
+            refused,
             prefix,
             redis,
             spec,
             subscriptions,
             publisher: std::sync::Mutex::new(None),
             log,
-        })
+        };
+        Ok(s.with_broadcast_channel(crate::broadcast::LEGACY_CHANNEL))
     }
 
-    /// The channel the legacy Redis broadcaster reads, when it is not the default.
+    /// The channel the legacy Redis broadcaster reads (`--redis_channel`,
+    /// not prefixed; the default one unless set).
     pub fn with_broadcast_channel(self, channel: &str) -> Self {
-        Self { broadcast_channel: channel.to_owned(), ..self }
-    }
-
-    /// Why the stream whose channel (prefixed) is `channel` is not carried,
-    /// if it is not ([`refused_channel`]).
-    fn refusal(&self, channel: &str) -> Option<&'static str> {
-        refused_channel(channel, &self.channel, &self.broadcast_channel)
+        let broadcaster = self.prefix.name_of(channel).map(str::to_owned);
+        Self { refused: RefusedStreams { broadcaster, ..self.refused }, ..self }
     }
 
     fn publish(&self, channel: &str, msg: Published<'_>, payload: Vec<u8>) {
@@ -272,11 +269,11 @@ impl Subscriber for RedisSubscriber {
     }
 
     fn broadcast(&self, msg: &StreamMessage) {
-        let channel = self.prefix.channel(&msg.stream);
-        if let Some(reason) = self.refusal(&channel) {
+        if let Some(reason) = self.stream_refusal(&msg.stream) {
             log_debug!(self.log, "failed to publish message", "channel" => &msg.stream, "error" => reason);
             return;
         }
+        let channel = self.prefix.channel(&msg.stream);
         cabby_core::pubsub::stream_publication(msg, |published, json| self.publish(&channel, published, json));
     }
 
@@ -285,23 +282,23 @@ impl Subscriber for RedisSubscriber {
     }
 
     fn subscribe(&self, stream: &str) {
-        let channel = self.prefix.channel(stream);
-        if let Some(reason) = self.refusal(&channel) {
+        if let Some(reason) = self.stream_refusal(stream) {
             log_error!(self.log, "failed to subscribe", "stream" => stream, "error" => reason);
             return;
         }
+        let channel = self.prefix.channel(stream);
         log_debug!(self.log, "subscribing", "channel" => channel.as_ref());
         self.catch_up.subscribed(stream);
         self.subscriptions.subscribe(&channel);
     }
 
     fn unsubscribe(&self, stream: &str) {
-        let channel = self.prefix.channel(stream);
         // A stream not carried was not subscribed to (the internal channel
         // stays subscribed for the remote commands).
-        if self.refusal(&channel).is_some() {
+        if self.stream_refusal(stream).is_some() {
             return;
         }
+        let channel = self.prefix.channel(stream);
         if self.subscriptions.unsubscribe(&channel) {
             log_debug!(self.log, "unsubscribing", "channel" => channel.as_ref());
             self.catch_up.unsubscribed(stream);
@@ -313,7 +310,7 @@ impl Subscriber for RedisSubscriber {
     }
 
     fn stream_refusal(&self, stream: &str) -> Option<&'static str> {
-        self.refusal(&self.prefix.channel(stream))
+        self.refused.refusal(stream)
     }
 }
 
@@ -337,17 +334,27 @@ impl cabby_core::broker::Broadcaster for RedisSubscriber {
     }
 }
 
-/// Why a stream whose Redis channel or NATS subject is `channel` is not
-/// carried, if it is the internal channel or the legacy broadcaster's: every
-/// message there is a remote command, or a broadcast to any stream that the
-/// broadcaster hands over already.
-fn refused_channel(channel: &str, internal: &str, broadcaster: &str) -> Option<&'static str> {
-    if channel == internal {
-        Some("the internal channel carries remote commands")
-    } else if channel == broadcaster {
-        Some("the broadcaster's channel carries broadcasts to every stream")
-    } else {
-        None
+/// The streams whose Redis channel or NATS subject is the internal channel or
+/// the legacy broadcaster's, which are not carried: every message there is a
+/// remote command, or a broadcast to any stream that the broadcaster hands
+/// over already. The broadcaster's is refused whether or not it is enabled.
+struct RefusedStreams {
+    internal: String,
+    /// `None` when no stream's channel is the broadcaster's (it lacks the
+    /// Redis channel prefix).
+    broadcaster: Option<String>,
+}
+
+impl RefusedStreams {
+    /// Why `stream` is not carried, if it is one of these.
+    fn refusal(&self, stream: &str) -> Option<&'static str> {
+        if stream == self.internal {
+            Some("the internal channel carries remote commands")
+        } else if self.broadcaster.as_deref() == Some(stream) {
+            Some("the broadcaster's channel carries broadcasts to every stream")
+        } else {
+            None
+        }
     }
 }
 
@@ -390,7 +397,7 @@ fn refused_subject(stream: &str) -> Option<&'static str> {
 
 /// NATS subscriber (upstream `pubsub.NATSSubscriber`): streams are NATS
 /// subjects, remote commands go to the internal channel subject. A stream it
-/// cannot carry ([`NatsSubscriber::refusal`]: a name not used as a subject,
+/// cannot carry ([`NatsSubscriber::stream_refusal`]: a name not used as a subject,
 /// or the subject of the internal channel or of the NATS broadcaster) is
 /// neither subscribed to (logged as an error) nor published on (logged at
 /// debug level), and the node rejects subscriptions that stream from it.
@@ -401,8 +408,7 @@ pub struct NatsSubscriber {
     /// The node, through the catch-up (D-146).
     catch_up: Arc<CatchUp>,
     config: NatsConfig,
-    /// The subject the NATS broadcaster reads (`--nats_channel`).
-    broadcast_channel: String,
+    refused: RefusedStreams,
     conn: std::sync::Mutex<Option<Arc<Connection>>>,
     log: Logger,
 }
@@ -411,25 +417,22 @@ impl NatsSubscriber {
     /// Upstream `NewNATSSubscriber(node, config)`.
     pub fn new(node: Arc<dyn Handler>, config: &NatsConfig) -> Result<Self, PubSubError> {
         let log = Logger::default().with("context", "pubsub");
-        Ok(Self {
+        let refused = RefusedStreams { internal: config.channel.clone(), broadcaster: None };
+        let s = Self {
             catch_up: CatchUp::new(node, log.clone()),
             config: config.clone(),
-            broadcast_channel: crate::broadcast::LEGACY_CHANNEL.to_owned(),
+            refused,
             conn: std::sync::Mutex::new(None),
             log,
-        })
+        };
+        Ok(s.with_broadcast_channel(crate::broadcast::LEGACY_CHANNEL))
     }
 
-    /// The subject the NATS broadcaster reads, when it is not the default.
+    /// The subject the NATS broadcaster reads (`--nats_channel`; the default
+    /// one unless set).
     pub fn with_broadcast_channel(self, channel: &str) -> Self {
-        Self { broadcast_channel: channel.to_owned(), ..self }
-    }
-
-    /// Why `stream` is not carried, if it is not: its name is not used as a
-    /// subject ([`refused_subject`]), or it is the subject of the internal
-    /// channel or of the NATS broadcaster ([`refused_channel`]).
-    fn refusal(&self, stream: &str) -> Option<&'static str> {
-        refused_subject(stream).or_else(|| refused_channel(stream, &self.config.channel, &self.broadcast_channel))
+        let broadcaster = Some(channel.to_owned());
+        Self { refused: RefusedStreams { broadcaster, ..self.refused }, ..self }
     }
 
     fn conn(&self) -> Option<Arc<Connection>> {
@@ -476,7 +479,7 @@ impl Subscriber for NatsSubscriber {
     }
 
     fn broadcast(&self, msg: &StreamMessage) {
-        if let Some(reason) = self.refusal(&msg.stream) {
+        if let Some(reason) = self.stream_refusal(&msg.stream) {
             log_debug!(self.log, "failed to publish message", "channel" => &msg.stream, "error" => reason);
             return;
         }
@@ -489,7 +492,7 @@ impl Subscriber for NatsSubscriber {
 
     fn subscribe(&self, stream: &str) {
         if let Some(c) = self.conn() {
-            if let Some(reason) = self.refusal(stream) {
+            if let Some(reason) = self.stream_refusal(stream) {
                 log_error!(self.log, "failed to subscribe", "stream" => stream, "error" => reason);
                 return;
             }
@@ -502,7 +505,7 @@ impl Subscriber for NatsSubscriber {
         if let Some(c) = self.conn() {
             // A stream not carried was not subscribed to (the internal
             // channel's subject stays subscribed for the remote commands).
-            if self.refusal(stream).is_none() {
+            if self.stream_refusal(stream).is_none() {
                 c.unsubscribe(stream);
                 self.catch_up.unsubscribed(stream);
             }
@@ -513,8 +516,10 @@ impl Subscriber for NatsSubscriber {
         true
     }
 
+    /// Its name is not used as a subject ([`refused_subject`]), or it is the
+    /// subject of the internal channel or of the NATS broadcaster.
     fn stream_refusal(&self, stream: &str) -> Option<&'static str> {
-        self.refusal(stream)
+        refused_subject(stream).or_else(|| self.refused.refusal(stream))
     }
 }
 
@@ -536,6 +541,14 @@ impl cabby_core::broker::Broadcaster for NatsSubscriber {
     fn unsubscribe(&self, stream: &str) {
         Subscriber::unsubscribe(self, stream);
     }
+}
+
+/// Gives `node` a NATS subscriber (not started) whose internal channel is
+/// `stream`: the node rejects subscriptions that stream from it (D-178).
+#[cfg(test)]
+pub(crate) fn refuse_stream(node: &Arc<crate::node::Node>, stream: &str) {
+    let config = NatsConfig { channel: stream.to_owned(), ..NatsConfig::new() };
+    node.set_subscriber(Arc::new(NatsSubscriber::new(node.weak(), &config).expect("a NATS subscriber")));
 }
 
 #[cfg(test)]
@@ -667,6 +680,28 @@ mod stream_name_tests {
         assert_eq!(internal, s.stream_refusal(INTERNAL_CHANNEL));
         assert_eq!(broadcaster, s.stream_refusal("broadcasts"));
         assert_eq!(None, s.stream_refusal(crate::broadcast::LEGACY_CHANNEL));
+    }
+
+    /// Publishing to a stream whose channel is the legacy Redis broadcaster's
+    /// (the default `--redis_channel`, or one set) or the internal channel
+    /// sends nothing to Redis, whatever subscriptions there are; other streams
+    /// are published on their channel.
+    #[test]
+    fn redis_publishes_nothing_on_the_internal_and_broadcaster_channels() {
+        for (prefix, broadcaster, refused, chat) in [
+            ("", crate::broadcast::LEGACY_CHANNEL, crate::broadcast::LEGACY_CHANNEL, "chat"),
+            ("", "broadcasts", "broadcasts", "chat"),
+            ("staging", "staging:broadcasts", "broadcasts", "staging:chat"),
+        ] {
+            let s = redis_subscriber(prefix).with_broadcast_channel(broadcaster);
+            let (publisher, mut published) = crate::redis::publisher::Publisher::recording();
+            *s.publisher.lock().unwrap() = Some(Arc::new(publisher));
+            for stream in [refused, INTERNAL_CHANNEL, "chat"] {
+                Subscriber::broadcast(&s, &message(stream, "hi"));
+            }
+            let channels: Vec<String> = std::iter::from_fn(|| published.try_recv().ok()).map(|(c, _)| c).collect();
+            assert_eq!(vec![chat.to_owned()], channels, "prefix {prefix:?}, broadcaster {broadcaster:?}");
+        }
     }
 
     /// A `nats-server` of a test's own, with its monitoring endpoint; killed

@@ -81,8 +81,12 @@ application, and each of its environments (staging, production), needs one of:
   (`--redis_channel`), with the application publishing there.
 
 With Redis pub/sub, a subscription to a stream whose channel is the internal channel or the
-`redis` broadcast channel is rejected and logged, `ERR failed to subscribe`: every message there
-is a remote command, or a broadcast to any stream (deviation D-194).
+`redis` broadcast channel (whether or not that broadcaster is enabled) is rejected and logged at
+debug level, `subscription rejected`: every message there is a remote command, or a broadcast to
+any stream (deviation D-194). The application has run `subscribed` for such a subscription and
+gets no `unsubscribed` for it. A stream that an action starts later, and a restored session's
+cached streams, are not checked this way: such a stream is not subscribed to (`ERR failed to
+subscribe`), and the client stays subscribed to the channel.
 
 | Flag | Variable | `[redis_pubsub]` key | Default | Meaning |
 |---|---|---|---|---|

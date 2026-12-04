@@ -2362,6 +2362,17 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         assert_eq!(0, endpoint.node.hub().streams_size());
     }
 
+    /// Pins D-178: a live read of a stream the pub/sub cannot carry fails as
+    /// one whose subscription is rejected: a long-poll is answered `500`.
+    #[test]
+    fn deviation_d178_a_live_read_of_a_stream_pubsub_cannot_carry_fails() {
+        let endpoint = served_with_streams_channel("streams", "streams");
+        crate::pubsub::refuse_stream(&endpoint.node, "s");
+        let poll = request(endpoint.addr, "GET", "/ds/s?offset=now&live=long-poll");
+        assert!(poll.starts_with("http/1.1 500"), "{poll}");
+        assert_eq!(0, endpoint.node.hub().streams_size());
+    }
+
     /// A read whose authentication fails with an error (the RPC call failed)
     /// is answered `500`, in every mode, every time.
     #[test]

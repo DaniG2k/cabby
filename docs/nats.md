@@ -67,9 +67,13 @@ not used, and neither is one that starts with `$` (the subjects NATS reserves: J
 key-value buckets, the system account) or with `_ac_` (the NATS broker's stream history), nor one
 that is no subject at all (a blank, an empty token: `a..b`, `a.`), nor the subject of the internal
 channel (`__anycable_internal__`) or of the NATS broadcaster (`--nats_channel`, `__anycable__` by
-default): a subscription to such a stream is rejected (`reject_subscription`; Pusher, SSE and
-Durable Streams clients get their usual rejection) and logged, `ERR failed to subscribe` with the
-reason, and broadcasts to it are not published (deviation D-178). Inside a token, `*` and `>` are
+default, whether or not that broadcaster is enabled): a subscription to such a stream is rejected
+(`reject_subscription`; Pusher, SSE and Durable Streams clients get their usual rejection), logged
+at debug level as `subscription rejected` with the reason, and broadcasts to it are not published
+(deviation D-178). The application has run `subscribed` for such a subscription and gets no
+`unsubscribed` for it. A stream that an action starts later, and a restored session's cached
+streams, are not checked this way: such a stream is not subscribed to (`ERR failed to subscribe`),
+and the client stays subscribed to the channel. Inside a token, `*` and `>` are
 ordinary characters (`a*`, `b>`). The internal channel stays subscribed whatever streams clients
 use (deviation D-177). A publication NATS refuses (larger than the server's
 `max_payload`, 1 MB by default) is logged, `ERR failed to publish message` with the error.

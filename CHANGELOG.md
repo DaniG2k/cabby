@@ -108,13 +108,16 @@ Differences from the AnyCable Go server are listed by ID in
   (`redis://:a@b,redis://c@host` shows `b`) (D-093).
 - NATS pub/sub: a subscription to a stream that NATS pub/sub cannot carry (a subject pattern
   such as `chat.>`, a subject NATS reserves) is now rejected instead of confirmed without
-  broadcasts; Pusher, SSE and Durable Streams clients get their usual rejection. Streams named
-  like the internal channel or the NATS broadcaster's subject (`--nats_channel`) are refused
-  too, so a broadcast published on that subject no longer reaches its stream's subscribers
-  twice (D-178).
-- Redis pub/sub: a subscription to a stream named like the internal channel or the legacy Redis
-  broadcaster's channel (`--redis_channel`) is now rejected, so a broadcast published to that
-  channel no longer reaches its stream's subscribers twice (D-194).
+  broadcasts; Pusher, SSE and Durable Streams clients get their usual rejection. A stream named
+  like the NATS broadcaster's subject (`--nats_channel`, whether or not that broadcaster is
+  enabled) is refused too, so a broadcast published on that subject no longer reaches its
+  stream's subscribers twice; so is a stream named like the internal channel. The application
+  has run `subscribed` for a rejected subscription and gets no `unsubscribed` for it (D-178).
+- Redis pub/sub: a stream named like the internal channel (`__anycable_internal__`, under the
+  channel prefix) worked before and is now refused: subscriptions to it are rejected, as its
+  channel carries remote commands. A stream named like the legacy Redis broadcaster's channel
+  (`--redis_channel`, whether or not that broadcaster is enabled) is refused too, so a broadcast
+  published to that channel no longer reaches its stream's subscribers twice (D-194).
 
 ## [0.6.2] - 2026-12-03
 

@@ -676,6 +676,23 @@ fn the_public_channel_prefix_refuses_other_public_channels() {
     assert_eq!(r#"{"event":"delivered","data":"{}","channel":"public-chat"}"#, recv(&mut a));
 }
 
+/// Pins D-178: a channel whose stream the pub/sub cannot carry is refused as
+/// one the application refuses (`pusher:error`); other channels are confirmed.
+#[test]
+fn deviation_d178_a_channel_pubsub_cannot_carry_is_refused() {
+    let app = app();
+    crate::pubsub::refuse_stream(&app.node, "all-chat");
+    let mut a = app.connect("1234.1234");
+    assert_eq!(
+        r#"{"event":"pusher:error","data":{"message":"rejected","code":4009}}"#,
+        app.subscribe(&mut a, "1234.1234", "all-chat", None)
+    );
+    assert_eq!(
+        r#"{"event":"pusher_internal:subscription_succeeded","data":"{}","channel":"other-chat"}"#,
+        app.subscribe(&mut a, "1234.1234", "other-chat", None)
+    );
+}
+
 /// Pins D-136: the socket whose subscription adds a user to a presence channel
 /// gets no `member_added` for that user; the other subscribers get one. A
 /// second socket of the same user adds nobody: no `member_added` at all. A REST

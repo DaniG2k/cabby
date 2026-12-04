@@ -2,7 +2,7 @@
 //! time abstraction.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cabby_core::broker::{
@@ -476,7 +476,8 @@ pub struct Node {
     hub: Hub,
     broker: RwLock<Arc<dyn Broker>>,
     /// The pub/sub subscriber, asked which streams it cannot carry (D-178).
-    subscriber: RwLock<Option<Arc<dyn PubSubSubscriber>>>,
+    /// Set only for the pub/sub that refuses streams (Redis, NATS).
+    subscriber: OnceLock<Arc<dyn PubSubSubscriber>>,
     controller: RwLock<Arc<dyn Controller>>,
     disconnector: RwLock<Option<Arc<dyn Disconnector>>>,
     lifecycle: Mutex<Lifecycle>,
@@ -541,7 +542,7 @@ impl Node {
             clock,
             hub,
             broker: RwLock::new(Arc::new(UnsetBroker)),
-            subscriber: RwLock::new(None),
+            subscriber: OnceLock::new(),
             controller: RwLock::new(controller),
             disconnector: RwLock::new(None),
             lifecycle: Mutex::new(Lifecycle::default()),
@@ -799,9 +800,10 @@ impl Node {
         replace(&self.broker, b);
     }
 
-    /// The pub/sub subscriber whose refused streams reject subscriptions (D-178).
+    /// The pub/sub subscriber whose refused streams reject subscriptions
+    /// (D-178); set once, for a pub/sub that refuses streams.
     pub fn set_subscriber(&self, s: Arc<dyn PubSubSubscriber>) {
-        replace(&self.subscriber, Some(s));
+        let _ = self.subscriber.set(s);
     }
 
     /// Replaces the controller (upstream tests assign the unexported `controller` field).
@@ -1423,13 +1425,13 @@ impl Node {
         if res.status != Status::Success || res.streams.is_empty() {
             return res;
         }
-        let Some(subscriber) = read(&self.subscriber) else { return res };
+        let Some(subscriber) = self.subscriber.get() else { return res };
         let Some((stream, reason)) =
             res.streams.iter().find_map(|stream| subscriber.stream_refusal(stream).map(|reason| (stream, reason)))
         else {
             return res;
         };
-        log_error!(s.logger(), "failed to subscribe", "stream" => stream.as_str(), "error" => reason);
+        log_debug!(s.logger(), "subscription rejected", "stream" => stream.as_str(), "error" => reason);
         CommandResult {
             status: Status::Failure,
             transmissions: vec![rejection_message(id)],
