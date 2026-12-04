@@ -88,12 +88,15 @@ builds contain neither.
   A failure that repeats on every attempt (a value of another type at the stream key) is
   retried after a growing delay, up to 8 to 16 s, instead of every 250 ms (D-111).
   With a block time of 0 (`--redisx_read_block_milliseconds=0`), shutdown doesn't wait for a
-  read until an entry arrives, nor for a group creation Redis doesn't answer (D-147). An entry
-  whose handling keeps failing is retried at every pass, as in Go, and its failure is logged at
-  error level once (D-148). A group creation or an acknowledgement that gets no answer has the
-  reader reconnect instead of carrying on, and shutdown keeps a consumer for which entries are
-  pending (it asks with `XPENDING`, which a Redis user restricted by ACL needs), so that other
-  servers claim them instead of losing them (D-188).
+  read until an entry arrives, nor for a group creation Redis doesn't answer (D-147), and each
+  read blocks for 2 s, so entries a stopped server left pending are claimed within about 4 s
+  on a quiet stream too (D-191). An entry whose handling keeps failing is retried at every
+  pass, as in Go, and its failure is logged at error level once (D-148). A group creation or
+  an acknowledgement that gets no answer has the reader reconnect instead of carrying on, and
+  shutdown keeps a consumer for which entries are pending (one `EVAL` script checks and
+  removes it, which a Redis user restricted by ACL needs: see
+  [Redis ACL](redis-broker.md#redis-acl)), so that other servers claim them instead of losing
+  them (D-188).
 - **Pusher presence channels**: the socket that joins gets no `pusher_internal:member_added` for
   its own user; only the other subscribers do, as with Pusher. The Go server sends it to the
   joining socket too, so Laravel Echo's `joining` callback runs for the current user (D-136).

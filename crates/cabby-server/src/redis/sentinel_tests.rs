@@ -278,8 +278,11 @@ struct Seen {
     connections: AtomicUsize,
     /// Set when a command left without an answer, or held, arrives.
     stalled: connect::Signal,
-    /// Every command received, and [`CLOSED`] where a connection ended.
-    received: std::sync::Mutex<Vec<Vec<String>>>,
+    /// Every command received, with the connection it came on (numbered
+    /// from 0 in the order they were accepted).
+    received: std::sync::Mutex<Vec<(usize, Vec<String>)>>,
+    /// The connections that ended.
+    closed: std::sync::Mutex<Vec<usize>>,
 }
 
 /// What a [`Fake`] answers. Commands are named by their name, or by their
@@ -293,6 +296,9 @@ pub(crate) struct Script {
     pub(crate) replies: Vec<(&'static str, String)>,
     /// A command whose reply waits until the signal is set.
     pub(crate) held: Option<(&'static str, Arc<connect::Signal>)>,
+    /// A command whose reply comes after the delay, as that of a blocking
+    /// read on a quiet stream.
+    pub(crate) delayed: Option<(&'static str, Duration)>,
 }
 
 impl Fake {
@@ -317,11 +323,11 @@ impl Fake {
         let (shared, script) = (seen.clone(), Arc::new(script));
         std::thread::spawn(move || {
             for conn in listener.incoming().flatten() {
-                shared.connections.fetch_add(1, Ordering::SeqCst);
+                let id = shared.connections.fetch_add(1, Ordering::SeqCst);
                 let (seen, script) = (shared.clone(), script.clone());
                 std::thread::spawn(move || {
-                    serve(conn, &script, &seen);
-                    seen.received.lock().unwrap().push(vec![CLOSED.to_owned()]);
+                    serve(conn, id, &script, &seen);
+                    seen.closed.lock().unwrap().push(id);
                 });
             }
         });
@@ -344,14 +350,24 @@ impl Fake {
 
     /// How many times the command `name` ([`Script`]) has arrived.
     pub(crate) fn count(&self, name: &str) -> usize {
-        self.seen.received.lock().unwrap().iter().filter(|args| names(name, args)).count()
+        self.seen.received.lock().unwrap().iter().filter(|(_, args)| names(name, args)).count()
     }
 
-    /// Whether a connection ended before the command `name` first arrived.
-    pub(crate) fn closed_before(&self, name: &str) -> bool {
-        let received = self.seen.received.lock().unwrap();
-        let first = received.iter().position(|args| names(name, args));
-        first.is_some_and(|i| received[..i].iter().any(|args| names(CLOSED, args)))
+    /// The connection on which the command `name` first arrived.
+    pub(crate) fn connection_of(&self, name: &str) -> Option<usize> {
+        self.seen.received.lock().unwrap().iter().find(|(_, args)| names(name, args)).map(|(id, _)| *id)
+    }
+
+    /// Waits until connection `id` ends; false if `timeout` elapses first.
+    pub(crate) fn wait_closed(&self, id: usize, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while !self.seen.closed.lock().unwrap().contains(&id) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
     }
 
     /// Waits until a command left without an answer, or held, arrives;
@@ -361,16 +377,13 @@ impl Fake {
     }
 }
 
-/// Where [`Seen::received`] notes that a connection ended.
-const CLOSED: &str = "(closed)";
-
 /// Whether `args` is the command `name` ([`Script`]).
 fn names(name: &str, args: &[String]) -> bool {
     let mut args = args.iter();
     name.split(' ').all(|word| args.next().is_some_and(|arg| word.eq_ignore_ascii_case(arg)))
 }
 
-fn serve(conn: TcpStream, script: &Script, seen: &Seen) -> Option<()> {
+fn serve(conn: TcpStream, id: usize, script: &Script, seen: &Seen) -> Option<()> {
     // As Redis does on every client connection. Replies are written one per
     // command: without it, the second reply to a pipeline waits for the
     // client's TCP acknowledgement of the first, which Linux delays by 40 ms.
@@ -379,7 +392,7 @@ fn serve(conn: TcpStream, script: &Script, seen: &Seen) -> Option<()> {
     let mut reader = BufReader::new(conn);
     loop {
         let args = read_command(&mut reader)?;
-        seen.received.lock().unwrap().push(args.clone());
+        seen.received.lock().unwrap().push((id, args.clone()));
         if script.unanswered.iter().any(|name| names(name, &args)) {
             seen.stalled.set();
             continue;
@@ -389,6 +402,11 @@ fn serve(conn: TcpStream, script: &Script, seen: &Seen) -> Option<()> {
         {
             seen.stalled.set();
             release.wait(Duration::from_secs(10));
+        }
+        if let Some((name, delay)) = &script.delayed
+            && names(name, &args)
+        {
+            std::thread::sleep(*delay);
         }
         seen.answered.fetch_add(1, Ordering::SeqCst);
         if let Some((_, reply)) = script.replies.iter().find(|(name, _)| names(name, &args)) {

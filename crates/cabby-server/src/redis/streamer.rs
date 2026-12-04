@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cabby_core::logger::Logger;
 use cabby_core::utils::{go_duration, nanoid};
-use cabby_core::{log_debug, log_error, log_info, log_warn};
+use cabby_core::{log_debug, log_error, log_info};
 use redis::aio::ConnectionLike;
 use redis::{Cmd, RedisResult, Value};
 use tokio_util::sync::CancellationToken;
@@ -27,7 +27,8 @@ pub struct StreamerOptions {
     pub handler: Option<StreamHandler>,
 }
 
-/// The read block time when none is given (ms).
+/// The read block time when none is given, and the time each read blocks
+/// with a block time of 0 (ms, D-191).
 const DEFAULT_BLOCK_MS: i64 = 2000;
 
 /// The text of rueidis `ErrClosing`, returned by commands on a closed client.
@@ -57,13 +58,7 @@ impl Client {
         if self.closed.load(Ordering::SeqCst) {
             return Err(closed_error());
         }
-        let mut conn = self.conn.clone();
-        // An error reply comes back as a value: make it the command's error,
-        // as rueidis' `res.Error()` does.
-        match conn.req_packed_command(cmd).await? {
-            Value::ServerError(e) => Err(e.into()),
-            v => Ok(v),
-        }
+        request(self.conn.clone(), cmd).await
     }
 
     async fn query_pipeline(&self, pipe: &redis::Pipeline) -> RedisResult<Vec<Value>> {
@@ -77,6 +72,15 @@ impl Client {
 
 fn closed_error() -> redis::RedisError {
     redis::RedisError::from((redis::ErrorKind::Io, CLIENT_CLOSED))
+}
+
+/// Sends `cmd` on `conn`. An error reply comes back as a value: it is made
+/// the command's error, as rueidis' `res.Error()` does.
+async fn request(mut conn: Commands, cmd: &Cmd) -> RedisResult<Value> {
+    match conn.req_packed_command(cmd).await? {
+        Value::ServerError(e) => Err(e.into()),
+        v => Ok(v),
+    }
 }
 
 struct Inner {
@@ -159,11 +163,14 @@ impl Streamer {
         let block = Duration::from_millis(inner.block_ms.max(0) as u64);
         inner.finished.wait(block + SHUTDOWN_GRACE);
 
-        // Redis runs a connection's commands in order, and a read that
-        // blocks without a limit waits until an entry arrives: its connection
-        // is closed first, which ends the read on Redis' side (an entry it
-        // took is pending then), and another connection removes the consumer.
-        let (reading, spec) = if inner.blocks_without_limit() {
+        // Redis runs a connection's commands in order, and a read cut short
+        // by the shutdown still blocks there: the reading connection, which
+        // has no response timeout, is let go of, which closes it and ends
+        // the read on Redis' side, and another connection removes the
+        // consumer. Should the read take an entry before Redis sees the
+        // close, Redis creates the consumer again with the entry pending,
+        // for other consumers to claim.
+        let (reading, spec) = if inner.without_block_time() {
             client.closed.store(true, Ordering::SeqCst);
             inner.client.lock().unwrap_or_else(|e| e.into_inner()).take();
             drop(client);
@@ -171,7 +178,7 @@ impl Streamer {
         } else {
             (Some(client), None)
         };
-        let consumer = inner.consumer_commands();
+        let removal = inner.removal_command();
         let c = reading.clone();
         let remove = async move {
             let conn = match (c, spec) {
@@ -180,14 +187,11 @@ impl Streamer {
                 (None, Some(spec)) => spec.commands(Some(SHUTDOWN_GRACE)).await?,
                 (None, None) => return Err(closed_error()),
             };
-            consumer.remove(conn).await
+            remove_consumer(conn, &removal).await
         };
         match connect::wait_on(SHUTDOWN_GRACE, remove) {
-            Some(Ok(Some(0))) => {}
-            Some(Ok(Some(dropped))) => {
-                log_warn!(inner.log, "removed Redis stream consumer had pending entries", "entries" => dropped);
-            }
-            Some(Ok(None)) => log_info!(inner.log, "entries are pending for the Redis stream consumer: kept"),
+            Some(Ok(true)) => {}
+            Some(Ok(false)) => log_info!(inner.log, "entries are pending for the Redis stream consumer: kept"),
             Some(Err(e)) => log_error!(inner.log, "failed to remove Redis stream consumer", "error" => e.to_string()),
             None => log_error!(inner.log, "failed to remove Redis stream consumer", "error" => "timeout"),
         }
@@ -220,72 +224,79 @@ impl Drop for Streamer {
     }
 }
 
-/// The commands that remove the consumer at shutdown.
-struct ConsumerCommands {
-    pending: Cmd,
-    remove: Cmd,
-}
+/// Removes consumer `ARGV[2]` from group `ARGV[1]` of stream `KEYS[1]`
+/// unless entries are pending for it; returns 1 when it is removed, 0 when
+/// it is kept. The check and the removal run as one: an entry the consumer
+/// takes meanwhile can't be dropped with it.
+const REMOVE_CONSUMER: &str = "\
+if #redis.call('XPENDING', KEYS[1], ARGV[1], '-', '+', 1, ARGV[2]) > 0 then return 0 end
+redis.call('XGROUP', 'DELCONSUMER', KEYS[1], ARGV[1], ARGV[2])
+return 1";
 
-impl ConsumerCommands {
-    /// Removes the consumer from the group unless entries are pending for
-    /// it, or that is not known: removing it would leave them to no
-    /// consumer, since only entries pending for a consumer of the group can
-    /// be claimed. A consumer kept holds them until another claims them
-    /// (D-188). Returns how many pending entries the removal dropped
-    /// (entries that came between the check and the removal); `None` when
-    /// the consumer is kept.
-    async fn remove(self, mut conn: Commands) -> RedisResult<Option<i64>> {
-        let pending: Value = self.pending.query_async(&mut conn).await?;
-        if !matches!(&pending, Value::Array(entries) if entries.is_empty()) {
-            return Ok(None);
-        }
-        let dropped: Value = self.remove.query_async(&mut conn).await?;
-        Ok(Some(if let Value::Int(n) = dropped { n } else { 0 }))
+/// Sends `removal` ([`Inner::removal_command`]) on `conn`: true when the
+/// consumer is removed, false when it is kept as entries are pending for it.
+/// Removing it then would leave them to no consumer, since only entries
+/// pending for a consumer of the group can be claimed; a consumer kept holds
+/// them until another claims them (D-188). An error (the script refused,
+/// for want of permission or with scripting disabled) keeps it too.
+async fn remove_consumer(conn: Commands, removal: &Cmd) -> RedisResult<bool> {
+    match request(conn, removal).await? {
+        Value::Int(removed) => Ok(removed == 1),
+        other => Err(redis::RedisError::from((
+            redis::ErrorKind::Parse,
+            "consumer removal failed",
+            format!("unexpected reply {other:?}"),
+        ))),
     }
 }
 
 impl Inner {
-    fn consumer_commands(&self) -> ConsumerCommands {
-        let (stream, group, consumer) = (&self.stream, &self.group, &self.consumer);
-        ConsumerCommands {
-            pending: redis::cmd("XPENDING").arg(stream).arg(group).arg("-").arg("+").arg(1).arg(consumer).to_owned(),
-            remove: redis::cmd("XGROUP").arg("DELCONSUMER").arg(stream).arg(group).arg(consumer).to_owned(),
-        }
+    /// The `EVAL` of [`REMOVE_CONSUMER`], with the stream as its key, so that
+    /// it runs on the stream's node of a Redis Cluster.
+    fn removal_command(&self) -> Cmd {
+        redis::cmd("EVAL").arg(REMOVE_CONSUMER).arg(1).arg(&self.stream).arg(&self.group).arg(&self.consumer).to_owned()
     }
 
     fn current_client(&self) -> Option<Arc<Client>> {
         self.client.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// A block time of 0: each read waits until an entry arrives.
-    fn blocks_without_limit(&self) -> bool {
+    /// A block time of 0: each read blocks for [`DEFAULT_BLOCK_MS`], on a
+    /// connection without a response timeout (D-147, D-191).
+    fn without_block_time(&self) -> bool {
         self.block_ms == 0
+    }
+
+    /// How long a read blocks: the block time, or [`DEFAULT_BLOCK_MS`] with a
+    /// block time of 0. A read never blocks without a limit (`BLOCK 0`), so
+    /// claim passes run on a quiet stream too (D-191).
+    fn read_block_ms(&self) -> i64 {
+        if self.without_block_time() { DEFAULT_BLOCK_MS } else { self.block_ms }
     }
 
     /// How long an entry waits in a consumer's pending list before a claim
     /// pass takes it, and how often claim passes run: the read block time,
-    /// or [`DEFAULT_BLOCK_MS`] for reads that block without a limit, where
-    /// an idle time of 0 would take the entries other consumers are handling
-    /// (D-147).
+    /// or [`DEFAULT_BLOCK_MS`] with a block time of 0, where an idle time of
+    /// 0 would take the entries other consumers are handling (D-147).
     fn claim_idle_ms(&self) -> i64 {
         if self.block_ms > 0 { self.block_ms } else { DEFAULT_BLOCK_MS }
     }
 
     /// How long a reply on the streamer's connection may take: a blocking
     /// read takes up to `block_ms`, so a reply that takes much longer means
-    /// the connection is dead. A read without a time limit has none (TCP
+    /// the connection is dead. With a block time of 0 there is none (TCP
     /// keepalive notices a dead connection).
     fn response_timeout(&self) -> Option<Duration> {
-        (!self.blocks_without_limit())
+        (!self.without_block_time())
             .then(|| Duration::from_millis(self.block_ms.max(0) as u64) + Duration::from_secs(10))
     }
 
     /// Waits for `step` of the reader; `None` if shutdown comes first. Only a
-    /// reader whose reads block without a limit (a block time of 0) is cut
-    /// short: with a block time, every reply comes within the connection's
-    /// response timeout.
+    /// reader with a block time of 0, whose connection has no response
+    /// timeout, is cut short: with a block time, every reply comes within
+    /// the connection's response timeout.
     async fn until_shutdown<T>(&self, step: impl Future<Output = T>) -> Option<T> {
-        if !self.blocks_without_limit() {
+        if !self.without_block_time() {
             return Some(step.await);
         }
         tokio::select! {
@@ -299,7 +310,7 @@ impl Inner {
     /// read. Where the connection has no response timeout (a block time of
     /// 0), the reply fails after the write timeout.
     async fn bounded<T>(&self, client: &Client, reply: impl Future<Output = RedisResult<T>>) -> RedisResult<T> {
-        if !self.blocks_without_limit() {
+        if !self.without_block_time() {
             return reply.await;
         }
         connect::within(client.write_timeout, reply).await
@@ -373,8 +384,7 @@ impl Inner {
 
             // Entries this consumer read, or claimed, before a reconnect and
             // did not acknowledge: a claim pass takes them only once idle
-            // for 2 s with a block time of 0, and the next pass waits for a
-            // read to return, so they are handled now (D-147).
+            // for the claim idle time, so they are handled now (D-147).
             if let Err(e) = self.handle_own_pending(&client).await {
                 if self.reconnects_after("failed to handle pending entries of Redis stream", &e, &mut retries).await {
                     continue 'connect;
@@ -426,8 +436,8 @@ impl Inner {
                     }
                 }
 
-                // Only an entry ends a read that blocks without a limit:
-                // shutdown doesn't wait for it.
+                // With a block time of 0, shutdown doesn't wait for the read
+                // to return.
                 let Some(read) = self.until_shutdown(self.read(&client)).await else { continue };
                 match read {
                     Err(e) => {
@@ -456,7 +466,7 @@ impl Inner {
     }
 
     fn read_command(&self) -> Cmd {
-        self.group_read(Some(self.block_ms), ">")
+        self.group_read(Some(self.read_block_ms()), ">")
     }
 
     /// `XREADGROUP` of entries after `from`, waiting up to `block` ms (none:
@@ -822,7 +832,7 @@ mod tests {
             (PENDING_READ, read_reply(&[])),
             ("XAUTOCLAIM", format!("*2\r\n{}{}", resp("0-0"), listed(&first(claimed)))),
             ("XREADGROUP", read_reply(&first(read))),
-            ("XPENDING", "*0\r\n".to_owned()),
+            ("EVAL", ":1\r\n".to_owned()),
         ];
         Script { unanswered, replies, ..Script::default() }
     }
@@ -953,17 +963,22 @@ mod tests {
         assert_eq!(1, handled.load(Ordering::SeqCst));
     }
 
+    /// Whether `server` received the removal script and no other command
+    /// that looks up pending entries or removes a consumer.
+    fn removes_in_one_script(server: &Fake) -> bool {
+        server.received("EVAL") && !server.received("XPENDING") && !server.received("XGROUP DELCONSUMER")
+    }
+
     /// Pins D-188: shutdown keeps a consumer for which entries are pending,
     /// since removing it would leave them to no consumer. Here its claim
     /// pass gets no reply within the write timeout (the reply comes after the
     /// shutdown): the entries Redis claimed for it are the consumer's, but
-    /// were not handled.
+    /// were not handled, and the removal script keeps it (its reply is 0).
     #[test]
     fn deviation_d188_shutdown_keeps_a_consumer_with_pending_entries() {
         let release = Arc::new(Signal::default());
         let mut script = script(&[], 2, 0);
-        let pending = format!("*1\r\n*4\r\n{}{}:2000\r\n:1\r\n", resp("1-0"), resp("c1"));
-        script.replies.insert(0, ("XPENDING", pending));
+        script.replies.insert(0, ("EVAL", ":0\r\n".to_owned()));
         let server = Fake::scripted(Script { held: Some(("XAUTOCLAIM", release.clone())), ..script });
         let streamer = reader(&server, "write_timeout=200ms", Arc::new(|_| Ok(())));
         assert!(server.wait_stalled(Duration::from_secs(2)), "XAUTOCLAIM was not sent");
@@ -971,8 +986,15 @@ mod tests {
         streamer.shutdown().unwrap();
         release.set();
 
-        assert!(server.received("XPENDING"), "the pending entries were not looked up");
-        assert!(!server.received("XGROUP DELCONSUMER"), "the consumer was removed");
+        assert!(removes_in_one_script(&server), "the consumer was not removed with the script alone");
+    }
+
+    /// Pins D-188: shutdown removes the consumer with one `EVAL` whose key is
+    /// the stream, so that a Redis Cluster runs it on the stream's node.
+    #[test]
+    fn deviation_d188_shutdown_removes_the_consumer_in_one_script() {
+        let removal = args(&streamer().inner.removal_command());
+        assert_eq!(["EVAL", REMOVE_CONSUMER, "1", "s", "g", "c1"], removal.as_slice());
     }
 
     /// Pins D-147: a reader that connects, or reconnects, first handles the
@@ -1049,40 +1071,89 @@ mod tests {
         shuts_down_at_once(&streamer, "pending pages");
     }
 
-    /// Pins D-188: a consumer whose pending entries can't be looked up (here
-    /// `XPENDING` is refused) is kept at shutdown.
+    /// Pins D-188: a consumer whose removal script Redis refuses (no
+    /// permission for `EVAL`, scripting disabled) is kept at shutdown, with
+    /// no other command sent in its place.
     #[test]
-    fn deviation_d188_shutdown_keeps_a_consumer_whose_pending_entries_are_unknown() {
-        let mut script = script(&[], 0, 0);
-        script.replies.insert(0, ("XPENDING", "-NOPERM this user has no permissions to run it\r\n".to_owned()));
-        let server = Fake::scripted(script);
-        let streamer = reader(&server, "write_timeout=200ms", Arc::new(|_| Ok(())));
-        assert!(streamer.wait_ready(Duration::from_secs(2)));
-        streamer.shutdown().unwrap();
-        assert!(server.received("XPENDING"), "the pending entries were not looked up");
-        assert!(!server.received("XGROUP DELCONSUMER"), "the consumer was removed");
+    fn deviation_d188_shutdown_keeps_the_consumer_when_its_removal_script_is_refused() {
+        for refusal in [
+            "-NOPERM User cabby has no permissions to run the 'eval' command\r\n",
+            "-ERR unknown command 'EVAL'\r\n",
+            "-NOSCRIPT No matching script\r\n",
+        ] {
+            let mut script = script(&[], 0, 0);
+            script.replies.insert(0, ("EVAL", refusal.to_owned()));
+            let server = Fake::scripted(script);
+            let streamer = reader(&server, "write_timeout=200ms", Arc::new(|_| Ok(())));
+            assert!(streamer.wait_ready(Duration::from_secs(2)), "{refusal}");
+            streamer.shutdown().unwrap();
+            assert!(removes_in_one_script(&server), "{refusal}: a command was sent in place of the script");
+        }
     }
 
-    /// With a block time of 0, shutdown closes the reading connection, which
-    /// ends its read on Redis' side, before it looks up the entries pending
-    /// for the consumer: an entry the read took is pending then.
+    /// With a block time of 0, shutdown removes the consumer on another
+    /// connection than the reading one, where the read would hold the
+    /// removal behind it, and closes the reading connection, which ends its
+    /// read on Redis' side.
     #[test]
-    fn shutdown_closes_the_reading_connection_before_it_looks_up_pending_entries() {
-        let server = redis_with(&["XREADGROUP GROUP g c1 COUNT 1000 BLOCK"], 0);
+    fn shutdown_closes_the_reading_connection_and_removes_the_consumer_on_another() {
+        let server = redis_with(&[BLOCKING_READ], 0);
         let streamer = reader(&server, "write_timeout=200ms", Arc::new(|_| Ok(())));
         assert!(server.wait_stalled(Duration::from_secs(2)), "the reader does not read");
         streamer.shutdown().unwrap();
-        assert!(server.closed_before("XPENDING"), "the reading connection was open at the look-up");
+        let reading = server.connection_of(BLOCKING_READ).expect("the read");
+        let removing = server.connection_of("EVAL").expect("the removal");
+        assert_ne!(reading, removing, "the removal was sent behind the read");
+        assert!(server.wait_closed(reading, Duration::from_secs(2)), "the reading connection is still open");
     }
 
-    /// A consumer for which no entry is pending is removed at shutdown.
+    /// A consumer for which no entry is pending is removed at shutdown (the
+    /// script's reply is 1).
     #[test]
     fn shutdown_removes_a_consumer_without_pending_entries() {
         let server = redis_with(&[], 0);
         let streamer = reader(&server, "write_timeout=200ms", Arc::new(|_| Ok(())));
         assert!(streamer.wait_ready(Duration::from_secs(2)));
         streamer.shutdown().unwrap();
-        assert!(server.received("XGROUP DELCONSUMER"), "the consumer was kept");
+        assert!(removes_in_one_script(&server), "the consumer was not removed with the script");
+    }
+
+    /// The read of [`reader`] with a block time of 0 (D-191).
+    const BOUNDED_READ: &str = "XREADGROUP GROUP g c1 COUNT 1000 BLOCK 2000";
+
+    /// Pins D-191: with a block time of 0, a read blocks for 2 s (`BLOCK
+    /// 2000`), never without a limit (`BLOCK 0`).
+    #[test]
+    fn deviation_d191_a_block_time_of_0_reads_for_2_s() {
+        let options = StreamerOptions { block_ms: Some(0), consumer_name: Some("c1".to_owned()), handler: None };
+        let streamer = Streamer::new("s", "g", &RedisConfig::new(), options);
+        assert_eq!(
+            ["XREADGROUP", "GROUP", "g", "c1", "COUNT", "1000", "BLOCK", "2000", "STREAMS", "s", ">"],
+            args(&streamer.inner.read_command()).as_slice()
+        );
+    }
+
+    /// Pins D-191: with a block time of 0, a reader on a quiet stream runs a
+    /// claim pass every 2 s, so the entries a consumer that exited left
+    /// pending are claimed although nothing is published. Here Redis answers
+    /// a read with `BLOCK 2000` with nil after 2 s, as on a quiet stream, and
+    /// a read with `BLOCK 0` not at all: the claim passes used to wait for
+    /// an entry.
+    #[test]
+    fn deviation_d191_claim_passes_run_on_a_quiet_stream() {
+        let mut script = script(&["XREADGROUP GROUP g c1 COUNT 1000 BLOCK 0"], 0, 0);
+        script.replies.insert(0, (BOUNDED_READ, "*-1\r\n".to_owned()));
+        let delayed = Some((BOUNDED_READ, Duration::from_millis(DEFAULT_BLOCK_MS as u64)));
+        let server = Fake::scripted(Script { delayed, ..script });
+        let streamer = reader(&server, "write_timeout=30s", Arc::new(|_| Ok(())));
+
+        let until = std::time::Instant::now() + Duration::from_secs(4);
+        while server.count("XAUTOCLAIM") < 2 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(2, server.count("XAUTOCLAIM"), "claim passes within 4 s");
+        assert!(!server.received("XREADGROUP GROUP g c1 COUNT 1000 BLOCK 0"), "a read blocks without a limit");
+        shuts_down_at_once(&streamer, "quiet stream");
     }
 
     /// A reader shut down while its claim pass waits for the reply handles

@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use cabby_testkit::reference::redis::{Config, StreamCollector, Streamer};
-use cabby_testkit::services::{self, RedisScope};
+use cabby_testkit::services::{self, RedisScope, Resp};
 use cabby_testkit::{Backend, backend};
 
 const GROUP: &str = "__tg__";
@@ -208,13 +208,40 @@ fn client_ids(scope: &RedisScope, user: &str) -> Vec<String> {
         .collect()
 }
 
+/// Field `name` of an `XINFO` entry (a flat list of names and values).
+fn info_field<'a>(entry: &'a Resp, name: &str) -> Option<&'a Resp> {
+    entry.items().chunks(2).find(|kv| kv[0].as_text().as_deref() == Some(name)).and_then(|kv| kv.get(1))
+}
+
 fn group_exists(scope: &RedisScope, stream: &str) -> bool {
     let Ok(groups) = scope.command(&["XINFO", "GROUPS", stream]) else { return false };
-    groups.items().iter().any(|g| {
-        g.items().chunks(2).any(|kv| {
-            kv[0].as_text().as_deref() == Some("name") && kv.get(1).and_then(|v| v.as_text()).as_deref() == Some(GROUP)
+    groups.items().iter().any(|g| info_field(g, "name").and_then(Resp::as_text).as_deref() == Some(GROUP))
+}
+
+/// `GROUP`'s consumers, with the number of entries pending for each (`XINFO CONSUMERS`).
+fn consumers(scope: &RedisScope, stream: &str) -> Vec<(String, i64)> {
+    let reply = scope.command(&["XINFO", "CONSUMERS", stream, GROUP]).expect("XINFO CONSUMERS");
+    reply
+        .items()
+        .iter()
+        .map(|c| {
+            let name = info_field(c, "name").and_then(Resp::as_text).unwrap_or_default();
+            (name, info_field(c, "pending").and_then(Resp::as_int).unwrap_or(-1))
         })
-    })
+        .collect()
+}
+
+/// The consumer that leaves an entry pending in [`left_pending`].
+const EXITED: &str = "exited";
+
+/// Adds one entry (payload `"left"`) to `stream`, which consumer [`EXITED`]
+/// of `GROUP` reads and never acknowledges, as a consumer that exits after
+/// a read: it stays in the group with the entry pending. Returns its ID.
+fn left_pending(scope: &RedisScope, stream: &str) -> String {
+    backlog(scope, stream, 0);
+    let id = scope.xadd(stream, "payload", "left").expect("XADD");
+    scope.command(&["XREADGROUP", "GROUP", GROUP, EXITED, "COUNT", "1", "STREAMS", stream, ">"]).expect("XREADGROUP");
+    id
 }
 
 /// regression-for: redis/streamer_test.go#TestStreamer/Handles_incoming_messages
@@ -252,7 +279,7 @@ fn deviation_d111_failing_commands_are_retried_less_and_less_often() {
 }
 
 /// regression-for: redis/streamer_test.go#TestStreamer/Handles_incoming_messages
-/// note: Deviation D-147: a block time of 0 (`--redisx_read_block_milliseconds=0`) makes each read wait until an entry arrives: the streamer keeps the connection it reads on for 12 s and handles an entry added then (Cabby 0.5.9 gave a read at most the block time plus 10 s and reconnected every 10 s); shutdown ends the read and removes the consumer within 2 s. The 12 s are an inherent window: nothing is expected to happen in it.
+/// note: Deviation D-147: with a block time of 0 (`--redisx_read_block_milliseconds=0`) the connection has no response timeout and each read blocks for 2 s (D-191): the streamer keeps the connection it reads on for 12 s and handles an entry added then (Cabby 0.5.9 gave a read at most the block time plus 10 s and reconnected every 10 s); shutdown ends the read and removes the consumer within 2 s. The 12 s are an inherent window: nothing is expected to happen in it.
 /// note: not_observable on Go: its Shutdown waits for the reader, which waits in a read without a limit until an entry arrives.
 #[test]
 fn deviation_d147_a_read_without_a_time_limit_keeps_its_connection() {
@@ -306,4 +333,66 @@ fn a_deleted_group_is_created_again_at_the_first_retry() {
         assert_eq!(1, messages.len(), "{round}: haven't received 1 message on time");
         assert_eq!(Some(round), messages[0].get("payload").map(String::as_str));
     }
+}
+
+/// regression-for: redis/streamer_test.go#TestStreamerAcksClaims
+/// note: Deviation D-191: with a block time of 0, each read blocks for 2 s (`BLOCK 2000`) and a claim pass runs every 2 s, also on a quiet stream. A consumer read an entry and exited without acknowledging it; a streamer with a block time of 0 starts at once, when the entry is not idle for 2 s yet, and nothing more is added: it handles the entry within 7 s (claim idle time 2 s, claim interval 2 s, one read 2 s, 1 s margin). Before, its read waited without a limit (`BLOCK 0`) and the entry waited for the next one added. At shutdown its consumer, with nothing pending, is removed; the one that exited stays.
+/// note: not_observable on Go: its reads with a block time of 0 wait until an entry arrives.
+#[test]
+fn deviation_d191_a_quiet_stream_claims_the_entries_a_consumer_left() {
+    if backend() == Backend::Go {
+        unimplemented!("not_observable: Go's reads with a block time of 0 wait until an entry arrives (D-191)");
+    }
+    const RECOVERY: Duration = Duration::from_secs(7);
+    let scope = services::redis().scope("streamer");
+    let stream = scope.name("__test__");
+    let rconfig = config_for(scope.url());
+    left_pending(&scope, &stream);
+    let left = Instant::now();
+
+    let received = StreamCollector::new();
+    let streamer = Streamer::new(&stream, GROUP, &rconfig, &received, 0);
+    streamer.start().expect("Start");
+    let guard = ShutdownGuard(&streamer);
+
+    let messages = received.drain(1, RECOVERY);
+    let took = left.elapsed();
+    assert_eq!(Some("left"), messages.first().and_then(|m| m.get("payload")).map(String::as_str));
+    assert!(took < RECOVERY, "the entry was handled after {took:?}");
+
+    drop(guard);
+    assert_eq!(vec![(EXITED.to_owned(), 0)], consumers(&scope, &stream), "consumers after the shutdown");
+}
+
+/// regression-for: redis/streamer_test.go#TestStreamerAcksClaims
+/// note: Deviation D-188: shutdown removes the consumer, in one script, only when no entry is pending for it. The test claims the entry another consumer left for the streamer's consumer (block time 0, ready), where the streamer's next claim pass would only take it once idle for 2 s, and shuts the streamer down at once: its consumer stays in the group with the entry.
+/// note: not_observable on Go: its Shutdown waits for a read that blocks without a limit, then removes the consumer whatever is pending.
+#[test]
+fn deviation_d188_shutdown_keeps_a_consumer_with_a_pending_entry() {
+    if backend() == Backend::Go {
+        unimplemented!("not_observable: Go's Shutdown waits for a read that blocks without a limit (D-147)");
+    }
+    let scope = services::redis().scope("streamer");
+    let stream = scope.name("__test__");
+    let rconfig = config_for(scope.url());
+    let id = left_pending(&scope, &stream);
+
+    let received = StreamCollector::new();
+    let streamer = Streamer::new(&stream, GROUP, &rconfig, &received, 0);
+    streamer.start().expect("Start");
+    let guard = ShutdownGuard(&streamer);
+    assert!(streamer.wait_ready(READY), "streamer not ready within {READY:?}");
+    let consumer = services::wait_until("the streamer's consumer", CONSUMERS, || {
+        consumers(&scope, &stream).into_iter().map(|(name, _)| name).find(|name| name != EXITED)
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    scope.command(&["XCLAIM", &stream, GROUP, &consumer, "0", &id]).expect("XCLAIM");
+
+    drop(guard);
+    let mut left = consumers(&scope, &stream);
+    left.sort();
+    let mut expected = vec![(EXITED.to_owned(), 0), (consumer, 1)];
+    expected.sort();
+    assert_eq!(expected, left, "consumers after the shutdown");
+    assert!(received.drain(1, Duration::ZERO).is_empty(), "the claimed entry was handled");
 }

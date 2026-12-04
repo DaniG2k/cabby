@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 409
+      "cases": 411
     },
     "translation": {
       "reviewed": 919,
@@ -31203,6 +31203,24 @@
       "relation": "regression",
       "links": [
         "ef995afb:redis/streamer_test.go#TestStreamer/Handles_incoming_messages"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "redis::streamer_test::deviation_d188_shutdown_keeps_a_consumer_with_a_pending_entry",
+      "relation": "regression",
+      "links": [
+        "ef995afb:redis/streamer_test.go#TestStreamerAcksClaims"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "redis::streamer_test::deviation_d191_a_quiet_stream_claims_the_entries_a_consumer_left",
+      "relation": "regression",
+      "links": [
+        "ef995afb:redis/streamer_test.go#TestStreamerAcksClaims"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
