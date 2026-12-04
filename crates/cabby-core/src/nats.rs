@@ -79,7 +79,7 @@ impl NatsConfig {
         crate::utils::url_list(&self.servers)
             .into_iter()
             .map(|(server, shown)| match shown {
-                Some(shown) => logged_server_url(shown.trim()),
+                Some(shown) => logged_server_url(shown.as_str().trim()),
                 // Without a scheme, the URL filter reads the user name as one and
                 // shows the rest as is (D-093).
                 None if !server.contains("://") && server.contains('@') => {

@@ -93,6 +93,10 @@ Differences from the AnyCable Go server are listed by ID in
   single node's instance has the operation timeout. Operations that fail at once after a failure
   read `Redis is unavailable after a failure; a new connection is being opened or will be shortly`
   (D-069).
+- Redis and NATS server lists: a password with both an `@` and a comma no longer shows in part
+  in error texts and logs. A URL with an `@` before a later one with an `@` and no scheme
+  (`redis://u:p@s,s@host`) is shown as its scheme only, and the later one from its last `@`
+  (D-093).
 
 ## [0.6.2] - 2026-12-03
 

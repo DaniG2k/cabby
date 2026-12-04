@@ -35,29 +35,47 @@ pub fn userinfo_may_be_cut(raw: &str) -> bool {
     !rest[..end].contains('@') && rest[end..].contains('@')
 }
 
+/// How texts show a URL of a list that may hold part of a password (D-093).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shown {
+    /// Its scheme only: all that follows it, its host too, may be part of a password.
+    Scheme(String),
+    /// Without the user info: from its last `@`, or as [`redact_refused_url`] shows it.
+    Rest(String),
+}
+
+impl Shown {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Scheme(s) | Self::Rest(s) => s,
+        }
+    }
+}
+
 /// The URLs of a comma-separated list, each with, when it may hold part of a
 /// password, how texts show it (D-093). A comma in a password splits it into
-/// several URLs: the pieces before the one with its `@` read as hosts, and that
-/// one starts with the rest of the password. So a URL may hold part of a
-/// password when its user info may be cut ([`userinfo_may_be_cut`]; shown as
-/// [`redact_refused_url`] shows it), when it has no `@` while a later URL of the
-/// list has one (shown as its scheme only), and when it has an `@` and follows
-/// such a URL (shown as what follows its last `@`).
-pub fn url_list(list: &str) -> Vec<(&str, Option<String>)> {
-    let pieces: Vec<&str> = list.split(',').collect();
+/// several URLs: the pieces before the one with its `@` read as hosts or URLs,
+/// and that one starts with the rest of the password. So a URL may hold part
+/// of a password when its user info may be cut ([`userinfo_may_be_cut`]; shown
+/// as [`redact_refused_url`] shows it); when a later URL of the list has an
+/// `@` and either this one has none or that one has no scheme (an `@` in the
+/// password too: `redis://u:p@s,s@host`), shown as its scheme only; and when
+/// it has an `@` and follows such a URL, shown as what follows its last `@`.
+pub fn url_list(list: &str) -> Vec<(&str, Option<Shown>)> {
+    let listed: Vec<&str> = list.split(',').collect();
+    // Shown without the spaces around them (NATS lists allow them).
+    let pieces: Vec<&str> = listed.iter().map(|p| p.trim()).collect();
     let mut out = Vec::with_capacity(pieces.len());
     let mut after_split = false;
-    for (i, &listed) in pieces.iter().enumerate() {
-        // Shown without the spaces around it (NATS lists allow them).
-        let piece = listed.trim();
+    for (i, (&listed, &piece)) in listed.iter().zip(&pieces).enumerate() {
         let has_at = piece.contains('@');
-        let split = !has_at && pieces[i + 1..].iter().any(|p| p.contains('@'));
+        let split = pieces[i + 1..].iter().any(|p| p.contains('@') && (!has_at || scheme_len(p).is_none()));
         let shown = if split {
-            Some(piece[..authority_start(piece)].to_owned())
+            Some(Shown::Scheme(piece[..authority_start(piece)].to_owned()))
         } else if has_at && after_split {
-            piece.rfind('@').map(|at| piece[at + 1..].to_owned())
+            piece.rfind('@').map(|at| Shown::Rest(piece[at + 1..].to_owned()))
         } else if userinfo_may_be_cut(piece) {
-            Some(redact_refused_url(piece))
+            Some(Shown::Rest(redact_refused_url(piece)))
         } else {
             None
         };
@@ -69,19 +87,29 @@ pub fn url_list(list: &str) -> Vec<(&str, Option<String>)> {
 
 /// Where the authority starts: after `scheme://`, else after any slashes.
 fn authority_start(raw: &str) -> usize {
+    scheme_len(raw).unwrap_or_else(|| raw.len() - raw.trim_start_matches('/').len())
+}
+
+/// The length of the `scheme://` that `raw` starts with, if any.
+fn scheme_len(raw: &str) -> Option<usize> {
     let is_scheme = |s: &str| {
         s.starts_with(|c: char| c.is_ascii_alphabetic())
             && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
     };
-    match raw.split_once("://") {
-        Some((scheme, _)) if is_scheme(scheme) => scheme.len() + 3,
-        _ => raw.len() - raw.trim_start_matches('/').len(),
-    }
+    raw.split_once("://").filter(|(scheme, _)| is_scheme(scheme)).map(|(scheme, _)| scheme.len() + 3)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scheme(s: &str) -> Option<Shown> {
+        Some(Shown::Scheme(s.to_owned()))
+    }
+
+    fn rest(s: &str) -> Option<Shown> {
+        Some(Shown::Rest(s.to_owned()))
+    }
 
     #[test]
     fn credentials_are_left_out_of_refused_urls() {
@@ -129,25 +157,60 @@ mod tests {
 
     #[test]
     fn deviation_d093_list_pieces_around_a_comma_in_a_password_are_hidden() {
-        let shown = |list: &str| url_list(list).into_iter().map(|(p, s)| (p.to_owned(), s)).collect::<Vec<_>>();
-        let some = |s: &str| Some(s.to_owned());
         assert_eq!(
             vec![
-                ("redis://u:4821".to_owned(), some("redis://")),
-                ("s3cret".to_owned(), some("")),
-                ("ZQX://u@host:1".to_owned(), some("host:1")),
-                ("redis://h2".to_owned(), None),
+                ("redis://u:4821", scheme("redis://")),
+                ("s3cret", scheme("")),
+                ("ZQX://u@host:1", rest("host:1")),
+                ("redis://h2", None),
             ],
-            shown("redis://u:4821,s3cret,ZQX://u@host:1,redis://h2")
+            url_list("redis://u:4821,s3cret,ZQX://u@host:1,redis://h2")
+        );
+        assert_eq!(vec![("redis://:pw@h1", None), ("redis://:pw@h2", None)], url_list("redis://:pw@h1,redis://:pw@h2"));
+        assert_eq!(vec![("h1:26379", None), ("h2:26379", None)], url_list("h1:26379,h2:26379"));
+        assert_eq!(vec![("redis://u:4821#s3cret@host", rest("redis://host"))], url_list("redis://u:4821#s3cret@host"));
+    }
+
+    /// Pins D-093: an `@` and a comma in a password make a URL with an `@`
+    /// before a later one with an `@` and no scheme; all of the first but its
+    /// scheme may be part of the password, and so may all of the later one
+    /// up to its last `@`.
+    #[test]
+    fn deviation_d093_a_password_with_an_at_and_a_comma_is_hidden() {
+        assert_eq!(
+            vec![("redis://u:p@s", scheme("redis://")), ("s@host", rest("host"))],
+            url_list("redis://u:p@s,s@host")
         );
         assert_eq!(
-            vec![("redis://:pw@h1".to_owned(), None), ("redis://:pw@h2".to_owned(), None)],
-            shown("redis://:pw@h1,redis://:pw@h2")
+            vec![
+                ("nats://h0:4222", scheme("nats://")),
+                ("nats://u:Qx7m@Zp9L", scheme("nats://")),
+                (" wK:4j/Rt5v@h1:4222", rest("h1:4222")),
+                (" nats://h2:4222", None),
+            ],
+            url_list("nats://h0:4222,nats://u:Qx7m@Zp9L, wK:4j/Rt5v@h1:4222, nats://h2:4222")
         );
-        assert_eq!(vec![("h1:26379".to_owned(), None), ("h2:26379".to_owned(), None)], shown("h1:26379,h2:26379"));
+        // Everything before such a URL may be part of its password.
         assert_eq!(
-            vec![("redis://u:4821#s3cret@host".to_owned(), some("redis://host"))],
-            shown("redis://u:4821#s3cret@host")
+            vec![
+                ("redis://u:a@h1", scheme("redis://")),
+                ("redis://v:b@h2", scheme("redis://")),
+                ("w:c@h3", rest("h3")),
+            ],
+            url_list("redis://u:a@h1,redis://v:b@h2,w:c@h3")
         );
+        // Two passwords, each with an `@` and a comma: the first may run up to
+        // the second's last `@`.
+        assert_eq!(
+            vec![
+                ("redis://u:Qx@7m", scheme("redis://")),
+                ("Zp@h1", scheme("")),
+                ("redis://v:Lw@4j", scheme("redis://")),
+                ("Rt@h2", rest("h2")),
+            ],
+            url_list("redis://u:Qx@7m,Zp@h1,redis://v:Lw@4j,Rt@h2")
+        );
+        // A URL without a scheme and with an `@` first in the list is as it is.
+        assert_eq!(vec![("u:pw@h1", None), ("redis://h2", None)], url_list("u:pw@h1,redis://h2"));
     }
 }

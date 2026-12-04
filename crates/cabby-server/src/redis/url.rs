@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use cabby_core::gourl;
-use cabby_core::utils::redact_refused_url;
+use cabby_core::utils::{Shown, redact_refused_url, userinfo_may_be_cut};
 
 use crate::cli::{go_atoi, go_parse_bool};
 
@@ -231,8 +231,8 @@ pub(crate) fn parse_rueidis(raw: &str) -> Result<ParsedRedisUrl, String> {
 }
 
 /// [`parse_rueidis`] of a URL of a list; see [`parse_listed`] (D-093).
-pub(crate) fn parse_rueidis_listed(raw: &str, shown: Option<&str>) -> Result<ParsedRedisUrl, String> {
-    let u = parse_listed(raw, shown)?;
+pub(crate) fn parse_rueidis_listed(raw: &str, shown: Option<&Shown>) -> Result<ParsedRedisUrl, String> {
+    let u = parse_listed(raw, shown.map(Shown::as_str))?;
     let quote = shown.is_none() && quotable(raw);
     let invalid = |what: &str, value: &str| {
         if quote { format!("redis: invalid {what}: {value}") } else { format!("redis: invalid {what}") }
@@ -309,8 +309,9 @@ pub(crate) fn parse_rueidis_listed(raw: &str, shown: Option<&str>) -> Result<Par
     }
     opt.client_name = u.query_get("client_name").unwrap_or("").to_owned();
     opt.master_set = u.query_get("master_set").unwrap_or("").to_owned();
-    // The host of a URL that starts with the rest of a password follows its `@`.
-    let hidden = cabby_core::utils::userinfo_may_be_cut(raw) || (shown.is_some() && !raw.contains('@'));
+    // The host of a URL that starts with the rest of a password follows its
+    // `@`; a URL shown as its scheme only may have part of one as its host.
+    let hidden = userinfo_may_be_cut(raw) || matches!(shown, Some(Shown::Scheme(_)));
     opt.hidden = vec![hidden; opt.init_address.len()];
     Ok(opt)
 }

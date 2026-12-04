@@ -46,6 +46,12 @@ const PASSWORDS: &[&str] = &[
     "4821,Qx7mZp9L%zz",
     "4821,Qx7m://Zp9L",
     "4821,Qx7mZp?ab=Zp9L,y",
+    "Qx7m@Zp9L,wK4j",
+    "Qx7m,Zp9L@wK4j",
+    "Qx7m@Zp9L,wK4j@Rt5v",
+    "Qx7m@Zp9L,wK:4j/Rt5v",
+    "Qx7m:Zp9L@wK4j,Rt5v@Yh2n",
+    "4821,Qx7m/Zp9L@wK4j,Rt5v",
 ];
 
 /// The kind of a URL: which code paths read it.
@@ -86,6 +92,8 @@ const TEMPLATES: &[(Kind, &str)] = &[
     (Kind::Redis, "h1:26379,alice:{p}@h2:26379"),
     (Kind::Redis, "redis://h1:26379,redis://:{p}@h2:26379"),
     (Kind::Redis, "redis://:{p}@h1:26379,h2:26379"),
+    (Kind::Redis, "redis://alice:{p}@h1:26379,alice:{p}@h2:26379"),
+    (Kind::Redis, "redis://h1:26379,redis://alice:{p}@h2:26379,redis://h3:26379"),
     // NATS.
     (Kind::Nats, "nats://alice:{p}@host:4222"),
     (Kind::Nats, "tls://alice:{p}@host:4222"),
@@ -97,6 +105,8 @@ const TEMPLATES: &[(Kind, &str)] = &[
     (Kind::Nats, "bogus://alice:{p}@host"),
     (Kind::Nats, "nats://h1:4222,nats://alice:{p}@h2:4222"),
     (Kind::Nats, "nats://alice:{p}@h1:4222, nats://alice:{p}@h2:4222"),
+    (Kind::Nats, "nats://alice:{p}@h1:4222, alice:{p}@h2:4222"),
+    (Kind::Nats, "nats://h1:4222, nats://alice:{p}@h2:4222, nats://h3:4222"),
     // HTTP (RPC and broadcasts).
     (Kind::Http, "http://alice:{p}@host:3000/rpc"),
     (Kind::Http, "https://:{p}@host/rpc?x=1"),
@@ -213,6 +223,12 @@ fn deviation_d093_texts_of_urls_that_may_hold_part_of_a_password() {
     assert_eq!(
         Ok("Starting Redis pub/sub (sentinels): [*** s1:26379 s2:26379]".to_owned()),
         redis_start_log("mymaster", "redis://:4821,s3cret@s1:26379,redis://s2:26379")
+    );
+    // An `@` and a comma in a password: the URL before the one without a scheme
+    // is hidden too.
+    assert_eq!(
+        Ok("Starting Redis pub/sub (sentinels): [*** s1:26379 s2:26379]".to_owned()),
+        redis_start_log("mymaster", "redis://:48@21,s3cret@s1:26379,redis://s2:26379")
     );
     assert_eq!(
         Ok("Starting Redis pub/sub (cluster): [h1:6379 h2:6379]".to_owned()),

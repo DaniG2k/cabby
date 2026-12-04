@@ -47,7 +47,7 @@ use tokio::runtime::Runtime;
 use super::{DEFAULT_URL, NatsConfig, NatsError};
 use crate::logger::Logger;
 use crate::pubsub::CatchUp;
-use crate::utils::{backpressure, blocking, go_duration, redact_refused_url, url_list};
+use crate::utils::{Shown, backpressure, blocking, go_duration, redact_refused_url, url_list};
 use crate::{log_debug, log_error, log_info, log_warn};
 
 /// The process-wide runtime that runs NATS I/O.
@@ -101,7 +101,7 @@ pub const ATTEMPTS_EXCEEDED: &str = "failed to reconnect to NATS: attempts excee
 /// The URLs of the comma-separated server list, trimmed, each with how
 /// errors and logs show it ([`url_list`]); [`DEFAULT_URL`] when the list has
 /// none (nats.go connects to its `DefaultURL` then).
-fn configured_servers(servers: &str) -> Vec<(&str, Option<String>)> {
+fn configured_servers(servers: &str) -> Vec<(&str, Option<Shown>)> {
     let configured: Vec<_> =
         url_list(servers).into_iter().map(|(s, shown)| (s.trim(), shown)).filter(|(s, _)| !s.is_empty()).collect();
     if configured.is_empty() { vec![(DEFAULT_URL, None)] } else { configured }
@@ -115,7 +115,7 @@ pub fn server_addrs(servers: &str) -> Result<Vec<ServerAddr>, NatsError> {
         .into_iter()
         .map(|(s, shown)| {
             with_local_host(s).parse::<ServerAddr>().map_err(|e| {
-                let shown = shown.map_or_else(|| redact_refused_url(s), |t| t.trim().to_owned());
+                let shown = shown.map_or_else(|| redact_refused_url(s), |t| t.as_str().trim().to_owned());
                 NatsError(format!("nats: invalid server URL {shown:?}: {e}"))
             })
         })
@@ -296,8 +296,8 @@ impl ConnectionEvents {
     /// password is redacted as in error texts first (D-093).
     fn connected_url(&self) -> String {
         let configured = configured_servers(&self.servers);
-        let normalize = |(s, shown): &(&str, Option<String>)| match shown {
-            Some(shown) => super::logged_server_url(shown.trim()),
+        let normalize = |(s, shown): &(&str, Option<Shown>)| match shown {
+            Some(shown) => super::logged_server_url(shown.as_str().trim()),
             None if s.contains("://") => super::logged_server_url(s),
             None => super::logged_server_url(&format!("nats://{s}")),
         };
@@ -732,9 +732,13 @@ mod tests {
         let err = server_addrs("nats://ok:4222, bogus://u:4821,s3cret@host:4222").unwrap_err().to_string();
         assert_eq!(r#"nats: invalid server URL "bogus://": invalid scheme for NATS server URL: bogus"#, err);
 
+        // A later server with an `@` and no scheme may end a password with an
+        // `@` and a comma in it: all before it shows its scheme only.
         let servers = "nats://u:4821,s3cret@host:4222, nats://u:4821#s3cret@other:4222, u:s3cret@third:4222";
         let config = NatsConfig { servers: servers.to_owned(), ..NatsConfig::new() };
-        assert_eq!("nats://, host:4222, nats://other:4222, third:4222", config.filtered_servers());
+        assert_eq!("nats://, , nats://, third:4222", config.filtered_servers());
+        let config = NatsConfig { servers: "nats://u:48@21,s3cret@host:4222".to_owned(), ..NatsConfig::new() };
+        assert_eq!("nats://, host:4222", config.filtered_servers());
 
         let events = |servers: &str| ConnectionEvents {
             log: Logger::root(),
