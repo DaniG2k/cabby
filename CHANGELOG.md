@@ -23,7 +23,8 @@ Differences from the AnyCable Go server are listed by ID in
   host without IPv6 the server listens on IPv4 only and, once listening, logs `INF IPv6 is not
   available, listening on IPv4 only` with the address it listens on, once for each listener
   (D-197). An empty host used to fall back to IPv4 on any error listening on IPv6, and now does
-  so only without IPv6. Other hosts listen as before.
+  so only without IPv6; on macOS it now also fails to start when another program listens on the
+  port at `0.0.0.0` or `127.0.0.1`, where 0.6.2 started. Other hosts listen as before.
 - At shutdown the Redis Streams broadcaster removes its consumer with one `EVAL` script that
   checks for pending entries and removes the consumer only when there are none, keyed by the
   stream so that it runs on the stream's node of a Redis Cluster; before, `XPENDING` and

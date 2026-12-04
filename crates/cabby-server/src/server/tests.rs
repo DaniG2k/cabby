@@ -570,7 +570,9 @@ fn serves_over_tls() {
     for (host, ip) in hosts_and_clients("serves_over_tls") {
         let (server, port) =
             start_server(host, Some(&ssl), 0, |server| server.setup_handler("/health", health_endpoint()));
-        assert!(server.address().starts_with(&format!("https://{host}:")), "{}", server.address());
+        // `start_server` gives `0.0.0.0` a spare port and the others port 0.
+        let configured = if host == "0.0.0.0" { port } else { 0 };
+        assert_eq!(format!("https://{host}:{configured}"), server.address());
 
         let client = tls_client(&ssl, &[b"h2", b"http/1.1"]);
         let mut tls = rustls::StreamOwned::new(client, connect(SocketAddr::new(ip, port)));

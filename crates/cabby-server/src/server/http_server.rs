@@ -634,13 +634,31 @@ fn bind_with(
 /// IPv4). On a host without IPv6, or whose IPv6 sockets cannot take IPv4
 /// connections, the IPv4 wildcard address, with an info line giving the
 /// address it listens on once it does (D-197); any other failure (such as the
-/// port being in use, see [`hold_ipv4_side`]) is returned.
+/// port being in use, see [`hold_ipv4_side`]) is returned. Port 0 tries again
+/// with another port when the one the system picked is in use for IPv6.
 fn listen_on_all_interfaces(
     port: u16,
     listen: impl Fn(SocketAddr) -> io::Result<std::net::TcpListener>,
     log: impl Fn(Level, &str, &[Attr]),
 ) -> io::Result<std::net::TcpListener> {
-    let ipv4_side = hold_ipv4_side(port)?;
+    const PORT_0_TRIES: usize = 16;
+    let tries = if port == 0 { PORT_0_TRIES } else { 1 };
+    let mut attempt = 1;
+    loop {
+        match listen_on_all_interfaces_once(port, &listen, &log) {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempt < tries => attempt += 1,
+            result => return result,
+        }
+    }
+}
+
+/// One try of [`listen_on_all_interfaces`].
+fn listen_on_all_interfaces_once(
+    port: u16,
+    listen: impl Fn(SocketAddr) -> io::Result<std::net::TcpListener>,
+    log: impl Fn(Level, &str, &[Attr]),
+) -> io::Result<std::net::TcpListener> {
+    let mut ipv4_side = hold_ipv4_side(port, bound_socket)?;
     let port = ipv4_side.port;
     let reason = match listen(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)) {
         Ok(listener) => match socket2::SockRef::from(&listener).only_v6()? {
@@ -650,10 +668,11 @@ fn listen_on_all_interfaces(
         Err(e) if ipv6_unavailable(&e) => e.to_string(),
         Err(e) => return Err(e),
     };
-    // The IPv4 wildcard address is bound below; the loopback address was
-    // found free.
-    drop(ipv4_side);
+    // The IPv4 wildcard address is bound below; the loopback address stays
+    // held until it listens.
+    drop(ipv4_side.any.take());
     let listener = listen(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))?;
+    drop(ipv4_side);
     log(
         Level::Info,
         "IPv6 is not available, listening on IPv4 only",
@@ -670,11 +689,14 @@ fn listen_on_all_interfaces(
 struct Ipv4Side {
     /// The port, the one the system picked for port 0.
     port: u16,
-    _held: Vec<socket2::Socket>,
+    any: Option<socket2::Socket>,
+    _loopback: Option<socket2::Socket>,
 }
 
-/// Holds the IPv4 side of `port` (see [`Ipv4Side`]), or fails with
-/// `AddrInUse` when another socket listens there. On macOS an IPv6 socket
+/// Holds the IPv4 side of `port` (see [`Ipv4Side`]) with sockets from
+/// `bind`, or fails with `AddrInUse` when another socket listens there; an
+/// address that fails to bind otherwise is not held (macOS lets a user other
+/// than root bind a port below 1024 on the wildcard addresses only). On macOS an IPv6 socket
 /// that takes IPv4 connections binds even while another socket listens on
 /// `0.0.0.0` or `127.0.0.1` with the port, and IPv4 clients then reach that
 /// one; Linux refuses such a bind, and these sockets bind there as the IPv6
@@ -682,16 +704,22 @@ struct Ipv4Side {
 /// `TIME_WAIT`, as listeners do, and a bound socket does not keep the IPv6
 /// one from binding. Off on Windows, where listeners do not set
 /// `SO_REUSEADDR` and a held socket would keep the IPv6 one from binding.
-fn hold_ipv4_side(port: u16) -> io::Result<Ipv4Side> {
+fn hold_ipv4_side(port: u16, bind: impl Fn(SocketAddr) -> io::Result<socket2::Socket>) -> io::Result<Ipv4Side> {
     if cfg!(windows) {
-        return Ok(Ipv4Side { port, _held: Vec::new() });
+        return Ok(Ipv4Side { port, any: None, _loopback: None });
     }
+    let hold = |ip: Ipv4Addr, port: u16| match bind(SocketAddr::new(IpAddr::V4(ip), port)) {
+        Ok(socket) => Ok(Some(socket)),
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => Err(e),
+        Err(_) => Ok(None),
+    };
     // Port 0 takes its port from the IPv4 wildcard address, which the system
-    // never gives a port another socket holds.
-    let any = bound_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))?;
-    let port = any.local_addr()?.as_socket().map_or(port, |addr| addr.port());
-    let loopback = bound_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))?;
-    Ok(Ipv4Side { port, _held: vec![any, loopback] })
+    // never gives a port an IPv4 socket holds.
+    let any = hold(Ipv4Addr::UNSPECIFIED, port)?;
+    let port = any.as_ref().and_then(|s| s.local_addr().ok()?.as_socket()).map_or(port, |addr| addr.port());
+    // Without a port, nothing to hold on the loopback address.
+    let loopback = if port == 0 { None } else { hold(Ipv4Addr::LOCALHOST, port)? };
+    Ok(Ipv4Side { port, any, _loopback: loopback })
 }
 
 /// Whether binding the IPv6 wildcard address failed because the host has no
@@ -1638,13 +1666,15 @@ mod tests {
         }
     }
 
-    /// A listening socket on `addr`, IPv6-only when it is an IPv6 address.
+    /// A listening socket on `addr`: IPv6-only for an IPv6 address, as the
+    /// server opens it for an IPv4 one.
     fn listen_ipv6_only(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
         use socket2::{Domain, Socket, Type};
-        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
-        if addr.is_ipv6() {
-            socket.set_only_v6(true)?;
+        if addr.is_ipv4() {
+            return listen(addr);
         }
+        let socket = Socket::new(Domain::IPV6, Type::STREAM, None)?;
+        socket.set_only_v6(true)?;
         socket.bind(&addr.into())?;
         socket.listen(16)?;
         Ok(socket.into())
@@ -1674,7 +1704,7 @@ mod tests {
         no_ipv6.push(|| io::Error::from_raw_os_error(rustix::io::Errno::AFNOSUPPORT.raw_os_error()));
         for error in no_ipv6 {
             for host in ["0.0.0.0", ""] {
-                let listener = on_spare_port(|port| bind_with(host, port, failing(error), record));
+                let listener = bind_with(host, "0", failing(error), record).expect("falls back to IPv4");
                 assert_eq!(IpAddr::V4(Ipv4Addr::UNSPECIFIED), listener.local_addr().unwrap().ip(), "{host:?}");
                 assert_eq!(logged(&listener, &error().to_string()), lines.take(), "{host:?}");
                 assert!(reaches(&listener, Ipv4Addr::LOCALHOST), "{host:?}");
@@ -1690,7 +1720,7 @@ mod tests {
         assert_eq!(logged(&listener, "address not available"), lines.take());
 
         if ipv6_available("deviation_d197_without_ipv6_the_ipv4_wildcard_listens_on_ipv4_only") {
-            let listener = on_spare_port(|port| bind_with("0.0.0.0", port, listen_ipv6_only, record));
+            let listener = bind_with("0.0.0.0", "0", listen_ipv6_only, record).expect("falls back to IPv4");
             assert_eq!(logged(&listener, "IPv6 sockets take no IPv4 connections"), lines.take());
             assert_eq!(IpAddr::V4(Ipv4Addr::UNSPECIFIED), listener.local_addr().unwrap().ip());
         }
@@ -1723,6 +1753,7 @@ mod tests {
     /// socket listens on the port's IPv4 side (`0.0.0.0` or `127.0.0.1`),
     /// which would get the IPv4 clients: on macOS the IPv6 wildcard address
     /// binds then.
+    #[cfg(not(windows))]
     #[test]
     fn deviation_d197_the_ipv4_wildcard_does_not_share_a_port_in_use_on_ipv4() {
         for other in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST] {
@@ -1733,6 +1764,65 @@ mod tests {
                 assert_eq!(io::ErrorKind::AddrInUse, err.kind(), "{host:?} with {other:?}: {err}");
             }
         }
+    }
+
+    /// Only a port in use on the IPv4 side stops the server: an address that
+    /// fails to bind otherwise (on macOS a user other than root may bind a
+    /// port below 1024 on the wildcard addresses only) is not held.
+    #[cfg(not(windows))]
+    #[test]
+    fn deviation_d197_only_a_port_in_use_on_ipv4_stops_the_server() {
+        let denied = |refused: Ipv4Addr, kind: io::ErrorKind| {
+            move |addr: SocketAddr| if addr.ip() == refused { Err(io::Error::from(kind)) } else { bound_socket(addr) }
+        };
+        let side = hold_ipv4_side(0, denied(Ipv4Addr::LOCALHOST, io::ErrorKind::PermissionDenied)).unwrap();
+        assert_ne!(0, side.port);
+        assert!(side.any.is_some() && side._loopback.is_none());
+        let side = hold_ipv4_side(0, denied(Ipv4Addr::UNSPECIFIED, io::ErrorKind::PermissionDenied)).unwrap();
+        assert_eq!(0, side.port, "no port to hold the loopback address with");
+        assert!(side.any.is_none() && side._loopback.is_none());
+        for refused in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST] {
+            let err = hold_ipv4_side(0, denied(refused, io::ErrorKind::AddrInUse)).err().expect("in use");
+            assert_eq!(io::ErrorKind::AddrInUse, err.kind(), "{refused}");
+        }
+    }
+
+    /// Port 0 tries again while the port the system picked is in use for
+    /// IPv6, up to 16 times.
+    #[test]
+    fn port_0_tries_again_while_the_port_is_in_use_for_ipv6() {
+        let tries = std::cell::Cell::new(0);
+        let in_use_twice = |addr: SocketAddr| {
+            if addr.is_ipv6() {
+                tries.set(tries.get() + 1);
+                if tries.get() <= 2 {
+                    return Err(io::Error::from(io::ErrorKind::AddrInUse));
+                }
+            }
+            listen(addr)
+        };
+        let listener = bind_with("0.0.0.0", "0", in_use_twice, |_, _, _| {}).unwrap();
+        assert_eq!(3, tries.get());
+        assert!(listener.local_addr().unwrap().is_ipv6());
+
+        tries.set(0);
+        let always = |addr: SocketAddr| {
+            tries.set(tries.get() + usize::from(addr.is_ipv6()));
+            Err(io::Error::from(io::ErrorKind::AddrInUse))
+        };
+        let err = bind_with("0.0.0.0", "0", always, |_, _, _| {}).unwrap_err();
+        assert_eq!(io::ErrorKind::AddrInUse, err.kind());
+        assert_eq!(16, tries.get());
+        // A port whose IPv4 side is free: the IPv6 bind is reached.
+        let err = on_spare_port(|port| {
+            tries.set(0);
+            match bind_with("0.0.0.0", port, always, |_, _, _| {}) {
+                Err(e) if tries.get() > 0 => Ok(e),
+                other => Err(other),
+            }
+        });
+        assert_eq!(io::ErrorKind::AddrInUse, err.kind());
+        assert_eq!(1, tries.get(), "a configured port is tried once");
     }
 
     /// A restarted server binds its port while connections of the previous
