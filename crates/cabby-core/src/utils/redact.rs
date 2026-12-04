@@ -151,3 +151,11 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod ci_check_throwaway {
+    #[test]
+    fn fails_on_purpose()   {
+        assert_eq!(1, 2, "throwaway check of the CI split");
+    }
+}
