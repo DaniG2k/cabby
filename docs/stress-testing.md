@@ -178,6 +178,90 @@ laptop); later builds compile what changed (under a minute when only the server 
 seconds when nothing did). A patched build has its own target directory, so its first build takes
 as long as a first build.
 
+## Fault scenarios
+
+`compat/scripts/faults.sh` runs short fault scenarios against a `cabby` built from the tree: each
+is a `cabby-bench soak` (RPC-mode connection and subscription churn with broadcasts, see
+[`benchmarks.md`](benchmarks.md)) with one fault a third of the way in, in its own container with
+`--cpus 4 --memory 4g --pids-limit 4096` (`CPUS`, `MEMORY`, `PIDS`) under `cabby-bench guard`. The
+binaries come from `cargo xtask stress build`, the backends from `compat/scripts/services.sh`, which
+the script starts and leaves running.
+
+```sh
+compat/scripts/faults.sh                          # every scenario, 10 minutes each
+DURATION=4m compat/scripts/faults.sh rpc-5xx      # one, shorter
+```
+
+| Scenario | Backend | Fault |
+|---|---|---|
+| `sentinel-failover` | Redis broker and pub/sub through the Sentinel set | `SENTINEL FAILOVER` |
+| `redis-freeze` | Redis broker and pub/sub through the bench's fault proxy | every Redis connection stalls for 30 s |
+| `rpc-restart` | none | the RPC application is down for 20 s: connections refused, open ones dropped |
+| `rpc-5xx` | none | 20% of RPC calls answered with a 500 for 60 s |
+| `postgres-sever` | Postgres broker and pub/sub through the proxy | every Postgres connection closed; new ones refused for 10 s |
+| `stop-reading` | none | 5% more clients subscribe to a stream fed with 16 KiB broadcasts (20/s) and stop reading for 60 s |
+
+`DURATION` (default `10m`), `CLIENTS` (500, at most 1900), `RATE` (broadcasts per second, 50),
+`SETTLE` (30 s), `HISTORY_SHARE` (0.25 of the subscriptions recover through history in the
+scenarios with a broker) and `SOAK_ARGS` (more soak flags) change a run. Results go to
+`target/faults/<UTC time>/` (`OUT`): `<scenario>.txt` (the summary), `.stderr`, `.csv` (samples)
+and `.guard.json`. A 24-hour soak is the same soak with a longer `--duration` and a schedule of
+many faults.
+
+### The schedule
+
+`cabby-bench soak --fault-schedule <spec>` takes a comma-separated list of
+`<kind>[=<share>%]@<start>[+<length>]`, times in Go duration syntax from the start of the load, for
+example `redis-freeze@60s+30s,rpc-5xx=20%@150s+60s`:
+
+| Kind | Length | Fault |
+|---|---|---|
+| `redis-freeze`, `postgres-freeze` | required | every backend connection stalls: nothing forwarded either way, sockets open |
+| `redis-sever`, `postgres-sever` | optional | every backend connection closes on both sides; new ones are refused for the length |
+| `redis-failover` | none | `SENTINEL FAILOVER` of the master set |
+| `rpc-down` | required | the fake RPC application closes its listener and drops its connections, then listens again |
+| `rpc-5xx=<p>%` | required | that share of RPC calls is answered with a 500 |
+| `stop-reading=<p>%` | required | that share of `-c` extra clients stop reading a fed stream; the bench closes them at the end |
+
+`--backend-url` names the backend and sets the server's broker and pub/sub: `redis://host:port/db`
+and `postgres://user:pass@host:port/db` are reached through the bench's fault proxy (the freeze and
+sever faults need one of the same kind), `redis+sentinel://host:port/<master set>` (the form of
+`CABBY_TEST_REDIS_SENTINEL_URL`) through the Sentinel. `--history-share` makes that share of
+subscriptions recover like a client that tracks history: when one ends, it asks for its stream's
+history since its confirmation, on its connection or on a new one when the server closed it, every
+2 s until confirmed. `--fault-settle` (30 s) is the recovery time after each fault and the span
+measured before and after it; every fault must end two of them before `--duration`.
+
+### Criteria
+
+Each fault has a window: `pre` (the settle time before it), `during` (from its start until a settle
+time after its end) and `post` (the settle time after that). Losses, failed connections,
+subscriptions or broadcasts, and sessions the server closed, between a grace (`--grace`) before the
+start and a settle time after the end count against the window (`fault_<n>_missing`,
+`fault_<n>_client_errors`, `fault_<n>_server_closed`); anywhere else they fail the run as in any
+soak. A window passes (`fault_<n>_result`) when:
+
+- the fault was applied, and one of its server counters moved between its start and the end of
+  the recovery (`fault_<n>_delta_*`): `redis_broker_reconnects_total`, `redis_broker_errors_total`
+  or `redis_broker_timeouts_total` (Redis faults), `postgres_reconnects_total` or
+  `postgres_errors_total` (Postgres), `rpc_error_total`, `rpc_retries_total` or `rpc_timeout_total`
+  (RPC), `disconnected_slow_clients_total` or `timeout_server_msg_total` (`stop-reading`), in the
+  `anycable_go_` or `cabby_` namespace;
+- the server's RSS after the recovery is within 10% of its RSS when the fault started
+  (`fault_<n>_pre_rss_mb`, `fault_<n>_post_rss_mb`, with threads, descriptors and the
+  `goroutines_num` tasks), and it holds at most 2 more backend connections through the proxy
+  than then (`fault_<n>_{pre,post}_backend_connections`);
+- `stop-reading`: the server closed none of the clients that read, closed some of those that
+  stopped (`fault_<n>_stalled_closed_by_server`), and the reading clients' p99 delivery latency
+  during the window stayed under twice its `pre` value (`fault_<n>_p99_{pre,during,post}_ms`).
+
+The run passes (`fault_result=pass`, exit code 0; `fault_summary` is one line per run) when every
+window passes, every history subscription got all its broadcasts (`history_missing=0`), nothing
+went missing for regular subscriptions outside the windows (`messages_missing=0`), the server
+printed no panic (`server_panics=0`), and after the clients left its threads, descriptors, sockets
+and tasks are back to their baseline (2 each of slack; connections a backend pool opened under load
+are left out, as the windows check those).
+
 ## Larger sizes on a Linux VM
 
 Sizes too large for a laptop run the same way on a throwaway Linux VM with Docker and a Rust
