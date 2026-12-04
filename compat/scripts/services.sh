@@ -8,6 +8,11 @@
 # container's, as cluster nodes announce their own ports) is for the Redis broker's
 # cluster cases (D-144). Redis 6.2 with `lua-replicate-commands no` is for scripts that
 # must replicate their commands (D-188).
+# The Redis Sentinel set (a master, a replica and one Sentinel in one container, on host
+# ports equal to the container's, all announcing 127.0.0.1) is for the fault scenarios
+# (compat/scripts/faults.sh): CABBY_TEST_REDIS_SENTINEL_URL is
+# redis+sentinel://127.0.0.1:<sentinel port>/<master set>, which Cabby takes as
+# --redis_url=redis://<master set> --redis_sentinels=127.0.0.1:<sentinel port>.
 set -euo pipefail
 redis=redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
 redis62=redis@sha256:25e5c748e65892d29c2682a0f42d3b12765f9406cbe8eabe7acdc569f4708542
@@ -30,6 +35,16 @@ case "${1:-start}" in
     nats_ok() { curl -sf "http://127.0.0.1:$mp/healthz" >/dev/null; }
     # Over TCP: the image's init phase runs a socket-only server first.
     postgres_ok() { docker exec cabby-svc-postgres pg_isready -q -h 127.0.0.1 -U cabby 2>/dev/null; }
+    # The Sentinel knows the master and its replica.
+    sentinel_ok() { docker exec cabby-svc-redis-sentinel redis-cli -p "${sports##* }" sentinel master mymaster 2>/dev/null |
+      grep -A1 -x num-slaves | tail -1 | grep -qx 1; }
+    # `$1` free loopback ports, space-separated (for containers that announce their own ports).
+    free_ports() { python3 -c 'import socket, sys
+socks = [socket.socket() for _ in range(int(sys.argv[1]))]
+for s in socks: s.bind(("127.0.0.1", 0))
+print(" ".join(str(s.getsockname()[1]) for s in socks))' "$1"; }
+    # Maps each of the ports `$@` to the same host port.
+    same_ports() { for p in "$@"; do printf -- '-p 127.0.0.1:%s:%s ' "$p" "$p"; done; }
     running cabby-svc-redis || { docker rm -f cabby-svc-redis >/dev/null 2>&1 || true
       docker run -d --rm --name cabby-svc-redis -p 127.0.0.1:0:6379 "$redis" >/dev/null; }
     running cabby-svc-redis62 || { docker rm -f cabby-svc-redis62 >/dev/null 2>&1 || true
@@ -45,13 +60,9 @@ case "${1:-start}" in
     np=$(docker port cabby-svc-nats 4222/tcp | head -1 | cut -d: -f2)
     mp=$(docker port cabby-svc-nats 8222/tcp | head -1 | cut -d: -f2)
     running cabby-svc-redis-cluster || { docker rm -f cabby-svc-redis-cluster >/dev/null 2>&1 || true
-      cports=$(python3 -c 'import socket
-socks = [socket.socket() for _ in range(3)]
-for s in socks: s.bind(("127.0.0.1", 0))
-print(" ".join(str(s.getsockname()[1]) for s in socks))')
-      maps=""; for p in $cports; do maps="$maps -p 127.0.0.1:$p:$p"; done
-      # shellcheck disable=SC2086
-      docker run -d --rm --name cabby-svc-redis-cluster $maps --entrypoint sh "$redis" -c '
+      cports=$(free_ports 3)
+      # shellcheck disable=SC2046,SC2086
+      docker run -d --rm --name cabby-svc-redis-cluster $(same_ports $cports) --entrypoint sh "$redis" -c '
         bus=17000
         for p in '"$cports"'; do
           bus=$((bus + 1))
@@ -65,6 +76,19 @@ print(" ".join(str(s.getsockname()[1]) for s in socks))')
         for _ in 1 2 3; do redis-cli --cluster create $nodes --cluster-yes >/dev/null 2>&1 && break; sleep 1; done
         exec tail -f /dev/null' >/dev/null; }
     cports=$(docker port cabby-svc-redis-cluster | sed 's/.*://' | sort -u | tr '\n' ' ')
+    # Master, replica and Sentinel ports, in that order, kept in a label.
+    running cabby-svc-redis-sentinel || { docker rm -f cabby-svc-redis-sentinel >/dev/null 2>&1 || true
+      sports=$(free_ports 3)
+      # shellcheck disable=SC2046,SC2086
+      docker run -d --rm --name cabby-svc-redis-sentinel --label "cabby.ports=$sports" $(same_ports $sports) \
+        --entrypoint sh "$redis" -c '
+        set -- '"$sports"'
+        for node in "$1" "$2 --replicaof 127.0.0.1 $1"; do
+          redis-server --port $node --protected-mode no --save "" --appendonly no --replica-announce-ip 127.0.0.1 --daemonize yes
+        done
+        printf "port %s\nprotected-mode no\nsentinel announce-ip 127.0.0.1\nsentinel monitor mymaster 127.0.0.1 %s 1\nsentinel down-after-milliseconds mymaster 5000\nsentinel failover-timeout mymaster 10000\n" "$3" "$1" >/data/sentinel.conf
+        exec redis-server /data/sentinel.conf --sentinel' >/dev/null; }
+    sports=$(docker inspect -f '{{index .Config.Labels "cabby.ports"}}' cabby-svc-redis-sentinel)
     ready "the Redis Cluster" 100 cluster_ok
     cluster_url=$(for p in $cports; do printf 'redis://127.0.0.1:%s,' "$p"; done); cluster_url=${cluster_url%,}
     pp=$(docker port cabby-svc-postgres 5432/tcp | head -1 | cut -d: -f2)
@@ -72,9 +96,11 @@ print(" ".join(str(s.getsockname()[1]) for s in socks))')
     ready "Redis 6.2" 100 redis62_ok
     ready NATS 100 nats_ok
     ready PostgreSQL 300 postgres_ok
-    echo "export CABBY_TEST_REDIS_URL=redis://127.0.0.1:$rp/ CABBY_TEST_REDIS62_URL=redis://127.0.0.1:$r62p/ CABBY_TEST_NATS_URL=nats://127.0.0.1:$np CABBY_TEST_NATS_MONITOR_URL=http://127.0.0.1:$mp CABBY_TEST_POSTGRES_URL=postgres://cabby:cabby@127.0.0.1:$pp/cabby CABBY_TEST_REDIS_CLUSTER_URL=$cluster_url"
+    ready "the Redis Sentinel set" 300 sentinel_ok
+    echo "export CABBY_TEST_REDIS_URL=redis://127.0.0.1:$rp/ CABBY_TEST_REDIS62_URL=redis://127.0.0.1:$r62p/ CABBY_TEST_NATS_URL=nats://127.0.0.1:$np CABBY_TEST_NATS_MONITOR_URL=http://127.0.0.1:$mp CABBY_TEST_POSTGRES_URL=postgres://cabby:cabby@127.0.0.1:$pp/cabby CABBY_TEST_REDIS_CLUSTER_URL=$cluster_url CABBY_TEST_REDIS_SENTINEL_URL=redis+sentinel://127.0.0.1:${sports##* }/mymaster"
     ;;
   restart) "$0" stop; exec "$0" start ;;
-  stop) docker rm -f cabby-svc-redis cabby-svc-redis62 cabby-svc-nats cabby-svc-postgres cabby-svc-redis-cluster >/dev/null 2>&1 || true ;;
+  stop) docker rm -f cabby-svc-redis cabby-svc-redis62 cabby-svc-nats cabby-svc-postgres cabby-svc-redis-cluster \
+    cabby-svc-redis-sentinel >/dev/null 2>&1 || true ;;
   *) echo "usage: $0 start|stop|restart" >&2; exit 2 ;;
 esac
