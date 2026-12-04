@@ -2,7 +2,7 @@
 //! WebSocket and broadcast tests through [`support`]).
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +12,28 @@ pub(crate) mod support {
     use super::*;
 
     pub(crate) const IO_DEADLINE: Duration = Duration::from_secs(5);
+
+    /// Whether this host has IPv6 (an IPv6 loopback socket binds); prints why
+    /// `test` skips its IPv6 half when it has not.
+    pub(crate) fn ipv6_available(test: &str) -> bool {
+        let available = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok();
+        if !available {
+            println!("{test}: skipping the IPv6 half: this host cannot bind [::1]");
+        }
+        available
+    }
+
+    /// Listen hosts with the addresses of clients that reach them:
+    /// `127.0.0.1` from IPv4, `0.0.0.0` from IPv4 and, on a host with IPv6,
+    /// from IPv6.
+    pub(crate) fn hosts_and_clients(test: &str) -> Vec<(&'static str, IpAddr)> {
+        let mut cases =
+            vec![("127.0.0.1", IpAddr::V4(Ipv4Addr::LOCALHOST)), ("0.0.0.0", IpAddr::V4(Ipv4Addr::LOCALHOST))];
+        if ipv6_available(test) {
+            cases.push(("0.0.0.0", IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        }
+        cases
+    }
 
     /// A started server on an ephemeral port.
     pub(crate) fn start(server: &Arc<HttpServer>) -> SocketAddr {
@@ -312,28 +334,65 @@ fn conn_info_of(parts: &::http::request::Parts) -> ConnInfo {
     parts.extensions.get::<ConnInfo>().copied().expect("connection info")
 }
 
+/// A server on `0.0.0.0` listens on one dual-stack socket, which
+/// sees an IPv4 client as an IPv4-mapped IPv6 address (`::ffff:127.0.0.1`);
+/// handlers get the client's IPv4 address, and so does `REMOTE_ADDR`, the
+/// header RPC gets. An IPv6 client is reported by its IPv6 address.
+#[test]
+fn ipv4_clients_of_the_ipv4_wildcard_are_reported_as_ipv4() {
+    let server = HttpServer::new("0.0.0.0", "0", None, 0).unwrap();
+    server.setup_handler("/peer", |req: Request| async move {
+        let (parts, _) = req.into_parts();
+        let req = HttpRequest::from_parts(&parts, &conn_info_of(&parts));
+        let headers = DefaultHeadersExtractor::default().extract_headers(&req);
+        let mut resp = status_response(200);
+        *resp.body_mut() = full(format!("{}|{}", req.remote_addr, headers[REMOTE_ADDR_HEADER]));
+        resp
+    });
+    let port = start(&server).port();
+
+    let test = "ipv4_clients_of_the_ipv4_wildcard_are_reported_as_ipv4";
+    for (_, ip) in hosts_and_clients(test).into_iter().filter(|(host, _)| *host == "0.0.0.0") {
+        let mut stream = connect(SocketAddr::new(ip, port));
+        let client = stream.local_addr().unwrap();
+        write!(stream, "GET /peer HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let resp = read_response(&mut stream);
+        assert_eq!(format!("{client}|{ip}"), String::from_utf8_lossy(&resp.body));
+    }
+    server.shutdown();
+}
+
+/// On `0.0.0.0`, IPv4 and IPv6 clients share the cap.
 #[test]
 fn limits_concurrent_connections() {
-    let server = HttpServer::new("127.0.0.1", "0", None, 1).unwrap();
-    server.setup_handler("/health", health_endpoint());
-    let addr = start(&server);
+    let test = "limits_concurrent_connections";
+    let mut cases = vec![("127.0.0.1", IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V4(Ipv4Addr::LOCALHOST))];
+    if ipv6_available(test) {
+        let (v4, v6) = (IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST));
+        cases.extend([("0.0.0.0", v4, v6), ("0.0.0.0", v6, v4)]);
+    }
+    for (host, first_ip, second_ip) in cases {
+        let server = HttpServer::new(host, "0", None, 1).unwrap();
+        server.setup_handler("/health", health_endpoint());
+        let port = start(&server).port();
 
-    // The first connection holds the only slot (keep-alive).
-    let mut first = connect(addr);
-    write!(first, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
-    assert_eq!(200, read_response(&mut first).status);
+        // The first connection holds the only slot (keep-alive).
+        let mut first = connect(SocketAddr::new(first_ip, port));
+        write!(first, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        assert_eq!(200, read_response(&mut first).status);
 
-    let mut second = connect(addr);
-    write!(second, "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
-    second.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
-    let mut byte = [0u8; 1];
-    let err = second.read(&mut byte).expect_err("not served while the slot is taken");
-    assert!(matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut), "{err}");
+        let mut second = connect(SocketAddr::new(second_ip, port));
+        write!(second, "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        second.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let mut byte = [0u8; 1];
+        let err = second.read(&mut byte).expect_err("not served while the slot is taken");
+        assert!(matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut), "{err}");
 
-    drop(first);
-    second.set_read_timeout(Some(IO_DEADLINE)).unwrap();
-    assert_eq!(200, read_response(&mut second).status);
-    server.shutdown();
+        drop(first);
+        second.set_read_timeout(Some(IO_DEADLINE)).unwrap();
+        assert_eq!(200, read_response(&mut second).status, "{host} {first_ip} {second_ip}");
+        server.shutdown();
+    }
 }
 
 /// A connection cap above what a Tokio semaphore can count (`--max-conn`
@@ -409,23 +468,26 @@ fn tls_client(ssl: &SslConfig, alpn: &[&[u8]]) -> rustls::ClientConnection {
 }
 
 /// Also pins proposed deviation D-022: ALPN selects HTTP/1.1 even when the client
-/// offers `h2` (Go's TLS server offers HTTP/2 for plain HTTP endpoints).
+/// offers `h2` (Go's TLS server offers HTTP/2 for plain HTTP endpoints). On
+/// `0.0.0.0`, IPv4 and IPv6 clients are served over TLS alike.
 #[test]
 fn serves_over_tls() {
     let ssl = fixture_ssl();
-    let server = HttpServer::new("127.0.0.1", "0", Some(&ssl), 0).unwrap();
-    server.setup_handler("/health", health_endpoint());
-    assert_eq!("https://127.0.0.1:0", server.address());
-    let addr = start(&server);
+    for (host, ip) in hosts_and_clients("serves_over_tls") {
+        let server = HttpServer::new(host, "0", Some(&ssl), 0).unwrap();
+        server.setup_handler("/health", health_endpoint());
+        assert_eq!(format!("https://{host}:0"), server.address());
+        let port = start(&server).port();
 
-    let client = tls_client(&ssl, &[b"h2", b"http/1.1"]);
-    let mut tls = rustls::StreamOwned::new(client, connect(addr));
-    write!(tls, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
-    let resp = read_response(&mut tls);
-    assert_eq!(200, resp.status);
-    assert_eq!(HEALTH_MESSAGE, &resp.body[..]);
-    assert_eq!(Some(&b"http/1.1"[..]), tls.conn.alpn_protocol());
-    server.shutdown();
+        let client = tls_client(&ssl, &[b"h2", b"http/1.1"]);
+        let mut tls = rustls::StreamOwned::new(client, connect(SocketAddr::new(ip, port)));
+        write!(tls, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let resp = read_response(&mut tls);
+        assert_eq!(200, resp.status, "{host} {ip}");
+        assert_eq!(HEALTH_MESSAGE, &resp.body[..]);
+        assert_eq!(Some(&b"http/1.1"[..]), tls.conn.alpn_protocol());
+        server.shutdown();
+    }
 }
 
 /// A connection counts as open from the moment it is accepted, so a graceful
@@ -592,27 +654,30 @@ fn idle_keep_alive_connections_stay_open() {
 /// With an idle timeout (the dedicated metrics server's), a keep-alive
 /// connection between requests is closed once it has been idle that long,
 /// while one that keeps sending requests stays open.
+/// On `0.0.0.0`, for IPv4 and IPv6 clients alike.
 #[test]
 fn an_idle_timeout_closes_idle_keep_alive_connections() {
-    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
-    server.set_idle_timeout(Duration::from_millis(300));
-    server.setup_handler("/health", health_endpoint());
-    let addr = start(&server);
+    for (host, ip) in hosts_and_clients("an_idle_timeout_closes_idle_keep_alive_connections") {
+        let server = HttpServer::new(host, "0", None, 0).unwrap();
+        server.set_idle_timeout(Duration::from_millis(300));
+        server.setup_handler("/health", health_endpoint());
+        let addr = SocketAddr::new(ip, start(&server).port());
 
-    let mut busy = connect(addr);
-    for _ in 0..4 {
-        write!(busy, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
-        assert_eq!(200, read_response(&mut busy).status);
-        std::thread::sleep(Duration::from_millis(100)); // inherent: less than the idle timeout
+        let mut busy = connect(addr);
+        for _ in 0..4 {
+            write!(busy, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            assert_eq!(200, read_response(&mut busy).status);
+            std::thread::sleep(Duration::from_millis(100)); // inherent: less than the idle timeout
+        }
+
+        let mut idle = connect(addr);
+        write!(idle, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        assert_eq!(200, read_response(&mut idle).status);
+        let (after, data) = closed_within(&mut idle, IO_DEADLINE).expect("the idle connection is closed");
+        assert!(after >= Duration::from_millis(250), "{host} {ip}: closed after {after:?}");
+        assert!(data.is_empty(), "nothing is sent: {data:?}");
+        server.shutdown();
     }
-
-    let mut idle = connect(addr);
-    write!(idle, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
-    assert_eq!(200, read_response(&mut idle).status);
-    let (after, data) = closed_within(&mut idle, IO_DEADLINE).expect("the idle connection is closed");
-    assert!(after >= Duration::from_millis(250), "closed after {after:?}");
-    assert!(data.is_empty(), "nothing is sent: {data:?}");
-    server.shutdown();
 }
 
 // --- The idle timeout setting (`idle_timeout`) ---------------------------------

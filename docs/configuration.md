@@ -502,6 +502,35 @@ and the connection is closed, before any endpoint sees it (D-187).
 Accepted connections have TCP keep-alive: the first probe after 15 s without traffic, then one
 every 15 s, and the connection is closed after 9 unanswered probes.
 
+### Listening on all interfaces
+
+`--host=0.0.0.0` (the Docker image's default, and the host the `fly` and `heroku` presets set)
+listens on IPv4 and IPv6: one socket on the IPv6 wildcard address that takes IPv4 connections
+too. An empty host does the same. It applies to every listener given that host: the main port,
+the HTTP broadcast, API and Pusher REST API ports when they have their own port, and the metrics
+server with `--metrics_host=0.0.0.0`. To keep IPv4 only, listen on one IPv4 address, turn IPv6 off
+for the container or host (`net.ipv6.conf.all.disable_ipv6=1`), or filter IPv6 at the firewall.
+
+On a host without IPv6 sockets (Linux started with `ipv6.disable=1`), or whose IPv6 sockets
+cannot take IPv4 connections, the listener takes IPv4 only, and Cabby logs one line at startup
+for each such listener (deviation D-197):
+
+```
+INF IPv6 is not available, listening on IPv4 only context=http addr=0.0.0.0:8080 error="Address family not supported by protocol (os error 97)"
+```
+
+With IPv6 turned off on the interfaces only (`net.ipv6.conf.all.disable_ipv6=1`), the socket
+still listens and serves IPv4 clients, and nothing is logged. Any other failure to listen stops
+the server: the port being in use, also when another program holds it on `[::]` only. Other
+hosts are listened on as given: an IPv4 address (`127.0.0.1`) on IPv4 only, `::1` on IPv6 only,
+`::` on IPv4 and IPv6, a name on its first IPv4 address. Startup lines and `--print-config` show
+the host as configured (`Handle WebSocket connections at http://0.0.0.0:8080/cable`).
+
+An IPv4 client of a socket that takes both reaches it as an IPv4-mapped address
+(`::ffff:192.0.2.1`); Cabby reports it by its IPv4 address (`192.0.2.1`) in `REMOTE_ADDR`, the
+header RPC gets. `--max-conn` counts IPv4 and IPv6 clients against one cap, and `--idle_timeout`
+and TLS apply to both alike.
+
 ### Idle keep-alive connections
 
 An HTTP keep-alive connection that waits longer than `--idle_timeout` seconds for its next request
@@ -572,7 +601,8 @@ those names.
 ## The Docker image's defaults
 
 The image (`ghcr.io/danig2k/cabby`) sets two defaults with the `ANYCABLE_*` names:
-`ANYCABLE_HOST=0.0.0.0` (so it can be reached from outside the container) and
+`ANYCABLE_HOST=0.0.0.0` (so it can be reached from outside the container, over IPv4 and, where
+the container has an IPv6 address, IPv6; see [Listening on all interfaces](#listening-on-all-interfaces)) and
 `ANYCABLE_BROADCAST_ADAPTER=http` (so it runs without Redis). Override either with `-e` and
 either name, `CABBY_*` or `ANYCABLE_*`, or with the flag. The image lists the two defaults in
 `CABBY_IMAGE_DEFAULTS="ANYCABLE_HOST=0.0.0.0 ANYCABLE_BROADCAST_ADAPTER=http"`: an `ANYCABLE_*`

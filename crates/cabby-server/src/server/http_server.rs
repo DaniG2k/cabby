@@ -596,14 +596,25 @@ impl HttpServer {
     }
 }
 
-/// Binds like Go's `net.Listen("tcp", host:port)`: an empty host listens on all
-/// interfaces; a name listens on one of its addresses, IPv4 first.
+/// Binds `host:port`: an empty host and `0.0.0.0` listen on all interfaces,
+/// IPv6 and IPv4; a name listens on one of its addresses, IPv4 first.
 fn bind(host: &str, port: &str) -> io::Result<std::net::TcpListener> {
+    bind_with(host, port, listen, log)
+}
+
+/// [`bind`] with the function that opens a listening socket and the one that
+/// logs, so tests can make the first fail as it does on a host without IPv6
+/// and read what the second is given.
+fn bind_with(
+    host: &str,
+    port: &str,
+    listen: impl Fn(SocketAddr) -> io::Result<std::net::TcpListener>,
+    log: impl Fn(Level, &str, &[Attr]),
+) -> io::Result<std::net::TcpListener> {
     let port: u16 = port.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid port"))?;
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    if host.is_empty() {
-        return listen(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port))
-            .or_else(|_| listen(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)));
+    if host.is_empty() || host.parse() == Ok(Ipv4Addr::UNSPECIFIED) {
+        return listen_on_all_interfaces(port, listen, log);
     }
     let mut addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
     addrs.sort_by_key(|a| a.is_ipv6());
@@ -616,6 +627,57 @@ fn bind(host: &str, port: &str) -> io::Result<std::net::TcpListener> {
         }
     }
     Err(failed)
+}
+
+/// The IPv6 wildcard address with IPv4 connections too (one socket; IPv4
+/// clients arrive as IPv4-mapped addresses, which the accept loop reports as
+/// IPv4). On a host without IPv6, or whose IPv6 sockets cannot take IPv4
+/// connections, the IPv4 wildcard address, with an info line saying so (D-197);
+/// any other failure (such as the port being in use) is returned.
+fn listen_on_all_interfaces(
+    port: u16,
+    listen: impl Fn(SocketAddr) -> io::Result<std::net::TcpListener>,
+    log: impl Fn(Level, &str, &[Attr]),
+) -> io::Result<std::net::TcpListener> {
+    let reason = match listen(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)) {
+        Ok(listener) => match socket2::SockRef::from(&listener).only_v6()? {
+            false => return Ok(listener),
+            true => "IPv6 sockets take no IPv4 connections".to_owned(),
+        },
+        Err(e) if ipv6_unavailable(&e) => e.to_string(),
+        Err(e) => return Err(e),
+    };
+    let ipv4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+    log(
+        Level::Info,
+        "IPv6 is not available, listening on IPv4 only",
+        &[Attr::new("addr", LogValue::String(ipv4.to_string())), Attr::new("error", LogValue::String(reason))],
+    );
+    listen(ipv4)
+}
+
+/// Whether binding the IPv6 wildcard address failed because the host has no
+/// usable IPv6: no IPv6 sockets (`EAFNOSUPPORT`, as on Linux started with
+/// `ipv6.disable=1`) or no IPv6 address to bind (`EADDRNOTAVAIL`). (With IPv6
+/// turned off on the interfaces only, `disable_ipv6=1` on Linux, the wildcard
+/// address still binds.)
+fn ipv6_unavailable(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    if rustix::io::Errno::from_io_error(e) == Some(rustix::io::Errno::AFNOSUPPORT) {
+        return true;
+    }
+    e.kind() == io::ErrorKind::AddrNotAvailable
+}
+
+/// The address a peer is reported by: an IPv4 client of a dual-stack listener
+/// arrives as an IPv4-mapped address (`::ffff:192.0.2.1`) and is reported by
+/// the IPv4 address it stands for; any other address (an IPv6 one with its
+/// zone included) as it is.
+fn reported_peer(peer: SocketAddr) -> SocketAddr {
+    match peer.ip().to_canonical() {
+        ip @ IpAddr::V4(_) => SocketAddr::new(ip, peer.port()),
+        IpAddr::V6(_) => peer,
+    }
 }
 
 /// The listen queue a listener asks for: the longest the system allows (the
@@ -684,9 +746,11 @@ async fn accept_loop(
             a = listener.accept() => a,
         };
         let (stream, peer) = match accepted {
-            Ok(a) => {
+            // Handlers, RPC (`REMOTE_ADDR`) and logs get an IPv4 client's
+            // IPv4 address, also on a dual-stack listener.
+            Ok((stream, peer)) => {
                 backoff = Duration::ZERO;
-                a
+                (stream, reported_peer(peer))
             }
             Err(e) => {
                 // Out of file descriptors and similar: retry with a backoff (as Go's
@@ -1387,6 +1451,7 @@ pub(crate) fn socket_options_handler() -> impl Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::tests::support::ipv6_available;
 
     /// Counts its wakes; its `Arc` count shows whether a waker is still kept.
     struct CountingWaker(AtomicUsize);
@@ -1483,6 +1548,149 @@ mod tests {
             assert!(!socket2::SockRef::from(&listener).only_v6().unwrap(), "{host:?}");
             let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port());
             std::net::TcpStream::connect_timeout(&v4, Duration::from_secs(5)).expect("an IPv4 client connects");
+        }
+    }
+
+    /// Whether a client on `ip` reaches `listener`, seen from the listener:
+    /// another test may listen on the same port of the other address family,
+    /// so a connection that succeeds may be that test's.
+    fn reaches(listener: &std::net::TcpListener, ip: impl Into<IpAddr>) -> bool {
+        let addr = SocketAddr::new(ip.into(), listener.local_addr().unwrap().port());
+        let Ok(_client) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)) else {
+            return false;
+        };
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match listener.accept() {
+                Ok(_) => return true,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
+    }
+
+    /// `0.0.0.0` (and an empty host) listens on IPv6 and IPv4 with one
+    /// dual-stack socket.
+    #[test]
+    fn the_ipv4_wildcard_listens_on_ipv6_too() {
+        let ipv6 = ipv6_available("the_ipv4_wildcard_listens_on_ipv6_too");
+        for host in ["0.0.0.0", "[0.0.0.0]", ""] {
+            let listener = bind(host, "0").unwrap();
+            assert!(reaches(&listener, Ipv4Addr::LOCALHOST), "{host:?}: an IPv4 client connects");
+            // Without IPv6 the listener is the IPv4 wildcard, or the IPv6 one
+            // where IPv6 is off on the interfaces only: IPv4 clients connect
+            // to either.
+            if ipv6 {
+                assert_eq!(IpAddr::V6(Ipv6Addr::UNSPECIFIED), listener.local_addr().unwrap().ip(), "{host:?}");
+                assert!(!socket2::SockRef::from(&listener).only_v6().unwrap(), "{host:?}");
+                assert!(reaches(&listener, Ipv6Addr::LOCALHOST), "{host:?}: an IPv6 client connects");
+            }
+        }
+    }
+
+    /// Hosts other than `0.0.0.0` and an empty one listen as given: an IPv4
+    /// address on IPv4 only, an IPv6 address on IPv6 only (`::` on both, see
+    /// above), a name on its first IPv4 address.
+    #[test]
+    fn explicit_hosts_listen_as_given() {
+        let ipv6 = ipv6_available("explicit_hosts_listen_as_given");
+        for host in ["127.0.0.1", "localhost"] {
+            let listener = bind(host, "0").unwrap();
+            assert_eq!(IpAddr::V4(Ipv4Addr::LOCALHOST), listener.local_addr().unwrap().ip(), "{host:?}");
+            assert!(reaches(&listener, Ipv4Addr::LOCALHOST), "{host:?}");
+            if ipv6 {
+                assert!(!reaches(&listener, Ipv6Addr::LOCALHOST), "{host:?}: no IPv6 client connects");
+            }
+        }
+        if ipv6 {
+            for host in ["::1", "[::1]"] {
+                let listener = bind(host, "0").unwrap();
+                assert_eq!(IpAddr::V6(Ipv6Addr::LOCALHOST), listener.local_addr().unwrap().ip(), "{host:?}");
+                assert!(reaches(&listener, Ipv6Addr::LOCALHOST), "{host:?}");
+                assert!(!reaches(&listener, Ipv4Addr::LOCALHOST), "{host:?}: no IPv4 client connects");
+            }
+        }
+    }
+
+    /// A listening socket on `addr`, IPv6-only when it is an IPv6 address.
+    fn listen_ipv6_only(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
+        use socket2::{Domain, Socket, Type};
+        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
+        if addr.is_ipv6() {
+            socket.set_only_v6(true)?;
+        }
+        socket.bind(&addr.into())?;
+        socket.listen(16)?;
+        Ok(socket.into())
+    }
+
+    /// Pins D-197: when the IPv6 wildcard cannot be bound for want of IPv6
+    /// (no IPv6 sockets, no IPv6 address, or IPv6 sockets that take no IPv4
+    /// connections), `0.0.0.0` listens on IPv4 only, logs one line saying
+    /// so, and the server starts. Other failures are reported, and explicit
+    /// hosts never fall back.
+    #[test]
+    fn deviation_d197_without_ipv6_the_ipv4_wildcard_listens_on_ipv4_only() {
+        let lines = std::cell::RefCell::new(Vec::new());
+        let record = |level: Level, msg: &str, attrs: &[Attr]| {
+            // Without the time.
+            lines.borrow_mut().push(crate::metrics::format_tint(level, msg, attrs)[23..].to_owned());
+        };
+        let logged = |reason: &str| {
+            vec![format!(" INF IPv6 is not available, listening on IPv4 only addr=0.0.0.0:0 error={reason:?}\n")]
+        };
+
+        let failing =
+            |error: fn() -> io::Error| move |addr: SocketAddr| if addr.is_ipv6() { Err(error()) } else { listen(addr) };
+        let mut no_ipv6: Vec<fn() -> io::Error> = vec![|| io::Error::from(io::ErrorKind::AddrNotAvailable)];
+        #[cfg(unix)]
+        no_ipv6.push(|| io::Error::from_raw_os_error(rustix::io::Errno::AFNOSUPPORT.raw_os_error()));
+        for error in no_ipv6 {
+            for host in ["0.0.0.0", ""] {
+                let listener = bind_with(host, "0", failing(error), record).expect("falls back to IPv4");
+                assert_eq!(logged(&error().to_string()), lines.take(), "{host:?}");
+                assert_eq!(IpAddr::V4(Ipv4Addr::UNSPECIFIED), listener.local_addr().unwrap().ip(), "{host:?}");
+                assert!(reaches(&listener, Ipv4Addr::LOCALHOST), "{host:?}");
+            }
+            let err = bind_with("::", "0", failing(error), record).expect_err("an explicit host does not fall back");
+            assert_eq!(error().kind(), err.kind());
+            assert!(lines.take().is_empty());
+        }
+
+        if ipv6_available("deviation_d197_without_ipv6_the_ipv4_wildcard_listens_on_ipv4_only") {
+            let listener = bind_with("0.0.0.0", "0", listen_ipv6_only, record).expect("falls back to IPv4");
+            assert_eq!(logged("IPv6 sockets take no IPv4 connections"), lines.take());
+            assert_eq!(IpAddr::V4(Ipv4Addr::UNSPECIFIED), listener.local_addr().unwrap().ip());
+        }
+
+        let ipv4_tried = std::cell::Cell::new(false);
+        let in_use = |addr: SocketAddr| {
+            ipv4_tried.set(ipv4_tried.get() || addr.is_ipv4());
+            Err(io::Error::from(io::ErrorKind::AddrInUse))
+        };
+        let err = bind_with("0.0.0.0", "8080", in_use, record).expect_err("a port in use is reported");
+        assert_eq!(io::ErrorKind::AddrInUse, err.kind());
+        assert!(!ipv4_tried.get(), "no IPv4 fallback for a port in use");
+        assert!(lines.take().is_empty());
+    }
+
+    /// IPv4-mapped peers are reported by their IPv4 address; other peers,
+    /// IPv6 ones with a zone included, as they are.
+    #[test]
+    fn peers_are_reported_by_their_ipv4_address_when_mapped() {
+        use std::net::SocketAddrV6;
+        let mapped = SocketAddr::V6(SocketAddrV6::new(Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped(), 5, 0, 0));
+        assert_eq!("192.0.2.1:5".parse::<SocketAddr>().unwrap(), reported_peer(mapped));
+        let zoned = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 5, 0, 3));
+        assert_eq!(zoned, reported_peer(zoned));
+        assert_eq!("[fe80::1%3]:5", reported_peer(zoned).to_string());
+        for plain in ["[::1]:5", "192.0.2.1:5"] {
+            let plain: SocketAddr = plain.parse().unwrap();
+            assert_eq!(plain, reported_peer(plain));
         }
     }
 

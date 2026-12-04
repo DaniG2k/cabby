@@ -31,9 +31,11 @@ COPY --chmod=0755 dist/linux-${TARGETARCH}/cabby dist/linux-${TARGETARCH}/cabby-
 COPY LICENSE THIRD_PARTY_LICENSES.md /usr/share/doc/cabby/
 # Copy the parent's contents, so the directory keeps its 0700 mode.
 COPY --from=data --chown=65532:65532 /out/var/lib/ /var/lib/
-# localhost (the default) is unreachable from outside the container. The
-# defaults use the ANYCABLE_* names, as in 0.1.0, so -e CABBY_HOST=... (read
-# first) and -e ANYCABLE_HOST=... both override them.
+# localhost (the default) is unreachable from outside the container. 0.0.0.0
+# listens on IPv4 and IPv6 with one socket. Where the kernel has no IPv6 it
+# listens on IPv4 only and logs an INF line at startup (D-197). The defaults
+# use the ANYCABLE_* names, as in 0.1.0, so -e CABBY_HOST=... (read first) and
+# -e ANYCABLE_HOST=... both override them.
 ENV ANYCABLE_HOST=0.0.0.0
 # The default broadcast adapters are http,redis; http alone lets the container
 # run without Redis. Override with -e CABBY_BROADCAST_ADAPTER=...,

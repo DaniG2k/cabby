@@ -12,6 +12,16 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Changed
 
+- **Breaking:** A server listening on `0.0.0.0` (`--host=0.0.0.0`, the Docker image's default,
+  the `fly` and `heroku` presets, or `--metrics_host=0.0.0.0`) now accepts IPv6 connections too:
+  it listens on one socket for IPv4 and IPv6. Existing deployments on `0.0.0.0` become reachable
+  over IPv6 wherever the host has an IPv6 address; to keep IPv4 only, listen on one IPv4 address,
+  turn IPv6 off for the container or host (`net.ipv6.conf.all.disable_ipv6=1`), or filter IPv6 at
+  the firewall. Such a server now fails to start if another program holds the port on `[::]`
+  (IPv6-only), where 0.6.2 started. On a host without IPv6 the server listens on IPv4 only and
+  logs `INF IPv6 is not available, listening on IPv4 only` at startup, once for each listener
+  (D-197). An empty host used to fall back to IPv4 on any error listening on IPv6, and now does
+  so only without IPv6. Other hosts listen as before.
 - At shutdown the Redis Streams broadcaster removes its consumer with one `EVAL` script that
   checks for pending entries and removes the consumer only when there are none, keyed by the
   stream so that it runs on the stream's node of a Redis Cluster; before, `XPENDING` and
@@ -39,6 +49,8 @@ Differences from the AnyCable Go server are listed by ID in
   the consumer is removed on another connection than the read and that the reading connection
   closes, instead of the order in which the test's Redis server noticed the two, which its
   threads could see either way (it failed on Linux).
+- With `--host=::` or an empty host, an IPv4 client is reported by its IPv4 address (`192.0.2.1`)
+  in `REMOTE_ADDR`, the header RPC gets, instead of `::ffff:192.0.2.1`.
 
 ## [0.6.2] - 2026-12-03
 
