@@ -198,6 +198,11 @@ impl Sut {
         SocketAddr::from(([127, 0, 0, 1], self.port))
     }
 
+    /// Kills the server (SIGKILL), as a crash: it writes nothing more.
+    pub fn kill(mut self) {
+        self.process.kill().expect("the server is killed");
+    }
+
     /// Performs a WebSocket opening handshake on `path` and returns the HTTP status.
     pub fn handshake_status(&self, path: &str, headers: &[(&str, &str)]) -> u16 {
         handshake_status(self.addr(), path, headers).unwrap_or_else(|e| {

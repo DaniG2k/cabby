@@ -164,14 +164,17 @@ impl Supervised {
         let _ = Command::new("kill").args(["-TERM", &self.child.id().to_string()]).status();
         match self.wait_exit(grace) {
             Ok(status) => Ok(status),
-            Err(_) => {
-                self.child.kill()?;
-                let status = self.child.wait()?;
-                self.status = Some(status);
-                self.join_readers();
-                Ok(status)
-            }
+            Err(_) => self.kill(),
         }
+    }
+
+    /// Sends SIGKILL: the process ends without a chance to clean up.
+    pub fn kill(&mut self) -> Result<ExitStatus> {
+        self.child.kill()?;
+        let status = self.child.wait()?;
+        self.status = Some(status);
+        self.join_readers();
+        Ok(status)
     }
 
     fn join_readers(&mut self) {

@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 418
+      "cases": 419
     },
     "translation": {
       "reviewed": 919,
@@ -30290,6 +30290,15 @@
     },
     {
       "rust_case": "conformance::session_probe::deviation_d195_a_session_that_answers_is_not_restored",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state"
+      ],
+      "reference_status": "unverified",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::session_probe::deviation_d195_a_session_whose_server_is_gone_gets_a_new_session_at_once",
       "relation": "regression",
       "links": [
         "ef995afb:node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state"
