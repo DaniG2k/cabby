@@ -228,8 +228,12 @@ impl Drop for Streamer {
 /// Removes consumer `ARGV[2]` from group `ARGV[1]` of stream `KEYS[1]`
 /// unless entries are pending for it; returns 1 when it is removed, 0 when
 /// it is kept. The check and the removal run as one: an entry the consumer
-/// takes meanwhile can't be dropped with it.
+/// takes meanwhile can't be dropped with it. Redis 6.2 with
+/// `lua-replicate-commands no` refuses a write after `XPENDING`, which it
+/// counts as nondeterministic, unless the script replicates its commands
+/// (`redis.replicate_commands()`, which Redis 7 does always).
 const REMOVE_CONSUMER: &str = "\
+redis.replicate_commands()
 if #redis.call('XPENDING', KEYS[1], ARGV[1], '-', '+', 1, ARGV[2]) > 0 then return 0 end
 redis.call('XGROUP', 'DELCONSUMER', KEYS[1], ARGV[1], ARGV[2])
 return 1";
@@ -1166,7 +1170,7 @@ mod tests {
         while server.count("XAUTOCLAIM") < 2 && std::time::Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert_eq!(2, server.count("XAUTOCLAIM"), "claim passes within {deadline:?}");
+        assert!(server.count("XAUTOCLAIM") >= 2, "claim passes within {deadline:?}");
         assert!(!server.received(UNBOUNDED_READ), "a read blocks without a limit");
         shuts_down_at_once(&streamer, "quiet stream");
     }

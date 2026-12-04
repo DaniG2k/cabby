@@ -18,7 +18,8 @@ Differences from the AnyCable Go server are listed by ID in
   `XGROUP DELCONSUMER` were two commands, and an entry that came between them was dropped with
   the consumer. A Redis user restricted by ACL needs `EVAL` (with `XPENDING` and
   `XGROUP DELCONSUMER`, which the script runs); when Redis refuses the script, the consumer is
-  kept and `failed to remove Redis stream consumer` is logged. The warning
+  kept and `failed to remove Redis stream consumer` is logged. The script replicates its
+  commands, so the removal also works on Redis 6.2 with `lua-replicate-commands no`. The warning
   `removed Redis stream consumer had pending entries` is gone (D-188,
   [`docs/redis-broker.md`](docs/redis-broker.md#redis-acl)).
 
@@ -29,8 +30,10 @@ Differences from the AnyCable Go server are listed by ID in
   though the subscription was refused.
 - The Redis Streams broadcaster with a block time of 0 (`--redisx_read_block_milliseconds=0`)
   reads with `BLOCK 2000` instead of `BLOCK 0`, so a claim pass runs every 2 s on a quiet stream
-  too: entries left pending by a server that stopped are handled within about 4 s; before, they
-  waited for the next entry published. A negative block time, which Redis refuses, counts as 0;
+  too. A pass takes up to 100 entries (`XAUTOCLAIM`'s default count) and the next continues from
+  where it stopped: a few entries left pending by a server that stopped are handled within about
+  4 s, and a larger backlog takes one more pass per 100 entries; before, they waited for the next
+  entry published. A negative block time, which Redis refuses, counts as 0;
   before, every read failed (D-191).
 - Tests: the shutdown test of the Redis Streams broadcaster with a block time of 0 checks that
   the consumer is removed on another connection than the read and that the reading connection

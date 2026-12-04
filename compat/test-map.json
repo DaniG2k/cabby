@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 411
+      "cases": 412
     },
     "translation": {
       "reviewed": 919,
@@ -31223,6 +31223,15 @@
         "ef995afb:redis/streamer_test.go#TestStreamerAcksClaims"
       ],
       "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "redis::streamer_test::shutdown_removes_a_consumer_without_pending_entries_on_redis_6_2",
+      "relation": "regression",
+      "links": [
+        "ef995afb:redis/streamer_test.go#TestStreamer/Handles_incoming_messages"
+      ],
+      "reference_status": "pass",
       "rust_status": "pass"
     },
     {

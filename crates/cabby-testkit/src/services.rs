@@ -5,6 +5,8 @@
 //! service panics with a message naming the variable to set:
 //!
 //! * `CABBY_TEST_REDIS_URL`, e.g. `redis://127.0.0.1:6379/`;
+//! * `CABBY_TEST_REDIS62_URL`, a Redis 6.2 started with `lua-replicate-commands no`
+//!   (scripts replicate as scripts unless they call `redis.replicate_commands()`);
 //! * `CABBY_TEST_REDIS_CLUSTER_URL`, a Redis Cluster's nodes, e.g.
 //!   `redis://127.0.0.1:7000,redis://127.0.0.1:7001,redis://127.0.0.1:7002`;
 //! * `CABBY_TEST_NATS_URL`, e.g. `nats://127.0.0.1:4222`, and
@@ -201,19 +203,30 @@ pub struct RedisService {
 /// the server does not answer `PING`.
 pub fn redis() -> &'static RedisService {
     static R: OnceLock<RedisService> = OnceLock::new();
-    R.get_or_init(|| {
-        let url = required_env("CABBY_TEST_REDIS_URL", "Redis server");
-        let svc = RedisService::parse(&url).unwrap_or_else(|e| panic!("CABBY_TEST_REDIS_URL={url:?}: {e:#}"));
-        let pong = svc
-            .admin()
-            .and_then(|mut c| c.ok(&["PING"]))
-            .unwrap_or_else(|e| panic!("Redis at CABBY_TEST_REDIS_URL={url:?} is unreachable: {e:#}"));
-        assert_eq!(pong, Resp::Simple("PONG".into()), "unexpected PING reply from {url}");
-        svc
-    })
+    R.get_or_init(|| RedisService::from_env("CABBY_TEST_REDIS_URL", "Redis server"))
+}
+
+/// The shared Redis 6.2 started with `lua-replicate-commands no`, as [`redis`]
+/// with `CABBY_TEST_REDIS62_URL`.
+pub fn redis62() -> &'static RedisService {
+    static R: OnceLock<RedisService> = OnceLock::new();
+    R.get_or_init(|| RedisService::from_env("CABBY_TEST_REDIS62_URL", "Redis 6.2 server (lua-replicate-commands no)"))
 }
 
 impl RedisService {
+    /// The Redis server at the URL in `var`; panics if it is unset, malformed,
+    /// or the server does not answer `PING`.
+    fn from_env(var: &str, what: &str) -> Self {
+        let url = required_env(var, what);
+        let svc = Self::parse(&url).unwrap_or_else(|e| panic!("{var}={url:?}: {e:#}"));
+        let pong = svc
+            .admin()
+            .and_then(|mut c| c.ok(&["PING"]))
+            .unwrap_or_else(|e| panic!("Redis at {var}={url:?} is unreachable: {e:#}"));
+        assert_eq!(pong, Resp::Simple("PONG".into()), "unexpected PING reply from {url}");
+        svc
+    }
+
     fn parse(url: &str) -> Result<Self> {
         let rest = url.strip_prefix("redis://").ok_or_else(|| anyhow!("only redis:// URLs are supported"))?;
         let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));

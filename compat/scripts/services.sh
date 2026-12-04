@@ -6,9 +6,11 @@
 # PostgreSQL is for Cabby's own Postgres adapters (D-070, D-071); upstream has none.
 # The Redis Cluster (three masters in one container, on host ports equal to the
 # container's, as cluster nodes announce their own ports) is for the Redis broker's
-# cluster cases (D-144).
+# cluster cases (D-144). Redis 6.2 with `lua-replicate-commands no` is for scripts that
+# must replicate their commands (D-188).
 set -euo pipefail
 redis=redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+redis62=redis@sha256:25e5c748e65892d29c2682a0f42d3b12765f9406cbe8eabe7acdc569f4708542
 nats=nats@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a
 postgres=postgres:18.6-alpine@sha256:9ba53c7d41ea093baf5c1ba635ba5434c4f979880527d49bb7d9237d3193085b
 case "${1:-start}" in
@@ -24,17 +26,22 @@ case "${1:-start}" in
     }
     cluster_ok() { docker exec cabby-svc-redis-cluster redis-cli -p "${cports%% *}" cluster info 2>/dev/null | grep -q 'cluster_state:ok'; }
     redis_ok() { docker exec cabby-svc-redis redis-cli ping 2>/dev/null | grep -q PONG; }
+    redis62_ok() { docker exec cabby-svc-redis62 redis-cli ping 2>/dev/null | grep -q PONG; }
     nats_ok() { curl -sf "http://127.0.0.1:$mp/healthz" >/dev/null; }
     # Over TCP: the image's init phase runs a socket-only server first.
     postgres_ok() { docker exec cabby-svc-postgres pg_isready -q -h 127.0.0.1 -U cabby 2>/dev/null; }
     running cabby-svc-redis || { docker rm -f cabby-svc-redis >/dev/null 2>&1 || true
       docker run -d --rm --name cabby-svc-redis -p 127.0.0.1:0:6379 "$redis" >/dev/null; }
+    running cabby-svc-redis62 || { docker rm -f cabby-svc-redis62 >/dev/null 2>&1 || true
+      docker run -d --rm --name cabby-svc-redis62 --cpus 1 --memory 256m -p 127.0.0.1:0:6379 "$redis62" \
+        redis-server --lua-replicate-commands no >/dev/null; }
     running cabby-svc-nats || { docker rm -f cabby-svc-nats >/dev/null 2>&1 || true
       docker run -d --rm --name cabby-svc-nats -p 127.0.0.1:0:4222 -p 127.0.0.1:0:8222 "$nats" -js -m 8222 >/dev/null; }
     running cabby-svc-postgres || { docker rm -f cabby-svc-postgres >/dev/null 2>&1 || true
       docker run -d --rm --name cabby-svc-postgres -p 127.0.0.1:0:5432 -e POSTGRES_USER=cabby \
         -e POSTGRES_PASSWORD=cabby -e POSTGRES_DB=cabby "$postgres" -c max_connections=1000 >/dev/null; }
     rp=$(docker port cabby-svc-redis 6379/tcp | head -1 | cut -d: -f2)
+    r62p=$(docker port cabby-svc-redis62 6379/tcp | head -1 | cut -d: -f2)
     np=$(docker port cabby-svc-nats 4222/tcp | head -1 | cut -d: -f2)
     mp=$(docker port cabby-svc-nats 8222/tcp | head -1 | cut -d: -f2)
     running cabby-svc-redis-cluster || { docker rm -f cabby-svc-redis-cluster >/dev/null 2>&1 || true
@@ -62,11 +69,12 @@ print(" ".join(str(s.getsockname()[1]) for s in socks))')
     cluster_url=$(for p in $cports; do printf 'redis://127.0.0.1:%s,' "$p"; done); cluster_url=${cluster_url%,}
     pp=$(docker port cabby-svc-postgres 5432/tcp | head -1 | cut -d: -f2)
     ready Redis 100 redis_ok
+    ready "Redis 6.2" 100 redis62_ok
     ready NATS 100 nats_ok
     ready PostgreSQL 300 postgres_ok
-    echo "export CABBY_TEST_REDIS_URL=redis://127.0.0.1:$rp/ CABBY_TEST_NATS_URL=nats://127.0.0.1:$np CABBY_TEST_NATS_MONITOR_URL=http://127.0.0.1:$mp CABBY_TEST_POSTGRES_URL=postgres://cabby:cabby@127.0.0.1:$pp/cabby CABBY_TEST_REDIS_CLUSTER_URL=$cluster_url"
+    echo "export CABBY_TEST_REDIS_URL=redis://127.0.0.1:$rp/ CABBY_TEST_REDIS62_URL=redis://127.0.0.1:$r62p/ CABBY_TEST_NATS_URL=nats://127.0.0.1:$np CABBY_TEST_NATS_MONITOR_URL=http://127.0.0.1:$mp CABBY_TEST_POSTGRES_URL=postgres://cabby:cabby@127.0.0.1:$pp/cabby CABBY_TEST_REDIS_CLUSTER_URL=$cluster_url"
     ;;
   restart) "$0" stop; exec "$0" start ;;
-  stop) docker rm -f cabby-svc-redis cabby-svc-nats cabby-svc-postgres cabby-svc-redis-cluster >/dev/null 2>&1 || true ;;
+  stop) docker rm -f cabby-svc-redis cabby-svc-redis62 cabby-svc-nats cabby-svc-postgres cabby-svc-redis-cluster >/dev/null 2>&1 || true ;;
   *) echo "usage: $0 start|stop|restart" >&2; exit 2 ;;
 esac

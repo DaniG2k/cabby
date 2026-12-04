@@ -89,8 +89,9 @@ builds contain neither.
   retried after a growing delay, up to 8 to 16 s, instead of every 250 ms (D-111).
   With a block time of 0 (`--redisx_read_block_milliseconds=0`), shutdown doesn't wait for a
   read until an entry arrives, nor for a group creation Redis doesn't answer (D-147), and each
-  read blocks for 2 s, so entries a stopped server left pending are claimed within about 4 s
-  on a quiet stream too (D-191). An entry whose handling keeps failing is retried at every
+  read blocks for 2 s, so a claim pass runs every 2 s on a quiet stream too, taking up to 100
+  entries from where the last one stopped: a few entries a stopped server left pending are
+  handled within about 4 s (D-191). An entry whose handling keeps failing is retried at every
   pass, as in Go, and its failure is logged at error level once (D-148). A group creation or
   an acknowledgement that gets no answer has the reader reconnect instead of carrying on, and
   shutdown keeps a consumer for which entries are pending (one `EVAL` script checks and

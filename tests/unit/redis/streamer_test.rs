@@ -396,3 +396,23 @@ fn deviation_d188_shutdown_keeps_a_consumer_with_a_pending_entry() {
     assert_eq!(expected, left, "consumers after the shutdown");
     assert!(received.drain(1, Duration::ZERO).is_empty(), "the claimed entry was handled");
 }
+
+/// regression-for: redis/streamer_test.go#TestStreamer/Handles_incoming_messages
+/// note: Redis 6.2 started with `lua-replicate-commands no` (`CABBY_TEST_REDIS62_URL`) replicates scripts as scripts, and refuses a write after a command it counts as nondeterministic (`XPENDING`) unless the script calls `redis.replicate_commands()`. Cabby removes the consumer at shutdown with one script that runs `XPENDING`, then `XGROUP DELCONSUMER` (D-188): a streamer that handled its one entry leaves no consumer behind.
+#[test]
+fn shutdown_removes_a_consumer_without_pending_entries_on_redis_6_2() {
+    let scope = services::redis62().scope("streamer");
+    let stream = scope.name("__test__");
+    let rconfig = config_for(scope.url());
+    let received = StreamCollector::new();
+    let streamer = Streamer::new(&stream, GROUP, &rconfig, &received, 500);
+    streamer.start().expect("Start");
+    let guard = ShutdownGuard(&streamer);
+    assert!(streamer.wait_ready(READY), "streamer not ready within {READY:?}");
+
+    scope.xadd(&stream, "payload", "testo").expect("XADD");
+    assert_eq!(1, received.drain(1, DRAIN).len(), "haven't received 1 message on time");
+
+    drop(guard);
+    assert_eq!(Vec::<(String, i64)>::new(), consumers(&scope, &stream), "consumers after the shutdown");
+}
