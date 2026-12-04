@@ -13,10 +13,17 @@
 //!   transmission);
 //! * a channel identifier with a `stream` field (`{"channel":"..","stream":"s"}`)
 //!   streams from that stream (`stream_from "s"`) instead of `bench:<identifier>`.
+//!
+//! Two fault controls, for `soak --fault-schedule` ([`crate::faults`]):
+//! [`RpcServer::set_down`] stops the application as a restart does (its listener
+//! closes, so connections are refused, and the connections it serves are dropped)
+//! until it is called with `false`, when it listens on the same port again;
+//! [`RpcServer::set_error_share`] answers that share of calls with a 500.
 
 use std::convert::Infallible;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -25,6 +32,7 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::gojson;
@@ -122,6 +130,15 @@ struct Shared {
     counters: [Counters; 3],
     next_id: AtomicI64,
     stop: CancellationToken,
+    /// [`RpcServer::set_down`].
+    down: watch::Sender<bool>,
+    /// The connections served since the application last went down end when it is
+    /// cancelled; going down puts a new one in its place.
+    generation: Mutex<CancellationToken>,
+    /// [`RpcServer::set_error_share`], as `f64` bits.
+    error_share: AtomicU64,
+    /// Calls answered with an injected 500.
+    injected_errors: AtomicI64,
 }
 
 pub struct RpcServer {
@@ -134,38 +151,19 @@ impl RpcServer {
     pub fn new(cfg: RpcServerConfig) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binding the fake RPC server");
         listener.set_nonblocking(true).expect("non-blocking listener");
-        let url = format!("http://{}", listener.local_addr().expect("RPC server address"));
+        let addr = listener.local_addr().expect("RPC server address");
+        let url = format!("http://{addr}");
         let shared = Arc::new(Shared {
             cfg,
             counters: Default::default(),
             next_id: AtomicI64::new(0),
             stop: CancellationToken::new(),
+            down: watch::channel(false).0,
+            generation: Mutex::new(CancellationToken::new()),
+            error_share: AtomicU64::new(0f64.to_bits()),
+            injected_errors: AtomicI64::new(0),
         });
-        let s = Arc::clone(&shared);
-        rt().spawn(async move {
-            let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return };
-            loop {
-                let conn = tokio::select! {
-                    () = s.stop.cancelled() => return,
-                    c = listener.accept() => c,
-                };
-                let Ok((stream, _)) = conn else { continue };
-                let _ = stream.set_nodelay(true);
-                let s = Arc::clone(&s);
-                rt().spawn(async move {
-                    let svc = service_fn(|req| {
-                        let s = Arc::clone(&s);
-                        async move { Ok::<_, Infallible>(s.handle(req).await) }
-                    });
-                    let conn = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), svc);
-                    // Closing the server drops the connection and its in-flight calls.
-                    tokio::select! {
-                        _ = conn => {}
-                        () = s.stop.cancelled() => {}
-                    }
-                });
-            }
-        });
+        rt().spawn(Arc::clone(&shared).listen(listener, addr));
         Self { shared, url }
     }
 
@@ -177,6 +175,28 @@ impl RpcServer {
     /// Stops the server, interrupting in-flight calls.
     pub fn close(&self) {
         self.shared.stop.cancel();
+    }
+
+    /// Down: the listener closes (new connections are refused) and the connections
+    /// served are dropped, with their calls in flight. Up again: the application
+    /// listens on the same port.
+    pub fn set_down(&self, down: bool) {
+        if down {
+            let old = std::mem::take(&mut *self.shared.generation.lock().unwrap_or_else(|e| e.into_inner()));
+            old.cancel();
+        }
+        self.shared.down.send_replace(down);
+    }
+
+    /// From now on, each call is answered with a 500 with probability `share`
+    /// (0 turns this off).
+    pub fn set_error_share(&self, share: f64) {
+        self.shared.error_share.store(share.clamp(0.0, 1.0).to_bits(), Ordering::SeqCst);
+    }
+
+    /// Calls answered with an injected 500 so far.
+    pub fn injected_errors(&self) -> i64 {
+        self.shared.injected_errors.load(Ordering::SeqCst)
     }
 
     pub fn stats(&self, m: RpcMethod) -> RpcMethodStats {
@@ -207,6 +227,51 @@ fn response(status: u16, body: String) -> http::Response<Full<Bytes>> {
 }
 
 impl Shared {
+    /// Accepts connections while the application is up; going down closes the
+    /// listener, coming back binds `addr` again.
+    async fn listen(self: Arc<Self>, listener: std::net::TcpListener, addr: SocketAddr) {
+        let mut listener = tokio::net::TcpListener::from_std(listener).ok();
+        let mut down = self.down.subscribe();
+        loop {
+            let Some(l) = listener.take() else {
+                tokio::select! {
+                    () = self.stop.cancelled() => return,
+                    r = down.wait_for(|d| !*d) => if r.is_err() { return },
+                }
+                // The port was ours a moment ago; a bind that fails is tried again.
+                listener = tokio::net::TcpListener::bind(addr).await.ok();
+                if listener.is_none() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                continue;
+            };
+            let accepted = tokio::select! {
+                () = self.stop.cancelled() => return,
+                _ = down.wait_for(|d| *d) => continue, // drops the listener
+                c = l.accept() => c,
+            };
+            listener = Some(l);
+            let Ok((stream, _)) = accepted else { continue };
+            let _ = stream.set_nodelay(true);
+            let generation = self.generation.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let s = Arc::clone(&self);
+            rt().spawn(async move {
+                let svc = service_fn(|req| {
+                    let s = Arc::clone(&s);
+                    async move { Ok::<_, Infallible>(s.handle(req).await) }
+                });
+                let conn = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), svc);
+                // Closing the server, or taking it down, drops the connection and
+                // its in-flight calls.
+                tokio::select! {
+                    _ = conn => {}
+                    () = s.stop.cancelled() => {}
+                    () = generation.cancelled() => {}
+                }
+            });
+        }
+    }
+
     async fn handle(&self, req: http::Request<Incoming>) -> http::Response<Full<Bytes>> {
         let m = match req.uri().path() {
             "/connect" => RpcMethod::Connect,
@@ -245,6 +310,11 @@ impl Shared {
             }
         }
 
+        let share = f64::from_bits(self.error_share.load(Ordering::SeqCst));
+        if share > 0.0 && crate::rng::unit() < share {
+            self.injected_errors.fetch_add(1, Ordering::SeqCst);
+            return response(500, "injected failure\n".into());
+        }
         let out = match m {
             RpcMethod::Connect => Ok(self.connect(&body)),
             RpcMethod::Command => command(&body),
@@ -403,5 +473,41 @@ mod tests {
         assert!(rejected.starts_with(r#"{"status":2,"#) && rejected.contains("unauthorized"), "{rejected}");
         let accepted = rpc.shared.connect(br#"{"env":{"url":"ws://h/cable?bench_sid=1"}}"#);
         assert!(accepted.starts_with(r#"{"status":1,"#), "{accepted}");
+    }
+
+    /// The status line of a Disconnect call, or the connection error.
+    fn call(url: &str) -> Result<String, String> {
+        use std::io::{Read, Write};
+        let addr = url.trim_start_matches("http://");
+        let mut s = std::net::TcpStream::connect(addr).map_err(|e| e.to_string())?;
+        s.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
+        let req = "POST /disconnect HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        Ok(out.lines().next().unwrap_or_default().to_owned())
+    }
+
+    #[test]
+    fn fault_controls() {
+        let rpc = RpcServer::new(RpcServerConfig::default());
+        assert_eq!(Ok("HTTP/1.1 200 OK".to_owned()), call(&rpc.url()));
+        rpc.set_error_share(1.0);
+        assert_eq!(Ok("HTTP/1.1 500 Internal Server Error".to_owned()), call(&rpc.url()));
+        assert_eq!(1, rpc.injected_errors());
+        rpc.set_error_share(0.0);
+
+        rpc.set_down(true);
+        let refused = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            call(&rpc.url()).is_err()
+        });
+        assert!(refused, "connections are refused while down");
+        rpc.set_down(false);
+        let back = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            call(&rpc.url()) == Ok("HTTP/1.1 200 OK".to_owned())
+        });
+        assert!(back, "answers again on the same port");
     }
 }
