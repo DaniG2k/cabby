@@ -52,10 +52,13 @@ jobs:
       - run: cargo test -p cabby-server --lib --bins --test cli_errors
       - run: cargo test -p cabby-mruby-sys --tests
       # The steps below run even when a unit test above failed, so one failure
-      # does not hide the conformance results. They stop only on cancellation.
-      - run: cargo xtask reference-checkout
+      # does not hide the conformance results. Conformance needs both setup
+      # steps to have succeeded, so a failed setup does not add failures of its own.
+      - id: reference
+        run: cargo xtask reference-checkout
         if: ${{ !cancelled() }}
-      - name: Start Redis, NATS and PostgreSQL (pinned images)
+      - id: services
+        name: Start Redis, NATS and PostgreSQL (pinned images)
         if: ${{ !cancelled() }}
         # bash: with pipefail, a service that is not ready fails this step.
         shell: bash
@@ -64,7 +67,7 @@ jobs:
       # abnormal exit of a test binary, missing or unmapped test, ignore, or
       # unreviewed pass (docs/implementing.md, "Workflow").
       - run: cargo xtask test --backend rust
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' && steps.services.outcome == 'success' }}
 
   mruby-asan:
     name: mruby binding under AddressSanitizer
