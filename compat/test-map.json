@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 415
+      "cases": 416
     },
     "translation": {
       "reviewed": 919,
@@ -28892,7 +28892,16 @@
       "links": [
         "ef995afb:pubsub/nats_test.go#TestNATSCommon/Subscribe_-_Broadcast"
       ],
-      "reference_status": "unverified",
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::brokers::deviation_d194_redis_rejects_streams_named_like_its_channels",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast"
+      ],
+      "reference_status": "not_observable",
       "rust_status": "pass"
     },
     {
