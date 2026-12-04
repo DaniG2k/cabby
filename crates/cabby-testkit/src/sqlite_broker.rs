@@ -127,10 +127,15 @@ pub fn session_app() -> FakeRpc {
 /// Connects with the extended protocol, restoring `restore_sid` if given;
 /// returns the client and its welcome.
 pub fn connect(sut: &Sut, restore_sid: Option<&str>) -> (CableClient, Value) {
+    connect_to(sut.addr(), restore_sid)
+}
+
+/// [`connect`] to the server at `addr` (or a proxy in front of it).
+pub fn connect_to(addr: SocketAddr, restore_sid: Option<&str>) -> (CableClient, Value) {
     let headers =
         restore_sid.map(|sid| vec![("X-ANYCABLE-RESTORE-SID".to_owned(), sid.to_owned())]).unwrap_or_default();
     let opts = Options { ignore: vec!["ping".into()], headers, protocol: EXT_PROTOCOL.into(), ..Options::default() };
-    let mut client = CableClient::connect(&format!("ws://{}/cable", sut.addr()), opts).expect("connect");
+    let mut client = CableClient::connect(&format!("ws://{addr}/cable"), opts).expect("connect");
     let welcome = client.receive_within(DEADLINE).expect("welcome");
     assert_eq!(Some("welcome"), welcome["type"].as_str(), "unexpected first message {welcome}");
     (client, welcome)

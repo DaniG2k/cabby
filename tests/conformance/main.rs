@@ -42,6 +42,7 @@ mod redis_channel_prefix;
 mod redis_tls;
 mod rpc_sessions;
 mod session_ids;
+mod session_probe;
 mod sqlite;
 mod sse;
 mod threads;

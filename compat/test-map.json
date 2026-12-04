@@ -30262,6 +30262,42 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "conformance::session_probe::deviation_d195_a_half_open_session_is_restored",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state"
+      ],
+      "reference_status": "unverified",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::session_probe::deviation_d195_a_half_open_session_on_another_server_is_restored",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state"
+      ],
+      "reference_status": "unverified",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::session_probe::deviation_d195_a_session_on_another_server_that_answers_is_not_restored",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state"
+      ],
+      "reference_status": "unverified",
+      "rust_status": "pending"
+    },
+    {
+      "rust_case": "conformance::session_probe::deviation_d195_a_session_that_answers_is_not_restored",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_session_connection_and_channels_state"
+      ],
+      "reference_status": "unverified",
+      "rust_status": "pending"
+    },
+    {
       "rust_case": "conformance::sqlite::deviation_d065_sqlite_broker_resumes_history_and_sessions_after_a_graceful_restart",
       "relation": "regression",
       "links": [
