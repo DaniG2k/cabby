@@ -170,6 +170,8 @@ pub(crate) struct SubFlags {
     subscribed: AtomicBool,
     rejected: AtomicBool,
     done: watch::Sender<bool>,
+    /// The answer to the last `history` request: confirmed (`true`) or rejected.
+    history: watch::Sender<Option<bool>>,
 }
 
 impl SubFlags {
@@ -178,7 +180,19 @@ impl SubFlags {
             subscribed: AtomicBool::new(false),
             rejected: AtomicBool::new(false),
             done: watch::channel(false).0,
+            history: watch::channel(None).0,
         })
+    }
+
+    /// Forgets the answer to an earlier `history` request, before a new one.
+    pub(crate) fn expect_history(&self) {
+        self.history.send_replace(None);
+    }
+
+    /// Waits for the answer to the `history` request: whether it was confirmed.
+    pub(crate) async fn history_answer(&self) -> bool {
+        let mut rx = self.history.subscribe();
+        rx.wait_for(Option::is_some).await.is_ok_and(|a| *a == Some(true))
     }
 
     fn signal_done(&self) {
@@ -332,6 +346,11 @@ impl Conn {
                     if let Some(f) = flags {
                         f.subscribed.store(true, Ordering::SeqCst);
                         f.signal_done();
+                    }
+                }
+                kind @ ("confirm_history" | "reject_history") => {
+                    if let Some(f) = ev.identifier.as_deref().and_then(|id| self.route_flags(id)) {
+                        f.history.send_replace(Some(kind == "confirm_history"));
                     }
                 }
                 _ => match ev.identifier.as_deref().map(|id| self.route_sink(id)) {
