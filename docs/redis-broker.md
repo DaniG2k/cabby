@@ -412,23 +412,22 @@ answer in time:
   slots. An operation that names several slots (a batch of session touches, a presence call)
   times out as a whole when any of them is on that master. The connection is kept: it goes on
   serving the other masters. An operation that timed out was sent, so it may still run when
-  the master answers again. For 1 s after an operation on one slot alone timed out, operations
-  that name that slot fail at once (`the Redis Cluster master of a slot the operation names
+  the master answers again. For 1 s after an operation on one slot alone timed out, further
+  operations on that slot alone fail at once (`the Redis Cluster master of the operation's slot
   timed out less than 1s ago`, logged like the failures above) instead of each waiting the
-  full timeout; a replacement of the connection ends this sooner. A timeout of an operation on
-  several slots does not start it, since any one of them may have held it up.
+  full timeout; a replacement of the connection ends this sooner. An operation on several
+  slots is always sent, so its calls on the other masters run; its timeout marks none of its
+  slots, since any one of them may have held it up.
   Meanwhile a candidate, a new connection with a fresh slot map, is opened in the background,
   one at a time: the first at the first timeout, the next ones after a wait that doubles from
   1 s up to 30 s, across replacements too; a timeout that comes 30 s or more after the next
   candidate was due starts the wait from 1 s again. A candidate replaces the connection only
-  when it serves every slot that timed out since the last candidate ended or in the second
-  before (up to 64 slots, the latest): a read-only `EXISTS` of a key on each, answered within
+  when it serves every slot that timed out on it (up to 64 slots, the latest): a read-only
+  `EXISTS` of a key on each, answered within
   `--redis_broker_timeout` (after the attempt itself), which finds a master that replaced the
   silent one, after a failover for example; otherwise it is dropped (logged as a warning) and
   the connection stays. A replacement is logged and counted in `redis_broker_reconnects_total`.
-  When a connection error drops a connection on which slots timed out, the next attempt checks
-  them the same way; if that fails, the back-off above starts, and the attempt after it checks
-  nothing. With every master silent, each operation waits the full `--redis_broker_timeout`:
+  With every master silent, each operation waits the full `--redis_broker_timeout`:
   there is no back-off on a kept connection. With Redis's defaults, once the cluster marks the
   silent master as failed (after `cluster-node-timeout`), every node answers `CLUSTERDOWN`, so
   every operation fails, until a replica is promoted, or for as long as the master is down when

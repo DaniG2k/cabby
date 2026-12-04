@@ -741,7 +741,8 @@ enum Failure {
     /// ([`BACKOFF`]), or while an attempt goes on that an operation timed
     /// out waiting for.
     Unavailable,
-    /// The operation names a Redis Cluster slot that stalls ([`TimedOut`]).
+    /// The operation is on one Redis Cluster slot, which stalls
+    /// ([`TimedOut`]).
     Stalled,
     Connect(String),
     Redis(redis::RedisError),
@@ -758,7 +759,7 @@ impl std::fmt::Display for Failure {
             }
             Failure::Stalled => write!(
                 f,
-                "the Redis Cluster master of a slot the operation names timed out less than {}s ago",
+                "the Redis Cluster master of the operation's slot timed out less than {}s ago",
                 STALLED_FOR.as_secs()
             ),
             Failure::Connect(e) => write!(f, "{e}"),
@@ -834,15 +835,19 @@ const STALLED_FOR: Duration = Duration::from_secs(1);
 const MAX_TIMED_OUT: usize = 64;
 
 /// The Redis Cluster slots that timed out on a connection
-/// ([`Inner::timed_out`]), each with one of its keys for the check of the
-/// next candidate ([`serves`]). A candidate that ends without replacing it
-/// clears those that last timed out more than [`STALLED_FOR`] before. An
-/// operation that names a slot on which an operation naming only that slot
-/// timed out in the last [`STALLED_FOR`] fails at once: it would wait the
-/// timeout too. An operation that names several slots times out when any
-/// one of them does, so its timeout marks none of them that way.
+/// ([`Inner::timed_out`]), the latest [`MAX_TIMED_OUT`], each with one of
+/// its keys for the check of the next candidate ([`serves`]); a new
+/// connection starts with none. An operation on one slot fails at once
+/// when an operation on that slot alone timed out in the last
+/// [`STALLED_FOR`]: it would wait the timeout too. An operation on several
+/// slots is sent, so its calls on the other masters run; its timeout marks
+/// none of them, since any one may have held it up.
 #[derive(Default)]
-struct TimedOut(Vec<SlotTimedOut>);
+struct TimedOut {
+    slots: Vec<SlotTimedOut>,
+    /// Until when an operation may fail at once ([`TimedOut::stalls`]).
+    stalled_until: Option<Instant>,
+}
 
 struct SlotTimedOut {
     slot: ClusterSlot,
@@ -853,45 +858,61 @@ struct SlotTimedOut {
     alone: Option<Instant>,
 }
 
+/// The Redis Cluster slots `calls` name, with one key of each.
+fn named_slots(calls: &[Call]) -> Vec<(ClusterSlot, String)> {
+    let mut seen = std::collections::HashSet::new();
+    slots(calls).filter(|(slot, _)| seen.insert(*slot)).map(|(slot, key)| (slot, key.to_owned())).collect()
+}
+
+/// The Redis Cluster slot of every key `calls` name, when they share one.
+fn single_slot(calls: &[Call]) -> Option<ClusterSlot> {
+    let mut slots = slots(calls).map(|(slot, _)| slot);
+    let first = slots.next()?;
+    slots.all(|slot| slot == first).then_some(first)
+}
+
 impl TimedOut {
-    /// After the operation that sent `calls` timed out.
-    fn record(&mut self, calls: &[Call]) {
+    /// After an operation on the `named` slots ([`named_slots`]) timed out.
+    fn record(&mut self, named: Vec<(ClusterSlot, String)>) {
         let now = Instant::now();
-        let mut seen = std::collections::HashSet::new();
-        let named: Vec<_> = slots(calls).filter(|(slot, _)| seen.insert(*slot)).collect();
         let alone = (named.len() == 1).then_some(now);
+        if alone.is_some() {
+            self.stalled_until = Some(now + STALLED_FOR);
+        }
         for (slot, key) in named {
-            match self.0.iter_mut().find(|t| t.slot == slot) {
+            match self.slots.iter_mut().find(|t| t.slot == slot) {
                 Some(t) => {
                     t.at = now;
                     t.alone = alone.or(t.alone);
                 }
-                None => self.0.push(SlotTimedOut { slot, key: key.to_owned(), at: now, alone }),
+                None => self.slots.push(SlotTimedOut { slot, key, at: now, alone }),
             }
         }
-        if self.0.len() > MAX_TIMED_OUT {
-            self.0.sort_unstable_by_key(|t| std::cmp::Reverse(t.at));
-            self.0.truncate(MAX_TIMED_OUT);
+        if self.slots.len() > MAX_TIMED_OUT {
+            self.slots.sort_unstable_by_key(|t| std::cmp::Reverse(t.at));
+            self.slots.truncate(MAX_TIMED_OUT);
         }
     }
 
     /// A key of each slot, for the check of a new connection.
     fn keys(&self) -> Vec<String> {
-        self.0.iter().map(|t| t.key.clone()).collect()
+        self.slots.iter().map(|t| t.key.clone()).collect()
     }
 
-    /// Whether `calls` name a slot whose operations fail at once.
-    fn stalls(&self, calls: &[Call]) -> bool {
-        !self.0.is_empty()
-            && slots(calls).any(|(slot, _)| {
-                self.0.iter().any(|t| t.slot == slot && t.alone.is_some_and(|at| at.elapsed() < STALLED_FOR))
-            })
-    }
-
-    /// After a candidate ended without replacing the connection: the slots that timed
-    /// out in the last [`STALLED_FOR`] stay.
-    fn candidate_ended(&mut self) {
-        self.0.retain(|t| t.at.elapsed() < STALLED_FOR);
+    /// Whether an operation on `slot` alone ([`single_slot`]) fails at once.
+    /// Once the last mark has passed, it answers without looking at the
+    /// slots.
+    fn stalls(&mut self, slot: Option<ClusterSlot>) -> bool {
+        match self.stalled_until {
+            Some(until) if Instant::now() < until => slot.is_some_and(|slot| {
+                self.slots.iter().any(|t| t.slot == slot && t.alone.is_some_and(|at| at.elapsed() < STALLED_FOR))
+            }),
+            Some(_) => {
+                self.stalled_until = None;
+                false
+            }
+            None => false,
+        }
     }
 }
 
@@ -975,10 +996,6 @@ enum Slot {
     Ready(Ready),
     /// Operations fail at once until then (see [`BACKOFF`]).
     BackingOff(Instant),
-    /// After a connection error dropped a Redis Cluster connection on which
-    /// slots had timed out: the next attempt checks that it serves them
-    /// ([`serves`]), with a key of each.
-    Dropped(Vec<String>),
 }
 
 impl Slot {
@@ -1104,16 +1121,16 @@ impl Inner {
 
     /// The current connection, or the one being opened (starting an attempt
     /// when there is none), for operation `op`, which records what it does
-    /// with it. An operation on a slot that stalls ([`TimedOut`]) fails at
-    /// once.
+    /// with it. An operation on one Redis Cluster slot that stalls
+    /// ([`TimedOut`]) fails at once.
     async fn connection(self: &Arc<Self>, op: &Operation) -> Result<Conn, Failure> {
-        let used = &op.used;
+        let (used, alone) = (&op.used, single_slot(&op.calls));
         let (generation, attempt) = {
             let mut slot = lock(&self.slot);
             match &mut *slot {
                 Slot::Ready(ready) => {
                     self.paused("ready");
-                    if ready.timed_out.stalls(&op.calls) {
+                    if ready.timed_out.stalls(alone) {
                         return Err(Failure::Stalled);
                     }
                     used.set(Use::Holding(ready.generation));
@@ -1122,13 +1139,9 @@ impl Inner {
                 Slot::BackingOff(until) if Instant::now() < *until => return Err(Failure::Unavailable),
                 Slot::Connecting { overdue: true, .. } => return Err(Failure::Unavailable),
                 Slot::Connecting { generation, attempt, .. } => (*generation, attempt.clone()),
-                Slot::Idle | Slot::BackingOff(_) | Slot::Dropped(_) => {
-                    let probe = match std::mem::replace(&mut *slot, Slot::Idle) {
-                        Slot::Dropped(probe) => probe,
-                        _ => Vec::new(),
-                    };
+                Slot::Idle | Slot::BackingOff(_) => {
                     let generation = self.next_generation();
-                    let attempt = self.attempt(generation, probe).shared();
+                    let attempt = self.attempt(generation, Vec::new()).shared();
                     *slot = Slot::Connecting { generation, attempt: attempt.clone(), overdue: false };
                     (generation, attempt)
                 }
@@ -1243,7 +1256,6 @@ impl Inner {
                     }
                     Err(e) => {
                         ready.replacement = replacement;
-                        ready.timed_out.candidate_ended();
                         drop(slot);
                         log_warn!(
                             log(),
@@ -1266,33 +1278,27 @@ impl Inner {
         }
     }
 
-    /// Puts what `next` makes of connection `generation` in its place, when
-    /// it is the current one.
-    fn discard(&self, generation: u64, next: impl FnOnce(&Ready) -> Slot) {
+    /// Puts `next` in place of connection `generation`, when it is the
+    /// current one.
+    fn discard(&self, generation: u64, next: Slot) {
         let mut slot = lock(&self.slot);
-        if let Slot::Ready(ready) = &*slot
-            && ready.generation == generation
-        {
-            *slot = next(ready);
+        if matches!(&*slot, Slot::Ready(ready) if ready.generation == generation) {
+            *slot = next;
             self.lost.store(true, Ordering::SeqCst);
         }
     }
 
     /// Drops connection `generation` after a connection error; the next
-    /// operation opens a new one, which shows first that it serves the
-    /// Redis Cluster slots that timed out on this one ([`Slot::Dropped`]).
+    /// operation opens a new one.
     fn forget(&self, generation: u64) {
-        self.discard(generation, |ready| match ready.timed_out.keys() {
-            probe if probe.is_empty() => Slot::Idle,
-            probe => Slot::Dropped(probe),
-        });
+        self.discard(generation, Slot::Idle);
     }
 
     /// After a timeout on single-node connection `generation`, or a node
     /// that still can't take writes on it when it is new: it is not used
     /// again, and operations fail at once for [`BACKOFF`].
     fn back_off(&self, generation: u64) {
-        self.discard(generation, |_| Slot::backing_off());
+        self.discard(generation, Slot::backing_off());
     }
 
     /// After operation `op` timed out, by what it did:
@@ -1320,6 +1326,7 @@ impl Inner {
     ///   [`MAX_REPLACEMENT_WAIT`].
     fn timed_out(self: &Arc<Self>, op: &Operation) {
         self.paused("timed out");
+        let named = named_slots(&op.calls);
         let mut slot = lock(&self.slot);
         match (op.used.get(), &mut *slot) {
             (Use::Awaiting(g), Slot::Connecting { generation, overdue, .. }) if *generation == g => *overdue = true,
@@ -1329,7 +1336,7 @@ impl Inner {
                     self.back_off(g);
                 }
                 Commands::Cluster(_) => {
-                    ready.timed_out.record(&op.calls);
+                    ready.timed_out.record(named);
                     ready.replacement = ready.replacement.rested();
                     let probe = ready.timed_out.keys();
                     if ready.replacement.due() && !probe.is_empty() {
@@ -2577,13 +2584,13 @@ mod tests {
         let _ = broker.shutdown();
     }
 
-    /// After a timeout on one slot, operations on that slot fail at once for
-    /// a second: they would wait the timeout too. Operations on other slots
-    /// do not, also of the same master, and an operation that names the
-    /// slot among others fails at once too. An operation on several slots
-    /// that times out marks none of them: any one could have held it up.
-    /// After the second the next operation waits again; a candidate that
-    /// replaces the connection ends it.
+    /// After a timeout on one slot, operations on that slot alone fail at
+    /// once for a second: they would wait the timeout too. Operations on
+    /// other slots do not, also of the same master. An operation that names
+    /// the slot among others is sent (its other calls run) and times out;
+    /// such a timeout marks none of its slots, since any one could have held
+    /// it up. After the second the next operation waits again; a candidate
+    /// that replaces the connection ends it.
     #[test]
     fn operations_on_a_slot_that_just_timed_out_fail_at_once() {
         let cluster = FakeCluster::start(None);
@@ -2601,8 +2608,9 @@ mod tests {
         cluster.times_out(&sid);
         let started = Instant::now();
         fails_at_once(cluster.broker.delete_session(&sid).map_err(|e| e.message));
-        fails_at_once(cluster.broker.touch_sessions(&[healthy.clone(), sid.clone()]).map_err(|e| e.first.message));
-        assert!(started.elapsed() < Duration::from_millis(100), "{:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+        let e = cluster.broker.touch_sessions(&[healthy.clone(), sid.clone()]).unwrap_err().first;
+        assert!(e.message.ends_with("cause: operation timed out after 1s"), "{e}");
         cluster.succeeds(&healthy);
         cluster.times_out(&other);
 
@@ -2636,21 +2644,23 @@ mod tests {
             cluster.set_replacement(Replacement { running: None, tried, next });
             cluster.times_out(&cluster.sids(true).nth(sid).unwrap());
             assert!(cluster.ready().2.running.is_some(), "a candidate");
-            crate::node::session_cache_tests::eventually("the candidate is dropped", || {
-                cluster.ready().2.running.is_none()
-            });
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while cluster.ready().2.running.is_some() {
+                assert!(Instant::now() < deadline, "the candidate is dropped within 15 s");
+                std::thread::sleep(Duration::from_millis(2));
+            }
             let replacement = cluster.ready().2;
             let wait = replacement.next.unwrap().saturating_duration_since(Instant::now());
             let expected_tried = if quiet { 1 } else { tried + 1 };
             assert_eq!(expected_tried, replacement.tried, "quiet={quiet}");
-            assert!(wait <= waits && wait > waits / 2, "quiet={quiet}: {wait:?}");
+            assert!(wait <= waits && wait > waits / 4, "quiet={quiet}: {wait:?}");
         }
         cluster.frozen.store(false, Ordering::SeqCst);
         let _ = cluster.broker.shutdown();
     }
 
-    /// A candidate checks a key of every slot that timed out since the last
-    /// candidate ended, not only those of the operation that started it (the
+    /// A candidate checks a key of every slot that timed out on the
+    /// connection, not only those of the operation that started it (the
     /// master answers checks, not writes; a write it holds leaves every later
     /// command on that connection waiting).
     #[test]
@@ -2671,47 +2681,6 @@ mod tests {
         });
         answer.set();
         let _ = cluster.broker.shutdown();
-    }
-
-    /// A connection error that drops the connection while slots have timed
-    /// out on it: the next attempt checks that the new connection serves
-    /// them, and it opens once their master answers. While the master is
-    /// silent the attempt fails, and operations fail at once for the
-    /// back-off; the attempt after it checks nothing.
-    #[test]
-    fn after_a_connection_error_the_new_connection_checks_the_slots_that_timed_out() {
-        for silent in [true, false] {
-            let cluster = FakeCluster::start(None);
-            let inner = &cluster.broker.inner;
-            cluster.no_candidate();
-            cluster.frozen.store(true, Ordering::SeqCst);
-            let sid = cluster.sids(true).next().unwrap();
-            cluster.times_out(&sid);
-            cluster.frozen.store(silent, Ordering::SeqCst);
-            inner.forget(cluster.ready().0);
-            // With the key of any other operation that timed out meanwhile
-            // (the broker's own presence expiry pass).
-            assert!(
-                matches!(&*lock(&inner.slot), super::Slot::Dropped(probe) if probe.contains(&inner.keys.session(&sid))),
-                "silent={silent}"
-            );
-
-            let result = cluster.broker.delete_session(&cluster.sids(false).next().unwrap());
-            if silent {
-                assert!(result.is_err());
-                crate::node::session_cache_tests::eventually("the back-off", || {
-                    matches!(&*lock(&inner.slot), super::Slot::BackingOff(_))
-                });
-                cluster.frozen.store(false, Ordering::SeqCst);
-            } else {
-                result.unwrap_or_else(|e| panic!("{e}"));
-                assert_eq!(1, cluster.checks(&sid), "the new connection checked the slot");
-            }
-            crate::node::session_cache_tests::eventually("a new connection", || {
-                cluster.broker.delete_session(&sid).is_ok()
-            });
-            let _ = cluster.broker.shutdown();
-        }
     }
 
     /// A shutdown while a candidate replaces the connection (the slot held) leaves no

@@ -1172,7 +1172,7 @@ fn a_frozen_cluster_master_holds_up_only_its_own_slots() {
     for outcome in &frozen {
         match outcome.as_ref().map_err(String::as_str) {
             Err(e) if e.ends_with("cause: operation timed out after 1s") => timed_out += 1,
-            Err(e) if e.ends_with("of a slot the operation names timed out less than 1s ago") => at_once += 1,
+            Err(e) if e.ends_with("of the operation's slot timed out less than 1s ago") => at_once += 1,
             other => panic!("{other:?}"),
         }
     }
