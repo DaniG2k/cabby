@@ -512,8 +512,8 @@ server with `--metrics_host=0.0.0.0`. To keep IPv4 only, listen on one IPv4 addr
 for the container or host (`net.ipv6.conf.all.disable_ipv6=1`), or filter IPv6 at the firewall.
 
 On a host without IPv6 sockets (Linux started with `ipv6.disable=1`), or whose IPv6 sockets
-cannot take IPv4 connections, the listener takes IPv4 only, and Cabby logs one line at startup
-for each such listener (deviation D-197):
+cannot take IPv4 connections, the listener takes IPv4 only, and once it listens Cabby logs one
+line at startup for each such listener, with the address it listens on (deviation D-197):
 
 ```
 INF IPv6 is not available, listening on IPv4 only context=http addr=0.0.0.0:8080 error="Address family not supported by protocol (os error 97)"
