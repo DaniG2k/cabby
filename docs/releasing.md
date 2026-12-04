@@ -39,8 +39,11 @@ mruby (D-062), and no artifact contains `nats-server`.
 
 ## Cutting a release
 
-1. **Gates.** Releases are built and checked locally with `compat/scripts/release.sh`
-   (`.github/workflows/ci.yml` remains for CI if it is enabled). On an up-to-date `main`, run:
+1. **Gates.** CI (`.github/workflows/ci.yml`) runs on every pull request and on `main`; a
+   release waits until every job passes on both: "Format and lint", "Unit tests, Rust
+   backend", "mruby binding under AddressSanitizer" and "Translated tests against Go,
+   inventory integrity". Releases are then built and checked locally with
+   `compat/scripts/release.sh`. On an up-to-date `main`, run:
 
    ```sh
    cargo fmt --all -- --check
