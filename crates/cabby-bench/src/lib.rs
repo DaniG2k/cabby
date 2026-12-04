@@ -95,6 +95,7 @@ pub mod cable;
 pub mod cancel;
 pub mod client;
 pub mod counter;
+pub mod fault_proxy;
 mod gojson;
 pub mod guard;
 pub mod histogram;
