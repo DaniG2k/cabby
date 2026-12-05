@@ -1627,6 +1627,41 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("removing the database directory");
     }
 
+    /// The WebSocket endpoint of an embedded node serves on the embedding
+    /// application's own hyper server, which counts no socket reads for
+    /// Cabby (D-195): the handshake succeeds and frames go both ways.
+    #[test]
+    fn the_embedded_websocket_endpoint_serves_on_a_plain_hyper_server() {
+        use tungstenite::Message;
+
+        let runner =
+            Runner::new(cli_config(&["cabby", "--public"]), super::super::default_runner_options()).expect("a runner");
+        let handler = Arc::new(runner.embed().expect("embedded").websocket_handler());
+        let rt = server::runtime_handle();
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).expect("a listener");
+        let addr = listener.local_addr().expect("its address");
+        rt.spawn(async move {
+            let (io, _) = listener.accept().await.expect("a connection");
+            let service = hyper::service::service_fn(move |req| {
+                let response = server::Handler::call(handler.as_ref(), req);
+                async move { Ok::<_, std::convert::Infallible>(response.await) }
+            });
+            let conn = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(io), service)
+                .with_upgrades();
+            let _ = conn.await;
+        });
+
+        let socket = std::net::TcpStream::connect(addr).expect("connected");
+        socket.set_read_timeout(Some(Duration::from_secs(10))).expect("a read timeout");
+        let (mut ws, response) = tungstenite::client(format!("ws://{addr}/cable"), socket).expect("the handshake");
+        assert_eq!(101, response.status().as_u16());
+        let welcome = ws.read().expect("the welcome");
+        assert!(welcome.to_text().is_ok_and(|text| text.contains(r#""type":"welcome""#)), "{welcome:?}");
+        ws.send(Message::Ping("are you there".into())).expect("a ping");
+        assert_eq!(Message::Pong("are you there".into()), ws.read().expect("its pong"));
+    }
+
     /// Pins D-066: with `--secret` alone, Pusher is mounted with that secret.
     #[test]
     fn deviation_d066_the_secret_fallback_mounts_pusher() {

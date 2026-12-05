@@ -24,7 +24,7 @@ use cabby_core::encoders::SentFrame;
 use serde_json::Value;
 
 use super::probe::{
-    Awaiting, PROBE_ACK_TIMEOUT, PROBE_CHECK_COMMAND, PROBE_CHECK_WINDOW, PROBE_COMMAND, PROBE_MARGIN,
+    Awaiting, PROBE_ACK_TIMEOUT, PROBE_CHECK_COMMAND, PROBE_CHECK_WINDOW, PROBE_COMMAND, PROBE_MARGIN, PROBE_POLL,
     PROBE_REPLY_COMMAND, PROBE_TIMEOUT, PROBE_WAITING_COMMAND, Probe, ProbeAnswer, ProbeChecks, ProbeRequest,
     ProbeState, decode,
 };
@@ -2088,10 +2088,11 @@ fn deviation_d195_a_question_before_the_confirmation_confirms_the_probe() {
     test_support::wait_until("tries after the time to confirm", || lock(&broker.takes).len() > tries + 1);
     // A window to count the tries in (not a wait for an event): one per
     // 100 ms, not a broker call without pause.
-    let tries = lock(&broker.takes).len();
+    let (tries, window) = (lock(&broker.takes).len(), Instant::now());
     std::thread::sleep(Duration::from_millis(300));
-    let polled = lock(&broker.takes).len() - tries;
-    assert!(polled <= 10, "{polled} tries in 300 ms");
+    let (polled, elapsed) = (lock(&broker.takes).len() - tries, window.elapsed());
+    let most = elapsed.as_millis() / PROBE_POLL.as_millis() + 2;
+    assert!(polled as u128 <= most, "{polled} tries in {elapsed:?}");
     assert!(!restoring.is_finished(), "the restore waits as it said");
 
     broker.release_commands();

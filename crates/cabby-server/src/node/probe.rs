@@ -65,6 +65,15 @@ pub(super) const SERVER_COMMANDS: [&str; 4] =
 /// clocks read (only how long each waits counts, each by its own clock).
 pub(super) const PROBE_CHECK_WINDOW: Duration = Duration::from_millis(150);
 
+/// How long after its first [`PROBE_CHECK_COMMAND`]s a probe looks at
+/// restores that join while it asks ([`Probe::confirmed`]): three check
+/// rounds, as long as a restore that answers promises to wait. The first
+/// round asks the restores waiting at the verdict, the next two those that
+/// joined meanwhile (one presenting the session again soon after). Restores
+/// that keep coming after that leave the session as it is, so its decision
+/// comes within this bound and one window more (600 ms).
+pub(super) const PROBE_CONFIRM_LIMIT: Duration = Duration::from_millis(450);
+
 /// What a [`PROBE_COMMAND`] carries: the session, its identifiers (to find it
 /// in the hub), the run of the server its cache entry names, the run of the
 /// server that asks (`from`), which the answer goes to, and the restore's
@@ -294,8 +303,10 @@ impl Probe {
     /// this server awaits it, or one on another server still waits (all of
     /// them are asked at once). Otherwise, once no restore is known to wait,
     /// the probe is settled: the session stays. A restore that joins while
-    /// the others are asked is looked at in turn.
+    /// the others are asked is looked at in turn, for up to
+    /// [`PROBE_CONFIRM_LIMIT`] from the first questions.
     pub(super) fn confirmed(&self) -> bool {
+        let mut first_asked = None;
         loop {
             let (askers, ask) = {
                 let mut st = self.lock();
@@ -304,15 +315,21 @@ impl Probe {
                 }
                 (std::mem::take(&mut st.askers), st.ask.clone())
             };
-            if askers.is_empty() {
-                // Unless a restore joined since: then it is looked at.
-                let nobody = |st: &ProbeInner| !st.awaited_here && st.askers.is_empty();
+            let late = ask.as_ref().zip(first_asked).is_some_and(|((checks, _), asked)| {
+                checks.clock.now().saturating_duration_since(asked) >= PROBE_CONFIRM_LIMIT
+            });
+            if askers.is_empty() || late {
+                // Unless a restore joined since, in time: then it is looked at.
+                let nobody = |st: &ProbeInner| !st.awaited_here && (late || st.askers.is_empty());
                 if self.settle_if(ProbeState::Stays, nobody) || self.state().is_settled() {
                     return false;
                 }
                 continue;
             }
-            if ask.is_some_and(|(checks, broker)| checks.ask(&askers, broker.as_ref())) {
+            if ask.is_some_and(|(checks, broker)| {
+                first_asked.get_or_insert_with(|| checks.clock.now());
+                checks.ask(&askers, broker.as_ref())
+            }) {
                 return true;
             }
         }
@@ -513,11 +530,9 @@ mod tests {
     /// count, though the timer has not fired.
     #[test]
     fn an_answer_after_the_window_does_not_count_though_its_timer_is_late() {
-        use cabby_core::broker::{Config as BrokerConfig, Memory, SystemClock as BrokerClock};
-
         let clock = Arc::new(LateClock(Mutex::new(Instant::now())));
         let checks = Arc::new(ProbeChecks::new(clock.clone()));
-        let broker: Arc<dyn Broker> = Arc::new(Memory::new(None, None, &BrokerConfig::new(), Arc::new(BrokerClock)));
+        let broker = memory_broker(None);
         for (attempt, after, waits) in
             [(1, PROBE_CHECK_WINDOW, true), (2, PROBE_CHECK_WINDOW + Duration::from_millis(1), false)]
         {
@@ -558,6 +573,83 @@ mod tests {
         assert_eq!(ProbeState::Stays, unwaited.state());
     }
 
+    /// [`Probe::confirmed`] on another thread: what it returns, or a failure
+    /// if it does not return.
+    fn confirmed_in_time(probe: &Arc<Probe>) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = probe.clone();
+        std::thread::spawn(move || tx.send(probe.confirmed()));
+        rx.recv_timeout(Duration::from_secs(10)).expect("the decision")
+    }
+
+    /// A probe settled before its disconnect is decided keeps its outcome,
+    /// and the decision ends: the session is not disconnected for it.
+    #[test]
+    fn a_probe_settled_first_is_not_confirmed() {
+        for outcome in [ProbeState::Stays, ProbeState::Gone] {
+            let probe = Arc::new(Probe::new(ProbeState::Pending));
+            assert!(probe.settle(outcome));
+            assert!(!confirmed_in_time(&probe), "settled {outcome:?} first");
+            assert_eq!(outcome, probe.state());
+        }
+    }
+
+    /// The server a probe asks through: each question goes unanswered for
+    /// [`PROBE_CHECK_WINDOW`], while another restore joins.
+    struct Joiners {
+        probe: std::sync::Weak<Probe>,
+        checks: Arc<ProbeChecks>,
+        clock: Arc<LateClock>,
+        asked: Mutex<Vec<u64>>,
+    }
+
+    impl cabby_core::broker::Broadcaster for Joiners {
+        fn broadcast(&self, _: &cabby_core::common::StreamMessage) {}
+        fn broadcast_command(&self, cmd: &RemoteCommandMessage) {
+            let request: ProbeRequest = decode(cmd).expect("a check");
+            let attempt = request.attempt;
+            self.asked.lock().unwrap().push(attempt);
+            *self.clock.0.lock().unwrap() += PROBE_CHECK_WINDOW;
+            let probe = self.probe.upgrade().expect("the probe");
+            let joiner = ProbeRequest { attempt: attempt + 1, ..request.clone() };
+            probe.awaited_by(Awaiting::Remote(joiner, self.checks.clone(), memory_broker(None)));
+            self.checks.update(&[request.attempt_key()], CheckState::Expired);
+        }
+        fn subscribe(&self, _: &str) {}
+        fn unsubscribe(&self, _: &str) {}
+    }
+
+    fn memory_broker(broadcaster: Option<Arc<dyn cabby_core::broker::Broadcaster>>) -> Arc<dyn Broker> {
+        use cabby_core::broker::{Config as BrokerConfig, Memory, SystemClock as BrokerClock};
+        Arc::new(Memory::new(broadcaster, None, &BrokerConfig::new(), Arc::new(BrokerClock)))
+    }
+
+    /// Restores that keep joining, one per check window, are looked at for
+    /// [`PROBE_CONFIRM_LIMIT`] (three rounds); then the session stays.
+    #[test]
+    fn restores_that_keep_joining_are_looked_at_for_a_bounded_time() {
+        let clock = Arc::new(LateClock(Mutex::new(Instant::now())));
+        let checks = Arc::new(ProbeChecks::new(clock.clone()));
+        let probe = Arc::new(Probe::new(ProbeState::Pending));
+        let joiners = Arc::new(Joiners {
+            probe: Arc::downgrade(&probe),
+            checks: checks.clone(),
+            clock,
+            asked: Mutex::new(Vec::new()),
+        });
+        let request = ProbeRequest {
+            sid: "s1".into(),
+            identifiers: "{}".into(),
+            run: "r1".into(),
+            from: "r2".into(),
+            attempt: 1,
+        };
+        probe.awaited_by(Awaiting::Remote(request, checks, memory_broker(Some(joiners.clone()))));
+        assert!(!confirmed_in_time(&probe), "no restore answered");
+        assert_eq!(ProbeState::Stays, probe.state());
+        assert_eq!(vec![1, 2, 3], *joiners.asked.lock().unwrap(), "three rounds");
+    }
+
     /// A restore that promises to wait has its probe confirmed: the question
     /// came from the server probing the session.
     #[test]
@@ -571,10 +663,8 @@ mod tests {
     /// asked through.
     #[test]
     fn a_settled_probe_lets_go_of_its_askers() {
-        use cabby_core::broker::{Config as BrokerConfig, Memory, SystemClock as BrokerClock};
-
         let checks = Arc::new(ProbeChecks::new(Arc::new(LateClock(Mutex::new(Instant::now())))));
-        let broker: Arc<dyn Broker> = Arc::new(Memory::new(None, None, &BrokerConfig::new(), Arc::new(BrokerClock)));
+        let broker = memory_broker(None);
         let request = ProbeRequest {
             sid: "s1".into(),
             identifiers: "{}".into(),
