@@ -62,16 +62,16 @@ Differences from the AnyCable Go server are listed by ID in
   threads could see either way (it failed on Linux).
 - With `--host=::` or an empty host, an IPv4 client is reported by its IPv4 address (`192.0.2.1`)
   in `REMOTE_ADDR`, the header RPC gets, instead of `::ffff:192.0.2.1`.
-- Redis broker on a Redis Cluster: a master that stops answering no longer fails the operations
-  on the other masters. A timeout keeps the connection; a new connection, opened in the
-  background with a wait that doubles from 1 s to 30 s between tries (from 1 s again after a
-  quiet 30 s), replaces it only when it serves every slot that timed out, as after a failover.
-  For 1 s after an operation on one slot timed out, further operations on that slot alone fail
-  at once instead of waiting the timeout; operations on several slots are still sent. A
-  connection attempt runs to its end when the operations waiting for it time out, so an attempt
-  on a slow Redis is no longer cut short and started again; reading a single node's instance
-  has the operation timeout. Operations that fail at once after a failure read
-  `Redis is unavailable after a failure; a new connection is being opened or will be shortly`
+- Redis broker on a Redis Cluster: a master that stops answering no longer fails the operations on
+  the other masters. A timeout keeps the connection; a new connection, opened in the background with
+  a wait that doubles from 1 s to 30 s between tries (from 1 s again after a quiet 30 s), replaces
+  it only when it serves every slot that timed out, as after a failover; slots that time out while
+  it is opened and checked are checked on it too. For 1 s after an operation on one slot timed out,
+  further operations on that slot alone fail at once instead of waiting the timeout; operations on
+  several slots are still sent. A connection attempt runs to its end when the operations waiting for
+  it time out, so an attempt on a slow Redis is no longer cut short and started again; reading a
+  single node's instance has the operation timeout. Operations that fail at once after a failure
+  read `Redis is unavailable after a failure; a new connection is being opened or will be shortly`
   (D-069).
 
 ## [0.6.2] - 2026-12-03

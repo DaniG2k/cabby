@@ -296,6 +296,8 @@ pub(crate) struct Script {
     pub(crate) replies: Vec<(&'static str, String)>,
     /// A command whose reply waits until the signal is set.
     pub(crate) held: Option<(&'static str, Arc<connect::Signal>)>,
+    /// Another command held the same way.
+    pub(crate) held_too: Option<(&'static str, Arc<connect::Signal>)>,
     /// A command whose reply comes after the delay, as that of a blocking
     /// read on a quiet stream.
     pub(crate) delayed: Option<(&'static str, Duration)>,
@@ -413,9 +415,7 @@ fn serve(conn: TcpStream, id: usize, script: &Script, seen: &Seen) -> Option<()>
             seen.stalled.set();
             continue;
         }
-        if let Some((name, release)) = &script.held
-            && names(name, &args)
-        {
+        if let Some((_, release)) = script.held.iter().chain(&script.held_too).find(|(name, _)| names(name, &args)) {
             seen.stalled.set();
             release.wait(Duration::from_secs(10));
         }

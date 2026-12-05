@@ -426,8 +426,12 @@ answer in time:
   when it serves every slot that timed out on it (up to 64 slots, the latest): a read-only
   `EXISTS` of a key on each, answered within `--redis_broker_timeout` (after the attempt
   itself), which finds a master that replaced the silent one, after a failover for example.
-  Otherwise, or when another slot timed out for the first time while it was checked, it is
-  dropped (logged as a warning) and the connection stays; the next candidate checks every slot.
+  Slots that time out for the first time while it is opened and checked are checked on it too,
+  in up to 4 more rounds that share one more `--redis_broker_timeout`; the connection is not
+  held up meanwhile, since no check waits while operations get their connection. A candidate
+  is dropped (logged as a warning), and the connection stays, when a check fails or is not
+  answered in time, the wait before the next one then doubling, or when slots still time out
+  for the first time after the last round, the next one then coming after the same wait.
   A replacement is logged and counted in `redis_broker_reconnects_total`. With every master
   silent there is no back-off on a kept connection: each operation waits the full
   `--redis_broker_timeout`, except a repeat on a single slot that timed out less than 1 s ago,
