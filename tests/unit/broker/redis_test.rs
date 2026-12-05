@@ -922,6 +922,8 @@ fn the_documented_acl_is_enough() {
         broker.touch_presence("s1")?;
         assert!(broker.presence_remove("room", "s1")?.is_some());
         eventually("u2 expires", || broker.presence_info("room", None).is_ok_and(|i| i.total == 0));
+        // The expiry pass reports the leave after its script removed u2.
+        eventually("u2's leave", || presenter.number_of_calls(PresenterMethod::HandleLeave) >= 2);
         presenter.assert_number_of_calls(PresenterMethod::HandleLeave, 2);
         Ok::<_, cabby_core::broker::BrokerError>(())
     })();

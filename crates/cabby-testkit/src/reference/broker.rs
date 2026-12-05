@@ -243,9 +243,13 @@ impl MockPresenter {
     }
 
     pub fn assert_number_of_calls(&self, method: PresenterMethod, n: usize) {
-        let calls = self.calls.lock().unwrap();
-        let got = calls.iter().filter(|(m, ..)| *m == method).count();
-        assert_eq!(n, got, "number of {method:?} calls; calls: {calls:?}");
+        let got = self.number_of_calls(method);
+        assert_eq!(n, got, "number of {method:?} calls; calls: {:?}", self.calls.lock().unwrap());
+    }
+
+    /// How many `method` calls were made so far.
+    pub fn number_of_calls(&self, method: PresenterMethod) -> usize {
+        self.calls.lock().unwrap().iter().filter(|(m, ..)| *m == method).count()
     }
 
     fn record(&self, method: PresenterMethod, stream: &str, msg: &PresenceEvent) {
