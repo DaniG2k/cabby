@@ -505,10 +505,6 @@ pub(super) enum EntryState {
     Released,
 }
 
-/// Decodes a cache entry like Go's `json.Unmarshal` into `cacheEntry`: field
-/// names match exactly or case-insensitively, `null` leaves a field unset,
-/// unknown fields are ignored. `Disconnectable`, the key of entries written by
-/// AnyCable 1.6.21 and Cabby 0.5.3 and earlier, is read as `disc` (D-125).
 impl CacheEntryIn {
     /// The streams of its subscriptions.
     pub(super) fn streams(&self) -> impl Iterator<Item = &str> {
@@ -516,6 +512,10 @@ impl CacheEntryIn {
     }
 }
 
+/// Decodes a cache entry like Go's `json.Unmarshal` into `cacheEntry`: field
+/// names match exactly or case-insensitively, `null` leaves a field unset,
+/// unknown fields are ignored. `Disconnectable`, the key of entries written by
+/// AnyCable 1.6.21 and Cabby 0.5.3 and earlier, is read as `disc` (D-125).
 pub(super) fn decode_cache_entry(cached: &[u8]) -> Result<CacheEntryIn, NodeError> {
     const FIELDS: [&str; 9] =
         ["ids", "subs", "cstate", "istate", "disc", "authenticated_at", "unrec", "disconnectable", "live"];

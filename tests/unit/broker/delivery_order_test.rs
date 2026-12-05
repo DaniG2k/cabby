@@ -319,7 +319,7 @@ impl cabby_core::pubsub::Handler for Dropping {
 }
 
 /// regression-for: pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast
-/// note: Deviation D-194: a publishing Redis broker given Redis pub/sub's subscriber stores a broadcast to a stream named like pub/sub's internal channel or the legacy Redis broadcaster's channel and publishes nothing there from its script (a marker published there afterwards is the first message there); an ordinary stream's message is published exactly once. not_observable on Go: AnyCable rejects --broker=redis.
+/// note: Deviation D-194: a publishing Redis broker whose broadcaster is Redis pub/sub's subscriber stores a broadcast to a stream named like pub/sub's internal channel or the legacy Redis broadcaster's channel and publishes nothing there from its script (a marker published there afterwards is the first message there); an ordinary stream's message is published exactly once. not_observable on Go: AnyCable rejects --broker=redis.
 #[test]
 fn deviation_d194_a_publishing_redis_broker_publishes_nothing_on_pubsub_channels() {
     rb::rust_only();
@@ -334,11 +334,12 @@ fn deviation_d194_a_publishing_redis_broker_publishes_nothing_on_pubsub_channels
         .with_broadcast_channel(&broadcaster);
     let mut watched: Vec<RespConn> =
         [&internal, &broadcaster, &chat].iter().map(|c| scope.subscriber(c).expect("subscriber")).collect();
-    let broker = rb::new_broker(&scope, &Config::new(), None).publishing().refused_by(Arc::new(pubsub));
+    let broker = rb::new_broker(&scope, &Config::new(), Some(Arc::new(pubsub))).publishing();
     broker.start().expect("start");
 
     for stream in [&internal, &broadcaster, &chat] {
         broker.handle_broadcast(&msg(stream, 0, 0)).expect("broadcast");
+        assert_eq!(Some(1), broker.peak(stream).expect("peak").map(|m| m.offset), "{stream} stored");
     }
     for (conn, channel) in watched.iter_mut().zip([&internal, &broadcaster]) {
         scope.publish(channel, "marker").expect("PUBLISH");

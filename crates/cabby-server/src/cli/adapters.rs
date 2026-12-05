@@ -220,6 +220,10 @@ impl Subscriber for CoreSubscriber {
     fn is_multi_node(&self) -> bool {
         self.inner.is_multi_node()
     }
+
+    fn stream_refusal(&self, stream: &str) -> Option<&'static str> {
+        self.inner.stream_refusal(stream)
+    }
 }
 
 /// A runner subscriber as the broadcaster brokers publish through (upstream
@@ -241,6 +245,10 @@ impl core_broker::Broadcaster for SubscriberBroadcaster {
 
     fn unsubscribe(&self, stream: &str) {
         self.0.unsubscribe(stream);
+    }
+
+    fn stream_refusal(&self, stream: &str) -> Option<&'static str> {
+        self.0.stream_refusal(stream)
     }
 }
 

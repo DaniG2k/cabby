@@ -162,6 +162,14 @@ pub trait Broadcaster: Send + Sync {
     fn broadcast_command(&self, msg: &RemoteCommandMessage);
     fn subscribe(&self, stream: &str);
     fn unsubscribe(&self, stream: &str);
+
+    /// Why the pub/sub behind this broadcaster cannot carry `stream`, if it
+    /// cannot (see [`crate::pubsub::Subscriber::stream_refusal`]): a broker
+    /// that publishes on pub/sub's channels itself leaves such a stream to
+    /// the broadcaster. `None` (the default): every stream can be carried.
+    fn stream_refusal(&self, _stream: &str) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Session state that can be cached for recovery (upstream `Cacheable`).

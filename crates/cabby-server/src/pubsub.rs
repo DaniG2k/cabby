@@ -332,6 +332,10 @@ impl cabby_core::broker::Broadcaster for RedisSubscriber {
     fn unsubscribe(&self, stream: &str) {
         Subscriber::unsubscribe(self, stream);
     }
+
+    fn stream_refusal(&self, stream: &str) -> Option<&'static str> {
+        Subscriber::stream_refusal(self, stream)
+    }
 }
 
 /// The streams whose Redis channel or NATS subject is the internal channel or
@@ -540,6 +544,10 @@ impl cabby_core::broker::Broadcaster for NatsSubscriber {
 
     fn unsubscribe(&self, stream: &str) {
         Subscriber::unsubscribe(self, stream);
+    }
+
+    fn stream_refusal(&self, stream: &str) -> Option<&'static str> {
+        Subscriber::stream_refusal(self, stream)
     }
 }
 

@@ -1124,7 +1124,9 @@ impl Node {
 
     /// The entry of a previous session, when it can be restored now: not
     /// marked unrecoverable, not of identifiers disconnected remotely since
-    /// (D-084), and not of a session still connected. A session connected to
+    /// (D-084), holding no stream the pub/sub refuses (D-178, D-194; such an
+    /// entry never can be, so it is checked before the session's connection),
+    /// and not of a session still connected. A session connected to
     /// this server says so in its entry until its disconnect writes it
     /// again; with a broker that every server shares, so does a session
     /// connected to another server (and the entries of a server stopped
@@ -1138,14 +1140,14 @@ impl Node {
         if self.revocations.refuses(&entry.ids, entry.authenticated_at, self.clock.now()) {
             return Err(Unrestored::Revoked);
         }
-        if entry.live.as_deref().is_some_and(|run| run == self.instance || broker.shares_history()) {
-            return Err(Unrestored::Connected);
-        }
         // The client subscribes again, and is told of the refusal.
         if let Some((stream, reason)) =
             entry.streams().find_map(|stream| self.stream_refusal(stream).map(|reason| (stream, reason)))
         {
             return Err(Unrestored::RefusedStream(stream.to_owned(), reason));
+        }
+        if entry.live.as_deref().is_some_and(|run| run == self.instance || broker.shares_history()) {
+            return Err(Unrestored::Connected);
         }
         Ok(entry)
     }
@@ -1461,15 +1463,16 @@ impl Node {
     }
 
     /// The streams of a successful reply that the pub/sub carries: a refused
-    /// one (an action's reply started it) is logged and left out, and the
-    /// channel keeps its other streams (D-178, D-194).
+    /// one (an action's reply started it) is logged at debug level, as a
+    /// client repeating the action may repeat it, and left out; the channel
+    /// keeps its other streams (D-178, D-194).
     fn carried_streams<'a>(&self, s: &Session, streams: &'a [String]) -> std::borrow::Cow<'a, [String]> {
         if streams.iter().all(|stream| self.stream_refusal(stream).is_none()) {
             return streams.into();
         }
         let carried = streams.iter().filter(|stream| match self.stream_refusal(stream) {
             Some(reason) => {
-                log_error!(s.logger(), "failed to subscribe", "stream" => stream.as_str(), "error" => reason);
+                log_debug!(s.logger(), "failed to subscribe", "stream" => stream.as_str(), "error" => reason);
                 false
             }
             None => true,

@@ -309,8 +309,6 @@ fn next_frame(rx: &Receiver<String>) -> String {
     rx.recv_timeout(DEADLINE).expect("a frame within the deadline")
 }
 
-/// Deviation D-091: a channel that starts the same stream twice holds one
-/// reference, so a disconnect leaves none.
 /// Pins D-178: a stream that a perform's reply starts and that the pub/sub
 /// cannot carry is left out; the channel keeps its other streams, those of
 /// the reply included.
@@ -323,16 +321,13 @@ fn deviation_d178_a_perform_starting_a_refused_stream_keeps_the_channel_and_its_
     rig.perform(&s, "chat", &["held"], &[]);
 
     rig.perform(&s, "chat", &["before", "refused", "after"], &[]);
-    assert_eq!(vec!["after", "before", "held"], sorted(streams(&s, "chat")));
+    assert_eq!(vec!["after", "before", "held"], streams(&s, "chat"));
     assert!(s.subscriptions().has_channel("chat"));
     assert_eq!(vec!["+held", "+before", "+after"], rig.recorder.events());
 }
 
-fn sorted(mut v: Vec<String>) -> Vec<String> {
-    v.sort();
-    v
-}
-
+/// Deviation D-091: a channel that starts the same stream twice holds one
+/// reference, so a disconnect leaves none.
 #[test]
 fn deviation_d091_duplicate_starts_hold_one_reference() {
     let rig = rig();

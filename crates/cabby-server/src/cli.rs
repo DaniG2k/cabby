@@ -132,6 +132,12 @@ pub trait Subscriber: Shutdownable {
     fn subscribe(&self, stream: &str);
     fn unsubscribe(&self, stream: &str);
     fn is_multi_node(&self) -> bool;
+
+    /// Why this subscriber cannot carry `stream`, if it cannot
+    /// ([`cabby_core::pubsub::Subscriber::stream_refusal`]; default `None`).
+    fn stream_refusal(&self, _stream: &str) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Upstream `broker.Broker` (the parts the runner uses).

@@ -34,6 +34,11 @@ const INTERNAL: &str = "__anycable_internal__";
 /// A server of one application: the Redis broker on `url` with `key_prefix`,
 /// Redis pub/sub with `channel_prefix` (none: the setting is not given).
 fn server(url: &str, key_prefix: &str, channel_prefix: Option<&str>) -> Sut {
+    server_with(url, key_prefix, channel_prefix, &[])
+}
+
+/// [`server`] with the `extra` arguments.
+fn server_with(url: &str, key_prefix: &str, channel_prefix: Option<&str>, extra: &[String]) -> Sut {
     let mut args = vec![
         "--public".to_owned(),
         "--norpc".to_owned(),
@@ -43,6 +48,7 @@ fn server(url: &str, key_prefix: &str, channel_prefix: Option<&str>) -> Sut {
         format!("--redis_broker_key_prefix={key_prefix}"),
     ];
     args.extend(channel_prefix.map(|p| format!("--redis_pubsub_channel_prefix={p}")));
+    args.extend_from_slice(extra);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     Sut::try_start(&args, &[]).unwrap_or_else(|e| panic!("{e:#}"))
 }
@@ -89,6 +95,11 @@ fn published(observer: &mut RespConn, text: &str) -> Vec<u8> {
             other => panic!("unexpected reply {other:?}"),
         }
     }
+}
+
+/// The next message published on the observer's channel, as text.
+fn next_text(observer: &mut RespConn) -> String {
+    String::from_utf8_lossy(&published(observer, "")).into_owned()
 }
 
 /// The messages the client gets before the broadcast `marker` (pings ignored).
@@ -220,4 +231,35 @@ fn without_a_channel_prefix_the_channels_are_the_stream_names() {
     );
     let reply = client.receive_within(DEADLINE).expect("the disconnect");
     assert_eq!(json!({"type": "disconnect", "reason": "remote", "reconnect": true}), reply);
+}
+
+/// regression-for: pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast
+/// note: Deviation D-194: with the Redis broker and Redis pub/sub on one Redis, a channel prefix and `--redis_channel=<prefix>:bcast`, broadcasts posted to the HTTP endpoint for the streams `__anycable_internal__` and `bcast` (whose channels are pub/sub's internal channel and the legacy Redis broadcaster's) are stored and nothing is published on those channels (a marker published there afterwards is the first message an own `SUBSCRIBE` gets); an ordinary stream's broadcast is published exactly once on `<prefix>:chat`. not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d194_the_broker_publishes_nothing_on_the_reserved_channels() {
+    rb::rust_only();
+    let scope = services::redis().scope("chanpfxres");
+    let app = scope.name("app");
+    let (internal, legacy, chat) = (format!("{app}:{INTERNAL}"), format!("{app}:bcast"), format!("{app}:chat"));
+    let sut = server_with(&scope.url(), &app, Some(&app), &[format!("--redis_channel={legacy}")]);
+    wait_numsub(&scope, &internal, 1);
+    let mut watched: Vec<RespConn> =
+        [&internal, &legacy, &chat].iter().map(|c| scope.subscriber(c).expect("observer")).collect();
+
+    for stream in [INTERNAL, "bcast", "chat"] {
+        ext::broadcast(&sut, stream, "stored");
+        let hist = format!("{app}:{{s:{stream}}}:hist");
+        services::wait_until(&format!("{stream} stored"), DEADLINE, || {
+            (scope.command(&["XLEN", &hist]).ok()?.as_int()? == 1).then_some(())
+        })
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    }
+    for (observer, channel) in watched.iter_mut().zip([&internal, &legacy]) {
+        scope.publish(channel, "marker").expect("PUBLISH");
+        assert_eq!("marker", next_text(observer), "nothing published on {channel} before the marker");
+    }
+    let on_chat = &mut watched[2];
+    assert!(next_text(on_chat).contains("stored"), "the broadcast on {chat}");
+    scope.publish(&chat, "marker").expect("PUBLISH");
+    assert_eq!("marker", next_text(on_chat), "one publication on {chat}");
 }
