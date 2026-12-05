@@ -2,7 +2,8 @@
 # Fault scenarios (docs/stress-testing.md, "Fault scenarios"): `cabby-bench soak --fault-schedule`
 # against a cabby built from the tree, one bounded container per scenario. Each scenario runs the
 # soak for DURATION with one fault a third of the way in; the bench judges it after the fault
-# clears and says so in its exit code and its `fault_result` / `fault_summary` lines.
+# clears and says so in its exit code and its `fault_result` / `fault_summary` lines. A scenario
+# passes only with exit 0 and `fault_result=pass`.
 #
 #   sentinel-failover  Redis broker and pub/sub through the Sentinel set; SENTINEL FAILOVER
 #   redis-freeze       Redis broker and pub/sub through the bench's fault proxy, frozen 30 s
@@ -24,8 +25,10 @@
 # judged against it (`--rss-control`); a scenario whose control run failed is skipped and fails.
 # RSS_CONTROL=0 leaves the control runs out, for quick runs: RSS is then judged against RSS when
 # the fault started.
-# Results go to OUT (default target/faults/<UTC time>): <scenario>.txt (the bench's summary),
-# <scenario>.stderr, <scenario>.csv, <scenario>.guard.json. Needs Docker (running; this script does
+# Results go to OUT (default target/faults/<UTC time>), which one invocation at a time may use:
+# <scenario>.txt (the bench's summary), <scenario>.stderr, <scenario>.csv, <scenario>.guard.json,
+# each written afresh. A signal (INT, TERM, HUP) stops the running scenario and the invocation
+# with exit 130. Needs Docker (running; this script does
 # not start it); the binaries come from `cargo xtask stress build`, the services from
 # compat/scripts/services.sh (left running: `compat/scripts/services.sh stop`).
 set -euo pipefail
@@ -78,6 +81,17 @@ shape() {
     *) echo plain ;;
   esac
 }
+# The fault schedule of a scenario: its fault a third of the way in (AT).
+schedule() {
+  case "$1" in
+    sentinel-failover) echo "redis-failover@${AT}s" ;;
+    redis-freeze) echo "redis-freeze@${AT}s+30s" ;;
+    rpc-restart) echo "rpc-down@${AT}s+20s" ;;
+    rpc-5xx) echo "rpc-5xx=20%@${AT}s+60s" ;;
+    postgres-sever) echo "postgres-sever@${AT}s+10s" ;;
+    stop-reading) echo "stop-reading=5%@${AT}s+60s" ;;
+  esac
+}
 D=$(secs "${DURATION}")
 secs "${SETTLE}" >/dev/null
 AT=$((D / 3))
@@ -86,10 +100,13 @@ bounded CLIENTS "${CLIENTS}" 1900
 bounded RATE "${RATE}" 500
 CLIENTS=$((10#${CLIENTS}))
 RATE=$((10#${RATE}))
+[[ "${RSS_CONTROL}" =~ ^[01]$ ]] || fail "RSS_CONTROL=${RSS_CONTROL}: must be 0 or 1"
 for a in ${EXTRA[@]+"${EXTRA[@]}"}; do
   case "${a%%=*}" in
     -c | --c | -r | --r | -S | --S | -duration | --duration)
       fail "SOAK_ARGS may not set ${a%%=*}: CLIENTS, RATE and DURATION set the size, and they are checked" ;;
+    -fault-schedule | --fault-schedule | -rss-control | --rss-control | -samples-out | --samples-out)
+      fail "SOAK_ARGS may not set ${a%%=*}: this script sets it for each scenario" ;;
   esac
 done
 HISTORY=0
@@ -113,6 +130,21 @@ eval "${LIMITS}"
 read -r -a DOCKER_LIMITS <<<"${LIMIT_DOCKER}"
 read -r -a GUARD_LIMITS <<<"${LIMIT_GUARD}"
 
+mkdir -p "${OUT}"
+NAME="" PID="" LOCKED=0
+# The running scenario's docker client, then its container, and the lock on OUT.
+cleanup() {
+  [[ -z "${PID}" ]] || { kill "${PID}" 2>/dev/null; wait "${PID}" 2>/dev/null; } || true
+  [[ -z "${NAME}" ]] || docker rm -f "${NAME}" >/dev/null 2>&1 || true
+  ((!LOCKED)) || rmdir "${OUT}/.lock" 2>/dev/null || true
+}
+trap cleanup EXIT
+# Interrupted: the running scenario goes (cleanup), no verdict is printed for it, and no later
+# scenario runs.
+trap 'echo "faults: interrupted" >&2; exit 130' INT TERM HUP
+mkdir "${OUT}/.lock" 2>/dev/null || fail "OUT=${OUT} is in use by another faults.sh (or remove ${OUT}/.lock)"
+LOCKED=1
+
 cargo xtask stress build >&2
 BIN="${ROOT}/target/stress-build/base/release"
 IMAGE="cabby-stress:$(shasum -a 256 "${ROOT}/compat/docker/Dockerfile.stress" | cut -c1-12)"
@@ -125,14 +157,6 @@ docker exec cabby-svc-postgres psql -q -U cabby -c 'CREATE DATABASE cabby_faults
 REDIS_URL="redis://$(ip cabby-svc-redis):6379/7"
 POSTGRES_URL="postgres://cabby:cabby@$(ip cabby-svc-postgres):5432/cabby_faults"
 SMALL_BUFFERS=(--sysctl "net.ipv4.tcp_wmem=4096 16384 65536" --sysctl "net.ipv4.tcp_rmem=4096 16384 65536")
-
-mkdir -p "${OUT}"
-NAME=""
-cleanup() { [[ -z "${NAME}" ]] || docker rm -f "${NAME}" >/dev/null 2>&1 || true; }
-trap cleanup EXIT
-# Interrupted: the running scenario's container goes (cleanup), no verdict is printed for it, and
-# no later scenario runs.
-trap 'echo "faults: interrupted" >&2; exit 130' INT TERM
 
 # Sets NET (docker network flags) and LOAD (soak flags) of the shape `$1`.
 load() {
@@ -149,7 +173,8 @@ load() {
 }
 
 # run <name> <docker flags...> -- <soak flags...>: one soak in a bounded container, killed from
-# the host after LIMIT_TIMEOUT seconds; sets CODE to its exit status.
+# the host after LIMIT_TIMEOUT seconds; sets PASSED to 1 when it exited 0 and, with a fault,
+# printed `fault_result=pass`.
 run() {
   local name="$1" docker_flags=() soak=()
   shift
@@ -158,7 +183,8 @@ run() {
   soak=("$@")
   NAME="cabby-faults-${name}-$$"
   echo "faults: ${name} (${DURATION})" >&2
-  CODE=0
+  rm -f "${OUT}/${name}.csv" "${OUT}/${name}.guard.json"
+  local code=0
   docker run --rm --name "${NAME}" --init=false "${DOCKER_LIMITS[@]}" "${docker_flags[@]}" \
     -v "${BIN}:/faults/bin:ro" -v "${OUT}:/out" "${IMAGE}" \
     /faults/bin/cabby-bench guard "${GUARD_LIMITS[@]}" --out "/out/${name}.guard.json" -- \
@@ -166,8 +192,9 @@ run() {
     --warmup "$((AT / 2))s" --sample-interval 10s --fault-settle "${SETTLE}" \
     -c "${CLIENTS}" -r "${RATE}" --samples-out "/out/${name}.csv" "${soak[@]}" ${EXTRA[@]+"${EXTRA[@]}"} \
     >"${OUT}/${name}.txt" 2>"${OUT}/${name}.stderr" &
-  local pid=$! deadline=$((SECONDS + LIMIT_TIMEOUT))
-  while kill -0 "${pid}" 2>/dev/null; do
+  PID=$!
+  local deadline=$((SECONDS + LIMIT_TIMEOUT))
+  while kill -0 "${PID}" 2>/dev/null; do
     if ((SECONDS >= deadline)); then
       echo "faults: ${name} passed its wall-clock limit of ${LIMIT_TIMEOUT}s; killing it" >&2
       docker kill "${NAME}" >/dev/null 2>&1 || true
@@ -175,16 +202,32 @@ run() {
     fi
     sleep 1
   done
-  wait "${pid}" || CODE=$?
-  NAME=""
-  local verdict
-  verdict=$(grep -E '^fault_(result|summary)=' "${OUT}/${name}.txt" | tr '\n' ' ' || true)
-  [[ -n "${verdict}" || "${name}" != control-* ]] || verdict="control run (no fault)"
-  echo "${name}: exit ${CODE} ${verdict:-(no fault verdict: see ${OUT}/${name}.stderr)}"
-  ((CODE == 0)) || STATUS=1
+  wait "${PID}" || code=$?
+  PID="" NAME=""
+  local verdict result=pass
+  if [[ "${name}" == control-* ]]; then
+    verdict="control run (no fault)"
+  else
+    verdict=$(grep -E '^fault_(result|summary)=' "${OUT}/${name}.txt" | tr '\n' ' ' || true)
+    result=$(sed -n 's/^fault_result=//p' "${OUT}/${name}.txt" 2>/dev/null || true)
+  fi
+  local why=""
+  if ((code != 0)); then
+    why="exit ${code}"
+  elif [[ "${result}" != pass ]]; then
+    why="exit 0 without fault_result=pass"
+  fi
+  PASSED=0
+  if [[ -z "${why}" ]]; then
+    PASSED=1
+    echo "${name}: PASS ${verdict}"
+  else
+    STATUS=1
+    echo "${name}: FAIL (${why}) ${verdict:-(no fault verdict: see ${OUT}/${name}.stderr)}"
+  fi
   # A soak interrupted from inside the container did not complete (fault_result=interrupted):
   # the invocation stops as interrupted too.
-  ((CODE != 130)) || { echo "faults: ${name} was interrupted" >&2; exit 130; }
+  ((code != 130)) || { echo "faults: ${name} was interrupted" >&2; exit 130; }
 }
 
 STATUS=0
@@ -197,9 +240,8 @@ for s in "${SCENARIOS[@]}"; do
   CONTROL=(--rss-control "")
   if [[ "${RSS_CONTROL}" == 1 ]]; then
     if [[ "${CONTROLLED}${UNCONTROLLED}" != *" ${sh} "* ]]; then
-      rm -f "${OUT}/control-${sh}.csv"
       run "control-${sh}" "${NET[@]}" -- "${LOAD[@]}"
-      if ((CODE == 0)); then CONTROLLED+="${sh} "; else UNCONTROLLED+="${sh} "; fi
+      if ((PASSED)); then CONTROLLED+="${sh} "; else UNCONTROLLED+="${sh} "; fi
     fi
     if [[ "${UNCONTROLLED}" == *" ${sh} "* ]]; then
       echo "${s}: skipped: its control run (control-${sh}) failed"
@@ -208,16 +250,7 @@ for s in "${SCENARIOS[@]}"; do
     fi
     CONTROL=(--rss-control "/out/control-${sh}.csv")
   fi
-  case "${s}" in
-    sentinel-failover) run "${s}" "${NET[@]}" -- "${LOAD[@]}" "${CONTROL[@]}" --fault-schedule "redis-failover@${AT}s" ;;
-    redis-freeze) run "${s}" "${NET[@]}" -- "${LOAD[@]}" "${CONTROL[@]}" --fault-schedule "redis-freeze@${AT}s+30s" ;;
-    rpc-restart) run "${s}" "${NET[@]}" -- "${LOAD[@]}" "${CONTROL[@]}" --fault-schedule "rpc-down@${AT}s+20s" ;;
-    rpc-5xx) run "${s}" "${NET[@]}" -- "${LOAD[@]}" "${CONTROL[@]}" --fault-schedule "rpc-5xx=20%@${AT}s+60s" ;;
-    postgres-sever)
-      run "${s}" "${NET[@]}" -- "${LOAD[@]}" "${CONTROL[@]}" --fault-schedule "postgres-sever@${AT}s+10s" ;;
-    stop-reading)
-      run "${s}" "${NET[@]}" -- "${LOAD[@]}" "${CONTROL[@]}" --fault-schedule "stop-reading=5%@${AT}s+60s" ;;
-  esac
+  run "${s}" "${NET[@]}" -- "${LOAD[@]}" "${CONTROL[@]}" --fault-schedule "$(schedule "${s}")"
 done
 echo "faults: results in ${OUT}" >&2
 exit "${STATUS}"

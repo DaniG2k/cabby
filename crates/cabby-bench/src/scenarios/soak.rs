@@ -66,10 +66,13 @@
 //!   a run with the same flags and no fault: the median RSS over each window's
 //!   `post` is then judged against that run's over the same span of the load.
 //!   The run passes (`fault_result=pass`, with a one-line `fault_summary`) when
-//!   every window passes and, after the clients left, the threads, descriptors,
-//!   sockets and tasks are back to their baseline (2 each of slack; backend
-//!   connections a pool opened under load are left out, up to those when the first
-//!   fault started plus 2: each window checks the rest).
+//!   every window passes, nothing else fails the run (the exit codes below) and,
+//!   after the clients left, the threads, descriptors, sockets and tasks are back
+//!   to their baseline (2 each of slack; backend connections a pool opened under
+//!   load are left out, up to those when the first fault started plus 2: each
+//!   window checks the rest). Otherwise it fails (`fault_result=fail`, with every
+//!   reason in `fault_failures`), or, stopped before it completed, is
+//!   `interrupted`, whatever it measured.
 //!
 //! The server's output is searched for panic messages (`server_panics`; with
 //! `--server-log`, the log file): any fails the run.
@@ -78,10 +81,11 @@
 //! duplicate or misrouted delivery, a connection that failed or was refused, an
 //! authentication that did not end as the client asked, a subscription or
 //! broadcast that failed, a session the server closed, no delivery to check while
-//! broadcasting (`-r` above 0), no drain, a panic, a client task still running 30 s
-//! after the load stopped (a history recovery), or a failed fault window (losses
-//! and client errors inside a fault window do not fail the run by themselves), 2
-//! flag error, 130 interrupted (the summary is still printed, with
+//! broadcasting (`-r` above 0), no drain, a panic, a server that did not shut down
+//! cleanly, a client task still running 30 s after the load stopped (a history
+//! recovery), or a failed fault window (losses and client errors inside a fault
+//! window do not fail the run by themselves), 2 flag error, 130 interrupted, also
+//! during the drain or the settle (the summary is still printed, with
 //! `interrupted=true` and, with faults, `fault_result=interrupted` and
 //! `fault_summary=INTERRUPTED ...`: the run did not complete, whatever its windows
 //! measured).
@@ -505,37 +509,56 @@ impl Stats {
         set_once(&self.first_error, e);
     }
 
-    /// The counters of what must not happen: a delivery missing, duplicated or
-    /// misrouted, a connection, authentication, subscription or broadcast that did
-    /// not go as expected, a session the server closed (outside fault windows), a
-    /// history subscription that did not recover everything, a client task that did
-    /// not finish.
-    fn error_counters(&self) -> [(&'static str, &AtomicU64); 12] {
+    /// Every counter of the summary, in its order, and whether it counts what must
+    /// not happen: a delivery missing, duplicated or misrouted, a connection,
+    /// authentication, subscription or broadcast that did not go as expected, a
+    /// session the server closed (outside fault windows), a history subscription
+    /// that did not recover everything, a client task that did not finish.
+    fn counters(&self) -> [(&'static str, &AtomicU64, bool); 30] {
         [
-            ("clients_unfinished", &self.clients_unfinished),
-            ("history_missing", &self.history_missing),
-            ("history_failures", &self.history_failures),
-            ("messages_missing", &self.messages_missing),
-            ("messages_duplicate", &self.messages_duplicate),
-            ("messages_misrouted", &self.messages_misrouted),
-            ("connect_errors", &self.connect_errors),
-            ("auth_unexpected_accepts", &self.auth_unexpected_accepts),
-            ("auth_unexpected_failures", &self.auth_unexpected_failures),
-            ("subscription_failures", &self.subscription_failures),
-            ("publications_failed", &self.publications_failed),
-            ("unexpected_disconnects", &self.unexpected_disconnects),
+            ("sessions_attempted", &self.sessions_attempted, false),
+            ("sessions_authenticated", &self.sessions_authenticated, false),
+            ("auth_rejected", &self.auth_rejected, false),
+            ("auth_unexpected_accepts", &self.auth_unexpected_accepts, true),
+            ("auth_unexpected_failures", &self.auth_unexpected_failures, true),
+            ("connect_errors", &self.connect_errors, true),
+            ("unexpected_disconnects", &self.unexpected_disconnects, true),
+            ("clean_disconnects", &self.clean_disconnects, false),
+            ("clean_close_timeouts", &self.clean_close_timeouts, false),
+            ("abrupt_disconnects", &self.abrupt_disconnects, false),
+            ("subscriptions_confirmed", &self.subscriptions_confirmed, false),
+            ("subscription_failures", &self.subscription_failures, true),
+            ("navigations", &self.navigations, false),
+            ("unsubscribes", &self.unsubscribes, false),
+            ("publications_ok", &self.publications_ok, false),
+            ("publications_failed", &self.publications_failed, true),
+            ("publish_ticks", &self.publish_ticks, false),
+            ("publish_late_ticks", &self.publish_late_ticks, false),
+            ("messages_received", &self.messages_received, false),
+            ("deliveries_expected", &self.deliveries_expected, false),
+            ("deliveries_matched", &self.deliveries_matched, false),
+            ("messages_missing", &self.messages_missing, true),
+            ("messages_duplicate", &self.messages_duplicate, true),
+            ("messages_misrouted", &self.messages_misrouted, true),
+            ("history_subscriptions", &self.history_subscriptions, false),
+            ("history_recoveries", &self.history_recoveries, false),
+            ("history_retries", &self.history_retries, false),
+            ("history_failures", &self.history_failures, true),
+            ("history_missing", &self.history_missing, true),
+            ("clients_unfinished", &self.clients_unfinished, true),
         ]
+    }
+
+    /// The counters of what must not happen.
+    fn error_counters(&self) -> impl Iterator<Item = (&'static str, &AtomicU64)> {
+        self.counters().into_iter().filter(|(_, _, error)| *error).map(|(k, c, _)| (k, c))
     }
 
     /// Why the counters fail the run: each error counter above 0 and, with a
     /// publisher (`publishing`), no delivery to check at all.
     fn failures(&self, publishing: bool) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .error_counters()
-            .into_iter()
-            .filter(|(_, c)| get(c) > 0)
-            .map(|(k, c)| format!("{k}={}", get(c)))
-            .collect();
+        let mut out: Vec<String> =
+            self.error_counters().filter(|(_, c)| get(c) > 0).map(|(k, c)| format!("{k}={}", get(c))).collect();
         if publishing && get(&self.deliveries_expected) == 0 {
             out.push("no delivery to check while broadcasting".into());
         }
@@ -1752,6 +1775,14 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
     let backend_residual = targets.proxy.as_ref().map(FaultProxy::open);
     // Also after the load window: gone during the drain or the settle.
     let server_died = server_died || server.has_exited();
+    // Before counting panics: the server's output is complete once it has stopped.
+    // A server already gone fails the run as such; the first line says why it
+    // did not stop otherwise.
+    let shutdown_error = server
+        .shutdown()
+        .err()
+        .filter(|_| !server_died)
+        .map(|e| e.to_string().lines().next().unwrap_or_default().to_owned());
     let panics = server.panics()
         + cfg
             .server_log
@@ -1772,15 +1803,16 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
             drained,
             drain_seconds,
             server_died,
-            interrupted,
+            // Read again: a signal during the drain or the settle counts too.
+            interrupted: interrupt.is_cancelled(),
             panics,
+            shutdown_error,
             backend_connections: backend_baseline.zip(backend_residual),
         },
         generator,
     );
     let _ = stdout.write_all(summary.text.as_bytes());
 
-    let _ = server.shutdown();
     rpc.close();
     drop(targets);
     summary.verdict.exit_code()
@@ -1796,6 +1828,8 @@ struct Measured {
     interrupted: bool,
     /// Panic messages in the server's output.
     panics: u64,
+    /// Why the server did not shut down cleanly after the residual sample.
+    shutdown_error: Option<String>,
     /// Connections to the backend through the fault proxy at the baseline and the
     /// residual samples.
     backend_connections: Option<(u64, u64)>,
@@ -1813,17 +1847,22 @@ struct Summary {
 enum Verdict {
     Pass,
     Fail,
-    /// Stopped before `--duration` ended: not completed, whatever was measured.
+    /// Stopped before it completed: not completed, whatever was measured.
     Interrupted,
 }
 
 impl Verdict {
-    fn of(interrupted: bool, failures: &[String]) -> Self {
-        match (interrupted, failures.is_empty()) {
+    /// The verdict on `failures`, which then also name an interruption.
+    fn judge(interrupted: bool, mut failures: Vec<String>) -> (Self, Vec<String>) {
+        if interrupted {
+            failures.push("the run was interrupted before it completed".into());
+        }
+        let verdict = match (interrupted, failures.is_empty()) {
             (true, _) => Verdict::Interrupted,
             (false, true) => Verdict::Pass,
             (false, false) => Verdict::Fail,
-        }
+        };
+        (verdict, failures)
     }
 
     /// `fault_result`; `fault_summary` starts with it in capitals.
@@ -1904,22 +1943,7 @@ impl Summary {
         kv("drained", m.drained.to_string());
         kv("drain_seconds", format!("{:.1}", m.drain_seconds));
 
-        for (k, c) in [
-            ("sessions_attempted", &st.sessions_attempted),
-            ("sessions_authenticated", &st.sessions_authenticated),
-            ("auth_rejected", &st.auth_rejected),
-            ("auth_unexpected_accepts", &st.auth_unexpected_accepts),
-            ("auth_unexpected_failures", &st.auth_unexpected_failures),
-            ("connect_errors", &st.connect_errors),
-            ("unexpected_disconnects", &st.unexpected_disconnects),
-            ("clean_disconnects", &st.clean_disconnects),
-            ("clean_close_timeouts", &st.clean_close_timeouts),
-            ("abrupt_disconnects", &st.abrupt_disconnects),
-            ("subscriptions_confirmed", &st.subscriptions_confirmed),
-            ("subscription_failures", &st.subscription_failures),
-            ("navigations", &st.navigations),
-            ("unsubscribes", &st.unsubscribes),
-        ] {
+        for (k, c, _) in st.counters() {
             kv(k, get(c).to_string());
         }
         for (k, method) in [
@@ -1928,26 +1952,6 @@ impl Summary {
             ("rpc_disconnect_calls", RpcMethod::Disconnect),
         ] {
             kv(k, rpc.stats(method).completed.to_string());
-        }
-        for (k, c) in [
-            ("publications_ok", &st.publications_ok),
-            ("publications_failed", &st.publications_failed),
-            ("publish_ticks", &st.publish_ticks),
-            ("publish_late_ticks", &st.publish_late_ticks),
-            ("messages_received", &st.messages_received),
-            ("deliveries_expected", &st.deliveries_expected),
-            ("deliveries_matched", &st.deliveries_matched),
-            ("messages_missing", &st.messages_missing),
-            ("messages_duplicate", &st.messages_duplicate),
-            ("messages_misrouted", &st.messages_misrouted),
-            ("history_subscriptions", &st.history_subscriptions),
-            ("history_recoveries", &st.history_recoveries),
-            ("history_retries", &st.history_retries),
-            ("history_failures", &st.history_failures),
-            ("history_missing", &st.history_missing),
-            ("clients_unfinished", &st.clients_unfinished),
-        ] {
-            kv(k, get(c).to_string());
         }
         let lat: HistogramSnapshot = shared.latency.snapshot();
         kv("latency_count", lat.count.to_string());
@@ -1979,14 +1983,16 @@ impl Summary {
             (m.server_died, "the server died".to_owned()),
             (!m.drained, "the disconnect queue did not drain".to_owned()),
             (m.panics > 0, format!("{} server panics", m.panics)),
-            (m.interrupted, "the run was interrupted before --duration ended".to_owned()),
         ] {
             if failed {
                 run_failures.push(why);
             }
         }
+        if let Some(e) = &m.shutdown_error {
+            run_failures.push(format!("the server did not shut down cleanly: {e}"));
+        }
         let verdict = if shared.windows.is_empty() {
-            Verdict::of(m.interrupted, &run_failures)
+            Verdict::judge(m.interrupted, run_failures).0
         } else {
             write_faults(&mut out, shared, &m, run_failures)
         };
@@ -1996,7 +2002,7 @@ impl Summary {
 
 /// The `fault_<n>_*` lines of every window, then `fault_result` and
 /// `fault_summary`, which also count `run_failures` (what fails the run outside
-/// the windows) and an interruption; the run's verdict.
+/// the windows) and an interruption: the run's one verdict.
 fn write_faults(out: &mut String, shared: &Shared, m: &Measured, run_failures: Vec<String>) -> Verdict {
     let cfg = &shared.cfg;
     let mut kv = |k: &str, v: String| out.push_str(&format!("{k}={v}\n"));
@@ -2115,7 +2121,7 @@ fn write_faults(out: &mut String, shared: &Shared, m: &Measured, run_failures: V
     {
         failures.push(format!("{a:.0} tasks after the clients left, baseline {b:.0}"));
     }
-    let verdict = Verdict::of(m.interrupted, &failures);
+    let (verdict, failures) = Verdict::judge(m.interrupted, failures);
     kv("fault_result", verdict.result().to_owned());
     if verdict != Verdict::Pass {
         kv("fault_failures", failures.join("; "));
@@ -2309,18 +2315,20 @@ mod tests {
         assert_eq!(vec!["no delivery to check while broadcasting"], st.failures(true));
         inc(&st.deliveries_expected);
         assert!(st.failures(true).is_empty());
-        for i in 0..Stats::default().error_counters().len() {
+        assert_eq!(12, Stats::default().error_counters().count());
+        for i in 0..Stats::default().error_counters().count() {
             let st = Stats::default();
             inc(&st.deliveries_expected);
-            let (name, counter) = st.error_counters()[i];
+            let (name, counter) = st.error_counters().nth(i).expect("an error counter");
             inc(counter);
             assert_eq!(vec![format!("{name}=1")], st.failures(true));
         }
     }
 
-    /// One verdict: a history loss or a server panic after a window that passed
-    /// fails `fault_result`, `fault_summary` and the exit status alike, and an
-    /// interruption makes all three say the run did not complete.
+    /// One verdict: a history loss, a server panic or a shutdown that failed after
+    /// a window that passed fails `fault_result`, `fault_summary` and the exit
+    /// status alike, and an interruption makes all three say the run did not
+    /// complete, and `fault_failures` lists it after what else failed.
     #[test]
     fn one_verdict_for_the_summary_and_the_exit_status() {
         /// Spoils a run that would pass.
@@ -2347,6 +2355,7 @@ mod tests {
                 server_died: false,
                 interrupted: false,
                 panics: 0,
+                shutdown_error: None,
                 backend_connections: None,
             };
             spoil(&shared, &mut m);
@@ -2371,12 +2380,25 @@ mod tests {
         let (exit, result, digest, why) = summary(&|_, m| m.interrupted = true);
         assert_eq!((130, "interrupted"), (exit, result.as_str()), "{digest}");
         assert!(digest.starts_with("INTERRUPTED rpc-down@1m0s+20s pass "), "{digest}");
-        assert_eq!("the run was interrupted before --duration ended", why);
-        let spoiled: [(&str, Spoil); 2] =
-            [("a history loss", &|s, _| inc(&s.stats.history_missing)), ("a server panic", &|_, m| m.panics = 1)];
-        for (what, spoil) in spoiled {
-            let (exit, result, digest, _) = summary(spoil);
-            assert_eq!((1, "fail"), (exit, result.as_str()), "{what}: {digest}");
+        assert_eq!("the run was interrupted before it completed", why);
+        let (exit, result, _, why) = summary(&|_, m| {
+            m.interrupted = true;
+            m.panics = 1;
+        });
+        assert_eq!((130, "interrupted"), (exit, result.as_str()));
+        assert_eq!("1 server panics; the run was interrupted before it completed", why);
+        let spoiled: [(&str, Spoil, &str); 3] = [
+            ("a history loss", &|s, _| inc(&s.stats.history_missing), "history_missing=1"),
+            ("a server panic", &|_, m| m.panics = 1, "1 server panics"),
+            (
+                "a failed shutdown",
+                &|_, m| m.shutdown_error = Some("killed".into()),
+                "the server did not shut down cleanly: killed",
+            ),
+        ];
+        for (what, spoil, expected) in spoiled {
+            let (exit, result, digest, why) = summary(spoil);
+            assert_eq!((1, "fail", expected), (exit, result.as_str(), why.as_str()), "{what}: {digest}");
             assert!(digest.starts_with("FAIL "), "{what}: {digest}");
         }
     }

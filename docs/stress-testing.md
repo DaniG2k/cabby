@@ -188,8 +188,8 @@ is a `cabby-bench soak` (RPC-mode connection and subscription churn with broadca
 and leaves running.
 
 ```sh
-compat/scripts/faults.sh                          # every scenario, 10 minutes each
-DURATION=4m compat/scripts/faults.sh rpc-5xx      # one, shorter
+compat/scripts/faults.sh                                      # every scenario, 10 minutes each
+RSS_CONTROL=0 DURATION=4m compat/scripts/faults.sh rpc-5xx    # one, shorter, no control run
 ```
 
 | Scenario | Backend | Fault |
@@ -210,18 +210,22 @@ most 1900), `RATE` (broadcasts per second, 50, at most 500; at most 66 while his
 so that 150 s of a stream fit the server's default history limit of 100; checked only when a
 selected scenario has a broker), `SETTLE` (30 s),
 `HISTORY_SHARE` (0.25 of the subscriptions recover through history in the scenarios with a broker)
-and `SOAK_ARGS` (more soak flags; not `-c`, `-r`, `-S` or `--duration`) change a run. Results go
-to `target/faults/<UTC time>/` (`OUT`): `<scenario>.txt` (the summary), `.stderr`, `.csv`
-(samples) and `.guard.json`.
+and `SOAK_ARGS` (more soak flags; not `-c`, `-r`, `-S`, `--duration`, or the `--fault-schedule`,
+`--rss-control` and `--samples-out` the script sets) change a run. Results go to
+`target/faults/<UTC time>/` (`OUT`, which one invocation at a time may use): `<scenario>.txt`
+(the summary), `.stderr`, `.csv` (samples) and `.guard.json`, each written afresh. A scenario
+passes only when its soak exits 0 and prints `fault_result=pass`; the script prints `PASS` or
+`FAIL` with the reason for each.
 
 Before the first scenario of each load shape (no backend, no backend with the small TCP buffers
 of `stop-reading`, Redis, Postgres, the Sentinel set), the script runs the same soak without a
 fault, with the same binary, flags and seed (`control-<shape>.*`), and passes its samples to each
 scenario of that shape as `--rss-control`. The control runs belong to the invocation: they run
 again every time, also when `OUT` is reused, so a control never comes from another binary, load or
-seed. A scenario whose control run failed is skipped and fails the invocation. `RSS_CONTROL=0`
-leaves the control runs out for quick runs; RSS after a fault is then judged against RSS when the
-fault started.
+seed. With every scenario, that is 5 control runs, so the invocation takes about twice as long
+as the scenarios alone. A scenario whose control run failed is skipped and fails the invocation.
+`RSS_CONTROL=0` (only 0 or 1) leaves the control runs out for quick runs; RSS after a fault is
+then judged against RSS when the fault started.
 
 A 24-hour soak is a scenario with `I_KNOW=1 DURATION=24h`: only the host-side timeout rises, to
 the duration plus 5 minutes; the container's CPU, memory and pids limits and the guard's ceilings
@@ -295,15 +299,16 @@ when:
 `fault_result`, `fault_summary` and the exit code carry one verdict for the whole run, and
 `fault_failures` lists every reason, the windows' and the run's. The verdict is `pass`
 (`fault_summary=PASS ...`, exit code 0), `fail` (`FAIL ...`, exit code 1) or `interrupted`
-(`INTERRUPTED ...`, exit code 130): a run stopped before `--duration` ended did not complete,
-whatever its windows measured. `faults.sh` stops with exit code 130 when it is interrupted, or when
-a scenario's soak was: the scenario that was running prints no `PASS`, and no later one runs.
+(`INTERRUPTED ...`, exit code 130): a run stopped before it completed, also during the drain or
+the settle after the load, did not complete, whatever its windows measured. `faults.sh` stops
+with exit code 130 when it is interrupted (INT, TERM or HUP), or when a scenario's soak was: the
+scenario that was running prints no `PASS`, and no later one runs.
 
 A run that completed passes when every window passes, every history subscription got all its
 broadcasts (`history_missing=0`), no client task was still running 30 s after the load stopped
 (`clients_unfinished=0`), nothing went missing for regular subscriptions outside the windows
-(`messages_missing=0`), the server printed no panic (`server_panics=0`), the server stayed up and
-its disconnect queue drained, and after the clients left its threads, descriptors, sockets and tasks
+(`messages_missing=0`), the server printed no panic (`server_panics=0`), the server stayed up,
+its disconnect queue drained and it shut down cleanly after the residual sample, and after the clients left its threads, descriptors, sockets and tasks
 are back to their baseline (2 each of slack; connections a backend pool opened under load are left
 out up to those it held when the first fault started plus 2, as the windows check those).
 
