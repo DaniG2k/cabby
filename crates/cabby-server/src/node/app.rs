@@ -192,6 +192,14 @@ enum Probing<'a> {
     Not,
 }
 
+/// A probe asked of another server for a restore: the attempt its replies
+/// name, and the probe they settle.
+#[derive(Clone)]
+struct RemoteProbe {
+    attempt: u64,
+    probe: Arc<Probe>,
+}
+
 /// The restore that waits for the probe of a session (one per session):
 /// [`Node::probing`] names it until it ends.
 struct ProbeWaiter<'a> {
@@ -552,8 +560,11 @@ pub struct Node {
     touches: Touches,
     /// The sessions restores wait for a probe of, by session ID (D-195): one
     /// restore per session waits. With the probe when another server makes
-    /// it (created [`ProbeState::Asked`]): only those take its replies.
-    probing: Mutex<HashMap<String, Option<Arc<Probe>>>>,
+    /// it: only those take replies, and only the attempt's own.
+    probing: Mutex<HashMap<String, Option<RemoteProbe>>>,
+    /// The last attempt number of a restore that asked another server for a
+    /// probe.
+    probe_attempts: AtomicU64,
 }
 
 /// What a session that may write its cache entry was authenticated with
@@ -613,6 +624,7 @@ impl Node {
             ),
             touches: Touches::new(touches_log),
             probing: Mutex::new(HashMap::new()),
+            probe_attempts: AtomicU64::new(0),
         });
 
         if registered {
@@ -1386,24 +1398,28 @@ impl Node {
         if probing.contains_key(sid) {
             return None;
         }
-        let remote = run != self.instance;
-        let probe = if remote {
-            Arc::new(Probe::new(ProbeState::Asked))
-        } else {
-            match self.hub.find_session(ids, sid).and_then(|s| s.probe(PROBE_TIMEOUT, self.probe_holdoff())) {
+        let remote = (run != self.instance).then(|| RemoteProbe {
+            attempt: self.probe_attempts.fetch_add(1, Ordering::Relaxed) + 1,
+            probe: Arc::new(Probe::new(ProbeState::Asked)),
+        });
+        let probe = match &remote {
+            Some(remote) => remote.probe.clone(),
+            None => match self.hub.find_session(ids, sid).and_then(|s| s.probe(PROBE_TIMEOUT, self.probe_holdoff())) {
                 Some(probe) => probe,
                 None => return Some(Probing::Not),
-            }
+            },
         };
-        probing.insert(sid.to_owned(), remote.then(|| probe.clone()));
+        let attempt = remote.as_ref().map(|remote| remote.attempt);
+        probing.insert(sid.to_owned(), remote);
         drop(probing);
         let waiter = ProbeWaiter { node: self, sid: sid.to_owned() };
-        if remote {
+        if let Some(attempt) = attempt {
             let request = ProbeRequest {
                 sid: sid.to_owned(),
                 identifiers: ids.to_owned(),
                 run: run.to_owned(),
                 from: self.instance.clone(),
+                attempt,
             };
             if let Err(e) = broker.handle_command(&request.command()) {
                 log_debug!(self.log, "failed to ask for a session probe", "old_sid" => sid, "error" => e.message);
@@ -1471,7 +1487,12 @@ impl Node {
         if reply.to != self.instance {
             return;
         }
-        let Some(probe) = lock(&self.probing).get(&reply.sid).cloned().flatten() else { return };
+        // A reply to an earlier attempt for the session (late) is not this one's.
+        let Some(RemoteProbe { probe, .. }) =
+            lock(&self.probing).get(&reply.sid).cloned().flatten().filter(|remote| remote.attempt == reply.attempt)
+        else {
+            return;
+        };
         match reply.answer {
             ProbeAnswer::Pending => probe.acknowledge(),
             ProbeAnswer::Alive => {

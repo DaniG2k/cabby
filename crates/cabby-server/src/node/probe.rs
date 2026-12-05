@@ -47,14 +47,16 @@ pub(super) const PROBE_REPLY_COMMAND: &str = "probe_session_reply";
 pub(super) const SERVER_COMMANDS: [&str; 2] = [PROBE_COMMAND, PROBE_REPLY_COMMAND];
 
 /// What a [`PROBE_COMMAND`] carries: the session, its identifiers (to find it
-/// in the hub), the run of the server its cache entry names, and the run of
-/// the server that asks (`from`), which the answer goes to.
+/// in the hub), the run of the server its cache entry names, the run of the
+/// server that asks (`from`), which the answer goes to, and the restore's
+/// attempt there, which the answer names.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ProbeRequest {
     pub(super) sid: String,
     pub(super) identifiers: String,
     pub(super) run: String,
     pub(super) from: String,
+    pub(super) attempt: u64,
 }
 
 /// How the server a session is connected to answers a [`ProbeRequest`].
@@ -69,11 +71,12 @@ pub(super) enum ProbeAnswer {
 }
 
 /// What a [`PROBE_REPLY_COMMAND`] carries: the session, the run of the
-/// server that asked, and the answer.
+/// server that asked, the attempt it answers and the answer.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ProbeReply {
     pub(super) sid: String,
     pub(super) to: String,
+    pub(super) attempt: u64,
     pub(super) answer: ProbeAnswer,
 }
 
@@ -90,7 +93,8 @@ impl ProbeRequest {
 
     /// The reply to this request.
     pub(super) fn reply(&self, answer: ProbeAnswer) -> RemoteCommandMessage {
-        command(PROBE_REPLY_COMMAND, &ProbeReply { sid: self.sid.clone(), to: self.from.clone(), answer })
+        let reply = ProbeReply { sid: self.sid.clone(), to: self.from.clone(), attempt: self.attempt, answer };
+        command(PROBE_REPLY_COMMAND, &reply)
     }
 }
 
@@ -202,17 +206,18 @@ mod tests {
             identifiers: r#"{"user":"a"}"#.into(),
             run: "r1".into(),
             from: "r2".into(),
+            attempt: 7,
         };
         let cmd = request.command();
         assert_eq!(PROBE_COMMAND, cmd.command);
-        assert_eq!(r#"{"sid":"s1","identifiers":"{\"user\":\"a\"}","run":"r1","from":"r2"}"#, cmd.payload);
+        assert_eq!(r#"{"sid":"s1","identifiers":"{\"user\":\"a\"}","run":"r1","from":"r2","attempt":7}"#, cmd.payload);
         assert_eq!(request, decode::<ProbeRequest>(&cmd).expect("decodes"));
 
         let reply = request.reply(ProbeAnswer::Pending);
         assert_eq!(PROBE_REPLY_COMMAND, reply.command);
-        assert_eq!(r#"{"sid":"s1","to":"r2","answer":"pending"}"#, reply.payload);
+        assert_eq!(r#"{"sid":"s1","to":"r2","attempt":7,"answer":"pending"}"#, reply.payload);
         let reply = decode::<ProbeReply>(&request.reply(ProbeAnswer::Alive)).expect("decodes");
-        assert_eq!(ProbeReply { sid: "s1".into(), to: "r2".into(), answer: ProbeAnswer::Alive }, reply);
+        assert_eq!(ProbeReply { sid: "s1".into(), to: "r2".into(), attempt: 7, answer: ProbeAnswer::Alive }, reply);
     }
 
     #[test]

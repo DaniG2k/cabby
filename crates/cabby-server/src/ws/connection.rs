@@ -800,6 +800,8 @@ where
     let mut batch: VecDeque<Outbound> = VecDeque::new();
     // A batch was written since the reader was last polled.
     let mut behind = false;
+    // The bytes read when a probe's ping had been written.
+    let mut probe_mark: Option<u64> = None;
     let reason = loop {
         let work = {
             let mut state = shared.lock();
@@ -840,6 +842,7 @@ where
                 break err;
             }
             if let Some(written) = work.probe_written {
+                probe_mark = Some(ws.get_ref().bytes_read());
                 written();
             }
             behind = true;
@@ -853,7 +856,8 @@ where
         }
         if let Some(verdict) = work.probe_verdict {
             // One look at the socket: free only if it could read and nothing
-            // had arrived (a pong answers the probe as it is handled).
+            // had arrived since the ping was written, not even part of a frame
+            // (a pong answers the probe as it is handled).
             let mut free = work.can_read;
             if free && let Poll::Ready(msg) = std::future::poll_fn(|cx| Poll::Ready(ws.poll_next_unpin(cx))).await {
                 behind = false;
@@ -862,6 +866,7 @@ where
                     break err;
                 }
             }
+            free &= probe_mark.take().is_none_or(|mark| ws.get_ref().bytes_read() == mark);
             verdict(free);
             continue;
         }
@@ -1110,6 +1115,9 @@ pub(crate) struct GorillaFrames<S> {
     protocol_error: Option<String>,
     /// The close frame received: code (1005 without one) and text.
     close: Option<(u16, String)>,
+    /// Bytes read from the socket so far, partial frames included: whether
+    /// anything arrived since a probe's ping was written.
+    bytes_read: u64,
 }
 
 impl<S> GorillaFrames<S> {
@@ -1126,7 +1134,12 @@ impl<S> GorillaFrames<S> {
             read_final: true,
             protocol_error: None,
             close: None,
+            bytes_read: 0,
         }
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.bytes_read
     }
 
     /// gorilla's checks of a frame's first two bytes.
@@ -1268,6 +1281,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for GorillaFrames<S> {
             Poll::Ready(Ok(())) => {}
             other => return other,
         }
+        this.bytes_read += (buf.filled().len() - before) as u64;
         if let Err((keep, e)) = this.scan(&buf.filled()[before..]) {
             buf.set_filled(before + keep);
             this.protocol_error = Some(e.clone());
@@ -1366,6 +1380,11 @@ mod tests {
     #[derive(Clone, Default)]
     struct Gate(Arc<Mutex<Wire>>);
 
+    /// The bytes of a client frame (masked with zeros).
+    fn client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        [&[0x80 | opcode, 0x80 | u8::try_from(payload.len()).unwrap(), 0, 0, 0, 0], payload].concat()
+    }
+
     #[derive(Default)]
     struct Wire {
         input: VecDeque<u8>,
@@ -1394,10 +1413,12 @@ mod tests {
 
         /// A client frame (masked with zeros).
         fn client_sends(&self, opcode: u8, payload: &[u8]) {
-            self.update(|w| {
-                w.input.extend([0x80 | opcode, 0x80 | u8::try_from(payload.len()).unwrap(), 0, 0, 0, 0]);
-                w.input.extend(payload);
-            });
+            self.client_sends_bytes(&client_frame(opcode, payload));
+        }
+
+        /// Bytes from the client, as they come (part of a frame, say).
+        fn client_sends_bytes(&self, bytes: &[u8]) {
+            self.update(|w| w.input.extend(bytes));
         }
 
         /// Lets the server write `n` more bytes.
@@ -2226,6 +2247,39 @@ mod tests {
         until("the next message", || delivered().len() >= 2).await;
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(vec![a, b], delivered(), "each message once, in order");
+    }
+
+    /// Deviation D-195: part of a frame read since the probe's ping was written
+    /// is not "nothing": the connection was not free of it. The frame, once
+    /// whole, is delivered once, in order, and the connection goes on.
+    #[tokio::test]
+    async fn deviation_d195_part_of_a_frame_since_the_ping_is_not_nothing() {
+        let gate = Gate::default();
+        gate.allow(usize::MAX);
+        let conn = gate.connection().await;
+        let inbox = Inbox::of(&gate, &conn);
+        let delivered = || inbox.messages().into_iter().map(|(msg, _)| msg).collect::<Vec<_>>();
+        let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = written.clone();
+        conn.write_probe(
+            Duration::from_secs(10),
+            Box::new(move || flag.store(true, std::sync::atomic::Ordering::SeqCst)),
+        )
+        .expect("queued");
+        until("the ping", || written.load(std::sync::atomic::Ordering::SeqCst)).await;
+        let frame = client_frame(1, b"hello");
+        let (part, rest) = frame.split_at(4);
+        gate.client_sends_bytes(part);
+        until("the part read", || gate.wire().input.is_empty()).await;
+
+        let events = verdict_events(&conn);
+        until("the verdict", || !seen(&events).is_empty()).await;
+        assert_eq!(vec!["verdict:false"], seen(&events));
+        gate.client_sends_bytes(rest);
+        gate.client_sends(1, b"next");
+        until("the messages", || delivered().len() >= 2).await;
+        assert_eq!(vec![Bytes::from_static(b"hello"), Bytes::from_static(b"next")], delivered());
+        assert!(!conn.is_closed());
     }
 
     /// A client that sends without pause does not hold its frames back: between two of

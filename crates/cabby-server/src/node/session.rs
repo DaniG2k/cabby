@@ -382,6 +382,12 @@ struct ProbeSlot {
 }
 
 impl ProbeSlot {
+    /// When the restore that asked for the probe gives up: past it, the
+    /// probe can no longer disconnect the session for that restore.
+    fn restore_deadline(&self) -> Instant {
+        self.asked_at + self.timeout + PROBE_MARGIN
+    }
+
     /// The session stays (now): the probe, to settle outside the lock,
     /// unless it was settled already.
     fn stays(&mut self, now: Instant) -> Option<Arc<Probe>> {
@@ -1366,20 +1372,25 @@ impl Session {
 
     /// The verdict on `probe`, whose time is up (possibly on the transport's
     /// io loop): unless its client answered meanwhile, a connection that was
-    /// free to read is gone, and the session is disconnected (on the command
-    /// pool); otherwise it stays.
+    /// free to read, with the verdict in before the restore gave up (a slow
+    /// write can hold it back), is gone, and the session is disconnected (on
+    /// the command pool); otherwise it stays.
     fn probe_verdict(self: &Arc<Self>, probe: &Arc<Probe>, free: bool) {
         if probe.state().is_settled() {
             return;
         }
-        if !free {
-            log_debug!(self.logger(), "the connection could not read the answer to its probe");
-            let now = self.clock_now();
-            let inconclusive = lock(&self.timers)
-                .probe
-                .as_deref_mut()
-                .filter(|slot| Arc::ptr_eq(&slot.probe, probe))
-                .and_then(|slot| slot.stays(now));
+        let now = self.clock_now();
+        let inconclusive = {
+            let mut t = lock(&self.timers);
+            let slot = t.probe.as_deref_mut().filter(|slot| Arc::ptr_eq(&slot.probe, probe));
+            match slot {
+                Some(slot) if free && now <= slot.restore_deadline() => None,
+                Some(slot) => Some(slot.stays(now)),
+                None => return,
+            }
+        };
+        if let Some(inconclusive) = inconclusive {
+            log_debug!(self.logger(), "the probe could not tell in time");
             settle_stays(inconclusive);
             return;
         }

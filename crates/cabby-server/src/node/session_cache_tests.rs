@@ -23,7 +23,9 @@ use cabby_core::common::{
 use cabby_core::encoders::SentFrame;
 use serde_json::Value;
 
-use super::probe::{PROBE_ACK_TIMEOUT, PROBE_MARGIN, PROBE_TIMEOUT, ProbeAnswer, ProbeRequest};
+use super::probe::{
+    PROBE_ACK_TIMEOUT, PROBE_COMMAND, PROBE_MARGIN, PROBE_TIMEOUT, ProbeAnswer, ProbeRequest, ProbeState, decode,
+};
 use super::*;
 
 const SESSIONS_TTL: Duration = Duration::from_secs(300);
@@ -478,30 +480,63 @@ struct Wire {
 }
 
 /// The socket under a [`Wire`] that answers pings: it counts the pings
-/// written, can hold the writes back (a slow batch) and stop reading (a
-/// message still being handled).
+/// written, can hold the writes back (a slow batch) and with them its
+/// verdicts on probes (given between writes), and stop reading (a message
+/// still being handled).
 #[derive(Default)]
 struct Socket {
     pings: AtomicUsize,
-    holding: AtomicBool,
-    held: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    writes: Held<Box<dyn FnOnce() + Send>>,
+    verdicts: Held<Box<dyn FnOnce(bool) + Send>>,
     paused: AtomicBool,
 }
 
 impl Socket {
-    /// Writes wait until [`Socket::release_writes`].
-    fn hold_writes(&self) {
-        self.holding.store(true, Ordering::SeqCst);
+    fn release_writes(&self) {
+        self.writes.release().into_iter().for_each(|written| written());
     }
 
-    fn release_writes(&self) {
-        self.holding.store(false, Ordering::SeqCst);
-        let held = std::mem::take(&mut *lock(&self.held));
-        held.into_iter().for_each(|written| written());
+    /// Gives the verdicts held back: the socket was free, and got nothing.
+    fn release_verdicts(&self) {
+        self.verdicts.release().into_iter().for_each(|verdict| verdict(true));
     }
 
     fn pause_reading(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
+    }
+}
+
+/// Callbacks a [`Socket`] holds back while told to.
+struct Held<T> {
+    holding: AtomicBool,
+    held: Mutex<Vec<T>>,
+}
+
+impl<T> Default for Held<T> {
+    fn default() -> Self {
+        Self { holding: AtomicBool::new(false), held: Mutex::new(Vec::new()) }
+    }
+}
+
+impl<T> Held<T> {
+    /// Callbacks wait until [`Held::release`].
+    fn hold(&self) {
+        self.holding.store(true, Ordering::SeqCst);
+    }
+
+    /// `item`, to run now, unless it is held.
+    fn pass(&self, item: T) -> Option<T> {
+        if !self.holding.load(Ordering::SeqCst) {
+            return Some(item);
+        }
+        lock(&self.held).push(item);
+        None
+    }
+
+    /// Those held, to run; later ones run at once.
+    fn release(&self) -> Vec<T> {
+        self.holding.store(false, Ordering::SeqCst);
+        std::mem::take(&mut *lock(&self.held))
     }
 }
 
@@ -531,14 +566,20 @@ impl Connection for Wire {
     fn write_probe(&self, _timeout: Duration, written: Box<dyn FnOnce() + Send>) -> Result<(), ConnectionError> {
         // The time to answer starts before the ping is counted, so a test that
         // saw the ping can let it pass.
-        match &self.socket {
-            Some(socket) if socket.holding.load(Ordering::SeqCst) => lock(&socket.held).push(written),
-            _ => written(),
+        let pass = |written| match &self.socket {
+            Some(socket) => socket.writes.pass(written),
+            None => Some(written),
+        };
+        if let Some(written) = pass(written) {
+            written();
         }
         self.write_ping(Instant::now())
     }
     fn probe_verdict(&self, verdict: Box<dyn FnOnce(bool) + Send>) {
-        verdict(!self.socket.as_ref().is_some_and(|socket| socket.paused.load(Ordering::SeqCst)));
+        let Some(socket) = &self.socket else { return verdict(true) };
+        if let Some(verdict) = socket.verdicts.pass(verdict) {
+            verdict(!socket.paused.load(Ordering::SeqCst));
+        }
     }
 }
 
@@ -1526,7 +1567,7 @@ fn deviation_d195_a_connection_busy_with_a_command_keeps_its_session() {
 fn deviation_d195_the_time_to_answer_starts_when_the_ping_is_written() {
     let rig = rig();
     let alice = alice_on_websocket(&rig, "alice-1");
-    alice.socket.hold_writes();
+    alice.socket.writes.hold();
 
     let restoring = rig.connect_later("alice-2", None, Some("alice-1"));
     test_support::wait_until("the probe's ping", || alice.pings() == 1);
@@ -1547,7 +1588,7 @@ fn deviation_d195_the_time_to_answer_starts_when_the_ping_is_written() {
 fn deviation_d195_a_ping_written_late_keeps_the_session() {
     let rig = rig();
     let alice = alice_on_websocket(&rig, "alice-1");
-    alice.socket.hold_writes();
+    alice.socket.writes.hold();
 
     let restoring = rig.connect_later("mallory-1", Some("mallory"), Some("alice-1"));
     test_support::wait_until("the probe's ping", || alice.pings() == 1);
@@ -1575,6 +1616,7 @@ fn deviation_d195_the_answer_to_a_probe_request() {
             identifiers: identifiers.into(),
             run: rig.node.instance().to_owned(),
             from: "another-run".into(),
+            attempt: 1,
         };
         rig.node.execute_remote_command(&request.command());
         test_support::wait_until("the answer", || lock(&rig.broker.commands).len() > before);
@@ -1591,6 +1633,76 @@ fn deviation_d195_the_answer_to_a_probe_request() {
 
     unprobed.session.close();
     assert_eq!(ProbeAnswer::Pending, answer("alice-2", ALICE));
+}
+
+/// Pins D-195: a verdict held back past the restore's deadline (a slow write
+/// after a ping written in time) can no longer disconnect the session: the
+/// restore has given a new session meanwhile, and the session stays.
+#[test]
+fn deviation_d195_a_verdict_after_the_restore_gave_up_does_not_disconnect() {
+    let rig = rig();
+    let alice = alice_on_websocket(&rig, "alice-1");
+    alice.socket.verdicts.hold();
+
+    let restoring = rig.connect_later("mallory-1", Some("mallory"), Some("alice-1"));
+    test_support::wait_until("the probe's ping", || alice.pings() == 1);
+    rig.clock.advance(PROBE_TIMEOUT);
+    rig.clock.advance(PROBE_MARGIN + Duration::from_millis(1));
+    assert!(!is_restored(&restoring.join().expect("authenticated").1), "the restore gave up");
+
+    alice.socket.release_verdicts();
+    let probe = alice.session.probe(PROBE_TIMEOUT, Duration::from_secs(60)).expect("the probe, held off");
+    assert_eq!(ProbeState::Stays, probe.state());
+    assert!(!alice.session.is_closed());
+    assert_eq!(1, alice.pings());
+}
+
+/// Pins D-195: each restore that asks another server for a probe is an
+/// attempt of its own, named in the replies: a late reply to an earlier
+/// attempt for the same session changes nothing for the one waiting now. A
+/// late `pending` does not make it wait for a server that does not answer,
+/// a late `alive` does not end it.
+#[test]
+fn deviation_d195_a_late_reply_to_an_earlier_attempt_is_not_this_ones() {
+    let broker = RecordingBroker::with_sharing(true);
+    let (one, two) = (rig_on(broker.clone()), rig_on(broker.clone()));
+    let alice = alice_on_websocket(&one, "alice-1");
+    let reaches_one = |reaches: bool| {
+        let mut nodes = lock(&broker.nodes);
+        nodes.retain(|node| node.upgrade().is_some_and(|node| Arc::ptr_eq(&node, &two.node)));
+        if reaches {
+            nodes.push(Arc::downgrade(&one.node));
+        }
+    };
+
+    // Attempt A: the session's server does not hear of it, and A gives up.
+    reaches_one(false);
+    let earlier = two.connect_later("mallory-1", Some("mallory"), Some("alice-1"));
+    broker.wait_probing("alice-1", 1);
+    two.clock.advance(PROBE_ACK_TIMEOUT);
+    assert!(!is_restored(&earlier.join().expect("authenticated").1));
+    let attempt_a = lock(&broker.commands)
+        .iter()
+        .find(|cmd| cmd.command == PROBE_COMMAND)
+        .map(|cmd| decode::<ProbeRequest>(cmd).expect("a request"))
+        .expect("A's request");
+
+    // B, unanswered too, gets no longer wait from A's late `pending`.
+    let waiting = two.connect_later("mallory-2", Some("mallory"), Some("alice-1"));
+    broker.wait_probing("alice-1", 2);
+    two.node.execute_remote_command(&attempt_a.reply(ProbeAnswer::Pending));
+    two.clock.advance(PROBE_ACK_TIMEOUT);
+    test_support::wait_until("B gives up", || waiting.is_finished());
+    assert!(!is_restored(&waiting.join().expect("authenticated").1));
+
+    // C, whose half-open session's server probes it, is not ended by A's
+    // late `alive`: it restores the session.
+    reaches_one(true);
+    let restoring = two.connect_later("alice-2", None, Some("alice-1"));
+    test_support::wait_until("the probe's ping", || alice.pings() == 1);
+    two.node.execute_remote_command(&attempt_a.reply(ProbeAnswer::Alive));
+    one.clock.advance(PROBE_TIMEOUT);
+    assert_eq!(RESTORED_ALICE, restoring.join().expect("restored").1);
 }
 
 /// Pins D-195: a session that closes while its probe is pending (its client
@@ -1670,7 +1782,8 @@ fn deviation_d195_the_application_cannot_send_the_probe_commands() {
     let rig = rig();
     let alice = alice_on_websocket(&rig, "alice-1");
     let run = rig.node.instance().to_owned();
-    let request = ProbeRequest { sid: "alice-1".into(), identifiers: ALICE.into(), run: run.clone(), from: run };
+    let request =
+        ProbeRequest { sid: "alice-1".into(), identifiers: ALICE.into(), run: run.clone(), from: run, attempt: 1 };
     let counter = |name| rig.metrics.counter(name).map_or(0, |c| c.value());
     let publications = counter(METRICS_PUBLICATIONS);
 
