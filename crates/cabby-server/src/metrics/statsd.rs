@@ -121,9 +121,10 @@ impl Default for Transport {
 #[derive(Debug)]
 struct Client {
     /// Pre-rendered default tags (with the leading separator), placed per
-    /// `format.in_name`.
+    /// the format's `in_name`.
     tags: String,
-    format: TagFormat,
+    /// The format and the default tags, sorted; `None` without default tags.
+    tagged: Option<(TagFormat, Vec<(String, String)>)>,
     queue: mpsc::SyncSender<Vec<u8>>,
     /// Never sends; dropping it (with the queue) stops the sender thread.
     stop: mpsc::Sender<Infallible>,
@@ -297,7 +298,7 @@ impl StatsdWriter {
     /// Renders the interval's packets and queues them for the sender.
     fn queue_packets(&self, client: &Client, metrics: &Metrics) {
         let prefix = &self.config.prefix;
-        let in_name = client.format.in_name;
+        let in_name = client.tagged.as_ref().is_some_and(|(f, _)| f.in_name);
         let mut lines: Vec<String> = Vec::new();
         let mut line = |name: &str, tags: &str, value: i64, kind: &str| {
             let mut l = String::with_capacity(prefix.len() + name.len() + tags.len() + 24);
@@ -324,14 +325,24 @@ impl StatsdWriter {
                 line(c.name(), &client.tags, v, "c");
             }
         });
-        // A labeled counter's series: its label is a tag after the default tags.
         metrics.each_labeled_counter(&mut |c| {
             for (value, s) in c.series() {
                 let v = s.interval_value() as i64;
-                if v != 0 {
-                    let mut tags = client.tags.clone();
-                    client.format.push(&mut tags, c.label(), value);
-                    line(c.name(), &tags, v, "c");
+                if v == 0 {
+                    continue;
+                }
+                match &client.tagged {
+                    // The label is a tag after the default tags, replacing a default tag of its name.
+                    Some((format, defaults)) => {
+                        let mut tags = String::new();
+                        for (k, t) in defaults.iter().filter(|(k, _)| k != c.label()) {
+                            format.push(&mut tags, k, t);
+                        }
+                        format.push(&mut tags, c.label(), value);
+                        line(c.name(), &tags, v, "c");
+                    }
+                    // No tags at all: the series is named as in the metrics log line.
+                    None => line(&format!("{}.{value}", c.name()), "", v, "c"),
                 }
             }
         });
@@ -372,21 +383,22 @@ impl StatsdWriter {
 
 impl IntervalWriter for StatsdWriter {
     fn run(&self, interval: u64) -> Result<(), MetricsError> {
-        // Checked with or without default tags: labeled counters are sent with a tag.
-        let format = resolve_tag_format(&self.config.tag_format)?;
         let mut rendered = String::new();
+        let mut tagged = None;
         if let Some(tags) = &self.tags {
+            let format = resolve_tag_format(&self.config.tag_format)?;
             // Upstream passes a Go map (random order); sorted here.
-            let mut sorted: Vec<_> = tags.iter().collect();
+            let mut sorted: Vec<_> = tags.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             sorted.sort();
-            for (k, v) in sorted {
+            for (k, v) in &sorted {
                 format.push(&mut rendered, k, v);
             }
+            tagged = (!sorted.is_empty()).then_some((format, sorted));
         }
         let started = self.client.start(|| {
             let lost = Arc::new(AtomicU64::new(0));
             let SenderHandles { queue, stop, connected, finished } = self.start_sender(&lost)?;
-            Ok(Box::new(Client { tags: rendered, format, queue, stop, lost, connected, finished }))
+            Ok(Box::new(Client { tags: rendered, tagged, queue, stop, lost, connected, finished }))
         })?;
         if !started {
             // Stopped already: the metrics are shutting down.
@@ -738,41 +750,68 @@ mod tests {
     }
 
     /// The series of a labeled counter are sent with the counter's label as a
-    /// tag after the default tags, in each tag format; a series with nothing
-    /// in the interval is not sent, as a counter is not (D-199).
+    /// tag after the default tags, in each tag format, replacing a default tag
+    /// of the label's name; a series with nothing in the interval is not sent,
+    /// as a counter is not (D-199).
     #[test]
     fn deviation_d199_labeled_counters_are_sent_with_their_label_as_a_tag() {
         let m = Metrics::new(Vec::new(), 0);
         m.register_labeled_counter("disconnects_total", "", "reason", &["origin", "no_pong"]);
         m.labeled_counter_increment("disconnects_total", "no_pong");
         m.labeled_counter_increment("disconnects_total", "no_pong");
-        let env = Some(StringMap::from([("env".to_owned(), "prod".to_owned())]));
+        let tags = |pairs: &[(&str, &str)]| {
+            Some(pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect::<StringMap>())
+        };
+        let env = tags(&[("env", "prod")]);
         let cases = [
-            ("datadog", None, "anycable_go.disconnects_total:2|c|#reason:no_pong\n"),
             ("datadog", env.clone(), "anycable_go.disconnects_total:2|c|#env:prod,reason:no_pong\n"),
-            ("influxdb", None, "anycable_go.disconnects_total,reason=no_pong:2|c\n"),
             ("influxdb", env.clone(), "anycable_go.disconnects_total,env=prod,reason=no_pong:2|c\n"),
-            ("graphite", None, "anycable_go.disconnects_total;reason=no_pong:2|c\n"),
             ("graphite", env, "anycable_go.disconnects_total;env=prod;reason=no_pong:2|c\n"),
+            (
+                "datadog",
+                tags(&[("env", "prod"), ("reason", "default"), ("zone", "a")]),
+                "anycable_go.disconnects_total:2|c|#env:prod,zone:a,reason:no_pong\n",
+            ),
         ];
         for (format, tags, want) in cases {
-            let (socket, addr) = sink();
-            let config = StatsdConfig { host: addr.to_string(), tag_format: format.to_owned(), ..StatsdConfig::new() };
-            let w = StatsdWriter::new(config, tags);
-            w.run(1).expect("run");
-            wait_connected(&w);
-            w.write(&m).expect("write");
-            assert_eq!(Some(want.to_owned()), recv(&socket), "{format}");
-            w.stop();
+            assert_eq!(Some(want.to_owned()), sent_once(format, tags, &m), "{format}");
         }
     }
 
-    /// The tag format is checked without default tags too: every writer sends
-    /// tags, those of labeled counters (D-199).
+    /// Without default tags a labeled counter's series carry no tag syntax, in
+    /// any tag format (an unknown one too, which starts as before): each is
+    /// sent as `<name>.<value>`, the name the metrics log line gives it (D-199).
     #[test]
-    fn deviation_d199_an_unknown_tag_format_fails_without_default_tags() {
+    fn deviation_d199_labeled_counters_without_default_tags_are_named_by_value() {
+        let m = Metrics::new(Vec::new(), 0);
+        m.register_counter("clients_total", "");
+        m.counter_increment("clients_total");
+        m.register_labeled_counter("disconnects_total", "", "reason", &["origin", "no_pong"]);
+        m.labeled_counter_increment("disconnects_total", "no_pong");
+        for format in ["datadog", "influxdb", "graphite", "other"] {
+            let want = "anycable_go.clients_total:1|c\nanycable_go.disconnects_total.no_pong:1|c\n";
+            assert_eq!(Some(want.to_owned()), sent_once(format, None, &m), "{format}");
+        }
         let config = StatsdConfig { tag_format: "other".to_owned(), ..StatsdConfig::new() };
-        let w = StatsdWriter::new(config, None);
-        assert_eq!(Err(MetricsError("unknown StatsD tags format: other".to_owned())), w.run(1));
+        let env = Some(StringMap::from([("env".to_owned(), "prod".to_owned())]));
+        assert_eq!(
+            Err(MetricsError("unknown StatsD tags format: other".to_owned())),
+            StatsdWriter::new(config, env).run(1),
+            "with default tags the format must be known"
+        );
+    }
+
+    /// What a writer with the tag `format` and default `tags` sends for one
+    /// interval of `m`.
+    fn sent_once(format: &str, tags: Option<StringMap>, m: &Metrics) -> Option<String> {
+        let (socket, addr) = sink();
+        let config = StatsdConfig { host: addr.to_string(), tag_format: format.to_owned(), ..StatsdConfig::new() };
+        let w = StatsdWriter::new(config, tags);
+        w.run(1).expect("run");
+        wait_connected(&w);
+        w.write(m).expect("write");
+        let sent = recv(&socket);
+        w.stop();
+        sent
     }
 }
