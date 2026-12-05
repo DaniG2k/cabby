@@ -1989,12 +1989,12 @@ impl Node {
 
             // A session that closed meanwhile (the commit and the history wait
             // for the broker) joins no presence: no member for a session gone.
-            if let Some(presence) = msg.presence.as_ref().filter(|_| !s.is_closed())
-                && let Err(e) =
-                    self.handle_presence_reply(s, id, PRESENCE_JOIN_TYPE, Some(presence), PresenceBy::Client)
-            {
-                log_warn!(s.logger(), "couldn't process presence join",
-                    "identifier" => filtered_identifier(id).log_value(), "error" => e.0);
+            if let Some(presence) = msg.presence.as_ref().filter(|_| !s.is_closed()) {
+                match self.handle_presence_reply(s, id, PRESENCE_JOIN_TYPE, Some(presence), PresenceBy::Client) {
+                    Ok(()) => self.note_join(s, id),
+                    Err(e) => log_warn!(s.logger(), "couldn't process presence join",
+                        "identifier" => filtered_identifier(id).log_value(), "error" => e.0),
+                }
             }
         }
 
@@ -2078,7 +2078,6 @@ impl Node {
         if !held {
             return Err(NodeError(format!("unknown subscription: {}", filtered(id))));
         }
-        self.note_leave(s, id);
 
         let env = s.get_env();
         let Outcome { mut result, error } = with_close_context(s.close_context(), || {
@@ -2115,6 +2114,7 @@ impl Node {
                     presence_stream = env.get_channel_state_field(id, PRESENCE_STREAM_STATE);
                     env.remove_channel_state(id);
                 });
+                self.note_leave(s, id);
                 log_debug!(s.logger(), "unsubscribed", "identifier" => filtered_identifier(id).log_value());
             }
         }

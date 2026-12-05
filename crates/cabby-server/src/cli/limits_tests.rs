@@ -387,8 +387,8 @@ fn deviation_d200_each_operation_costs_one_token() {
     }
 }
 
-/// Pins D-200: with no limit set, the commands of a session make no token
-/// bucket.
+/// Pins D-200: with no limit set, the commands of a session, joins, leaves
+/// and unsubscribes included, make no token bucket.
 #[test]
 fn deviation_d200_no_limits_no_buckets() {
     let served = Served::new(Limits::default());
@@ -398,6 +398,11 @@ fn deviation_d200_no_limits_no_buckets() {
         subscribe(&s),
         json!({"command": "message", "identifier": s, "data": "{}"}),
         json!({"command": "whisper", "identifier": s, "data": {}}),
+        json!({"command": "join", "identifier": s, "presence": {"id": "u1", "info": "x"}}),
+        json!({"command": "leave", "identifier": s}),
+        json!({"command": "leave", "identifier": s}),
+        json!({"command": "unsubscribe", "identifier": s}),
+        json!({"command": "unsubscribe", "identifier": s}),
     ] {
         client.exchange(Some(&op));
     }
@@ -566,25 +571,32 @@ fn deviation_d200_an_sse_batch_that_overruns() {
 /// tokens, a client still gives them up.
 #[test]
 fn deviation_d200_freeing_unsubscribe_and_leave_are_never_refused() {
-    let served = Served::new(Limits { max_subscriptions: None, commands: burst(2), whispers: None });
-    let mut client = Client::connect(&served, Protocol::ActionCable);
     let s = stream("s");
-    let on_s = |command: &str| json!({"command": command, "identifier": s, "presence": {"id": "u1", "info": "x"}});
-    // Whether `command` was refused (counted as failed, the others succeed).
-    let mut refused = |command: &str| {
-        let failed = served.failed_commands();
-        client.exchange(Some(&on_s(command)));
-        served.failed_commands() > failed
-    };
-
-    assert!(!refused("subscribe"));
-    assert!(!refused("join"));
-    // Out of tokens.
-    assert!(!refused("leave"), "the joined presence");
-    assert!(refused("leave"), "no presence joined");
-    assert!(!refused("unsubscribe"), "the subscription held");
-    assert_eq!(Vec::<String>::new(), served.session().subscriptions().channels(), "unsubscribed");
-    assert_counted(&served.metrics, None);
+    let presence = json!({"id": "u1", "info": "x"});
+    let plain = |command: &str| json!({"command": command, "identifier": s});
+    let joining = |command: &str| json!({"command": command, "identifier": s, "presence": presence});
+    // The presence joined by a join command, or by the subscribe alone.
+    for (how, joins) in [("join", vec![plain("subscribe"), joining("join")]), ("subscribe", vec![joining("subscribe")])]
+    {
+        let burst_of_joins = u32::try_from(joins.len()).unwrap();
+        let served = Served::new(Limits { max_subscriptions: None, commands: burst(burst_of_joins), whispers: None });
+        let mut client = Client::connect(&served, Protocol::ActionCable);
+        // Whether `frame` was refused (counted as failed, the others succeed).
+        let mut refused = |frame: &Value| {
+            let failed = served.failed_commands();
+            client.exchange(Some(frame));
+            served.failed_commands() > failed
+        };
+        for frame in &joins {
+            assert!(!refused(frame), "{how}: {frame}");
+        }
+        // Out of tokens.
+        assert!(!refused(&plain("leave")), "{how}: the joined presence");
+        assert!(refused(&plain("leave")), "{how}: no presence joined");
+        assert!(!refused(&plain("unsubscribe")), "{how}: the subscription held");
+        assert_eq!(Vec::<String>::new(), served.session().subscriptions().channels(), "{how}: unsubscribed");
+        assert_counted(&served.metrics, None);
+    }
 }
 
 /// Pins D-200: an unsubscribe of an identifier the session does not hold is

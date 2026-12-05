@@ -660,7 +660,9 @@ its `CABBY_*` variable, and takes a key under `[app]` in a configuration file (d
 The two rates are token buckets: a connection starts with `burst` tokens, gets `rate` tokens a
 second back, and keeps at most `burst`. A burst of `0` is the rate. A reconnected client, restored
 or not, starts with full buckets; the subscriptions a restored session gets back cost nothing, and
-count toward its cap. Each operation costs one token:
+count toward its cap. A presence joined before the client reconnected is not one joined over this
+connection: a `leave` of it is charged as any command, and can be refused; unsubscribing the
+subscription is never refused, and still ends the presence. Each operation costs one token:
 
 | Operation | Costs |
 |---|---|
