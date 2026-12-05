@@ -645,6 +645,12 @@ impl Server {
         self.metrics().map_or(0, |m| m.get(name))
     }
 
+    /// Whether the server's health endpoint (`/health`) answers `200`; `false`
+    /// for any other answer and when it does not answer.
+    pub fn healthy(&self) -> bool {
+        http_get(self.port, "/health").is_ok_and(|(head, _)| head.split_whitespace().nth(1) == Some("200"))
+    }
+
     /// Sessions waiting in the disconnect queue: the `disconnect_queue_size` gauge.
     /// Upstream reads the queue directly (never stale); an external server only
     /// exposes the gauge, refreshed every stats interval, so a 0 read can be stale.
@@ -705,20 +711,27 @@ impl MetricsError {
 
 /// GETs the metrics page over plain HTTP/1.0 (no chunked encoding).
 fn fetch_metrics(port: u16) -> Result<String, MetricsError> {
-    let err = |e: std::io::Error| MetricsError::Other(format!("metrics endpoint: {e}"));
-    let mut conn = TcpStream::connect_timeout(&loopback(port), METRICS_TIMEOUT).map_err(err)?;
-    conn.set_read_timeout(Some(METRICS_TIMEOUT)).map_err(err)?;
-    conn.set_write_timeout(Some(METRICS_TIMEOUT)).map_err(err)?;
-    write!(conn, "GET /metrics HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n").map_err(err)?;
-    let mut raw = Vec::new();
-    conn.read_to_end(&mut raw).map_err(err)?;
-    let text = String::from_utf8_lossy(&raw);
-    let (head, body) =
-        text.split_once("\r\n\r\n").ok_or_else(|| MetricsError::Other("malformed metrics response".into()))?;
+    let (head, body) = http_get(port, "/metrics").map_err(|e| MetricsError::Other(format!("metrics endpoint: {e}")))?;
     if !head.split_whitespace().nth(1).is_some_and(|s| s.starts_with('2')) {
         return Err(MetricsError::Status(head.lines().next().unwrap_or_default().to_owned()));
     }
-    Ok(body.to_owned())
+    Ok(body)
+}
+
+/// `GET <path>` on the loopback `port` (HTTP/1.0, within [`METRICS_TIMEOUT`]):
+/// the response head and body.
+fn http_get(port: u16, path: &str) -> std::io::Result<(String, String)> {
+    let mut conn = TcpStream::connect_timeout(&loopback(port), METRICS_TIMEOUT)?;
+    conn.set_read_timeout(Some(METRICS_TIMEOUT))?;
+    conn.set_write_timeout(Some(METRICS_TIMEOUT))?;
+    write!(conn, "GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n")?;
+    let mut raw = Vec::new();
+    conn.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed response"))?;
+    Ok((head.to_owned(), body.to_owned()))
 }
 
 #[cfg(test)]

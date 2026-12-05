@@ -320,6 +320,32 @@ subscription connection (a `PING` every 5 s, answered within 5 s): a freeze is n
 `PING` that goes unanswered, so the same fault can move the counters, the losses and the recovery
 time differently from one run to the next. Compare runs with the same timing, or several runs.
 
+## Rolling replacement
+
+`compat/scripts/rolling.sh` replaces a server behind a load balancer, twice: with
+`--shutdown_drain_window=0` and with `WINDOW` (20 s by default), each run in its own container
+under `cabby-bench guard`, with the `cargo xtask stress build` binaries and no backend
+(`cabby-bench rolling`). In each run, server A holds `CLIENTS` clients behind the bench's TCP proxy,
+which sends new connections to A until A's health check fails, then to B. New clients arrive at
+`RATE` per second, up to `MAX_CLIENTS`, and A gets SIGTERM; its clients reconnect to B.
+
+```sh
+compat/scripts/rolling.sh                                              # 1,500 clients, 2,000 in all
+CLIENTS=10000 MAX_CLIENTS=12000 I_KNOW=1 CPUS=12 MEMORY_MB=16384 compat/scripts/rolling.sh   # Linux VM
+```
+
+| Criterion | Passes when |
+|---|---|
+| peak authentications | the Connect calls on B's application in its busiest second, with `WINDOW`, are at most 1/5 of those without a window |
+| reconnects | every client is connected again after A exits |
+| Disconnect calls | every session A had got its Disconnect call, all answered before A's `--shutdown_timeout` |
+| exit | A exits by itself before `--shutdown_timeout` |
+
+Each run's summary (`window-<w>.txt` under `target/rolling/<UTC time>`) has the peak
+(`b_peak_auth_per_s`), when the proxy switched and when A exited after SIGTERM, the clients'
+close reasons, and A's sessions and Disconnect calls with the time the last one ended. On a
+laptop, `MAX_CLIENTS` stays at 2,000 or less.
+
 ## Larger sizes on a Linux VM
 
 Sizes too large for a laptop run the same way on a throwaway Linux VM with Docker and a Rust

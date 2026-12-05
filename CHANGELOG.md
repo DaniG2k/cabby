@@ -51,6 +51,11 @@ Differences from the AnyCable Go server are listed by ID in
   With a window, the delay and the window must leave at least 20 % of `--shutdown_timeout` (and
   at least 5 s); a longer total stops the server at startup, naming the three values (D-201,
   [`docs/configuration.md`](docs/configuration.md#shutdown)).
+- Rolling replacement: `compat/scripts/rolling.sh` runs `cabby-bench rolling` (a server replaced
+  behind a load balancer while clients keep arriving) with and without a drain window, in bounded
+  containers, and checks the peak of authentications on the server that takes the clients over,
+  their reconnects, the Disconnect calls of the server that stops and its exit time
+  ([`docs/stress-testing.md`](docs/stress-testing.md#rolling-replacement)). Development tooling.
 
 - Per-connection limits, all off by default: `--max_subscriptions_per_session` caps the
   subscriptions a connection holds; `--client_command_rate` and `--client_command_burst` limit its

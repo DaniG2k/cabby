@@ -37,6 +37,7 @@ pub mod disconnect;
 mod load;
 pub mod pusher_fanout;
 pub mod reconnect_floods;
+pub mod rolling;
 mod slow;
 pub mod soak;
 pub mod streams;

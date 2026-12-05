@@ -15,10 +15,13 @@
 //!   while it is set, so the server's reconnection attempts fail meanwhile. The
 //!   listener stays open: a connection attempt succeeds and then ends at once,
 //!   rather than being refused by the operating system.
+//! * [`FaultProxy::route_to`] sends new connections to another upstream (open ones
+//!   stay where they are), as a load balancer that takes a server out does, for
+//!   the `rolling` scenario ([`crate::scenarios::rolling`]).
 
 use std::net::{SocketAddr, TcpListener};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -38,6 +41,8 @@ pub const HELD_MAX: usize = 1 << 20;
 const CHUNK: usize = 16 * 1024;
 
 struct State {
+    /// Where new connections go ([`FaultProxy::route_to`]).
+    upstream: Mutex<SocketAddr>,
     frozen: watch::Sender<bool>,
     refusing: AtomicBool,
     /// The connections opened since the last [`FaultProxy::sever`].
@@ -59,6 +64,7 @@ impl FaultProxy {
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let state = Arc::new(State {
+            upstream: Mutex::new(upstream),
             frozen: watch::channel(false).0,
             refusing: AtomicBool::new(false),
             generation: Generation::default(),
@@ -81,6 +87,7 @@ impl FaultProxy {
                     continue; // dropped: closed at once
                 }
                 let open = Open::new(Arc::clone(&s.open));
+                let upstream = *s.upstream.lock().unwrap_or_else(|e| e.into_inner());
                 rt().spawn(forward(
                     client,
                     upstream,
@@ -118,6 +125,11 @@ impl FaultProxy {
     /// Closes every open connection on both sides.
     pub fn sever(&self) {
         self.state.generation.renew();
+    }
+
+    /// Sends the connections accepted from now on to `upstream`.
+    pub fn route_to(&self, upstream: SocketAddr) {
+        *self.state.upstream.lock().unwrap_or_else(|e| e.into_inner()) = upstream;
     }
 
     /// While `refuse` is true, every new connection is closed as soon as it is
