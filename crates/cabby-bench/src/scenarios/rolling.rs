@@ -1,7 +1,7 @@
 //! `rolling`: a server replaced behind a load balancer, for
-//! `--shutdown_drain_window` (`docs/configuration.md`, "Shutdown"). A Cabby
-//! scenario without an upstream counterpart; `compat/scripts/rolling.sh` runs
-//! it in bounded containers and compares two drain windows.
+//! `--shutdown_drain_window` (`docs/configuration.md`, "Shutdown"), a
+//! Cabby-only setting; `compat/scripts/rolling.sh` runs it in bounded
+//! containers and compares two drain windows.
 //!
 //! Two servers, A and B, each with its own fake RPC application, sit behind the
 //! harness's TCP proxy ([`crate::fault_proxy`]), which plays the load balancer:
@@ -14,11 +14,13 @@
 //! disconnects reconnect through the proxy, to B.
 //!
 //! The summary has the peak rate of authentications (Connect calls) on B's
-//! application over any one-second window (`b_peak_auth_per_s`), when the
-//! proxy switched and when A exited after SIGTERM, whether every client was
+//! application per second over any window of a second or more
+//! (`b_peak_auth_per_s`), when the proxy switched (negative: before SIGTERM, a
+//! failed run) and when A exited after SIGTERM, whether every client was
 //! connected again at the end, and A's Disconnect calls: the sessions A had,
 //! the calls its application started and answered, and when the last one
-//! ended. Exit codes: 0 when every client is connected again, A exited by
+//! ended. Exit codes: 0 when the proxy switched after SIGTERM, every client
+//! is connected again, A exited by
 //! itself (status 0) before `--shutdown-timeout`, and every session A had got its
 //! Disconnect call, all of them answered by then; 1 otherwise; 2 flag error;
 //! 130 interrupted.
@@ -170,18 +172,28 @@ struct Sample {
     a_disconnects_answered: i64,
 }
 
-/// The largest increase of `count` within any [`PEAK_WINDOW`] of `samples`.
-fn peak_per_window(samples: &[Sample], count: impl Fn(&Sample) -> i64) -> i64 {
-    let mut peak = 0;
+/// The highest rate of `count` per second over any stretch of `samples` of
+/// at least [`PEAK_WINDOW`]: from each sample to the first one a window or
+/// more later, the increase divided by the time actually between them (the
+/// sampler's period runs over by its own work).
+fn peak_per_second(samples: &[Sample], count: impl Fn(&Sample) -> i64) -> f64 {
+    let mut peak = 0.0_f64;
     let mut end = 0;
     for (i, first) in samples.iter().enumerate() {
         end = end.max(i);
-        while end + 1 < samples.len() && samples[end + 1].at.duration_since(first.at) <= PEAK_WINDOW {
+        while end < samples.len() && samples[end].at.duration_since(first.at) < PEAK_WINDOW {
             end += 1;
         }
-        peak = peak.max(count(&samples[end]) - count(first));
+        let Some(last) = samples.get(end) else { break };
+        let rate = (count(last) - count(first)) as f64 / last.at.duration_since(first.at).as_secs_f64();
+        peak = peak.max(rate);
     }
     peak
+}
+
+/// Seconds from `from` to `at`, negative when `at` is earlier.
+fn seconds_since(at: Instant, from: Instant) -> f64 {
+    at.checked_duration_since(from).map_or_else(|| -from.duration_since(at).as_secs_f64(), |d| d.as_secs_f64())
 }
 
 /// Seconds from `from` to the first sample at which `count` reached its last
@@ -402,7 +414,7 @@ fn run_with_config(cfg: &RunConfig, stdout: &mut dyn Write, stderr: &mut dyn Wri
 
     let after = |s: &Sample| s.at >= sigterm;
     let measured: Vec<Sample> = samples.iter().copied().filter(after).collect();
-    let b_peak = peak_per_window(&measured, |s| s.b_connects);
+    let b_peak = peak_per_second(&measured, |s| s.b_connects);
     let a_connect = rpc_a.stats(RpcMethod::Connect);
     let a_disconnect = rpc_a.stats(RpcMethod::Disconnect);
     let disconnects_last = reached_last(&measured, sigterm, |s| s.a_disconnects_answered);
@@ -412,7 +424,9 @@ fn run_with_config(cfg: &RunConfig, stdout: &mut dyn Write, stderr: &mut dyn Wri
     let callbacks_done = a_disconnect.started == a_connect.completed
         && a_disconnect.completed == a_disconnect.started
         && disconnects_last.is_some_and(|t| t <= timeout_s);
-    let switch_after = switched.lock().unwrap_or_else(|e| e.into_inner()).map(|t| t.saturating_duration_since(sigterm));
+    // A switch before SIGTERM means A's health failed on its own: the run measured nothing.
+    let switch_after = switched.lock().unwrap_or_else(|e| e.into_inner()).map(|t| seconds_since(t, sigterm));
+    let switched_in_time = switch_after.is_some_and(|t| t >= 0.0);
 
     let mut out = String::new();
     out.push_str(&format!("drain_window_s={}\n", cfg.drain_window));
@@ -426,13 +440,11 @@ fn run_with_config(cfg: &RunConfig, stdout: &mut dyn Write, stderr: &mut dyn Wri
     for r in CloseReason::ALL {
         out.push_str(&format!("close_reason_{}={}\n", r.as_str(), stats.reason(r)));
     }
-    out.push_str(&format!(
-        "lb_switch_after_s={}\n",
-        switch_after.map_or("-1".to_owned(), |d| format!("{:.2}", d.as_secs_f64()))
-    ));
+    out.push_str(&format!("lb_switch_after_s={}\n", switch_after.map_or("none".to_owned(), |t| format!("{t:.2}"))));
     out.push_str(&format!("a_exit_after_s={:.2}\n", a_exit_after.as_secs_f64()));
     out.push_str(&format!("a_exited_in_time={exited_in_time}\n"));
-    out.push_str(&format!("b_peak_auth_per_s={b_peak}\n"));
+    out.push_str(&format!("lb_switched_after_sigterm={switched_in_time}\n"));
+    out.push_str(&format!("b_peak_auth_per_s={b_peak:.0}\n"));
     out.push_str(&format!("b_auth_total={}\n", rpc_b.stats(RpcMethod::Connect).started));
     out.push_str(&format!("a_sessions={}\n", a_connect.completed));
     out.push_str(&format!("a_disconnects_started={}\n", a_disconnect.started));
@@ -457,7 +469,7 @@ fn run_with_config(cfg: &RunConfig, stdout: &mut dyn Write, stderr: &mut dyn Wri
     if interrupt.is_cancelled() {
         return super::EXIT_INTERRUPTED;
     }
-    if ok && all_back && exited_in_time && callbacks_done { 0 } else { 1 }
+    if ok && switched_in_time && all_back && exited_in_time && callbacks_done { 0 } else { 1 }
 }
 
 #[cfg(test)]
@@ -494,12 +506,34 @@ mod tests {
     /// apart), wherever it is.
     #[test]
     fn the_peak_is_the_largest_increase_within_a_second() {
-        assert_eq!(0, peak_per_window(&[], |s| s.b_connects));
+        assert_eq!(0.0, peak_per_second(&[], |s| s.b_connects));
         let flat: Vec<i64> = (0..30).map(|i| i * 5).collect();
-        assert_eq!(50, peak_per_window(&samples(&flat), |s| s.b_connects));
+        assert_eq!(50.0, peak_per_second(&samples(&flat), |s| s.b_connects).round());
         let mut burst = vec![0; 10];
         burst.extend([0, 100, 400, 800, 900, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1010]);
-        assert_eq!(1000, peak_per_window(&samples(&burst), |s| s.b_connects));
+        assert_eq!(1000.0, peak_per_second(&samples(&burst), |s| s.b_connects).round());
+    }
+
+    /// Samples further apart than their period: the rate is over the time
+    /// actually between them, never over less than a window.
+    #[test]
+    fn the_peak_is_over_the_time_between_the_samples() {
+        let start = Instant::now();
+        let at = |ms: u64, c: i64| Sample {
+            at: start + Duration::from_millis(ms),
+            b_connects: c,
+            a_disconnects_answered: 0,
+        };
+        // 100 more within 0.9 s, but the next sample is 1.25 s after the first.
+        let s = [at(0, 0), at(900, 100), at(1250, 100), at(2500, 100)];
+        assert_eq!(80.0, peak_per_second(&s, |s| s.b_connects));
+    }
+
+    #[test]
+    fn seconds_since_is_negative_before() {
+        let t = Instant::now() + Duration::from_secs(10);
+        assert_eq!(1.5, seconds_since(t + Duration::from_millis(1500), t));
+        assert_eq!(-2.0, seconds_since(t - Duration::from_secs(2), t));
     }
 
     #[test]
