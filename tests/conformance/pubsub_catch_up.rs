@@ -299,12 +299,27 @@ fn outage(
     broadcasts: &mut Broadcasts<'_>,
     while_down: impl FnOnce(&mut Broadcasts<'_>),
 ) -> Vec<Received> {
+    down_until_resubscribed(t, broadcasts, while_down);
+    last_broadcast(subscriber, broadcasts)
+}
+
+/// B's pub/sub connection cut while `while_down` runs, then let back until
+/// B has subscribed again.
+fn down_until_resubscribed(
+    t: &RedisPair,
+    broadcasts: &mut Broadcasts<'_>,
+    while_down: impl FnOnce(&mut Broadcasts<'_>),
+) {
     let link = t.link();
     link.cut();
     while_down(broadcasts);
     std::thread::sleep(REFUSED_FOR);
     link.mend();
     t.resubscribed();
+}
+
+/// One more broadcast; what the subscriber received up to it.
+fn last_broadcast(subscriber: &mut CableClient, broadcasts: &mut Broadcasts<'_>) -> Vec<Received> {
     broadcasts.send(1);
     receive_through(subscriber, broadcasts.n)
 }
@@ -326,7 +341,7 @@ fn deviation_d146_a_stream_quiet_until_the_outage_is_caught_up() {
 
 /// regression-for: pubsub/redis_test.go#TestRedisReconnect
 /// regression-for: broker/memory_test.go#TestMemory_FromOffset/With_current_epoch
-/// note: Deviation D-146: with --history_limit=5, 10 messages broadcast while B's pub/sub connection is down: B's subscriber gets the 5 the history still holds, then the next one, and B logs one warning that some missed messages are no longer in the history. not_observable on Go: AnyCable rejects --broker=redis.
+/// note: Deviation D-146: with --history_limit=5, 10 messages broadcast while B's pub/sub connection is down: B's subscriber gets the 5 the history still holds, then the next one (broadcast once B has read them), and B logs one warning that some missed messages are no longer in the history. not_observable on Go: AnyCable rejects --broker=redis.
 #[test]
 fn deviation_d146_missed_messages_no_longer_kept_are_reported_once() {
     let t = RedisPair::start("d146trim", &["--history_limit=5"]);
@@ -334,10 +349,15 @@ fn deviation_d146_missed_messages_no_longer_kept_are_reported_once() {
     let mut broadcasts = t.broadcasts();
     broadcasts.send(1);
     order::receive_cable(&mut subscriber, 1);
-    let received = outage(&t, &mut subscriber, &mut broadcasts, |b| b.send(10));
+    down_until_resubscribed(&t, &mut broadcasts, |b| b.send(10));
+    // B reads what it missed once it has subscribed again: a broadcast stored
+    // before that read would trim one of the 5 out of the history first.
+    let trimmed = "are no longer in the history";
+    assert_eq!(1, t.logged(trimmed), "one warning once B has read the history:\n{}", t.b.process.output());
+    let received = last_broadcast(&mut subscriber, &mut broadcasts);
     assert_eq!(vec![7, 8, 9, 10, 11, 12], numbers(&received));
     order::assert_in_offset_order("B's subscriber", &order::offsets(&received));
-    assert_eq!(1, t.logged("are no longer in the history"), "one warning:\n{}", t.b.process.output());
+    assert_eq!(1, t.logged(trimmed), "one warning:\n{}", t.b.process.output());
 }
 
 /// regression-for: pubsub/redis_test.go#TestRedisReconnect
