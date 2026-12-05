@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 443
+      "cases": 445
     },
     "translation": {
       "reviewed": 919,
@@ -28157,6 +28157,15 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::postgres_test::deviation_d084_postgres_keeps_the_later_remote_disconnect",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/node_test.go#TestRestoreSessionAfterRemoteDisconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::postgres_test::deviation_d146_postgres_a_catch_up_while_old_servers_write_loses_nothing",
       "relation": "regression",
       "links": [
@@ -28197,15 +28206,6 @@
       "relation": "regression",
       "links": [
         "ef995afb:broker/memory_test.go#TestMemory_RestoreSession"
-      ],
-      "reference_status": "not_observable",
-      "rust_status": "pass"
-    },
-    {
-      "rust_case": "broker::postgres_test::postgres_keeps_the_later_remote_disconnect",
-      "relation": "regression",
-      "links": [
-        "ef995afb:node/node_test.go#TestRestoreSessionAfterRemoteDisconnect"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
@@ -30251,6 +30251,15 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "conformance::revocations::deviation_d084_postgres_a_remote_disconnect_not_kept_still_disconnects",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/node_test.go#TestRestoreSessionAfterRemoteDisconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "conformance::revocations::deviation_d084_postgres_the_later_remote_disconnect_decides",
       "relation": "regression",
       "links": [
@@ -30270,6 +30279,15 @@
     },
     {
       "rust_case": "conformance::revocations::deviation_d084_redis_a_remote_disconnect_is_kept_across_a_restart",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/node_test.go#TestRestoreSessionAfterRemoteDisconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::revocations::deviation_d084_redis_a_remote_disconnect_not_kept_still_disconnects",
       "relation": "regression",
       "links": [
         "ef995afb:node/node_test.go#TestRestoreSessionAfterRemoteDisconnect"
@@ -30314,7 +30332,7 @@
       "rust_status": "pass"
     },
     {
-      "rust_case": "conformance::revocations::deviation_d084_sqlite_a_broker_that_cannot_tell_refuses_the_restore",
+      "rust_case": "conformance::revocations::deviation_d084_sqlite_a_remote_disconnect_is_kept_across_a_restart",
       "relation": "regression",
       "links": [
         "ef995afb:node/node_test.go#TestRestoreSessionAfterRemoteDisconnect"
@@ -30323,7 +30341,7 @@
       "rust_status": "pass"
     },
     {
-      "rust_case": "conformance::revocations::deviation_d084_sqlite_a_remote_disconnect_is_kept_across_a_restart",
+      "rust_case": "conformance::revocations::deviation_d084_sqlite_a_remote_disconnect_not_kept_still_disconnects",
       "relation": "regression",
       "links": [
         "ef995afb:node/node_test.go#TestRestoreSessionAfterRemoteDisconnect"

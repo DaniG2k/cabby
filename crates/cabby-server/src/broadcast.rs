@@ -308,8 +308,8 @@ impl HttpInner {
     }
 
     /// Hands the payload to the node: 201; 501 when it fails; 503 when a
-    /// remote disconnect it carries could not be kept across restarts, and
-    /// nothing was delivered (D-084: the caller sends it again).
+    /// remote disconnect it carries was delivered but could not be kept
+    /// across restarts (D-084).
     fn deliver(&self, body: &[u8]) -> u16 {
         self.node.handle_acknowledged(body).map_or_else(|e| e.status(), |()| 201)
     }
@@ -696,8 +696,8 @@ mod tests {
     }
 
     /// Pins D-084: a broadcast whose remote disconnect the broker could not
-    /// keep is answered 503 (nothing was delivered: the caller sends it
-    /// again); one the node fails to handle, 501.
+    /// keep is answered 503 (delivered, but not kept across
+    /// restarts); one the node fails to handle, 501.
     #[test]
     fn deviation_d084_a_remote_disconnect_that_was_not_kept_is_answered_503() {
         struct Answers;

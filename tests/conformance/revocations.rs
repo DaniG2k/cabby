@@ -165,10 +165,24 @@ impl Store {
     /// column takes only times: the table is gone).
     fn unable_to_tell(&self, identifiers: &str) {
         match self {
+            Store::Postgres(_) => self.unable_to_keep(identifiers),
+            other => other.keep(identifiers, NOT_A_TIME),
+        }
+    }
+
+    /// Leaves the store unable to keep a remote disconnect of `identifiers`:
+    /// its key holds a hash (Redis), or the table is gone (Postgres, SQLite).
+    fn unable_to_keep(&self, identifiers: &str) {
+        match self {
+            Store::Redis(scope) => {
+                let key = format!("{}:rev:{}", scope.prefix, revocation_key(identifiers));
+                scope.command(&["HSET", &key, "not", "a time"]).expect("HSET");
+            }
             Store::Postgres(scope) => {
                 scope.execute(&format!("ALTER TABLE {} RENAME TO cabby_revocations_gone", scope.table("revocations")));
             }
-            other => other.keep(identifiers, NOT_A_TIME),
+            Store::Sqlite(dir) => ext::open_db(&dir.db()).execute_batch("DROP TABLE revocations").expect("dropped"),
+            Store::Cluster { .. } | Store::Nats { .. } => unimplemented!("not a case of these tests"),
         }
     }
 }
@@ -367,6 +381,48 @@ fn deviation_d084_nats_the_later_remote_disconnect_decides() {
     assert_the_later_time_decides(&Store::nats(), "d084-later");
 }
 
+/// A server on `store` that cannot keep a remote disconnect still
+/// disconnects the sessions it ends, and the HTTP broadcast endpoint answers
+/// 503: disconnected now, not kept across restarts.
+fn assert_not_kept_still_disconnects(store: &Store, tag: &str) {
+    let ids = identifiers(tag);
+    let fake = app(&ids);
+    let sut = start(store, &fake);
+    let (mut client, _) = ext::connect(&sut, None);
+    ext::subscribe(&mut client, &services::unique("chat"));
+    store.unable_to_keep(&ids);
+
+    assert_eq!(503, remote_disconnect(&sut, &ids));
+    let disconnect = client.receive_within(DEADLINE).expect("the disconnect");
+    assert_eq!(json!({"type": "disconnect", "reason": "remote", "reconnect": true}), disconnect);
+}
+
+/// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
+/// note: Deviation D-084: one cabby with --broker=redis whose Redis cannot keep a remote disconnect (its key holds a hash): the HTTP broadcast of the remote disconnect is answered 503, and the connected session of the identifiers gets the remote disconnect all the same.
+/// note: not_observable on Go: AnyCable rejects --broker=redis (Unsupported broker adapter: redis).
+#[test]
+fn deviation_d084_redis_a_remote_disconnect_not_kept_still_disconnects() {
+    cabby_testkit::redis_broker::rust_only();
+    assert_not_kept_still_disconnects(&Store::redis("d084-unkept"), "d084-unkept");
+}
+
+/// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
+/// note: Deviation D-084: as `deviation_d084_redis_a_remote_disconnect_not_kept_still_disconnects`, with the Postgres broker, whose `cabby_revocations` table is renamed away.
+/// note: not_observable on Go: AnyCable has no Postgres adapters (D-070, D-071).
+#[test]
+fn deviation_d084_postgres_a_remote_disconnect_not_kept_still_disconnects() {
+    assert_not_kept_still_disconnects(&Store::postgres("d084unkept"), "d084-unkept");
+}
+
+/// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
+/// note: Deviation D-084: as `deviation_d084_redis_a_remote_disconnect_not_kept_still_disconnects`, with the SQLite broker, whose `revocations` table is dropped. (The SQLite broker reads remote disconnects from memory, so it always tells them while it runs: it has no case of a broker that cannot tell.)
+/// note: not_observable on Go: AnyCable rejects --broker=sqlite.
+#[test]
+fn deviation_d084_sqlite_a_remote_disconnect_not_kept_still_disconnects() {
+    ext::rust_only();
+    assert_not_kept_still_disconnects(&Store::sqlite("d084-unkept"), "d084-unkept");
+}
+
 /// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
 /// note: Deviation D-084: one cabby with --broker=redis answers 201 for the HTTP broadcast of a remote disconnect, and is killed (SIGKILL) at once; a new cabby on the same Redis refuses the restore of a session of the identifiers cached before (its entry still there), with a new session through the application, and restores a session authenticated past the remote disconnect and its 1 s margin.
 /// note: not_observable on Go: AnyCable rejects --broker=redis (Unsupported broker adapter: redis).
@@ -441,15 +497,6 @@ fn deviation_d084_redis_cluster_a_broker_that_cannot_tell_refuses_the_restore() 
 #[test]
 fn deviation_d084_postgres_a_broker_that_cannot_tell_refuses_the_restore() {
     assert_unable_to_tell_refuses(&Store::postgres("d084untold"), "d084-untold");
-}
-
-/// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
-/// note: Deviation D-084: as `deviation_d084_redis_a_broker_that_cannot_tell_refuses_the_restore`, with the SQLite broker.
-/// note: not_observable on Go: AnyCable rejects --broker=sqlite.
-#[test]
-fn deviation_d084_sqlite_a_broker_that_cannot_tell_refuses_the_restore() {
-    ext::rust_only();
-    assert_unable_to_tell_refuses(&Store::sqlite("d084-untold"), "d084-untold");
 }
 
 /// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect

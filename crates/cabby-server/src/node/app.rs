@@ -959,20 +959,28 @@ impl Node {
     /// (the HTTP broadcast endpoint, the API): a remote disconnect is kept by
     /// the broker ([`Broker::record_revocation`]) before it is delivered, so
     /// that a success answer means the sessions it ends are not restored
-    /// after a restart either (D-084). When the broker cannot keep it,
-    /// nothing is delivered ([`Undelivered::NotKept`]): the caller is
-    /// answered 503 and sends it again.
+    /// after a restart either (D-084). When the broker cannot keep it, it is
+    /// delivered all the same (the sessions are disconnected now, and every
+    /// server records it and writes it again), and the caller is told
+    /// ([`Undelivered::NotKept`], answered 503): it is not kept across
+    /// restarts. The failure is logged here, once.
     pub fn handle_acknowledged_broadcast(&self, raw: &[u8]) -> Result<(), Undelivered> {
         let Some(msg) = self.parse_broadcast(raw) else { return Ok(()) };
-        if let PubSubMessage::RemoteCommand(c) = &msg
-            && c.command == "disconnect"
-            && let Ok(d) = c.to_remote_disconnect_message()
-            && let Err(e) = self.broker().record_revocation(&d.identifier, self.clock.unix_micros())
-        {
-            log_error!(self.log, "failed to keep a remote disconnect", "error" => e.message.as_str());
-            return Err(Undelivered::NotKept(format!("failed to keep a remote disconnect, cause: {}", e.message)));
+        let not_kept = match &msg {
+            PubSubMessage::RemoteCommand(c) if c.command == "disconnect" => c
+                .to_remote_disconnect_message()
+                .ok()
+                .and_then(|d| self.broker().record_revocation(&d.identifier, self.clock.unix_micros()).err()),
+            _ => None,
+        };
+        self.publish_broadcast(msg).map_err(|e| Undelivered::Failed(e.0))?;
+        match not_kept {
+            Some(e) => {
+                log_error!(self.log, "failed to keep a remote disconnect", "error" => e.message.as_str());
+                Err(Undelivered::NotKept(format!("failed to keep a remote disconnect, cause: {}", e.message)))
+            }
+            None => Ok(()),
         }
-        self.publish_broadcast(msg).map_err(|e| Undelivered::Failed(e.0))
     }
 
     /// An application broadcast, parsed: `None` when it cannot be (counted

@@ -338,9 +338,11 @@ impl Server {
                 413
             }
             PublishBody::Failed => 422,
-            // 503 for a remote disconnect that was not kept (D-084).
+            // 503 for a remote disconnect that was not kept (D-084), which the
+            // node has logged.
             PublishBody::Read(body) => match self.handler.handle_acknowledged(body) {
                 Ok(()) => 201,
+                Err(e @ Undelivered::NotKept(_)) => e.status(),
                 Err(e) => {
                     log_error!(self.log, "failed to handle broadcast", "error" => e.to_string());
                     e.status()
@@ -443,8 +445,8 @@ mod tests {
     use super::*;
 
     /// Pins D-084: a publish whose remote disconnect the broker could not
-    /// keep is answered 503 (nothing was delivered: the caller sends it
-    /// again); one the node fails to handle, 501; one delivered, 201.
+    /// keep is answered 503 (delivered, but not kept across
+    /// restarts); one the node fails to handle, 501; one delivered, 201.
     #[test]
     fn deviation_d084_a_remote_disconnect_that_was_not_kept_is_answered_503() {
         struct Answers;

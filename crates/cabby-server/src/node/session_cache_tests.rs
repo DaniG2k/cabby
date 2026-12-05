@@ -3008,21 +3008,25 @@ fn deviation_d084_an_acknowledged_remote_disconnect_is_kept_before_it_is_deliver
     assert!(frames.contains(&r#"{"type":"disconnect","reason":"remote","reconnect":true}"#.to_owned()), "{frames:?}");
 }
 
-/// Pins D-084: when the broker cannot keep a remote disconnect that an
-/// endpoint answers for, nothing is delivered and the endpoint is told
-/// ([`Undelivered::NotKept`], answered 503): the caller sends it again.
-/// Other broadcasts are delivered as before.
+/// Pins D-084: a remote disconnect that an endpoint answers for and the
+/// broker cannot keep is delivered all the same (its sessions are
+/// disconnected now, and the server records it), and the endpoint is told
+/// ([`Undelivered::NotKept`], answered 503): it is not kept across
+/// restarts. Other broadcasts are delivered as before.
 #[test]
-fn deviation_d084_a_remote_disconnect_the_broker_cannot_keep_is_not_delivered() {
+fn deviation_d084_a_remote_disconnect_the_broker_cannot_keep_is_delivered_and_answered_503() {
     let rig = rig();
     let alice = alice_subscribed(&rig, "alice-1");
     rig.broker.fail_revocations.store(true, Ordering::SeqCst);
 
-    let refused = rig.node.handle_acknowledged_broadcast(&disconnect_payload(ALICE));
-    let Err(e @ cabby_core::broadcast::Undelivered::NotKept(_)) = refused else { panic!("{refused:?}") };
+    let answer = rig.node.handle_acknowledged_broadcast(&disconnect_payload(ALICE));
+    let Err(e @ cabby_core::broadcast::Undelivered::NotKept(_)) = answer else { panic!("{answer:?}") };
     assert_eq!(503, e.status());
-    assert!(!rig.broker.published("disconnect"), "not delivered");
-    assert!(!alice.session.is_closed());
+    assert!(rig.broker.published("disconnect"), "delivered");
+    let frames = alice.until_close();
+    assert!(frames.contains(&r#"{"type":"disconnect","reason":"remote","reconnect":true}"#.to_owned()), "{frames:?}");
+    let (_, first) = rig.connect("alice-2", Some("alice"), Some("alice-1"));
+    assert!(!is_restored(&first), "the server's own record refuses: {first}");
 
     let stream = br#"{"stream":"stream:chat","data":"\"hi\""}"#;
     rig.node.handle_acknowledged_broadcast(stream).expect("a broadcast is delivered");
