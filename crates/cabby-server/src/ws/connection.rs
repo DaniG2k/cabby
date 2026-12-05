@@ -880,7 +880,9 @@ where
                     break err;
                 }
             }
-            free &= probe_mark.take().is_none_or(|mark| shared.reads.get() == mark);
+            // The mark stays: a verdict queued while the next probe's ping was
+            // written is followed by that probe's, which needs it too.
+            free &= probe_mark.is_none_or(|mark| shared.reads.get() == mark);
             verdict(free);
             continue;
         }
@@ -1356,7 +1358,6 @@ mod tests {
     use tungstenite::protocol::Role;
 
     use super::*;
-    use crate::server::ReadCounted;
 
     #[test]
     fn formats_close_errors_like_gorilla() {
@@ -1438,8 +1439,8 @@ mod tests {
 
         /// A connection over this socket and its io loop, not running yet.
         async fn connect(&self) -> (WsConnection, impl Future<Output = ()> + Send + use<>) {
-            let reads = SocketReads::default();
-            let stream = GorillaFrames::new(ReadCounted::new(self.clone(), reads.clone()));
+            let (socket, reads) = SocketReads::counted(self.clone());
+            let stream = GorillaFrames::new(socket);
             let ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
             connect(ws, String::new(), reads)
         }
@@ -2287,6 +2288,37 @@ mod tests {
         until("the messages", || delivered().len() >= 2).await;
         assert_eq!(vec![Bytes::from_static(b"hello"), Bytes::from_static(b"next")], delivered());
         assert!(!conn.is_closed());
+    }
+
+    /// Deviation D-195: a verdict that waited behind a slow write while the
+    /// next probe's ping was written leaves that ping's mark for the next
+    /// verdict, which still finds the part of a frame read since its ping.
+    #[tokio::test]
+    async fn deviation_d195_each_verdict_counts_from_the_last_ping() {
+        let gate = Gate::default();
+        let (conn, _inbox) = writing_slowly(&gate).await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let verdict = |name: &'static str| {
+            let events = events.clone();
+            conn.probe_verdict(Box::new(move |free| events.lock().unwrap().push(format!("{name}:{free}"))));
+        };
+        verdict("v1");
+        let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = written.clone();
+        conn.write_probe(
+            Duration::from_secs(10),
+            Box::new(move || flag.store(true, std::sync::atomic::Ordering::SeqCst)),
+        )
+        .expect("queued");
+        gate.allow(usize::MAX);
+        until("the first verdict", || !seen(&events).is_empty()).await;
+        assert!(written.load(std::sync::atomic::Ordering::SeqCst), "the second ping went before it");
+
+        gate.client_sends_bytes(&client_frame(1, b"hello")[..4]);
+        until("the part read", || gate.wire().input.is_empty()).await;
+        verdict("v2");
+        until("the second verdict", || seen(&events).len() == 2).await;
+        assert_eq!(vec!["v1:true", "v2:false"], seen(&events));
     }
 
     /// A client that sends without pause does not hold its frames back: between two of

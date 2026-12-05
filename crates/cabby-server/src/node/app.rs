@@ -615,6 +615,7 @@ impl Node {
             log,
             config,
             metrics: metrics.unwrap_or_else(|| Arc::new(NoopMetrics)),
+            probe_checks: Arc::new(ProbeChecks::new(clock.clone())),
             clock,
             hub,
             broker: RwLock::new(Arc::new(UnsetBroker)),
@@ -633,7 +634,6 @@ impl Node {
             touches: Touches::new(touches_log),
             probing: Mutex::new(HashMap::new()),
             probe_attempts: AtomicU64::new(0),
-            probe_checks: Arc::default(),
         });
 
         if registered {
@@ -1410,6 +1410,21 @@ impl Node {
         }
     }
 
+    /// Waits before a restore that promised another server to wait for the
+    /// disconnect of a session it probed ([`Probe::hold`]) tries again;
+    /// `false` once the promise has run out (or there is none).
+    fn await_promise(&self, release: &ReleaseWait<'_>) -> bool {
+        let Some(Probing::Probe { probe, .. }) = &release.probing else { return false };
+        let Some(left) = probe.held_until().map(|until| until.saturating_duration_since(self.clock.now())) else {
+            return false;
+        };
+        if left.is_zero() {
+            return false;
+        }
+        cabby_core::utils::blocking::wait(|| std::thread::sleep(left.min(PROBE_POLL)));
+        true
+    }
+
     /// Probes the session `sid`, found connected to the server run `run`
     /// (D-195): this server pings it when it is connected here; otherwise
     /// (a broker that every server shares) the server it is connected to is
@@ -1471,9 +1486,7 @@ impl Node {
             Some((Some(probe), s)) => {
                 log_debug!(s.logger(), "probing the session for a restore on another server");
                 // Asked before the session is disconnected for it.
-                let (checks, check, asker, clock) =
-                    (self.probe_checks.clone(), request.clone(), broker.clone(), self.clock.clone());
-                probe.add_check(Box::new(move || checks.ask(&check, asker.as_ref(), clock.as_ref())));
+                probe.add_asker(request.clone(), &self.probe_checks, &broker);
                 let (broker, alive) = (broker.clone(), request.reply(ProbeAnswer::Alive));
                 probe.on_settled(Box::new(move |outcome| {
                     if outcome == ProbeState::Stays {
@@ -1569,10 +1582,13 @@ impl Node {
                 Err(why) => why,
             };
             let again = match &why {
-                Unrestored::Connected { run, ids } if !s.is_closed() => {
+                _ if s.is_closed() => false,
+                Unrestored::Connected { run, ids } => {
                     self.await_release(&mut release, broker.as_ref(), &prev_sid, run, ids)
                 }
-                _ => false,
+                // It promised another server to wait (D-195): it keeps trying
+                // until then.
+                _ => self.await_promise(&release),
             };
             if !again {
                 why.log(s, &prev_sid);

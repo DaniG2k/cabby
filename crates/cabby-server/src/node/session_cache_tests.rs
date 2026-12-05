@@ -1489,6 +1489,46 @@ fn a_session_connected_to_another_server_is_not_restored() {
     assert_eq!([1, 1], two.restore_counters());
 }
 
+/// The next disconnect decision on a probe of a session: held back until
+/// [`Decision::release`] (if asked to), and signalled once made.
+struct Decision {
+    held: Receiver<()>,
+    release: Sender<()>,
+    made: Receiver<()>,
+}
+
+impl Decision {
+    fn hook(client: &Client, hold: bool) -> Self {
+        let (held_tx, held) = channel();
+        let (release, released) = channel::<()>();
+        let (made_tx, made) = channel();
+        client.session.hook_probe_commit(
+            Box::new(move || {
+                if hold {
+                    held_tx.send(()).expect("the test waits");
+                    released.recv_timeout(WAIT).expect("the test releases the decision");
+                }
+            }),
+            Box::new(move || {
+                let _ = made_tx.send(());
+            }),
+        );
+        Self { held, release, made }
+    }
+
+    fn wait_held(&self) {
+        self.held.recv_timeout(WAIT).expect("the decision is on its way");
+    }
+
+    fn release(&self) {
+        self.release.send(()).expect("the decision waits");
+    }
+
+    fn wait_made(&self) {
+        self.made.recv_timeout(WAIT).expect("the decision was made");
+    }
+}
+
 const RESTORED_ALICE: &str = r#"{"type":"welcome","sid":"alice-2","restored":true,"restored_ids":["chat"]}"#;
 
 /// Pins D-195: a restore that finds the session connected to this server
@@ -1691,7 +1731,9 @@ fn deviation_d195_a_verdict_after_the_restore_gave_up_does_not_disconnect() {
     assert!(!is_restored(&restoring.join().expect("authenticated").1), "the restore gave up");
     assert_eq!(ProbeState::Stays, probe.state());
 
+    let decision = Decision::hook(&alice, false);
     alice.socket.release_verdicts();
+    decision.wait_made();
     assert!(!alice.session.is_closed());
     let again = alice.session.probe(PROBE_TIMEOUT, Duration::from_secs(60)).expect("a new probe");
     assert!(!Arc::ptr_eq(&probe, &again), "not held off");
@@ -1743,7 +1785,9 @@ fn deviation_d195_at_the_restores_deadline_the_first_to_settle_decides() {
             let first = restoring.join().expect("authenticated").1;
             assert_eq!(disconnection_message(UNAUTHORIZED_REASON, false), first, "a new session");
             assert_eq!(ProbeState::Stays, probe.state());
+            let decision = Decision::hook(&alice, false);
             alice.socket.release_verdicts();
+            decision.wait_made();
             assert!(!alice.session.is_closed());
         }
     }
@@ -1838,21 +1882,16 @@ fn deviation_d195_a_restore_that_says_it_waits_waits_for_the_disconnect() {
     let broker = RecordingBroker::with_sharing(true);
     let (one, two) = (rig_on(broker.clone()), rig_on(broker.clone()));
     let alice = alice_on_websocket(&one, "alice-1");
-    let (held, holding) = channel();
-    let (release, released) = channel::<()>();
-    alice.session.hold_probe_commit(Box::new(move || {
-        held.send(()).expect("the test waits");
-        released.recv_timeout(WAIT).expect("the test releases the disconnect");
-    }));
+    let decision = Decision::hook(&alice, true);
 
     let restoring = two.connect_later("alice-2", None, Some("alice-1"));
     test_support::wait_until("the probe's ping", || alice.pings() == 1);
     test_support::wait_until("the confirmation", || broker.published(PROBE_REPLY_COMMAND));
     one.clock.advance(PROBE_TIMEOUT);
-    holding.recv_timeout(WAIT).expect("the disconnect is on its way");
+    decision.wait_held();
     two.clock.advance(PROBE_TIMEOUT + PROBE_MARGIN - Duration::from_millis(1));
     broker.hold_commands(PROBE_WAITING_COMMAND);
-    release.send(()).expect("the disconnect waits");
+    decision.release();
     test_support::wait_until("the restore's answer", || broker.published(PROBE_WAITING_COMMAND));
 
     // Past its own deadline, the restore tries again rather than giving up.
@@ -1860,6 +1899,35 @@ fn deviation_d195_a_restore_that_says_it_waits_waits_for_the_disconnect() {
     // The second try from now began after the clock moved on.
     let tries = lock(&broker.takes).len();
     test_support::wait_until("another try", || lock(&broker.takes).len() > tries + 1);
+    assert!(!restoring.is_finished(), "the restore waits as it said");
+    broker.release_commands();
+    assert_eq!(RESTORED_ALICE, restoring.join().expect("restored").1);
+    assert!(alice.session.is_closed());
+}
+
+/// Pins D-195: a restore that said it waits keeps its word when its next
+/// try finds no entry (here the entry is gone for a moment; a broker that
+/// fails to read it is the same): it tries again until the time it promised,
+/// rather than give a new session, and takes the entry the disconnect writes.
+#[test]
+fn deviation_d195_a_restore_that_said_it_waits_keeps_trying_without_the_entry() {
+    let broker = RecordingBroker::with_sharing(true);
+    let (one, two) = (rig_on(broker.clone()), rig_on(broker.clone()));
+    let alice = alice_on_websocket(&one, "alice-1");
+    let decision = Decision::hook(&alice, true);
+
+    let restoring = two.connect_later("alice-2", None, Some("alice-1"));
+    test_support::wait_until("the probe's ping", || alice.pings() == 1);
+    test_support::wait_until("the confirmation", || broker.published(PROBE_REPLY_COMMAND));
+    one.clock.advance(PROBE_TIMEOUT);
+    decision.wait_held();
+    broker.hold_commands(PROBE_WAITING_COMMAND);
+    decision.release();
+    test_support::wait_until("the restore's answer", || broker.published(PROBE_WAITING_COMMAND));
+
+    assert!(broker.memory.take_session("alice-1", &mut |_| true).expect("taken").is_some(), "the entry goes");
+    let tries = lock(&broker.takes).len();
+    test_support::wait_until("tries without the entry", || lock(&broker.takes).len() > tries + 1);
     assert!(!restoring.is_finished(), "the restore waits as it said");
     broker.release_commands();
     assert_eq!(RESTORED_ALICE, restoring.join().expect("restored").1);
@@ -1874,23 +1942,19 @@ fn deviation_d195_a_restore_that_says_it_waits_waits_for_the_disconnect() {
 fn deviation_d195_a_disconnect_held_past_the_restores_deadline_does_not_close() {
     let rig = rig();
     let alice = alice_on_websocket(&rig, "alice-1");
-    let (held, holding) = channel();
-    let (release, released) = channel::<()>();
-    alice.session.hold_probe_commit(Box::new(move || {
-        held.send(()).expect("the test waits");
-        released.recv_timeout(WAIT).expect("the test releases the disconnect");
-    }));
+    let decision = Decision::hook(&alice, true);
 
     let restoring = rig.connect_later("mallory-1", Some("mallory"), Some("alice-1"));
     test_support::wait_until("the probe's ping", || alice.pings() == 1);
     let probe = alice.session.probe(PROBE_TIMEOUT, Duration::from_secs(60)).expect("the pending probe");
     rig.clock.advance(PROBE_TIMEOUT);
-    holding.recv_timeout(WAIT).expect("the disconnect is on its way");
+    decision.wait_held();
     rig.clock.advance(PROBE_MARGIN);
     assert!(!is_restored(&restoring.join().expect("authenticated").1), "the restore gave up");
     assert_eq!(ProbeState::Stays, probe.state());
 
-    release.send(()).expect("the disconnect waits");
+    decision.release();
+    decision.wait_made();
     assert!(!alice.session.is_closed());
 }
 
@@ -1911,7 +1975,9 @@ fn deviation_d195_a_restore_whose_client_left_does_not_disconnect() {
     client.session.close();
     authenticating.join().expect("the restore ends");
     assert_eq!(ProbeState::Stays, probe.state());
+    let decision = Decision::hook(&alice, false);
     rig.clock.advance(PROBE_TIMEOUT);
+    decision.wait_made();
     assert!(!alice.session.is_closed());
 }
 
@@ -1997,13 +2063,14 @@ fn deviation_d195_the_application_cannot_send_the_probe_commands() {
     let counter = |name| rig.metrics.counter(name).map_or(0, |c| c.value());
     let publications = counter(METRICS_PUBLICATIONS);
 
-    for cmd in [request.command(), request.reply(ProbeAnswer::Alive)] {
-        let payload = cabby_core::gojson::to_string(&cmd);
+    let commands = [request.command(), request.reply(ProbeAnswer::Alive), request.check(), request.waiting()];
+    for cmd in &commands {
+        let payload = cabby_core::gojson::to_string(cmd);
         rig.node.handle_broadcast(payload.as_bytes()).expect("handled");
         rig.node.handle_pub_sub(payload.as_bytes());
     }
     assert_eq!(0, alice.pings());
-    assert_eq!(4, counter(METRICS_UNKNOWN_BROADCAST), "counted as broadcasts that failed");
+    assert_eq!(2 * commands.len() as u64, counter(METRICS_UNKNOWN_BROADCAST), "counted as broadcasts that failed");
     assert_eq!(publications, counter(METRICS_PUBLICATIONS), "and only so");
 
     rig.node.execute_remote_command(&request.command());

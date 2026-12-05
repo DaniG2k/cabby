@@ -363,9 +363,9 @@ struct Timers {
     /// The last probe of the connection ([`Session::probe`]); none for a
     /// session never probed.
     probe: Option<Box<ProbeSlot>>,
-    /// Runs before a probe's disconnect is decided (tests: holds it back).
+    /// Run before and after the next probe's disconnect is decided (tests).
     #[cfg(test)]
-    probe_commit_hold: Option<Box<dyn FnOnce() + Send>>,
+    probe_commit_hooks: Option<ProbeCommitHooks>,
 }
 
 /// A probe of the session's connection, kept while it is pending and, once
@@ -1393,9 +1393,19 @@ impl Session {
     /// compared: the session goes only where it settles the probe as gone.
     fn commit_probe(self: &Arc<Self>, probe: &Arc<Probe>) {
         #[cfg(test)]
-        if let Some(hold) = lock(&self.timers).probe_commit_hold.take() {
-            hold();
+        let hooks = lock(&self.timers).probe_commit_hooks.take().map(|(before, after)| {
+            before();
+            after
+        });
+        self.decide_probe(probe);
+        #[cfg(test)]
+        if let Some(after) = hooks {
+            after();
         }
+    }
+
+    /// [`Session::commit_probe`]'s decision.
+    fn decide_probe(self: &Arc<Self>, probe: &Arc<Probe>) {
         if !probe.confirmed() {
             log_debug!(self.logger(), "no restore waits for the probe any more");
             settle_stays(Some(probe.clone()));
@@ -1422,10 +1432,11 @@ impl Session {
         settle_stays(stays);
     }
 
-    /// Holds the next probe's disconnect back until `hold` returns (tests).
+    /// Runs `before` (which may hold it back) and `after` around the next
+    /// probe's disconnect decision (tests).
     #[cfg(test)]
-    pub(super) fn hold_probe_commit(&self, hold: Box<dyn FnOnce() + Send>) {
-        lock(&self.timers).probe_commit_hold = Some(hold);
+    pub(super) fn hook_probe_commit(&self, before: Box<dyn FnOnce() + Send>, after: Box<dyn FnOnce() + Send>) {
+        lock(&self.timers).probe_commit_hooks = Some((before, after));
     }
 
     /// Answers a client ping (upstream `handleClientPing`).
@@ -2133,6 +2144,10 @@ impl Session {
         lock(&self.lifecycle).internal_state.as_ref().and_then(|m| m.get(key).cloned())
     }
 }
+
+/// What [`Session::hook_probe_commit`] runs.
+#[cfg(test)]
+type ProbeCommitHooks = (Box<dyn FnOnce() + Send>, Box<dyn FnOnce() + Send>);
 
 /// Settles a probe the session stays through (taken under the timers lock,
 /// settled outside it: its observers may publish an answer).

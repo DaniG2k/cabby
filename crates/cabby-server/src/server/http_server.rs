@@ -145,40 +145,39 @@ where
 }
 
 /// The bytes read from a connection's socket, below TLS (a partial TLS
-/// record counts), available as a request extension: whether anything came
-/// from the client since some point (D-195).
-#[derive(Debug, Clone, Default)]
-pub struct SocketReads(Arc<AtomicU64>);
+/// record counts): a request extension of WebSocket upgrades (requests with
+/// an `Upgrade` header), telling whether anything came from the client since
+/// some point (D-195). None for a request built elsewhere: it reads 0.
+#[derive(Clone, Default)]
+pub(crate) struct SocketReads(Option<Arc<ConnState>>);
 
 impl SocketReads {
-    pub fn get(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+    pub(crate) fn get(&self) -> u64 {
+        self.0.as_ref().map_or(0, |state| state.socket_reads.load(Ordering::Relaxed))
     }
 
-    /// Only the socket's reader counts, so a plain load and store do (no
-    /// locked read-modify-write); a reader on the same task sees each count.
-    fn add(&self, n: usize) {
-        self.0.store(self.get() + n as u64, Ordering::Relaxed);
+    /// `io` with its reads counted, and their count (tests).
+    #[cfg(test)]
+    pub(crate) fn counted<I>(io: I) -> (ReadCounted<I>, Self) {
+        let state = Arc::new(ConnState::default());
+        (ReadCounted { io, state: state.clone() }, Self(Some(state)))
     }
 }
 
-/// A socket whose reads are counted ([`SocketReads`]).
+/// A socket whose reads its connection's state counts ([`SocketReads`]).
 pub(crate) struct ReadCounted<I> {
     io: I,
-    reads: SocketReads,
-}
-
-impl<I> ReadCounted<I> {
-    pub(crate) fn new(io: I, reads: SocketReads) -> Self {
-        Self { io, reads }
-    }
+    state: Arc<ConnState>,
 }
 
 impl<I: AsyncRead + Unpin> AsyncRead for ReadCounted<I> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let read = Pin::new(&mut self.io).poll_read(cx, buf);
-        self.reads.add(buf.filled().len() - before);
+        // Only the socket's reader counts, so a plain load and store do (no
+        // locked read-modify-write); a reader on the same task sees each count.
+        let reads = &self.state.socket_reads;
+        reads.store(reads.load(Ordering::Relaxed) + (buf.filled().len() - before) as u64, Ordering::Relaxed);
         read
     }
 }
@@ -916,11 +915,11 @@ async fn accept_loop(
         let tls = tls.clone();
         tokio::spawn(async move {
             let info = ConnInfo { remote_addr: Some(peer), tls: tls.is_some() };
-            let reads = SocketReads::default();
-            let stream = ReadCounted::new(stream, reads.clone());
+            let state = Arc::new(ConnState::default());
+            let stream = ReadCounted { io: stream, state: state.clone() };
             match tls {
                 None => {
-                    serve_conn(Slotted { io: stream, _permit: permit }, info, reads, inner, active, idle_timeout).await;
+                    serve_conn(Slotted { io: stream, _permit: permit }, info, state, inner, active, idle_timeout).await;
                 }
                 // Boxed: the TLS handshake and the TLS connection's state are
                 // several times the size of a plain connection's, and the
@@ -930,7 +929,7 @@ async fn accept_loop(
                         match tokio::time::timeout(READ_HEADER_TIMEOUT, acceptor.accept(stream)).await {
                             Ok(Ok(stream)) => {
                                 let io = Slotted { io: stream, _permit: permit };
-                                serve_conn(io, info, reads, inner, active, idle_timeout).await;
+                                serve_conn(io, info, state, inner, active, idle_timeout).await;
                             }
                             Ok(Err(e)) => {
                                 log(
@@ -952,7 +951,7 @@ async fn accept_loop(
 async fn serve_conn<I>(
     io: I,
     info: ConnInfo,
-    reads: SocketReads,
+    state: Arc<ConnState>,
     inner: Arc<Inner>,
     _active: ActiveGuard,
     idle_timeout: Option<Duration>,
@@ -960,7 +959,6 @@ async fn serve_conn<I>(
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let shutdown = inner.shutdown.clone();
-    let state = Arc::new(ConnState::default());
     let abort = state.abort.clone();
     let io = HeaderTimeout::new(io, Arc::clone(&state), idle_timeout);
     let service = service_fn(move |mut req: Request| {
@@ -973,7 +971,9 @@ async fn serve_conn<I>(
         let large_head =
             state.head_bytes.swap(state.last_read.load(Ordering::Relaxed), Ordering::Relaxed) > LARGE_HEAD_BYTES;
         req.extensions_mut().insert(info);
-        req.extensions_mut().insert(reads.clone());
+        if req.headers().contains_key(http::header::UPGRADE) {
+            req.extensions_mut().insert(SocketReads(Some(state.clone())));
+        }
         let bodyless = hyper::body::Body::is_end_stream(req.body());
         // A body of unknown size (chunked), or one no larger than a large
         // head, is read in short reads too: a head that follows it is then
@@ -1087,6 +1087,8 @@ struct ConnState {
     reader: Mutex<Option<std::task::Waker>>,
     /// Cancelled to drop the connection (see [`AbortConnection`]).
     abort: CancellationToken,
+    /// Bytes read from the socket, below TLS ([`SocketReads`]).
+    socket_reads: AtomicU64,
 }
 
 impl Default for ConnState {
@@ -1100,6 +1102,7 @@ impl Default for ConnState {
             hide_eof: AtomicBool::new(false),
             reader: Mutex::new(None),
             abort: CancellationToken::new(),
+            socket_reads: AtomicU64::new(0),
         }
     }
 }

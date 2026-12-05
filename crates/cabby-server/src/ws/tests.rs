@@ -800,6 +800,32 @@ fn upgraded_sockets_take_vectored_writes() {
     }
 }
 
+/// The socket's read count (D-195) is handed to WebSocket upgrades only: a
+/// request without an `Upgrade` header gets no extension for it, so the
+/// extensions of ordinary requests stay as they were.
+#[test]
+fn only_upgrades_get_the_socket_read_count() {
+    let (tx, rx) = mpsc::channel();
+    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+    server.setup_handler("/probe", move |req: crate::server::Request| {
+        let reads = req.extensions().get::<crate::server::SocketReads>().map(crate::server::SocketReads::get);
+        tx.send((req.headers().contains_key(http::header::UPGRADE), reads, req.extensions().len())).unwrap();
+        std::future::ready(http::Response::new(crate::server::empty()))
+    });
+    let addr = start(&server);
+    let get = crate::server::tests::support::get(addr, "/probe");
+    assert_eq!(200, get.status);
+    let (upgrade, reads, plain_extensions) = rx.recv_timeout(IO_DEADLINE).unwrap();
+    assert!(!upgrade);
+    assert_eq!(None, reads, "no read count for an ordinary request");
+    assert_eq!(3, plain_extensions, "the connection's info, its close and abort signals only");
+    request(addr, &format!("GET /probe HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket"), b"");
+    let (upgrade, reads, _) = rx.recv_timeout(IO_DEADLINE).unwrap();
+    assert!(upgrade);
+    assert!(reads.is_some_and(|reads| reads > 0), "the request's bytes were read: {reads:?}");
+    server.shutdown();
+}
+
 /// The server's next frame (`None` at the end of the stream), which must be
 /// complete, final, unmasked and have the shortest length encoding.
 fn read_server_frame(stream: &mut impl Read) -> Option<(u8, Vec<u8>)> {
