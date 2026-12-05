@@ -28255,8 +28255,8 @@
       "links": [
         "ef995afb:broker/nats_test.go#TestNATSBroker_Sessions"
       ],
-      "reference_status": "unverified",
-      "rust_status": "pending"
+      "reference_status": "not_observable",
+      "rust_status": "pass"
     },
     {
       "rust_case": "broker::redis_test::a_failover_rotates_the_stream_epoch",
@@ -28282,8 +28282,8 @@
       "links": [
         "ef995afb:broker/nats_test.go#TestNATSBroker_Sessions"
       ],
-      "reference_status": "unverified",
-      "rust_status": "pending"
+      "reference_status": "not_observable",
+      "rust_status": "pass"
     },
     {
       "rust_case": "broker::redis_test::a_lost_stream_state_gets_a_new_epoch",
