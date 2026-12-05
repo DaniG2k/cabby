@@ -665,8 +665,8 @@ count toward its cap. Each operation costs one token:
 | Operation | Costs |
 |---|---|
 | `subscribe` (`pusher:subscribe`): each one, also each command of an SSE batch; a history request in it costs nothing more | a command token |
-| `message`, `history`, `presence`, `join`, and a command the server does not know | a command token |
-| `unsubscribe` (`pusher:unsubscribe`), `leave` | a command token when there is one: they are never refused |
+| `message`, `history`, `presence`, `join`, a command the server does not know; `unsubscribe` of a subscription the connection does not hold, `leave` with no presence its client joined | a command token |
+| `unsubscribe` (`pusher:unsubscribe`) of a subscription the connection holds, `leave` of a presence its client joined over this connection | a command token when there is one: they free what the connection holds, and are never refused |
 | `whisper`, a Pusher `client-*` event | a whisper token |
 | `ping`, `pong`, `pusher:ping`, `pusher:pong`, `pusher:signin` | nothing |
 

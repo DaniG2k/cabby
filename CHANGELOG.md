@@ -44,7 +44,7 @@ Differences from the AnyCable Go server are listed by ID in
 
 - Per-connection limits, all off by default: `--max_subscriptions_per_session` caps the
   subscriptions a connection holds; `--client_command_rate` and `--client_command_burst` limit its
-  commands (subscribe, perform, history, presence, join and unknown commands; unsubscribe and leave
+  commands (one token each; an unsubscribe of a subscription held and a leave of a presence joined
   take a token when there is one and are never refused), and `--whisper_rate` and
   `--whisper_burst` its whispers and Pusher client events, with token buckets of one token per
   operation. Each has a `CABBY_*` variable only and an `[app]` key. The limits apply to Action

@@ -113,8 +113,11 @@ impl Served {
             secret: "s".into(),
             ..pusher::Config::new()
         };
-        let streams =
-            Arc::new(StreamsController::for_config(&streams::Config { public: true, ..streams::Config::new() }));
+        let streams = Arc::new(StreamsController::for_config(&streams::Config {
+            public: true,
+            presence: true,
+            ..streams::Config::new()
+        }));
         let mut router =
             RouterController::new(Auth::transmitting(Some(Status::Success), vec![r#"{"type":"welcome"}"#.into()]));
         router
@@ -557,29 +560,50 @@ fn deviation_d200_an_sse_batch_that_overruns() {
     assert_counted(&served.metrics, Some(DisconnectReason::RateLimited));
 }
 
-/// Pins D-200: unsubscribe and leave take a command token when there is
-/// one, and are never refused: a client out of tokens still gives its
-/// subscriptions up, and no number of them disconnects it.
+/// Pins D-200: an unsubscribe of a subscription the session holds, and a
+/// leave of a presence its client joined, free what the session holds: they
+/// take a command token when there is one, and are never refused. Out of
+/// tokens, a client still gives them up.
 #[test]
-fn deviation_d200_unsubscribe_and_leave_are_never_refused() {
-    let served = Served::new(Limits { max_subscriptions: None, commands: burst(1), whispers: None });
+fn deviation_d200_freeing_unsubscribe_and_leave_are_never_refused() {
+    let served = Served::new(Limits { max_subscriptions: None, commands: burst(2), whispers: None });
     let mut client = Client::connect(&served, Protocol::ActionCable);
     let s = stream("s");
-    assert_eq!("confirm_subscription", client.exchange(Some(&subscribe(&s)))[0]["type"]);
-    let session = served.session();
-    // Out of tokens, five leaves: refused, they would have disconnected it.
-    for _ in 0..5 {
-        client.exchange(Some(&json!({"command": "leave", "identifier": s})));
-    }
-    client.exchange(Some(&json!({"command": "unsubscribe", "identifier": s})));
-    assert_eq!(Vec::<String>::new(), session.subscriptions().channels(), "unsubscribed");
+    let on_s = |command: &str| json!({"command": command, "identifier": s, "presence": {"id": "u1", "info": "x"}});
+    // Whether `command` was refused (counted as failed, the others succeed).
+    let mut refused = |command: &str| {
+        let failed = served.failed_commands();
+        client.exchange(Some(&on_s(command)));
+        served.failed_commands() > failed
+    };
 
-    // Out of tokens: refused for want of one, not as a subscription held.
-    assert_eq!(vec![json!({"type": "reject_subscription", "identifier": s})], client.exchange(Some(&subscribe(&s))));
-    for _ in 0..5 {
-        client.exchange(Some(&json!({"command": "unsubscribe", "identifier": s})));
-    }
+    assert!(!refused("subscribe"));
+    assert!(!refused("join"));
+    // Out of tokens.
+    assert!(!refused("leave"), "the joined presence");
+    assert!(refused("leave"), "no presence joined");
+    assert!(!refused("unsubscribe"), "the subscription held");
+    assert_eq!(Vec::<String>::new(), served.session().subscriptions().channels(), "unsubscribed");
     assert_counted(&served.metrics, None);
+}
+
+/// Pins D-200: an unsubscribe of an identifier the session does not hold is
+/// charged as any command: `3 × burst` of them within 10 s disconnect the
+/// client with `rate_limited`.
+#[test]
+fn deviation_d200_unsubscribes_of_nothing_held_overrun() {
+    let served = Served::new(Limits { max_subscriptions: None, commands: burst(1), whispers: None });
+    let mut client = Client::connect(&served, Protocol::ActionCable);
+    let unknown = json!({"command": "unsubscribe", "identifier": stream("t")});
+    client.exchange(Some(&subscribe(&stream("s"))));
+    for _ in 0..2 {
+        client.exchange(Some(&unknown));
+    }
+    assert_eq!(2, served.failed_commands());
+    let disconnect = client.overrun(&unknown);
+    assert_eq!(json!({"type": "disconnect", "reason": "rate_limited", "reconnect": true}), disconnect);
+    served.no_sessions();
+    assert_counted(&served.metrics, Some(DisconnectReason::RateLimited));
 }
 
 /// Pins D-200: an Action Cable client's `3 × burst`-th refused whisper within
@@ -602,7 +626,8 @@ fn deviation_d200_whispers_that_overrun() {
 }
 
 /// Pins D-200 on the node's clock: a token comes back after its interval,
-/// and only `3 × burst` refusals within 10 s of the first disconnect.
+/// and only `3 × burst` refusals within 10 s of the first disconnect: the
+/// last one 9 s after the first does.
 #[test]
 fn deviation_d200_refill_and_the_window_on_the_node_clock() {
     const INTERVAL: Duration = Duration::from_secs(60);
@@ -626,6 +651,7 @@ fn deviation_d200_refill_and_the_window_on_the_node_clock() {
     assert!(refused(&mut client), "a new window: 1");
     assert!(refused(&mut client), "2");
     assert_counted(&served.metrics, None);
+    clock.advance(node::OVERRUN_WINDOW - Duration::from_secs(1));
     let disconnect = client.overrun(&history);
     assert_eq!("rate_limited", disconnect["reason"]);
     assert_counted(&served.metrics, Some(DisconnectReason::RateLimited));

@@ -1879,12 +1879,31 @@ impl Node {
         true
     }
 
-    /// Takes a token of `bucket` from the session if it has one, refusing
-    /// nothing: for the commands that give something up.
-    fn take_token(&self, s: &Session, bucket: Bucket) {
-        if let Some(rate) = self.limits.rate(bucket) {
-            s.limits().take(bucket, rate, self.clock.now());
+    /// [`Node::refuses`] for a command that frees what the session holds
+    /// when `frees`: it then takes a command token if there is one, and is
+    /// never refused.
+    fn refuses_unless_freeing(&self, s: &Arc<Session>, frees: bool, msg: &Message) -> bool {
+        if !frees {
+            return self.refuses(s, Bucket::Command, msg);
         }
+        if let Some(rate) = self.limits.commands {
+            s.limits().take(Bucket::Command, rate, self.clock.now());
+        }
+        false
+    }
+
+    /// Notes that the client joined the presence of the subscription `id`,
+    /// when commands are limited.
+    fn note_join(&self, s: &Session, id: &str) {
+        if self.limits.commands.is_some() {
+            s.limits().join(id);
+        }
+    }
+
+    /// Notes that the presence of the subscription `id` ends: whether the
+    /// client had joined it, when commands are limited.
+    fn note_leave(&self, s: &Session, id: &str) -> bool {
+        self.limits.commands.is_some() && s.limits().leave(id)
     }
 
     /// [`Node::subscribe`] with no per-connection limit: for Durable Streams
@@ -2051,11 +2070,15 @@ impl Node {
     }
 
     pub fn unsubscribe(&self, s: &Arc<Session>, msg: &Message) -> Result<Option<CommandResult>, NodeError> {
-        self.take_token(s, Bucket::Command);
         let id = &msg.identifier;
-        if !s.subscriptions().has_channel(id) {
+        let held = s.subscriptions().has_channel(id);
+        if self.refuses_unless_freeing(s, held, msg) {
+            return Ok(None);
+        }
+        if !held {
             return Err(NodeError(format!("unknown subscription: {}", filtered(id))));
         }
+        self.note_leave(s, id);
 
         let env = s.get_env();
         let Outcome { mut result, error } = with_close_context(s.close_context(), || {
@@ -2336,10 +2359,14 @@ impl Node {
         }
         check_subscribed(s, &msg.identifier)?;
         self.handle_presence_reply(s, &msg.identifier, PRESENCE_JOIN_TYPE, msg.presence.as_ref(), PresenceBy::Client)
+            .inspect(|()| self.note_join(s, &msg.identifier))
     }
 
     pub fn presence_leave(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
-        self.take_token(s, Bucket::Command);
+        let joined = self.note_leave(s, &msg.identifier);
+        if self.refuses_unless_freeing(s, joined, msg) {
+            return Ok(());
+        }
         check_subscribed(s, &msg.identifier)?;
         self.handle_presence_reply(s, &msg.identifier, PRESENCE_LEAVE_TYPE, msg.presence.as_ref(), PresenceBy::Client)
     }

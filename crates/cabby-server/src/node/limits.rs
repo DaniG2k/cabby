@@ -7,6 +7,7 @@
 //! charges. A client refused `3 × burst` times within
 //! [`OVERRUN_WINDOW`] of its first refusal is disconnected.
 
+use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -52,7 +53,7 @@ impl Rate {
 pub struct Limits {
     /// The most subscriptions a session holds.
     pub max_subscriptions: Option<usize>,
-    /// Client commands (unsubscribe and leave take a token only when there is one).
+    /// Client commands (one that frees what the session holds takes a token only when there is one).
     pub commands: Option<Rate>,
     /// Whispers (Pusher client events).
     pub whispers: Option<Rate>,
@@ -71,23 +72,25 @@ impl Limits {
     /// What the node settings leave without a limit though they look set:
     /// one start-up warning each.
     pub fn warnings(c: &Config) -> Vec<String> {
-        let settings = [
-            ("max_subscriptions_per_session", c.max_subscriptions_per_session),
-            ("client_command_rate", c.client_command_rate),
-            ("client_command_burst", c.client_command_burst),
-            ("whisper_rate", c.whisper_rate),
-            ("whisper_burst", c.whisper_burst),
-        ];
-        let mut warnings: Vec<String> = settings
-            .iter()
-            .filter(|(_, v)| *v < 0)
-            .map(|(key, v)| format!("{key} is {v}: a negative value is no limit"))
-            .collect();
-        for [(rate_key, rate), (burst_key, burst)] in [[settings[1], settings[2]], [settings[3], settings[4]]] {
-            if rate > MAX_RATE {
+        let mut warnings = Vec::new();
+        let negative = |key: &str, v: i64| format!("{key} is {v}: a negative value is no limit");
+        if c.max_subscriptions_per_session < 0 {
+            warnings.push(negative("max_subscriptions_per_session", c.max_subscriptions_per_session));
+        }
+        for (rate_key, rate, burst_key, burst) in [
+            ("client_command_rate", c.client_command_rate, "client_command_burst", c.client_command_burst),
+            ("whisper_rate", c.whisper_rate, "whisper_burst", c.whisper_burst),
+        ] {
+            if rate < 0 {
+                warnings.push(negative(rate_key, rate));
+            } else if rate > MAX_RATE {
                 warnings.push(format!("{rate_key} is {rate}: a rate over {MAX_RATE} a second is no limit"));
-            } else if burst > 0 && rate <= 0 {
-                warnings.push(format!("{burst_key} is {burst}, but {rate_key} is not set: no limit"));
+            }
+            let limited = rate > 0 && rate <= MAX_RATE;
+            if burst < 0 && limited {
+                warnings.push(format!("{burst_key} is {burst}: a negative burst is the rate, {rate}"));
+            } else if burst != 0 && !limited {
+                warnings.push(format!("{burst_key} is {burst}, but {rate_key} is no limit: no limit"));
             }
         }
         warnings
@@ -157,10 +160,12 @@ impl BucketState {
     }
 }
 
-/// A session's token buckets, made at its first charge.
+/// A session's token buckets, made at its first charge, and the presences
+/// its client joined (a leave of one is never refused).
 #[derive(Debug, Default)]
 pub(crate) struct SessionLimits {
     buckets: Mutex<[BucketState; 2]>,
+    joined: Mutex<HashSet<String>>,
 }
 
 impl SessionLimits {
@@ -172,6 +177,17 @@ impl SessionLimits {
     /// Takes a token of `bucket` if it has one; no refusal is counted.
     pub(crate) fn take(&self, bucket: Bucket, rate: Rate, now: Instant) {
         self.with(bucket, |b| b.take(rate, now));
+    }
+
+    /// The client joined the presence of the subscription `id`.
+    pub(crate) fn join(&self, id: &str) {
+        self.joined.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_owned());
+    }
+
+    /// The presence of the subscription `id` ends; whether the client had
+    /// joined it.
+    pub(crate) fn leave(&self, id: &str) -> bool {
+        self.joined.lock().unwrap_or_else(PoisonError::into_inner).remove(id)
     }
 
     fn with<T>(&self, bucket: Bucket, f: impl FnOnce(&mut BucketState) -> T) -> T {
@@ -260,6 +276,12 @@ mod tests {
     }
 
     #[test]
+    fn the_window_is_ten_seconds() {
+        assert_eq!(Duration::from_secs(10), OVERRUN_WINDOW);
+        assert_eq!(3, OVERRUNS_PER_BURST);
+    }
+
+    #[test]
     fn three_times_burst_refusals_within_the_window_are_an_overrun() {
         let (mut b, now) = (BucketState::default(), Instant::now());
         let r = Rate { interval: Duration::from_secs(3600), burst: 2 };
@@ -325,11 +347,18 @@ mod tests {
         assert_eq!(
             vec![
                 "max_subscriptions_per_session is -1: a negative value is no limit".to_owned(),
-                "whisper_rate is -2: a negative value is no limit".to_owned(),
                 "client_command_rate is 1000000001: a rate over 1000000000 a second is no limit".to_owned(),
-                "whisper_burst is 5, but whisper_rate is not set: no limit".to_owned(),
+                "whisper_rate is -2: a negative value is no limit".to_owned(),
+                "whisper_burst is 5, but whisper_rate is no limit: no limit".to_owned(),
             ],
             Limits::warnings(&c)
         );
+        // A negative burst with a rate set is the rate.
+        let c = Config { client_command_rate: 20, client_command_burst: -3, ..Config::new() };
+        assert_eq!(
+            vec!["client_command_burst is -3: a negative burst is the rate, 20".to_owned()],
+            Limits::warnings(&c)
+        );
+        assert_eq!(Some(Rate { interval: Duration::from_millis(50), burst: 20 }), Limits::from_config(&c).commands);
     }
 }
