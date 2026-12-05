@@ -672,7 +672,7 @@ fn with_env(f: Flag, env: &[&str]) -> Flag {
 
 /// A Cabby-only flag: its `CABBY_<NAME>` variable only, no `ANYCABLE_*` alias.
 fn cabby_only(f: Flag) -> Flag {
-    let env = format!("CABBY_{}", f.name.to_uppercase());
+    let env = flags::env_var_name(&f.name);
     with_env(f, &[env.as_str()])
 }
 
