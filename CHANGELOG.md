@@ -37,10 +37,22 @@ Differences from the AnyCable Go server are listed by ID in
   reason: `origin`, `max_conn`, `auth_failed`, `too_slow`, `no_pong`, `invalid_frame`,
   `rate_limited`, `server_restart` or `remote`. All nine series exist from start-up, at 0, and no
   other appears; a connection counts once, for the first reason, and one the client closes or that
-  is lost does not count. `max_conn` and `rate_limited` have no source yet. StatsD sends the reason
+  is lost does not count. `max_conn` has no source yet. StatsD sends the reason
   as a tag after the default tags, or, without `--metrics_tags`, as the metric
   `disconnects_total.<reason>`; the metrics log line names each series the same way (D-199,
   [`docs/configuration.md`](docs/configuration.md#disconnect-metrics)).
+
+- Per-connection limits, all off by default: `--max_subscriptions_per_session` caps the
+  subscriptions a connection holds; `--client_command_rate` and `--client_command_burst` limit its
+  commands (subscribe, unsubscribe, perform, history, presence, join, leave), and `--whisper_rate`
+  and `--whisper_burst` its whispers and Pusher client events, with token buckets of one token per
+  operation. Each has a `CABBY_*` variable only and an `[app]` key. A refused subscription gets
+  `reject_subscription`, or `pusher:subscription_error` with status 429; an SSE request is answered
+  `429` only when all its subscriptions are refused, a Durable Streams read `429`. Other refused
+  commands get nothing and count in `failed_client_msg_total`; a refused Pusher client event gets
+  `pusher:error` 4301. `3 × burst` refusals within 10 s disconnect the client with `rate_limited`,
+  free to reconnect, counted in `disconnects_total{reason="rate_limited"}` (D-200,
+  [`docs/configuration.md`](docs/configuration.md#per-connection-limits)).
 
 ### Changed
 

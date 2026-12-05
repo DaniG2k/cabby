@@ -44,6 +44,22 @@ pub struct Config {
     /// the subscriptions that take whispers on the stream. Off: a whisper
     /// travels as the `whisper` command, which Cabby 0.5 servers ignore.
     pub whisper_compat_0_5: bool,
+    /// `max_subscriptions_per_session` (Cabby only, D-200): the most
+    /// subscriptions a session holds; 0 is no limit.
+    pub max_subscriptions_per_session: i64,
+    /// `client_command_rate` (Cabby only, D-200): the commands a client may
+    /// send per second (subscribe, unsubscribe, perform, history, presence,
+    /// join, leave); 0 is no limit.
+    pub client_command_rate: i64,
+    /// `client_command_burst` (Cabby only, D-200): the commands a client may
+    /// send at once; 0 is `client_command_rate`.
+    pub client_command_burst: i64,
+    /// `whisper_rate` (Cabby only, D-200): the whispers (Pusher client
+    /// events) a client may send per second; 0 is no limit.
+    pub whisper_rate: i64,
+    /// `whisper_burst` (Cabby only, D-200): the whispers a client may send at
+    /// once; 0 is `whisper_rate`.
+    pub whisper_burst: i64,
 }
 
 cabby_core::toml_section!(Config, "node.Config" {
@@ -58,6 +74,11 @@ cabby_core::toml_section!(Config, "node.Config" {
     "shutdown_timeout" => shutdown_timeout,
     "shutdown_delay" => shutdown_delay,
     "whisper_compat_0_5" => whisper_compat_0_5,
+    "max_subscriptions_per_session" => max_subscriptions_per_session,
+    "client_command_rate" => client_command_rate,
+    "client_command_burst" => client_command_burst,
+    "whisper_rate" => whisper_rate,
+    "whisper_burst" => whisper_burst,
 });
 
 impl Config {
@@ -114,6 +135,25 @@ impl Config {
         } else {
             "# whisper_compat_0_5 = true\n"
         });
+        for (comment, key, value, example) in [
+            (
+                "The most subscriptions a session holds; 0: no limit",
+                "max_subscriptions_per_session",
+                self.max_subscriptions_per_session,
+                100,
+            ),
+            ("Commands a client may send per second; 0: no limit", "client_command_rate", self.client_command_rate, 50),
+            ("Commands a client may send at once; 0: the rate", "client_command_burst", self.client_command_burst, 100),
+            ("Whispers a client may send per second; 0: no limit", "whisper_rate", self.whisper_rate, 10),
+            ("Whispers a client may send at once; 0: the rate", "whisper_burst", self.whisper_burst, 20),
+        ] {
+            out.push_str(&format!("# {comment} (Cabby only)\n"));
+            if value == 0 {
+                out.push_str(&format!("# {key} = {example}\n"));
+            } else {
+                out.push_str(&format!("{key} = {value}\n"));
+            }
+        }
         out.push('\n');
         out
     }

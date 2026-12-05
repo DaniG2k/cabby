@@ -835,9 +835,10 @@ mod tests {
         /// `[redis]` `sentinel_tls` setting (D-115), the `[metrics]`
         /// `namespace` setting (D-133), the `[server]`
         /// `request_id_as_session_id` (D-137) and `idle_timeout` settings, the
-        /// `[app]` `whisper_compat_0_5` setting, the `[redis_pubsub]`
-        /// `channel_prefix` setting and the `[pusher]` `public_channel_prefix`
-        /// setting (commented out), under Cabby's header
+        /// `[app]` `whisper_compat_0_5` setting and per-connection limits
+        /// (D-200), the `[redis_pubsub]` `channel_prefix` setting and the
+        /// `[pusher]` `public_channel_prefix` setting (commented out), under
+        /// Cabby's header
         /// (D-135), with `[redis]` `tls_verify` on (D-138) and no limit on NATS
         /// reconnect attempts (`-1`, D-151).
         #[test]
@@ -849,8 +850,9 @@ mod tests {
         /// Cabby 0.4.1 printed, plus the `[redis]` `sentinel_tls` setting
         /// (D-115), the `[metrics]` `namespace` setting (D-133), the
         /// `[server]` `request_id_as_session_id` (D-137) and `idle_timeout`
-        /// settings, the `[app]` `whisper_compat_0_5` setting, the
-        /// `[redis_pubsub]` `channel_prefix` setting and the `[pusher]`
+        /// settings, the `[app]` `whisper_compat_0_5` setting and
+        /// per-connection limits (D-200), the `[redis_pubsub]`
+        /// `channel_prefix` setting and the `[pusher]`
         /// `public_channel_prefix` setting (commented out), under
         /// Cabby's header (D-135), with `[redis]` `tls_verify` on (D-138) and no
         /// limit on NATS reconnect attempts (`-1`, D-151).
@@ -934,6 +936,35 @@ mod tests {
                 assert!(back.unknown_config_keys.is_empty(), "{:?}", back.unknown_config_keys);
                 assert_eq!(c.app, back.app);
             }
+        }
+
+        /// Pins D-200: the `[app]` per-connection limits print commented out
+        /// at 0 (off) and as set otherwise, and load back over a default
+        /// configuration.
+        #[test]
+        fn deviation_d200_limits_load_back() {
+            let mut c = Config::new();
+            let printed = c.to_toml();
+            assert!(printed.contains("\n# max_subscriptions_per_session = 100\n# Commands a client may send per second; 0: no limit (Cabby only)\n"), "{printed}");
+            c.app.max_subscriptions_per_session = 20;
+            c.app.client_command_rate = 50;
+            c.app.client_command_burst = 100;
+            c.app.whisper_rate = 5;
+            c.app.whisper_burst = 10;
+            let printed = c.to_toml();
+            for line in [
+                "\nmax_subscriptions_per_session = 20\n",
+                "\nclient_command_rate = 50\n",
+                "\nclient_command_burst = 100\n",
+                "\nwhisper_rate = 5\n",
+                "\nwhisper_burst = 10\n",
+            ] {
+                assert!(printed.contains(line), "{line}: {printed}");
+            }
+            let mut back = Config::new();
+            back.load_from_str(&printed).unwrap();
+            assert!(back.unknown_config_keys.is_empty(), "{:?}", back.unknown_config_keys);
+            assert_eq!(c.app, back.app);
         }
 
         /// `[pusher]` `public_channel_prefix` prints commented out when empty and

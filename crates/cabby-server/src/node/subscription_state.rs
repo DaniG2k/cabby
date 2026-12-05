@@ -40,6 +40,11 @@ impl SubscriptionState {
         self.lock().remove(id);
     }
 
+    /// How many channels there are.
+    pub fn channel_count(&self) -> usize {
+        self.lock().len()
+    }
+
     /// Channel identifiers in unspecified order.
     pub fn channels(&self) -> Vec<String> {
         self.lock().keys().cloned().collect()

@@ -43,7 +43,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
@@ -67,8 +67,8 @@ use super::probe::{Awaiting, PROBE_MARGIN, Probe, ProbeState};
 use super::{
     CLOSE_ABNORMAL_CLOSURE, CLOSE_GOING_AWAY, CLOSE_NORMAL_CLOSURE, Clock, DisconnectReason, METRICS_DATA_RECEIVED,
     METRICS_DATA_SENT, METRICS_DISCONNECTED_SLOW_CLIENTS, METRICS_FAILED_COMMAND_RECEIVED, METRICS_FAILED_SENT,
-    METRICS_RECEIVED_MSG, METRICS_SENT_MSG, METRICS_WRITE_TIMEOUT, Node, NodeError, SubscriptionState, SystemClock,
-    Timer,
+    METRICS_RECEIVED_MSG, METRICS_SENT_MSG, METRICS_WRITE_TIMEOUT, Node, NodeError, SessionLimits, SubscriptionState,
+    SystemClock, Timer,
 };
 use crate::metrics::{Counter, Instrumenter, NoopMetrics};
 
@@ -533,6 +533,9 @@ pub struct Session {
     /// Its cache touch waits in the node's queue ([`super::touches`]), which
     /// reads and writes the flag under the queue's lock.
     pub(super) touch_queued: AtomicBool,
+    /// Its token buckets (D-200), made at its first charge: none while the
+    /// node limits no rate.
+    limits: OnceLock<Box<SessionLimits>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -710,6 +713,7 @@ impl Session {
             pusher: AtomicBool::new(false),
             holds: LiveHolds::default(),
             touch_queued: AtomicBool::new(false),
+            limits: OnceLock::new(),
         });
         if nonblocking {
             let me = Arc::downgrade(&session);
@@ -1491,6 +1495,17 @@ impl Session {
     /// Whether the session's commands go through the Pusher executor.
     pub fn is_pusher(&self) -> bool {
         self.pusher.load(Ordering::Acquire)
+    }
+
+    /// The session's token buckets (D-200).
+    pub(crate) fn limits(&self) -> &SessionLimits {
+        self.limits.get_or_init(Box::default)
+    }
+
+    /// Whether the session has made its token buckets.
+    #[cfg(test)]
+    pub(crate) fn has_limits(&self) -> bool {
+        self.limits.get().is_some()
     }
 
     /// Overrides the ping interval (upstream unexported field `pingInterval`).

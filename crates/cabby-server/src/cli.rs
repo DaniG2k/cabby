@@ -8,6 +8,8 @@ use crate::config::Config;
 
 mod adapters;
 mod flags;
+#[cfg(test)]
+mod limits_tests;
 /// Go `strconv.Atoi`, `strconv.ParseBool`, and `strconv.ParseInt(s, 0, 64)`
 /// as the CLI parses integer settings.
 pub(crate) use flags::{atoi as go_atoi, parse_bool as go_parse_bool, parse_int as parse_go_int};

@@ -356,6 +356,16 @@ broadcast_gopool_size = 16
 shutdown_disconnect_gopool_size = 16
 # While upgrading from Cabby 0.5: also send whispers in the form Cabby 0.5 servers deliver (Cabby only)
 # whisper_compat_0_5 = true
+# The most subscriptions a session holds; 0: no limit (Cabby only)
+# max_subscriptions_per_session = 100
+# Commands a client may send per second; 0: no limit (Cabby only)
+# client_command_rate = 50
+# Commands a client may send at once; 0: the rate (Cabby only)
+# client_command_burst = 100
+# Whispers a client may send per second; 0: no limit (Cabby only)
+# whisper_rate = 10
+# Whispers a client may send at once; 0: the rate (Cabby only)
+# whisper_burst = 20
 
 # Disconnector configuration
 [disconnector]

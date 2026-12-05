@@ -74,6 +74,7 @@ means `false`.
 | `--metrics_namespace` | `CABBY_METRICS_NAMESPACE` only |
 | `--request_id_as_session_id` | `CABBY_REQUEST_ID_AS_SESSION_ID` only |
 | `--idle_timeout` | `CABBY_IDLE_TIMEOUT` only |
+| `--max_subscriptions_per_session`, `--client_command_*`, `--whisper_rate`, `--whisper_burst` | `CABBY_MAX_SUBSCRIPTIONS_PER_SESSION`, `CABBY_CLIENT_COMMAND_*`, `CABBY_WHISPER_RATE`, `CABBY_WHISPER_BURST` only |
 | `--pusher_public_channel_prefix` | `CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX` only |
 | `--postgres_url`, `--postgres_*` | `CABBY_POSTGRES_URL`, `CABBY_POSTGRES_*` only |
 
@@ -103,7 +104,9 @@ see [Sentinel and TLS](redis-broker.md#sentinel-and-tls)), and for `--metrics_na
 [Session ids](#session-ids)), for `--idle_timeout` (`CABBY_IDLE_TIMEOUT`, `idle_timeout` in
 `[server]`; see [Idle keep-alive connections](#idle-keep-alive-connections)), and for
 `--whisper_compat_0_5` (`CABBY_WHISPER_COMPAT_0_5`, `whisper_compat_0_5`
-in `[app]`; see [Whispers](#whispers)), and for `--pusher_public_channel_prefix`
+in `[app]`; see [Whispers](#whispers)), for the per-connection limits (`--max_subscriptions_per_session`,
+`--client_command_rate` and the others, keys in `[app]`; see
+[Per-connection limits](#per-connection-limits)), and for `--pusher_public_channel_prefix`
 (`CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX`, `public_channel_prefix` in `[pusher]`; see
 [Pusher public channels](#pusher-public-channels)).
 So do the `--postgres_*` settings of the PostgreSQL adapters (`CABBY_POSTGRES_URL` and
@@ -641,6 +644,46 @@ by it. It is a Cabby-only setting, with no `ANYCABLE_*` name.
   slots sooner when clients make a request and then go quiet, for example `--idle_timeout=30`
   when Cabby faces clients directly.
 
+### Per-connection limits
+
+Three Cabby-only limits apply to each client connection, on every transport (Action Cable over
+WebSocket, Pusher, SSE, Durable Streams). All are off by default (`0`); each reads only its
+`CABBY_*` variable, and takes a key under `[app]` in a configuration file (deviation D-200).
+
+| Flag | Variable | Limits |
+|---|---|---|
+| `--max_subscriptions_per_session` | `CABBY_MAX_SUBSCRIPTIONS_PER_SESSION` | the subscriptions a connection holds at once |
+| `--client_command_rate`, `--client_command_burst` | `CABBY_CLIENT_COMMAND_RATE`, `CABBY_CLIENT_COMMAND_BURST` | the commands a connection sends: per second, and at once |
+| `--whisper_rate`, `--whisper_burst` | `CABBY_WHISPER_RATE`, `CABBY_WHISPER_BURST` | the whispers and Pusher client events a connection sends: per second, and at once |
+
+The two rates are token buckets: a connection starts with `burst` tokens, gets `rate` tokens a
+second back, and keeps at most `burst`. A burst of `0` is the rate. Each operation costs one token:
+
+| Operation | Costs |
+|---|---|
+| `subscribe`: each one, also each command of an SSE batch and each Durable Streams live read; a history request in it costs nothing more | a command token |
+| `unsubscribe`, `message`, `history`, `presence`, `join`, `leave`; `pusher:subscribe`, `pusher:unsubscribe` | a command token |
+| `whisper`, a Pusher `client-*` event | a whisper token |
+| `ping`, `pong`, `pusher:ping`, `pusher:pong`, `pusher:signin` | nothing |
+
+What a client gets when a limit refuses an operation:
+
+- **Action Cable:** a subscription gets `reject_subscription`. Another command, a whisper included,
+  gets nothing and counts in `failed_client_msg_total`.
+- **Pusher:** a subscription gets `pusher:subscription_error` on its channel, with the data
+  `{"type":"LimitReached","error":"too many subscriptions","status":429}` (`"rate limited"` when
+  out of tokens). A client event gets `pusher:error` with code 4301, and an unsubscribe nothing;
+  both count in `failed_client_msg_total`.
+- **SSE:** a subscription gets `reject_subscription`, and the request goes on with its other
+  subscriptions. When every subscription of the request is refused, it is answered `429`.
+- **Durable Streams:** the read is answered `429`.
+
+A connection refused `3 × burst` times by one bucket within 10 s of its first refusal there is
+disconnected: it gets the disconnect message with reason `rate_limited` and `reconnect: true`
+(over Pusher, `pusher:error` with code 4200), and counts once in
+`disconnects_total{reason="rate_limited"}` ([Disconnect metrics](#disconnect-metrics)). An SSE
+request or a Durable Streams read has its own connection, so its buckets start full.
+
 ## Cabby's names for request and response headers
 
 Each name AnyCable uses on the wire has a Cabby name next to it. The AnyCable names work as before.
@@ -696,7 +739,7 @@ reason the server had; one the client closes, or that is lost, does not count.
 | `too_slow` | the client falls `--ws_max_pending_size` behind (it gets the `too_slow` disconnect message), or does not take a frame within the write timeout |
 | `no_pong` | the client stops answering pings (the extended Action Cable protocol's `--pong_timeout`) |
 | `invalid_frame` | the client sends a frame the WebSocket protocol does not allow: a protocol error, a message over `--max_message_size`, text that is not UTF-8 |
-| `rate_limited` | the client goes over its rate limit (no source yet) |
+| `rate_limited` | the client is refused `3 × burst` times within 10 s by one of its [per-connection limits](#per-connection-limits) (it gets the `rate_limited` disconnect message, free to reconnect) |
 | `server_restart` | the server shuts down: WebSocket and SSE clients get the `server_restart` disconnect message, Durable Streams responses end (`410` for a long-poll) |
 | `remote` | a remote disconnect names the session's identifiers |
 

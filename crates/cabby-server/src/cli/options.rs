@@ -67,7 +67,7 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 
 /// The last line of `--help` (D-061). Cabby-only settings (D-065) have no
 /// `ANYCABLE_*` name; a test checks that each one is named here.
-const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_WHISPER_COMPAT_0_5, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX and CABBY_POSTGRES_*.";
+const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX and CABBY_POSTGRES_*.";
 
 const SERVER: &str = "SERVER:";
 const SSL: &str = "SSL:";
@@ -95,6 +95,7 @@ const API: &str = "API:";
 const SQLITE: &str = "SQLITE:";
 const REDIS_BROKER: &str = "REDIS BROKER:";
 const POSTGRES: &str = "POSTGRES:";
+const LIMITS: &str = "CONNECTION LIMITS:";
 
 /// The configuration being built plus upstream's local flag destinations.
 #[derive(Default)]
@@ -728,6 +729,7 @@ fn definitions(c: &Config) -> Vec<Flag> {
     flags.extend(metrics_flags(c));
     flags.extend(ws_flags(c));
     flags.extend(ping_flags(c));
+    flags.extend(limits_flags(c));
     flags.extend(jwt_flags(c));
     flags.extend(signed_streams_flags(c));
     flags.extend(statsd_flags(c));
@@ -1497,6 +1499,50 @@ fn ping_flags(c: &Config) -> Vec<Flag> {
                 "Send native pings (e.g., WebSocket ping frames) along with application-level pings to keepalive clients using custom protocols",
                 |s, v| s.c.app.enable_native_ping = v,
             ),
+        ],
+    )
+}
+
+/// Per-connection limits (D-200), Cabby only: no `ANYCABLE_*` aliases.
+fn limits_flags(c: &Config) -> Vec<Flag> {
+    let a = &c.app;
+    let cabby_only = |f: Flag| {
+        let env = format!("CABBY_{}", f.name.to_uppercase());
+        with_env(f, &[env.as_str()])
+    };
+    with_defaults(
+        LIMITS,
+        vec![
+            cabby_only(int_flag(
+                "max_subscriptions_per_session",
+                a.max_subscriptions_per_session,
+                "The most subscriptions a client connection holds (0 – without limit) (Cabby only)",
+                |s, v| s.c.app.max_subscriptions_per_session = v,
+            )),
+            cabby_only(int_flag(
+                "client_command_rate",
+                a.client_command_rate,
+                "Commands a client connection may send per second: subscribe, unsubscribe, message, history, presence, join and leave (0 – without limit) (Cabby only)",
+                |s, v| s.c.app.client_command_rate = v,
+            )),
+            cabby_only(int_flag(
+                "client_command_burst",
+                a.client_command_burst,
+                "Commands a client connection may send at once (0 – the rate) (Cabby only)",
+                |s, v| s.c.app.client_command_burst = v,
+            )),
+            cabby_only(int_flag(
+                "whisper_rate",
+                a.whisper_rate,
+                "Whispers and Pusher client events a client connection may send per second (0 – without limit) (Cabby only)",
+                |s, v| s.c.app.whisper_rate = v,
+            )),
+            cabby_only(int_flag(
+                "whisper_burst",
+                a.whisper_burst,
+                "Whispers and Pusher client events a client connection may send at once (0 – the rate) (Cabby only)",
+                |s, v| s.c.app.whisper_burst = v,
+            )),
         ],
     )
 }
@@ -2648,6 +2694,44 @@ mod tests {
         );
     }
 
+    /// Pins D-200: the per-connection limits are Cabby-only (`CABBY_<NAME>`,
+    /// no `ANYCABLE_*` alias, `[app]` keys in a configuration file), off (0)
+    /// by default, and listed under `CONNECTION LIMITS:` in help.
+    #[test]
+    fn deviation_d200_limit_flags_and_cabby_env() {
+        type Field = fn(&crate::node::Config) -> i64;
+        let settings: [(&str, Field); 5] = [
+            ("max_subscriptions_per_session", |a| a.max_subscriptions_per_session),
+            ("client_command_rate", |a| a.client_command_rate),
+            ("client_command_burst", |a| a.client_command_burst),
+            ("whisper_rate", |a| a.whisper_rate),
+            ("whisper_burst", |a| a.whisper_burst),
+        ];
+        let (_, help) = run(&["--help"], &[]);
+        let limits = help.split("CONNECTION LIMITS:").nth(1).expect("the category").split("\n\n").nth(1).unwrap();
+        for (name, field) in settings {
+            let env = format!("CABBY_{}", name.to_uppercase());
+            let value = |res: Result<(Config, bool), CliError>| field(&res.unwrap().0.app);
+            assert_eq!(0, value(run(&[], &[]).0), "{name}");
+            assert_eq!(7, value(run(&[&format!("--{name}=7")], &[]).0), "{name}");
+            assert_eq!(9, value(run(&[], &[(&env, "9")]).0), "{name}");
+            assert_eq!(7, value(run(&[&format!("--{name}=7")], &[(&env, "9")]).0), "{name}: the command line wins");
+            let anycable = format!("ANYCABLE_{}", name.to_uppercase());
+            assert_eq!(0, value(run(&[], &[(&anycable, "9")]).0), "{name}: no ANYCABLE_* alias");
+
+            let file = config_file(&format!("d200-{name}"), &format!("[app]\n{name} = 5\n"));
+            assert_eq!(5, value(run_file(&file, &[], &[])), "{name}");
+            assert_eq!(7, value(run_file(&file, &[&format!("--{name}=7")], &[])), "{name}");
+            std::fs::remove_file(&file).unwrap();
+
+            assert!(
+                limits.lines().any(|l| l.trim_start().starts_with(&format!("--{name} value "))
+                    && l.ends_with(&format!("(Cabby only) (default: 0) [${env}]"))),
+                "{name}: {limits}"
+            );
+        }
+    }
+
     /// `--pusher_public_channel_prefix` is Cabby-only
     /// (`CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX`, no `ANYCABLE_*` alias, `[pusher]`
     /// `public_channel_prefix` in a configuration file) and empty by default.
@@ -2754,6 +2838,11 @@ mod tests {
             "CABBY_REDIS_PUBSUB_CHANNEL_PREFIX",
             "CABBY_REDIS_SENTINEL_TLS",
             "CABBY_METRICS_NAMESPACE",
+            "CABBY_MAX_SUBSCRIPTIONS_PER_SESSION",
+            "CABBY_CLIENT_COMMAND_RATE",
+            "CABBY_CLIENT_COMMAND_BURST",
+            "CABBY_WHISPER_RATE",
+            "CABBY_WHISPER_BURST",
             "CABBY_WHISPER_COMPAT_0_5",
             "CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX",
         ])

@@ -105,6 +105,8 @@ pub enum NodeOption {
     Id(String),
     /// The time source for sessions and the disconnect queue (default: [`SystemClock`]).
     Clock(Arc<dyn Clock>),
+    /// The per-connection limits (default: the config's, D-200).
+    Limits(Limits),
 }
 
 /// Authentication options (upstream `AuthOption` functions).
@@ -400,6 +402,39 @@ fn check_subscribed(s: &Session, id: &str) -> Result<(), NodeError> {
     if s.subscriptions().has_channel(id) { Ok(()) } else { Err(unknown_subscription(id)) }
 }
 
+/// Why a per-connection limit refused a client command (D-200).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// The command's token bucket was empty.
+    RateLimited,
+    /// The session holds `max_subscriptions_per_session` subscriptions.
+    TooManySubscriptions,
+}
+
+impl Refusal {
+    pub(crate) const fn text(self) -> &'static str {
+        match self {
+            Self::RateLimited => "rate limited",
+            Self::TooManySubscriptions => "too many subscriptions",
+        }
+    }
+}
+
+impl From<Refusal> for NodeError {
+    fn from(why: Refusal) -> Self {
+        NodeError(why.text().to_owned())
+    }
+}
+
+/// What [`Node::try_subscribe`] came to.
+#[allow(clippy::large_enum_variant)] // returned once per subscribe and matched at once, as the result it wraps
+pub(crate) enum Subscribe {
+    /// The node ran the subscribe: what [`Node::subscribe`] returns.
+    Ran(Result<Option<CommandResult>, NodeError>),
+    /// A per-connection limit refused it, and the client was told.
+    Refused,
+}
+
 /// Who asks for a presence change on a subscription.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PresenceBy {
@@ -582,6 +617,8 @@ pub struct Node {
     /// The questions to other servers' restores this server awaits answers
     /// to before it disconnects a session probed for them.
     probe_checks: Arc<ProbeChecks>,
+    /// The limits of each client connection (D-200).
+    limits: Limits,
 }
 
 /// What a session that may write its cache entry was authenticated with
@@ -604,12 +641,14 @@ impl Node {
         let mut controller: Arc<dyn Controller> = Arc::new(NullController);
         let mut metrics: Option<Arc<dyn Instrumenter>> = None;
         let mut clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let mut limits = Limits::from_config(&config);
         for opt in opts {
             match opt {
                 NodeOption::Controller(c) => controller = c,
                 NodeOption::Instrumenter(i) => metrics = Some(i),
                 NodeOption::Id(v) => id = v,
                 NodeOption::Clock(c) => clock = c,
+                NodeOption::Limits(l) => limits = l,
             }
         }
 
@@ -643,6 +682,7 @@ impl Node {
             touches: Touches::new(touches_log),
             probing: Mutex::new(HashMap::new()),
             probe_attempts: AtomicU64::new(0),
+            limits,
         });
 
         if registered {
@@ -1781,7 +1821,70 @@ impl Node {
         true
     }
 
+    /// Subscribes the session to the channel of `msg`, unless a
+    /// per-connection limit refuses it: the client then gets a rejection, and
+    /// the result is a failure.
     pub fn subscribe(&self, s: &Arc<Session>, msg: &Message) -> Result<Option<CommandResult>, NodeError> {
+        match self.try_subscribe(s, msg) {
+            Subscribe::Ran(res) => res,
+            Subscribe::Refused => {
+                Ok(Some(CommandResult { status: Status::Failure, disconnect_interest: -1, ..Default::default() }))
+            }
+        }
+    }
+
+    /// [`Node::subscribe`], telling a refusal of a per-connection limit apart.
+    pub(crate) fn try_subscribe(&self, s: &Arc<Session>, msg: &Message) -> Subscribe {
+        match self.admit_subscription(s, &msg.identifier) {
+            Ok(()) => Subscribe::Ran(self.run_subscribe(s, msg)),
+            Err(_) => Subscribe::Refused,
+        }
+    }
+
+    /// Charges a subscribe its command token and holds it to the subscription
+    /// cap (a subscription the session has is left to the subscribe to
+    /// refuse). The client gets the rejection of a refused one:
+    /// `reject_subscription`, or `pusher:subscription_error` with status 429.
+    fn admit_subscription(&self, s: &Arc<Session>, id: &str) -> Result<(), Refusal> {
+        let admitted = self.charge(s, Bucket::Command).and_then(|()| match self.limits.max_subscriptions {
+            Some(max) if s.subscriptions().channel_count() >= max && !s.subscriptions().has_channel(id) => {
+                Err(Refusal::TooManySubscriptions)
+            }
+            _ => Ok(()),
+        });
+        if let Err(why) = admitted {
+            log_debug!(s.logger(), "subscription refused",
+                "identifier" => filtered_identifier(id).log_value(), "reason" => why.text());
+            if s.is_pusher() {
+                s.send_frame(crate::pusher::refused_subscription_frame(id, why.text()));
+            } else {
+                s.send_json_transmission(&rejection_message(id));
+            }
+        }
+        admitted
+    }
+
+    /// Charges the session a token of `bucket`, when the node limits its
+    /// rate: refused when the bucket is empty. A client refused
+    /// `3 × burst` times within [`OVERRUN_WINDOW`] is disconnected with
+    /// `rate_limited`, free to reconnect.
+    fn charge(&self, s: &Arc<Session>, bucket: Bucket) -> Result<(), Refusal> {
+        let Some(rate) = self.limits.rate(bucket) else {
+            return Ok(());
+        };
+        match s.limits().charge(bucket, rate, self.clock.now()) {
+            Charge::Taken => Ok(()),
+            Charge::Refused => Err(Refusal::RateLimited),
+            Charge::Overrun => {
+                log_debug!(s.logger(), "rate limits overrun, disconnecting");
+                s.note_disconnect_reason(DisconnectReason::RateLimited);
+                s.disconnect_with_message(&DisconnectMessage::new(RATE_LIMITED_REASON, true), RATE_LIMITED_REASON);
+                Err(Refusal::RateLimited)
+            }
+        }
+    }
+
+    fn run_subscribe(&self, s: &Arc<Session>, msg: &Message) -> Result<Option<CommandResult>, NodeError> {
         let id = &msg.identifier;
         if s.subscriptions().has_channel(id) {
             return Err(NodeError(format!("already subscribed to {}", filtered(id))));
@@ -1850,7 +1953,7 @@ impl Node {
             self.commit_session(s);
 
             if (msg.history.since > 0 || !msg.history.streams.is_empty())
-                && let Err(e) = self.history(s, msg)
+                && let Err(e) = self.send_history(s, msg)
             {
                 log_warn!(s.logger(), "couldn't retrieve history",
                     "identifier" => filtered_identifier(id).log_value(), "error" => e.0);
@@ -1939,6 +2042,7 @@ impl Node {
     }
 
     pub fn unsubscribe(&self, s: &Arc<Session>, msg: &Message) -> Result<Option<CommandResult>, NodeError> {
+        self.charge(s, Bucket::Command)?;
         let id = &msg.identifier;
         if !s.subscriptions().has_channel(id) {
             return Err(NodeError(format!("unknown subscription: {}", filtered(id))));
@@ -2013,6 +2117,7 @@ impl Node {
     }
 
     pub fn perform(&self, s: &Arc<Session>, msg: &Message) -> Result<Option<CommandResult>, NodeError> {
+        self.charge(s, Bucket::Command)?;
         let id = &msg.identifier;
         check_subscribed(s, id)?;
 
@@ -2056,6 +2161,13 @@ impl Node {
     /// Sends the requested backlog followed by `confirm_history`, or
     /// `reject_history` on broker errors (upstream `History`).
     pub fn history(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
+        self.charge(s, Bucket::Command)?;
+        self.send_history(s, msg)
+    }
+
+    /// [`Node::history`] once charged; a subscribe's history request costs
+    /// nothing more.
+    fn send_history(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
         let id = &msg.identifier;
         let Some(streams) = s.subscriptions().streams_for(id) else {
             return Err(unknown_subscription(id));
@@ -2140,6 +2252,12 @@ impl Node {
     /// channel); with `whisper_compat_0_5`, it travels as the marked message,
     /// which Cabby 0.5 servers deliver to every subscriber of the stream.
     pub fn whisper(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
+        if let Err(why) = self.charge(s, Bucket::Whisper) {
+            if s.is_pusher() {
+                s.send_frame(crate::pusher::refused_client_event_frame(why.text()));
+            }
+            return Err(why.into());
+        }
         check_subscribed(s, &msg.identifier)?;
         let stream = s.channel_state_field(&msg.identifier, WHISPER_STREAM_STATE);
         if stream.is_empty() {
@@ -2170,6 +2288,7 @@ impl Node {
     }
 
     pub fn presence(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
+        self.charge(s, Bucket::Command)?;
         let id = &msg.identifier;
         check_subscribed(s, id)?;
 
@@ -2197,11 +2316,13 @@ impl Node {
     }
 
     pub fn presence_join(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
+        self.charge(s, Bucket::Command)?;
         check_subscribed(s, &msg.identifier)?;
         self.handle_presence_reply(s, &msg.identifier, PRESENCE_JOIN_TYPE, msg.presence.as_ref(), PresenceBy::Client)
     }
 
     pub fn presence_leave(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
+        self.charge(s, Bucket::Command)?;
         check_subscribed(s, &msg.identifier)?;
         self.handle_presence_reply(s, &msg.identifier, PRESENCE_LEAVE_TYPE, msg.presence.as_ref(), PresenceBy::Client)
     }

@@ -268,9 +268,16 @@ pub const ERROR_TYPE: &str = "pusher:error";
 pub const PING_PAYLOAD: &str = "{\"event\":\"pusher:ping\",\"data\":{}}";
 pub const PONG_PAYLOAD: &str = "{\"event\":\"pusher:pong\"}";
 
-/// Error codes: 4009 (no reconnect), 4200 (reconnect).
+/// Error codes: 4009 (no reconnect), 4200 (reconnect), 4301 (a client event
+/// refused by its rate limit).
 pub const ERROR_UNAUTHORIZED: i64 = 4009;
 pub const ERROR_GENERIC: i64 = 4200;
+pub const ERROR_CLIENT_EVENT_RATE_LIMITED: i64 = 4301;
+
+/// The event a subscription refused by a per-connection limit gets (D-200).
+pub const SUBSCRIPTION_LIMIT_ERROR_TYPE: &str = "pusher:subscription_error";
+/// The HTTP-like status of [`SUBSCRIPTION_LIMIT_ERROR_TYPE`].
+pub const SUBSCRIPTION_LIMIT_STATUS: u16 = 429;
 
 /// Payload of `pusher:subscribe` / `pusher:unsubscribe` (upstream `PusherSubscriptionData`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -339,6 +346,15 @@ struct PusherErrorData<'a> {
     code: i64,
 }
 
+/// The data of a `pusher:subscription_error` (D-200).
+#[derive(Serialize)]
+struct PusherSubscriptionErrorData<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    error: &'a str,
+    status: u16,
+}
+
 /// Upstream `PusherConnectionData`.
 #[derive(Serialize)]
 struct PusherConnectionData<'a> {
@@ -360,6 +376,20 @@ fn frame<D: Serialize>(event: &str, data: Option<D>, channel: &str) -> SentFrame
 
 fn error_frame(message: &str, code: i64) -> SentFrame {
     frame(ERROR_TYPE, Some(PusherErrorData { message, code }), "")
+}
+
+/// What a Pusher client gets for a subscription a per-connection limit
+/// refused (D-200): `pusher:subscription_error` on its channel, with status 429.
+pub(crate) fn refused_subscription_frame(identifier: &str, error: &str) -> SentFrame {
+    let channel = identifier_to_channel(identifier).unwrap_or_default();
+    let data = PusherSubscriptionErrorData { kind: "LimitReached", error, status: SUBSCRIPTION_LIMIT_STATUS };
+    frame(SUBSCRIPTION_LIMIT_ERROR_TYPE, Some(gojson::to_string(&data)), &channel)
+}
+
+/// What a Pusher client gets for a client event its rate limit refused
+/// (D-200): `pusher:error` with code 4301.
+pub(crate) fn refused_client_event_frame(error: &str) -> SentFrame {
+    error_frame(error, ERROR_CLIENT_EVENT_RATE_LIMITED)
 }
 
 fn encode_error(msg: impl Into<String>) -> EncodeError {
@@ -1055,9 +1085,10 @@ impl NodeExecutor for Executor {
     }
 
     fn handle_command(&self, session: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
+        // Sessions served by this executor may use `$pusher`, and get Pusher
+        // answers when a per-connection limit refuses a command.
+        session.mark_pusher();
         if msg.command == "subscribe" {
-            // Sessions served by this executor may use `$pusher`.
-            session.mark_pusher();
             let mut subscribe =
                 Message { command: msg.command.clone(), identifier: msg.identifier.clone(), ..Default::default() };
 
