@@ -22,7 +22,10 @@ Differences from the AnyCable Go server are listed by ID in
   containers (a Redis freeze, a Postgres sever, a Sentinel failover, the RPC application down or
   answering 500s, clients that stop reading), with the limits that `cargo xtask stress limits`
   checks. Each fault window reports its losses during and after the fault, its recovery time,
-  server counters, RSS, tasks and backend connections, and passes or fails on its own
+  server counters, RSS, tasks and backend connections; RSS after the fault is judged against a
+  run without the fault, with the same binary, load and seed, made in the same invocation
+  (`RSS_CONTROL=0` skips it for quick runs). The exit code, `fault_result` and `fault_summary`
+  share one verdict for the whole run
   ([`docs/stress-testing.md`](docs/stress-testing.md#fault-scenarios)).
   `compat/scripts/services.sh start sentinel` also starts the Redis Sentinel set they use.
   Development tooling; the server is unchanged.

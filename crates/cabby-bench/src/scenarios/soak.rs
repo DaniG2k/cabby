@@ -508,27 +508,36 @@ impl Stats {
     /// not go as expected, a session the server closed (outside fault windows), a
     /// history subscription that did not recover everything, a client task that did
     /// not finish.
-    fn error_counters(&self) -> [&AtomicU64; 12] {
+    fn error_counters(&self) -> [(&'static str, &AtomicU64); 12] {
         [
-            &self.clients_unfinished,
-            &self.history_missing,
-            &self.history_failures,
-            &self.messages_missing,
-            &self.messages_duplicate,
-            &self.messages_misrouted,
-            &self.connect_errors,
-            &self.auth_unexpected_accepts,
-            &self.auth_unexpected_failures,
-            &self.subscription_failures,
-            &self.publications_failed,
-            &self.unexpected_disconnects,
+            ("clients_unfinished", &self.clients_unfinished),
+            ("history_missing", &self.history_missing),
+            ("history_failures", &self.history_failures),
+            ("messages_missing", &self.messages_missing),
+            ("messages_duplicate", &self.messages_duplicate),
+            ("messages_misrouted", &self.messages_misrouted),
+            ("connect_errors", &self.connect_errors),
+            ("auth_unexpected_accepts", &self.auth_unexpected_accepts),
+            ("auth_unexpected_failures", &self.auth_unexpected_failures),
+            ("subscription_failures", &self.subscription_failures),
+            ("publications_failed", &self.publications_failed),
+            ("unexpected_disconnects", &self.unexpected_disconnects),
         ]
     }
 
-    /// Whether the counters fail the run: an error counter is above 0, or, with a
-    /// publisher (`publishing`), there was no delivery to check at all.
-    fn failed(&self, publishing: bool) -> bool {
-        self.error_counters().into_iter().any(|c| get(c) > 0) || (publishing && get(&self.deliveries_expected) == 0)
+    /// Why the counters fail the run: each error counter above 0 and, with a
+    /// publisher (`publishing`), no delivery to check at all.
+    fn failures(&self, publishing: bool) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .error_counters()
+            .into_iter()
+            .filter(|(_, c)| get(c) > 0)
+            .map(|(k, c)| format!("{k}={}", get(c)))
+            .collect();
+        if publishing && get(&self.deliveries_expected) == 0 {
+            out.push("no delivery to check while broadcasting".into());
+        }
+        out
     }
 }
 
@@ -1930,19 +1939,35 @@ impl Summary {
         let ticks = get(&st.publish_ticks);
         let saturated = generator.starved() || get(&st.publish_late_ticks) * 100 > ticks;
         generator.write(&mut out, saturated);
-        let faults_failed = !shared.windows.is_empty() && write_faults(&mut out, shared, &m);
-        let failed = m.server_died || !m.drained || m.panics > 0 || st.failed(cfg.r > 0.0) || faults_failed;
+        // One verdict for the exit status and, with faults, `fault_result` and
+        // `fault_summary`.
+        let mut run_failures = st.failures(cfg.r > 0.0);
+        for (failed, why) in [
+            (m.server_died, "the server died".to_owned()),
+            (!m.drained, "the disconnect queue did not drain".to_owned()),
+            (m.panics > 0, format!("{} server panics", m.panics)),
+        ] {
+            if failed {
+                run_failures.push(why);
+            }
+        }
+        let failed = if shared.windows.is_empty() {
+            !run_failures.is_empty()
+        } else {
+            write_faults(&mut out, shared, &m, run_failures)
+        };
         Summary { text: out, failed }
     }
 }
 
 /// The `fault_<n>_*` lines of every window, then `fault_result` and
-/// `fault_summary`; whether the faults failed the run.
-fn write_faults(out: &mut String, shared: &Shared, m: &Measured) -> bool {
+/// `fault_summary`, which also count `run_failures` (what fails the run outside
+/// the windows); whether the run failed.
+fn write_faults(out: &mut String, shared: &Shared, m: &Measured, run_failures: Vec<String>) -> bool {
     let cfg = &shared.cfg;
     let mut kv = |k: &str, v: String| out.push_str(&format!("{k}={v}\n"));
     let opt = |v: Option<f64>| v.map_or_else(|| "nan".to_owned(), |v| format!("{v:.2}"));
-    let mut failures = Vec::new();
+    let mut failures = run_failures;
     let mut digest = Vec::new();
     // The median RSS over `post` of the first window of each fault.
     let mut first_of_kind: Vec<(String, Option<f64>)> = Vec::new();
@@ -2246,15 +2271,74 @@ mod tests {
     #[test]
     fn error_counters_fail_the_run() {
         let st = Stats::default();
-        assert!(!st.failed(false));
-        assert!(st.failed(true), "broadcasting with nothing to check");
+        assert!(st.failures(false).is_empty());
+        assert_eq!(vec!["no delivery to check while broadcasting"], st.failures(true));
         inc(&st.deliveries_expected);
-        assert!(!st.failed(true));
+        assert!(st.failures(true).is_empty());
         for i in 0..Stats::default().error_counters().len() {
             let st = Stats::default();
             inc(&st.deliveries_expected);
-            inc(st.error_counters()[i]);
-            assert!(st.failed(true), "error counter {i}");
+            let (name, counter) = st.error_counters()[i];
+            inc(counter);
+            assert_eq!(vec![format!("{name}=1")], st.failures(true));
+        }
+    }
+
+    /// One verdict: a history loss or a server panic after a window that passed
+    /// fails `fault_result`, `fault_summary` and the exit status alike.
+    #[test]
+    fn one_verdict_for_the_summary_and_the_exit_status() {
+        /// Spoils a run that would pass.
+        type Spoil<'a> = &'a dyn Fn(&Shared, &mut Measured);
+        let summary = |spoil: Spoil| {
+            let shared = one_fault();
+            let w = &shared.windows[0];
+            let at = |rpc_errors: u64| Snapshot {
+                resources: ProcessResources { rss_bytes: 100 << 20, ..Default::default() },
+                metrics: Some(Metrics::parse(&format!("anycable_go_rpc_error_total {rpc_errors}\n"))),
+                backend: None,
+            };
+            *lock(&w.pre) = Some(at(0));
+            *lock(&w.post) = Some(at(5));
+            *lock(&w.end_of_post) = Some(at(5));
+            lock(&w.post_rss).push(100.0);
+            inc(&shared.stats.deliveries_expected);
+            let mut m = Measured {
+                baseline: Sample::default(),
+                end: Sample::default(),
+                residual: Sample::default(),
+                drained: true,
+                drain_seconds: 0.0,
+                server_died: false,
+                interrupted: false,
+                panics: 0,
+                backend_connections: None,
+            };
+            spoil(&shared, &mut m);
+            let rpc = RpcServer::new(RpcServerConfig::default());
+            let generator = GeneratorReport {
+                threads: 1,
+                cpus: 1,
+                cpu_cores: 0.0,
+                lag_p99: Duration::ZERO,
+                lag_max: Duration::ZERO,
+            };
+            let s = Summary::build(&shared.cfg, &shared, &rpc, &[], m, generator);
+            rpc.close();
+            let field = |k: &str| {
+                s.text.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).map(|v| v.to_owned()).unwrap_or_default()
+            };
+            (s.failed, field("fault_result"), field("fault_summary"))
+        };
+        let (failed, result, digest) = summary(&|_, _| {});
+        assert_eq!((false, "pass"), (failed, result.as_str()), "{digest}");
+        assert!(digest.starts_with("PASS "), "{digest}");
+        let spoiled: [(&str, Spoil); 2] =
+            [("a history loss", &|s, _| inc(&s.stats.history_missing)), ("a server panic", &|_, m| m.panics = 1)];
+        for (what, spoil) in spoiled {
+            let (failed, result, digest) = summary(spoil);
+            assert_eq!((true, "fail"), (failed, result.as_str()), "{what}: {digest}");
+            assert!(digest.starts_with("FAIL "), "{what}: {digest}");
         }
     }
 }

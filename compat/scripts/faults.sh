@@ -13,14 +13,17 @@
 #   stop-reading       5% of the clients (extra ones) stop reading a fed stream for 60 s
 #
 # Usage: [DURATION=10m] [CLIENTS=500] [RATE=50] [SETTLE=30s] [HISTORY_SHARE=0.25]
-#        [CPUS=4] [MEMORY_MB=4096] [PIDS=4096] [RSS_CONTROL=0] [I_KNOW=0] [SOAK_ARGS="..."] \
+#        [CPUS=4] [MEMORY_MB=4096] [PIDS=4096] [RSS_CONTROL=1] [I_KNOW=0] [SOAK_ARGS="..."] \
 #        compat/scripts/faults.sh [scenario...]
 # The container limits follow `cargo xtask stress` (tools/xtask/src/stress/limits.rs): a limit may
 # be lowered, never removed, and raised above its maximum only with I_KNOW=1; the host kills a
-# container that outlives DURATION + 5 minutes (at most 30 minutes without I_KNOW=1). RSS_CONTROL=1
-# first runs the soak without a fault for each load shape (no backend, no backend with small TCP
-# buffers, redis, postgres, sentinel), with the same flags, and judges each scenario's RSS after
-# the fault against it (`--rss-control`).
+# container that outlives DURATION + 5 minutes (at most 30 minutes without I_KNOW=1). Before the
+# first scenario of each load shape (no backend, no backend with small TCP buffers, redis,
+# postgres, sentinel), the soak runs without a fault, with the same binary, flags and seed, in
+# this invocation (never reused from an earlier one), and each scenario's RSS after the fault is
+# judged against it (`--rss-control`); a scenario whose control run failed is skipped and fails.
+# RSS_CONTROL=0 leaves the control runs out, for quick runs: RSS is then judged against RSS when
+# the fault started.
 # Results go to OUT (default target/faults/<UTC time>): <scenario>.txt (the bench's summary),
 # <scenario>.stderr, <scenario>.csv, <scenario>.guard.json. Needs Docker (running; this script does
 # not start it); the binaries come from `cargo xtask stress build`, the services from
@@ -40,7 +43,7 @@ HISTORY_SHARE="${HISTORY_SHARE:-0.25}"
 CPUS="${CPUS:-4}"
 MEMORY_MB="${MEMORY_MB:-4096}"
 PIDS="${PIDS:-4096}"
-RSS_CONTROL="${RSS_CONTROL:-0}"
+RSS_CONTROL="${RSS_CONTROL:-1}"
 I_KNOW="${I_KNOW:-0}"
 EXTRA=(); read -r -a EXTRA <<<"${SOAK_ARGS:-}" || true
 
@@ -144,7 +147,7 @@ load() {
 }
 
 # run <name> <docker flags...> -- <soak flags...>: one soak in a bounded container, killed from
-# the host after LIMIT_TIMEOUT seconds.
+# the host after LIMIT_TIMEOUT seconds; sets CODE to its exit status.
 run() {
   local name="$1" docker_flags=() soak=()
   shift
@@ -153,7 +156,7 @@ run() {
   soak=("$@")
   NAME="cabby-faults-${name}-$$"
   echo "faults: ${name} (${DURATION})" >&2
-  local code=0
+  CODE=0
   docker run --rm --name "${NAME}" --init=false "${DOCKER_LIMITS[@]}" "${docker_flags[@]}" \
     -v "${BIN}:/faults/bin:ro" -v "${OUT}:/out" "${IMAGE}" \
     /faults/bin/cabby-bench guard "${GUARD_LIMITS[@]}" --out "/out/${name}.guard.json" -- \
@@ -170,22 +173,34 @@ run() {
     fi
     sleep 1
   done
-  wait "${pid}" || code=$?
+  wait "${pid}" || CODE=$?
   NAME=""
-  local summary
-  summary=$(sed -n 's/^fault_summary=//p' "${OUT}/${name}.txt")
-  [[ -n "${summary}" || "${name}" != control-* ]] || summary="control run (no fault)"
-  echo "${name}: exit ${code} ${summary:-(no fault summary: see ${OUT}/${name}.stderr)}"
-  ((code == 0)) || STATUS=1
+  local verdict
+  verdict=$(grep -E '^fault_(result|summary)=' "${OUT}/${name}.txt" | tr '\n' ' ' || true)
+  [[ -n "${verdict}" || "${name}" != control-* ]] || verdict="control run (no fault)"
+  echo "${name}: exit ${CODE} ${verdict:-(no fault verdict: see ${OUT}/${name}.stderr)}"
+  ((CODE == 0)) || STATUS=1
 }
 
 STATUS=0
+# Load shapes whose control run passed, and failed, in this invocation.
+CONTROLLED=" "
+UNCONTROLLED=" "
 for s in "${SCENARIOS[@]}"; do
   sh=$(shape "${s}")
   load "${sh}"
   CONTROL=(--rss-control "")
   if [[ "${RSS_CONTROL}" == 1 ]]; then
-    [[ -f "${OUT}/control-${sh}.csv" ]] || run "control-${sh}" "${NET[@]}" -- "${LOAD[@]}"
+    if [[ "${CONTROLLED}${UNCONTROLLED}" != *" ${sh} "* ]]; then
+      rm -f "${OUT}/control-${sh}.csv"
+      run "control-${sh}" "${NET[@]}" -- "${LOAD[@]}"
+      if ((CODE == 0)); then CONTROLLED+="${sh} "; else UNCONTROLLED+="${sh} "; fi
+    fi
+    if [[ "${UNCONTROLLED}" == *" ${sh} "* ]]; then
+      echo "${s}: skipped: its control run (control-${sh}) failed"
+      STATUS=1
+      continue
+    fi
     CONTROL=(--rss-control "/out/control-${sh}.csv")
   fi
   case "${s}" in

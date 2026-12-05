@@ -214,11 +214,14 @@ and `SOAK_ARGS` (more soak flags; not `-c`, `-r`, `-S` or `--duration`) change a
 to `target/faults/<UTC time>/` (`OUT`): `<scenario>.txt` (the summary), `.stderr`, `.csv`
 (samples) and `.guard.json`.
 
-`RSS_CONTROL=1` first runs the same soak without a fault, with the same flags and seed, once per
-load shape (no backend, no backend with the small TCP buffers of `stop-reading`, Redis, Postgres,
-the Sentinel set: `control-<shape>.*`), and passes its
-samples to each scenario of that shape as `--rss-control`. Without it, RSS after a fault is judged
-against RSS when the fault started.
+Before the first scenario of each load shape (no backend, no backend with the small TCP buffers
+of `stop-reading`, Redis, Postgres, the Sentinel set), the script runs the same soak without a
+fault, with the same binary, flags and seed (`control-<shape>.*`), and passes its samples to each
+scenario of that shape as `--rss-control`. The control runs belong to the invocation: they run
+again every time, also when `OUT` is reused, so a control never comes from another binary, load or
+seed. A scenario whose control run failed is skipped and fails the invocation. `RSS_CONTROL=0`
+leaves the control runs out for quick runs; RSS after a fault is then judged against RSS when the
+fault started.
 
 A 24-hour soak is a scenario with `I_KNOW=1 DURATION=24h`: only the host-side timeout rises, to
 the duration plus 5 minutes; the container's CPU, memory and pids limits and the guard's ceilings
@@ -289,11 +292,14 @@ when:
   during the window stayed under twice its `pre` value (`fault_<n>_p99_{pre,during,post}_ms`); with
   `--p99-floor-ms`, a p99 that doubled fails only when it also grew by that many milliseconds.
 
-The run passes (`fault_result=pass`, exit code 0; `fault_summary` is one line per run) when every
+`fault_result`, `fault_summary` and the exit code carry one verdict for the whole run, and
+`fault_failures` lists every reason, the windows' and the run's. The run passes
+(`fault_result=pass`, `fault_summary=PASS ...`, exit code 0) when every
 window passes, every history subscription got all its broadcasts (`history_missing=0`), no client
 task was still running 30 s after the load stopped (`clients_unfinished=0`), nothing went missing
 for regular subscriptions outside the windows (`messages_missing=0`), the server printed no panic
-(`server_panics=0`), and after the clients left its threads, descriptors, sockets and tasks are
+(`server_panics=0`), the server stayed up and its disconnect queue drained, and after the clients
+left its threads, descriptors, sockets and tasks are
 back to their baseline (2 each of slack; connections a backend pool opened under load are left out
 up to those it held when the first fault started plus 2, as the windows check those).
 
