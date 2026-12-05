@@ -93,24 +93,18 @@ impl ConnectionError {
         self.0.contains("timeout")
     }
 
-    /// Whether the client sent a frame the WebSocket protocol does not allow.
-    /// Transports report such frames with gorilla/websocket's texts,
+    /// Why the server ends a session whose connection failed so: a frame the
+    /// WebSocket protocol does not allow, or a write deadline missed. `None`
+    /// for a close (whatever its reason text) or a lost connection.
+    /// Transports report frames with gorilla/websocket's texts,
     /// `websocket: <what was wrong>` (a protocol error, `read limit exceeded`,
     /// `invalid UTF-8 in text frame`); closes read `websocket: close ...`.
-    pub fn is_invalid_frame(&self) -> bool {
-        self.0.starts_with("websocket: ") && !self.0.starts_with("websocket: close ")
-    }
-
-    /// Why the server ends a session whose connection failed so: a frame the
-    /// protocol does not allow, or a write deadline missed. `None` for a
-    /// close or a lost connection.
     pub fn disconnect_reason(&self) -> Option<DisconnectReason> {
-        if self.is_invalid_frame() {
-            Some(DisconnectReason::InvalidFrame)
-        } else if self.is_timeout() {
-            Some(DisconnectReason::TooSlow)
-        } else {
-            None
+        match self.0.strip_prefix("websocket: ") {
+            Some(rest) if rest.starts_with("close ") => None,
+            Some(_) => Some(DisconnectReason::InvalidFrame),
+            None if self.is_timeout() => Some(DisconnectReason::TooSlow),
+            None => None,
         }
     }
 }

@@ -277,6 +277,8 @@ fn connection_failures_with_a_reason() {
         ("websocket: close 1000 (normal)", None),
         ("websocket: close 1006 (abnormal closure): unexpected EOF", None),
         ("websocket: close 4000: custom", None),
+        ("websocket: close 4000: idle timeout", None),
+        ("websocket: close 1001 (going away): timeout", None),
         ("websocket: close sent", None),
         ("IO error: Connection reset by peer (os error 54)", None),
         ("broken pipe", None),
