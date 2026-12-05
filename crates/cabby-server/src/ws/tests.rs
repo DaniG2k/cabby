@@ -809,7 +809,10 @@ fn only_upgrades_get_the_socket_read_count() {
     let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
     server.setup_handler("/probe", move |req: crate::server::Request| {
         let reads = req.extensions().get::<crate::server::SocketReads>().map(crate::server::SocketReads::get);
-        tx.send((req.headers().contains_key(http::header::UPGRADE), reads, req.extensions().len())).unwrap();
+        // Not counting the test-only handle on the connection's state.
+        let test_only = usize::from(req.extensions().get::<crate::server::TestConn>().is_some());
+        tx.send((req.headers().contains_key(http::header::UPGRADE), reads, req.extensions().len() - test_only))
+            .unwrap();
         std::future::ready(http::Response::new(crate::server::empty()))
     });
     let addr = start(&server);

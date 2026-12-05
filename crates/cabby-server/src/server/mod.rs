@@ -14,6 +14,8 @@ mod response_writer;
 pub(crate) mod tests;
 
 pub(crate) use http_server::SocketReads;
+#[cfg(test)]
+pub(crate) use http_server::TestConn;
 pub use mounts::{api_handler, metrics_handler};
 pub(crate) use origins::OriginMatch;
 pub use origins::{AllowedOrigins, EntryProblem, InvalidEntry};
