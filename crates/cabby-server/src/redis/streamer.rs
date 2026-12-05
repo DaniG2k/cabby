@@ -982,7 +982,7 @@ mod tests {
         let release = Arc::new(Signal::default());
         let mut script = script(&[], 2, 0);
         script.replies.insert(0, ("EVAL", ":0\r\n".to_owned()));
-        let server = Fake::scripted(Script { held: Some(("XAUTOCLAIM", release.clone())), ..script });
+        let server = Fake::scripted(Script { held: vec![("XAUTOCLAIM", release.clone())], ..script });
         let streamer = reader(&server, "write_timeout=200ms", Arc::new(|_| Ok(())));
         assert!(server.wait_stalled(Duration::from_secs(2)), "XAUTOCLAIM was not sent");
 
@@ -1181,7 +1181,7 @@ mod tests {
     #[test]
     fn a_reader_shut_down_during_a_claim_pass_handles_the_entries_it_claims() {
         let release = Arc::new(Signal::default());
-        let server = Fake::scripted(Script { held: Some(("XAUTOCLAIM", release.clone())), ..script(&[], 2, 0) });
+        let server = Fake::scripted(Script { held: vec![("XAUTOCLAIM", release.clone())], ..script(&[], 2, 0) });
         let handled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let h = handled.clone();
         let handler: StreamHandler = Arc::new(move |_| {

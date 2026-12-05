@@ -1398,7 +1398,7 @@ mod tests {
     fn cluster_commands_without_a_response_timeout_may_take_longer_than_the_dial_timeout() {
         use super::super::sentinel_tests::{Fake, Script};
         let release = Arc::new(Signal::default());
-        let master = Fake::scripted(Script { held: Some(("GET", release.clone())), ..Script::default() });
+        let master = Fake::scripted(Script { held: vec![("GET", release.clone())], ..Script::default() });
         let (_node, opening) = cluster_of(master.addr, None);
         let got = wait_on(Duration::from_secs(5), async move {
             let mut conn = opening.await?;

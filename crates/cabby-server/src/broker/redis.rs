@@ -822,8 +822,9 @@ struct Instance(Option<(String, Instant)>);
 /// connection after timeouts ([`Inner::timed_out`]): 1 s after the first,
 /// doubling with each one tried, across replacements too, up to
 /// [`MAX_REPLACEMENT_WAIT`]; one dropped only because slots kept timing
-/// out for the first time ([`MAX_CHECK_ROUNDS`]) does not count. Once a timeout comes that long after the next
-/// candidate was due, the wait starts again from 1 s.
+/// out for the first time ([`MAX_CHECK_ROUNDS`]) does not count: the next
+/// waits as long as after the last. Once a timeout comes that long after
+/// the next candidate was due, the wait starts again from 1 s.
 const REPLACEMENT_WAIT: Duration = Duration::from_secs(1);
 const MAX_REPLACEMENT_WAIT: Duration = Duration::from_secs(30);
 
@@ -837,11 +838,12 @@ const MAX_CHECK_ROUNDS: u32 = 4;
 const STALLED_FOR: Duration = Duration::from_secs(1);
 
 /// The most Redis Cluster slots a connection keeps as timed out
-/// ([`TimedOut`]); the latest stay.
+/// ([`TimedOut`]): those the candidate under way has yet to check stay
+/// first, then the latest.
 const MAX_TIMED_OUT: usize = 64;
 
 /// The Redis Cluster slots that timed out on a connection
-/// ([`Inner::timed_out`]), the latest [`MAX_TIMED_OUT`], each with one of
+/// ([`Inner::timed_out`]), at most [`MAX_TIMED_OUT`], each with one of
 /// its keys for the check of the next candidate ([`serves`]); a new
 /// connection starts with none. An operation on one slot fails at once
 /// when an operation on that slot alone timed out in the last
@@ -864,7 +866,7 @@ struct SlotTimedOut {
     /// The last timeout of an operation that named only this slot.
     alone: Option<Instant>,
     /// Whether the candidate under way checks it: it timed out before the
-    /// candidate started.
+    /// candidate started, or was handed to one of its later rounds.
     checked: bool,
 }
 
@@ -967,9 +969,10 @@ impl Replacement {
     }
 
     /// After the candidate under way ended: the next waits twice as long as
-    /// the last when it counts as `tried`, as long when not.
+    /// the last when it counts as `tried`, as long as the last when not.
     fn ended(self, tried: bool) -> Self {
-        let wait = REPLACEMENT_WAIT.saturating_mul(1 << self.tried.min(5)).min(MAX_REPLACEMENT_WAIT);
+        let doublings = self.tried.saturating_sub(u32::from(!tried)).min(5);
+        let wait = REPLACEMENT_WAIT.saturating_mul(1 << doublings).min(MAX_REPLACEMENT_WAIT);
         let tried = self.tried.saturating_add(u32::from(tried));
         Replacement { running: None, rounds: 0, tried, next: Some(Instant::now() + wait) }
     }
@@ -1217,11 +1220,11 @@ impl Inner {
             }
             Ok((c, instance))
         });
-        let unexpected = |e: tokio::task::JoinError| Err(format!("opening the connection failed unexpectedly: {e}"));
+        let unexpected = |e: tokio::task::JoinError| format!("opening the connection failed unexpectedly: {e}");
         // Watched on the runtime too, so the outcome is recorded even when
         // nothing waits for it.
         let watched = connect::runtime().spawn(async move {
-            let mut opened = task.await.unwrap_or_else(unexpected);
+            let mut opened = task.await.unwrap_or_else(|e| Err(unexpected(e)));
             // A candidate checks, round by round, the slots that timed out
             // for the first time while it was opened and checked: the slot
             // is locked only to take each round's slots and to decide, never
@@ -1232,14 +1235,17 @@ impl Inner {
                 if more.is_empty() {
                     break;
                 }
-                let limit = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if let Err(e) = serves(c, &more, limit).await {
+                // Its own task, as the first check: one that ends unexpectedly
+                // drops the candidate instead of leaving it under way.
+                let (c, limit) = (c.clone(), deadline.saturating_duration_since(tokio::time::Instant::now()));
+                let check = connect::runtime().spawn(async move { serves(&c, &more, limit).await });
+                if let Err(e) = check.await.unwrap_or_else(|e| Err(unexpected(e))) {
                     opened = Err(e);
                 }
             }
             opened
         });
-        watched.map(move |joined| joined.unwrap_or_else(unexpected)).boxed()
+        watched.map(move |joined| joined.unwrap_or_else(|e| Err(unexpected(e)))).boxed()
     }
 
     /// Where a test pauses the broker at `point` (see the tests): it waits
@@ -1400,7 +1406,6 @@ impl Inner {
                     if ready.replacement.due() && !ready.timed_out.slots.is_empty() {
                         let next = self.next_generation();
                         ready.replacement.running = Some(next);
-                        ready.replacement.rounds = 0;
                         // Detached: it records its outcome itself.
                         drop(self.attempt(next, ready.timed_out.check(true)));
                     }
@@ -2275,7 +2280,7 @@ mod tests {
 
     /// A Redis Cluster of two fake masters: the first half of the slots on
     /// `healthy`, the second on `stalled`, which `frozen` silences
-    /// (`stalled_held`: a command it answers only once released). `healthy`
+    /// (`held`: commands it answers only once released). `healthy`
     /// answers `MOVED` for the other master's slots, as a node of a real
     /// cluster does. Connect timeout 1.5 s (longer than the operation
     /// timeout, as by default), operation timeout 1 s.
@@ -2288,15 +2293,12 @@ mod tests {
     }
 
     impl FakeCluster {
-        fn start(stalled_held: Option<(&'static str, Arc<connect::Signal>)>) -> Self {
-            Self::holding(stalled_held, None)
+        fn start(held: Option<(&'static str, Arc<connect::Signal>)>) -> Self {
+            Self::holding(held.into_iter().collect())
         }
 
-        /// With two commands `stalled` holds.
-        fn holding(
-            stalled_held: Option<(&'static str, Arc<connect::Signal>)>,
-            held_too: Option<(&'static str, Arc<connect::Signal>)>,
-        ) -> Self {
+        /// With the commands `stalled` holds.
+        fn holding(held: Vec<(&'static str, Arc<connect::Signal>)>) -> Self {
             use crate::redis::sentinel_tests::{Fake, Script, bulk, cluster_slots};
             let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let (healthy_listener, stalled_listener) = (bind(), bind());
@@ -2316,7 +2318,7 @@ mod tests {
                     healthy_listener,
                     Script { moved: Some(((8192, 16383), stalled)), ..script(&healthy_frozen) },
                 ),
-                Fake::serving(stalled_listener, Script { held: stalled_held, held_too, ..script(&frozen) }),
+                Fake::serving(stalled_listener, Script { held, ..script(&frozen) }),
             ];
             let mut redis = RedisConfig::new();
             redis.url = format!("redis://{healthy}?addr={stalled}&dial_timeout=1500ms");
@@ -2786,7 +2788,8 @@ mod tests {
     /// is paused after its first check): the candidate checks that slot too
     /// in another round, and replaces the connection once it serves it (the
     /// master answers checks, not writes; the write it holds leaves later
-    /// commands on that connection waiting).
+    /// commands on that connection waiting). While that check waits (the
+    /// master silenced), operations on the other master go on.
     #[test]
     fn a_slot_that_times_out_while_a_candidate_is_checked_is_checked_on_it_too() {
         let answer = Arc::new(connect::Signal::default());
@@ -2800,7 +2803,12 @@ mod tests {
         let checked = start_candidate(&cluster, &a);
         let candidate = cluster.ready().2.running.expect("a candidate");
         cluster.times_out(&b);
+        cluster.frozen.store(true, Ordering::SeqCst);
         meet(&checked);
+        crate::node::session_cache_tests::eventually("the check of `b` is sent", || cluster.ready().2.rounds == 1);
+        cluster.succeeds(&cluster.sids(false).next().unwrap());
+        assert_eq!(Some(candidate), cluster.ready().2.running, "the check of `b` is still pending");
+        cluster.frozen.store(false, Ordering::SeqCst);
         crate::node::session_cache_tests::eventually("the candidate replaces the connection", || {
             cluster.ready().0 != current
         });
@@ -2809,6 +2817,60 @@ mod tests {
         assert_eq!((1, 0), (cluster.ready().2.tried, cluster.ready().2.rounds));
         assert_eq!(1, cluster.count(METRIC_RECONNECTS));
         answer.set();
+        let _ = cluster.broker.shutdown();
+    }
+
+    /// The wait before the next candidate doubles after one that counts as
+    /// tried, and stays as long as the last after one that does not.
+    #[test]
+    fn the_wait_between_candidates_doubles_only_after_one_tried() {
+        let mut replacement = Replacement::default();
+        for (tried, secs) in [(true, 1), (true, 2), (false, 2), (false, 2), (true, 4), (true, 8)] {
+            replacement.running = Some(1);
+            let before = Instant::now();
+            replacement = replacement.ended(tried);
+            let wait = replacement.next.unwrap() - before;
+            let expected = Duration::from_secs(secs);
+            assert!(wait >= expected && wait < expected + Duration::from_millis(100), "{tried}: {wait:?}");
+        }
+        assert_eq!(4, replacement.tried);
+    }
+
+    /// Slots keep timing out for the first time while a candidate is
+    /// checked: it checks them in up to `MAX_CHECK_ROUNDS` more rounds, and
+    /// when more still come after the last, it is dropped, the connection
+    /// stays, and the next candidate comes after the same wait as the last
+    /// (it does not count as tried).
+    #[test]
+    fn a_candidate_dropped_after_its_last_round_keeps_the_wait() {
+        let cluster = FakeCluster::start(None);
+        let inner = cluster.broker.inner.clone();
+        let (current, commands, _) = cluster.ready();
+        cluster.set_replacement(Replacement { tried: 2, ..Replacement::default() });
+        let candidate = inner.next_generation();
+        expect_candidate(&inner, candidate);
+        let opened: Opened = Ok((commands, String::new()));
+        let mut stalled = cluster.sids(true);
+        for round in 1..=MAX_CHECK_ROUNDS + 1 {
+            let sid = stalled.next().unwrap();
+            let op = Operation { calls: vec![cluster.broker.session_call("DEL", &sid).into()], used: Used::default() };
+            op.used.set(Use::Holding(current));
+            inner.timed_out(&op);
+            let before = Instant::now();
+            let more = inner.opened(candidate, &opened);
+            let (generation, _, replacement) = cluster.ready();
+            assert_eq!(current, generation, "round {round}: the connection stays");
+            if round <= MAX_CHECK_ROUNDS {
+                assert_eq!(vec![inner.keys.session(&sid)], more, "round {round}");
+                assert_eq!((Some(candidate), round), (replacement.running, replacement.rounds));
+            } else {
+                assert!(more.is_empty(), "{more:?}");
+                assert_eq!((None, 0, 2), (replacement.running, replacement.rounds, replacement.tried));
+                let wait = replacement.next.unwrap() - before;
+                assert!(wait >= REPLACEMENT_WAIT * 2 && wait < REPLACEMENT_WAIT * 2 + REPORT_GRACE, "{wait:?}");
+            }
+        }
+        assert_eq!(0, cluster.count(METRIC_RECONNECTS));
         let _ = cluster.broker.shutdown();
     }
 
@@ -2849,7 +2911,7 @@ mod tests {
     fn concurrent_timeouts_on_new_slots_do_not_keep_a_candidate_out() {
         const THREADS: usize = 8;
         let (writes, checks) = (Arc::new(connect::Signal::default()), Arc::new(connect::Signal::default()));
-        let cluster = FakeCluster::holding(Some(("DEL", writes.clone())), Some(("EXISTS", checks.clone())));
+        let cluster = FakeCluster::holding(vec![("DEL", writes.clone()), ("EXISTS", checks.clone())]);
         let sids: Vec<String> = cluster.sids(true).take(THREADS * 12).collect();
         let healthy = cluster.sids(false).next().unwrap();
         let stop = AtomicBool::new(false);
@@ -2944,7 +3006,7 @@ mod tests {
                 ("CLUSTER SLOTS", NOT_A_CLUSTER.to_owned()),
                 ("INFO", bulk("redis_version:7.2.4\nrun_id:r1\nmaster_replid:m1\n")),
             ],
-            held: Some(("CLUSTER SLOTS", answer.clone())),
+            held: vec![("CLUSTER SLOTS", answer.clone())],
             ..Script::default()
         });
         let mut redis = RedisConfig::new();
@@ -2986,7 +3048,7 @@ mod tests {
         let never = Arc::new(connect::Signal::default());
         let node = Fake::scripted(Script {
             replies: vec![("CLUSTER SLOTS", NOT_A_CLUSTER.to_owned())],
-            held: Some(("INFO", never)),
+            held: vec![("INFO", never)],
             ..Script::default()
         });
         let mut redis = RedisConfig::new();

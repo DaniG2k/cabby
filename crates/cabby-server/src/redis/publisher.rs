@@ -342,7 +342,7 @@ mod tests {
             listener,
             Script {
                 replies: vec![("CLUSTER SLOTS", cluster_slots(&[addr]))],
-                held: Some(("PING cabby", release.clone())),
+                held: vec![("PING cabby", release.clone())],
                 ..Script::default()
             },
         );
@@ -363,7 +363,7 @@ mod tests {
 
         // A node that holds the bare `PING` that opens its connection.
         let release = Arc::new(Signal::default());
-        let node = Fake::scripted(Script { held: Some(("PING", release.clone())), ..Script::default() });
+        let node = Fake::scripted(Script { held: vec![("PING", release.clone())], ..Script::default() });
         let spec = spec(node.addr);
         let started = Instant::now();
         let opened =
