@@ -2960,19 +2960,58 @@ fn deviation_d084_a_restore_the_broker_refuses_does_not_probe_the_session() {
     assert!(!alice.session.is_closed());
 }
 
-/// Pins D-084 with D-195: a restore that probes a connected session and
-/// tries again once it has gone asks the broker once.
+/// Pins D-084 with D-195: a restore that probes a connected session asks
+/// the broker before the probe, and again on each try after it (once the
+/// session has gone, before it restores the entry).
 #[test]
-fn deviation_d084_a_restore_that_tries_again_asks_the_broker_once() {
+fn deviation_d084_a_restore_asks_the_broker_again_after_a_probe() {
     let rig = rig();
     let alice = alice_on_websocket(&rig, "alice-1");
 
     let restoring = rig.connect_later("alice-2", None, Some("alice-1"));
     test_support::wait_until("the probe's ping", || alice.pings() == 1);
+    assert_eq!(1, rig.broker.revocation_reads.load(Ordering::SeqCst), "before the probe");
     rig.clock.advance(PROBE_TIMEOUT);
     let (_, first) = restoring.join().expect("restored");
     assert_eq!(RESTORED_ALICE, first);
-    assert_eq!(1, rig.broker.revocation_reads.load(Ordering::SeqCst));
+    let reads = rig.broker.revocation_reads.load(Ordering::SeqCst);
+    assert!(reads >= 2, "asked again after the probe: {reads} reads");
+}
+
+/// Pins D-084 with D-195: a remote disconnect that another server writes to
+/// the broker while a restore waits for its probe refuses the restore once
+/// the probed session has gone: the client is authenticated instead.
+#[test]
+fn deviation_d084_a_remote_disconnect_kept_during_a_probe_refuses_the_restore() {
+    let rig = rig();
+    let alice = alice_on_websocket(&rig, "alice-1");
+
+    let restoring = rig.connect_later("alice-2", Some("alice"), Some("alice-1"));
+    test_support::wait_until("the probe's ping", || alice.pings() == 1);
+    kept_by_the_broker(&rig, ALICE, 0);
+    rig.clock.advance(PROBE_TIMEOUT);
+    let (again, first) = restoring.join().expect("authenticated");
+    assert_eq!(r#"{"type":"welcome","sid":"alice-2"}"#, first);
+    assert!(again.session.subscriptions().channels().is_empty(), "nothing restored");
+    assert_eq!([0, 1], rig.restore_counters());
+}
+
+/// Pins D-084: an entry taken and then refused for a remote disconnect the
+/// broker keeps is consumed: the client gets a new session, and the
+/// previous id restores nothing later, even once the broker no longer
+/// refuses it.
+#[test]
+fn deviation_d084_an_entry_the_broker_refuses_is_consumed() {
+    let rig = rig();
+    alice_gone_at(&rig, "alice-1", 0);
+    kept_by_the_broker(&rig, ALICE, 0);
+    let (_, first) = rig.connect("alice-2", Some("alice"), Some("alice-1"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-2"}"#, first);
+
+    lock(&rig.broker.revocations).clear();
+    let (_, first) = rig.connect("alice-3", Some("alice"), Some("alice-1"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-3"}"#, first, "nothing left to restore");
+    assert_eq!([0, 2], rig.restore_counters());
 }
 
 /// Pins D-084: a remote disconnect that reaches the node through pub/sub is

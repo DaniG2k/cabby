@@ -1333,15 +1333,14 @@ impl Node {
     /// revocations refuse it (D-084): the node's own record did not, and the
     /// broker keeps those of every server, across restarts. Asked before an
     /// entry taken is restored and before a session found connected is
-    /// probed, so that a refused restore never disconnects a session; once
-    /// per restore for the identifiers and authentication time in
-    /// `checked`. A broker that cannot answer refuses: the client is
-    /// authenticated instead. An entry taken stays taken: its client gets a
-    /// new session.
+    /// probed, so that a refused restore never disconnects a session; asked
+    /// again after a wait (a probe, a promise), for a remote disconnect sent
+    /// meanwhile to another server. A broker that cannot answer refuses: the
+    /// client is authenticated instead. An entry taken stays taken: its
+    /// client gets a new session.
     fn check_broker_revocations(
         &self,
         broker: &dyn Broker,
-        checked: &mut Option<(String, Option<i64>)>,
         taken: Result<(CacheEntryIn, Vec<u8>), Unrestored>,
     ) -> Result<(CacheEntryIn, Vec<u8>), Unrestored> {
         let (ids, authenticated_at) = match &taken {
@@ -1349,17 +1348,11 @@ impl Node {
             Err(Unrestored::Connected { ids, authenticated_at, .. }) => (ids, *authenticated_at),
             Err(_) => return taken,
         };
-        if checked.as_ref().is_some_and(|(i, a)| i == ids && *a == authenticated_at) {
-            return taken;
-        }
         // The later of the two times decides: the node's own did not refuse.
         match broker.revoked_at(ids) {
             Err(e) => Err(Unrestored::RevocationStore(e.message)),
             Ok(Some(at)) if revocations::covers(at, authenticated_at) => Err(Unrestored::Revoked),
-            Ok(_) => {
-                *checked = Some((ids.clone(), authenticated_at));
-                taken
-            }
+            Ok(_) => taken,
         }
     }
 
@@ -1675,10 +1668,9 @@ impl Node {
         let broker = self.broker();
         let mut release =
             ReleaseWait { waits: RELEASE_WAITS.iter(), probing: None, until: None, ack_until: None, gone: false };
-        let mut checked = None;
         let (entry, data) = loop {
             let taken = self.take_restorable(broker.as_ref(), &prev_sid);
-            let why = match self.check_broker_revocations(broker.as_ref(), &mut checked, taken) {
+            let why = match self.check_broker_revocations(broker.as_ref(), taken) {
                 Ok(entry) => break entry,
                 Err(why) => why,
             };
