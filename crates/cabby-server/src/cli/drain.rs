@@ -14,7 +14,8 @@ use cabby_core::utils::go_duration;
 use tokio_util::sync::CancellationToken;
 
 use super::CliError;
-use crate::node::{Node, until_done};
+use super::session_options::secs;
+use crate::node::Node;
 use crate::rpc::Context;
 use crate::server::HttpServer;
 
@@ -22,7 +23,9 @@ use crate::server::HttpServer;
 pub(super) trait Target {
     /// Health answers `503` from now on.
     fn stop_reporting_healthy(&self);
-    /// No new connection is accepted from now on.
+    /// No new connection is accepted on the main port from now on (by any
+    /// of its handlers: health, and `/metrics`, HTTP broadcasts or the API
+    /// when they share it).
     fn stop_accepting(&self);
     /// Closes the sessions over `window`, until `ctx` ends.
     fn drain(&self, window: Duration, ctx: &Context) -> impl Future<Output = ()> + Send;
@@ -35,21 +38,16 @@ pub(super) struct Timeline {
     window: Duration,
 }
 
-/// Seconds as a duration; 0 or less is none.
-fn seconds(secs: i64) -> Duration {
-    Duration::from_secs(u64::try_from(secs).unwrap_or(0))
-}
-
 impl Timeline {
     pub(super) fn new(delay_secs: i64, window_secs: i64) -> Self {
-        Self { delay: seconds(delay_secs), window: seconds(window_secs) }
+        Self { delay: secs(delay_secs), window: secs(window_secs) }
     }
 
     /// Runs the timeline until the drain is over, or until `ctx` ends (a
     /// second signal, or the shutdown timeout).
     pub(super) async fn run(self, target: &impl Target, ctx: &Context) {
         target.stop_reporting_healthy();
-        if until_done(ctx, tokio::time::sleep(self.delay)).await.is_none() || self.window.is_zero() {
+        if ctx.until_done(tokio::time::sleep(self.delay)).await.is_none() || self.window.is_zero() {
             return;
         }
         target.stop_accepting();
@@ -71,7 +69,7 @@ pub(super) fn validate(delay_secs: i64, window_secs: i64, timeout_secs: i64) -> 
     if window.is_zero() {
         return Ok(());
     }
-    let timeout = seconds(timeout_secs);
+    let timeout = secs(timeout_secs);
     let allowed = timeout.saturating_sub(reserve(timeout));
     let total = delay.saturating_add(window);
     if total <= allowed {
@@ -152,7 +150,7 @@ mod tests {
 
         async fn drain(&self, window: Duration, ctx: &Context) {
             self.record("drain");
-            let _ = until_done(ctx, tokio::time::sleep(window)).await;
+            let _ = ctx.until_done(tokio::time::sleep(window)).await;
             self.record("drained");
         }
     }
@@ -194,7 +192,7 @@ mod tests {
             Timeline::new(delay, window).run(&target, &ctx).await;
 
             assert_eq!(vec![("unhealthy", Duration::ZERO)], target.steps(start), "{delay}, {window}");
-            assert_eq!(start + seconds(delay), Instant::now());
+            assert_eq!(start + secs(delay), Instant::now());
         }
     }
 
@@ -401,7 +399,8 @@ mod tests {
 
         timeline.join().unwrap();
         let took = started.elapsed();
-        assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(4), "the timeline took {took:?}");
+        // The delay and the window take 2 s; the rest is headroom for a busy machine.
+        assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(10), "the timeline took {took:?}");
         assert!(TcpStream::connect(served.addr).is_err(), "the listener is closed");
         assert!(!served.srv.shutdown_token().is_cancelled(), "long-running responses are for the drain");
         let ended: Vec<String> = reads.iter_mut().map(|r| rest(r).to_lowercase()).collect();

@@ -643,7 +643,9 @@ impl HttpServer {
     /// Stops accepting connections and closes HTTP connections once their
     /// current request completes; long-running responses go on until
     /// [`HttpServer::shutdown`] (or until they end). Upgraded connections are
-    /// not affected.
+    /// not affected. The server is the port's ([`for_port`]): every handler
+    /// mounted on it stops taking connections, such as `/metrics`, the HTTP
+    /// broadcast endpoint and the API when they share the port.
     pub fn stop_accepting(&self) {
         self.inner.accepting.cancel();
     }

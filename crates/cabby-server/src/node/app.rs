@@ -27,7 +27,7 @@ use cabby_core::utils::GoPool;
 use cabby_core::{log_debug, log_error, log_info, log_warn};
 
 use super::call_context::with_close_context;
-use super::disconnect_queue::{InFlight, context_done, until_done};
+use super::disconnect_queue::{InFlight, context_done};
 use super::probe::{
     Awaiting, PROBE_ACK_TIMEOUT, PROBE_CHECK_COMMAND, PROBE_CHECK_WINDOW, PROBE_COMMAND, PROBE_HOLDOFF_FLOOR,
     PROBE_MARGIN, PROBE_POLL, PROBE_REPLY_COMMAND, PROBE_TIMEOUT, PROBE_WAITING_COMMAND, Probe, ProbeAnswer,
@@ -552,6 +552,9 @@ impl EncodedMessageJson for PresenceReply<'_> {
 #[derive(Default)]
 struct Lifecycle {
     closed: bool,
+    /// A drain ([`Node::drain`]) started: Disconnect calls are made at once,
+    /// as during the shutdown, rather than queued.
+    draining: bool,
 }
 
 /// Whether a `presence_remove` error means there was no presence to remove:
@@ -585,6 +588,9 @@ pub struct Node {
     disconnector: RwLock<Option<Arc<dyn Disconnector>>>,
     lifecycle: Mutex<Lifecycle>,
     lifecycle_changed: Condvar,
+    /// The drain's disconnects still in progress when it ends; the shutdown
+    /// waits for them.
+    draining: InFlight,
     /// `$pusher` is routed to the Pusher controller: subscriptions to it are
     /// refused for sessions outside the Pusher endpoint.
     pusher_channel_reserved: AtomicBool,
@@ -665,6 +671,7 @@ impl Node {
             disconnector: RwLock::new(None),
             lifecycle: Mutex::new(Lifecycle::default()),
             lifecycle_changed: Condvar::new(),
+            draining: InFlight::default(),
             pusher_channel_reserved: AtomicBool::new(false),
             activations: Arc::new(Activations::new()),
             revocations: Revocations::new(),
@@ -831,6 +838,9 @@ impl Node {
             log_info!(self.log, "closing active connections", "num" => active);
             self.disconnect_all(ctx);
         }
+        if !self.draining.wait(ctx) {
+            log_warn!(self.log, "terminated while finishing the drain's disconnects");
+        }
         self.hub.shutdown();
 
         if let Some(d) = read(&self.disconnector)
@@ -880,30 +890,44 @@ impl Node {
 
     /// Sends every connected session a `server_restart` disconnect, each at
     /// a uniformly random time within `window` from now (so in random order),
-    /// then waits for the disconnects in progress; stops when `ctx` ends.
-    /// Sessions that connect meanwhile, and the ones left when `ctx` ends, are
-    /// for [`Node::shutdown`].
+    /// on at most `shutdown_disconnect_pool_size` threads at a time, and
+    /// returns when the window ends or `ctx` does. From the start of the drain,
+    /// Disconnect calls are made at once, as during the shutdown, rather than
+    /// through the rate-limited queue: the window spreads them. Sessions that
+    /// connect meanwhile, those the pool could not take in time and those
+    /// left when `ctx` ends are for [`Node::shutdown`], which also waits for
+    /// the drain's disconnects still in progress.
     pub async fn drain(&self, window: Duration, ctx: &Context) {
         let start = tokio::time::Instant::now();
-        let mut schedule: Vec<_> = self.hub.sessions().into_iter().map(|s| (random_below(window), s)).collect();
+        let end = start + window;
+        let mut schedule: Vec<_> =
+            self.hub.sessions().iter().map(|s| (random_below(window), Arc::downgrade(s))).collect();
         if schedule.is_empty() {
             return;
         }
         schedule.sort_unstable_by_key(|(at, _)| *at);
+        lock(&self.lifecycle).draining = true;
         log_info!(self.log, "draining active connections",
             "num" => schedule.len(), "window" => cabby_core::utils::go_duration(window));
 
-        let mut closing = tokio::task::JoinSet::new();
+        let workers = u32::try_from(self.config.shutdown_disconnect_pool_size).unwrap_or(0).max(1);
+        let pool = Arc::new(tokio::sync::Semaphore::new(workers as usize));
         for (at, s) in schedule {
-            if until_done(ctx, tokio::time::sleep_until(start + at)).await.is_none() {
+            if ctx.until_done(tokio::time::sleep_until(start + at)).await.is_none() {
                 break;
             }
-            closing.spawn_blocking(move || restart(&s));
+            let Some(s) = s.upgrade().filter(|s| s.is_connected()) else { continue };
+            let worker = ctx.until_done(tokio::time::timeout_at(end, pool.clone().acquire_owned())).await;
+            let Some(Ok(Ok(worker))) = worker else { break };
+            let call = self.draining.enter();
+            drop(tokio::task::spawn_blocking(move || {
+                let _done = (worker, call);
+                restart(&s);
+            }));
         }
-        // A disconnect that panicked is done too (the panic hook reports it).
-        let finished = async { while closing.join_next().await.is_some() {} };
-        if until_done(ctx, finished).await.is_none() {
-            log_warn!(self.log, "terminated while draining active sessions", "num" => self.hub.size());
+        let finished = ctx.until_done(tokio::time::timeout_at(end, pool.acquire_many(workers))).await;
+        if !matches!(finished, Some(Ok(_))) {
+            log_warn!(self.log, "drain window over with sessions left", "num" => self.hub.size());
         }
     }
 
@@ -2494,7 +2518,11 @@ impl Node {
         if given_back || !s.is_disconnectable() {
             return Ok(());
         }
-        if self.is_shutting_down() {
+        let at_once = {
+            let life = lock(&self.lifecycle);
+            life.closed || life.draining
+        };
+        if at_once {
             self.disconnect_now(s)
         } else {
             // Upstream has no disconnector until `SetDisconnector` (a nil field).

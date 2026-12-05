@@ -701,9 +701,9 @@ default); a second signal stops it at once. The steps, from the signal:
 
 | From | Until | What happens |
 |---|---|---|
-| the signal | `--shutdown_delay` | New connections are still accepted. The health endpoint answers `503 Service Unavailable` (`Shutting down`) from the signal until the server stops, so a load balancer stops sending clients |
-| `--shutdown_delay` | `+ --shutdown_drain_window` | The listener closes: no new WebSocket, SSE or Durable Streams connection. Each open session closes at a uniformly random time within the window: WebSocket and SSE clients get the `server_restart` disconnect message with `reconnect: true`, Durable Streams responses end (`410` for a long poll). Each counts one `server_restart` in [`disconnects_total`](#disconnect-metrics) |
-| the end of the window | `--shutdown_timeout` | Long-running responses still open end, sessions still open are closed, and the Disconnect calls run: the queued ones and the ones already in progress. They get the time left, `shutdown_timeout - shutdown_delay - shutdown_drain_window` |
+| the signal | `--shutdown_delay` | New connections are still accepted. The health endpoint answers `503 Service Unavailable` (`Shutting down`), so a load balancer stops sending clients |
+| `--shutdown_delay` | `+ --shutdown_drain_window` | The main port's listener closes, so new connections to it are refused, health checks included. Each open session closes at a uniformly random time within the window: WebSocket and SSE clients get the `server_restart` disconnect message with `reconnect: true`, Durable Streams responses end (`410` for a long poll). Each counts one `server_restart` in [`disconnects_total`](#disconnect-metrics), and its Disconnect call is made then, on at most `--shutdown_pool_size` (16 by default) sessions at a time, rather than through the rate-limited disconnect queue |
+| the end of the window | `--shutdown_timeout` | Long-running responses still open end, sessions still open are closed, and the Disconnect calls finish: the queued ones and the ones already in progress. They get the time left, `shutdown_timeout - shutdown_delay - shutdown_drain_window`; once it is over, sessions still open get no `server_restart` and no Disconnect call, and their connections end with the server |
 
 `--shutdown_drain_window` (`CABBY_SHUTDOWN_DRAIN_WINDOW`, `shutdown_drain_window` under `[app]`)
 is a Cabby-only setting, in seconds, and 0 by default: every session closes at once when the delay
@@ -711,6 +711,15 @@ ends, and the listener closes then too. With a window, the clients of a server b
 reconnect to the other servers spread over it, and so do the authentication calls those servers
 make to the application: about N / W connections per second for N clients and a window of W
 seconds, instead of N at once.
+
+The listener that closes is the main port's: `/metrics`, the HTTP broadcast endpoint, the API and
+the Pusher HTTP API stop accepting connections with it when they use the main port, which they do
+unless `--metrics_port`, `--http_broadcast_port`, `--api_port` or `--pusher_api_port` is set.
+
+The drain closes the sessions open when it starts. A client still connecting then (its connect
+call to the application, or a session restore, in progress) or an upgrade accepted just before
+the listener closed joins later, and is closed with the sessions still open at the end of the
+window.
 
 The delay and the window together must leave at least 20 % of `--shutdown_timeout`, and at least
 5 s, for the last step: with `--shutdown_timeout=40` they may take 32 s. A longer total stops the

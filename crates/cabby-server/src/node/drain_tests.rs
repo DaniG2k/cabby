@@ -8,7 +8,10 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::test_support::{Fixture, counts};
-use super::{Connection, ConnectionError, Session};
+use super::{
+    Connection, ConnectionError, DisconnectQueue, DisconnectQueueConfig, Disconnector, METRICS_DISCONNECT_DISCARDED,
+    Session,
+};
 use crate::node::DisconnectReason;
 use crate::rpc::Context;
 
@@ -100,6 +103,34 @@ async fn sessions_close_at_random_times_within_the_window() {
     assert_eq!((N as u64, 0), restarts(&f));
     let last = written.0.lock().unwrap().last().cloned().unwrap_or_default();
     assert_eq!(r#"{"type":"disconnect","reason":"server_restart","reconnect":true}"#, last);
+}
+
+/// Pins D-201: the drain's Disconnect calls are made at once, on the drain's
+/// pool, rather than through the rate-limited queue: with sessions closing
+/// far faster than the queue's rate and more of them than its backlog, every
+/// session gets its call within the shutdown's budget and none is
+/// discarded.
+#[tokio::test(start_paused = true)]
+async fn disconnect_calls_skip_the_rate_limited_queue() {
+    const N: usize = 200;
+    let f = Fixture::new();
+    let mut config = DisconnectQueueConfig::new();
+    (config.rate, config.max_backlog) = (1, 2);
+    let queue = Arc::new(DisconnectQueue::new(f.node.clone(), &config));
+    f.node.set_disconnector(queue.clone());
+    let sessions = sessions(&f, N);
+    sessions.iter().for_each(|s| s.mark_disconnectable(true));
+    let start = Instant::now();
+    let ctx = Context::default().with_timeout(WINDOW * 2);
+
+    f.node.drain(WINDOW, &ctx).await;
+    assert!(start.elapsed() <= WINDOW);
+    f.node.shutdown(&ctx).expect("the shutdown");
+
+    assert_eq!(N, f.disconnect_calls(), "every session got its Disconnect call");
+    assert_eq!(0, f.counter(METRICS_DISCONNECT_DISCARDED));
+    assert_eq!(0, queue.size());
+    assert!(Instant::now() < start + WINDOW * 2, "within the budget");
 }
 
 /// A session that closed before its time counts nothing more.

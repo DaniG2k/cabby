@@ -109,7 +109,7 @@ impl From<GoConfig> for Config {
             enable_native_ping: g.enable_native_ping,
             shutdown_timeout: g.shutdown_timeout,
             shutdown_delay: g.shutdown_delay,
-            // Cabby only: Go's config has no such fields.
+            // Cabby-only settings.
             shutdown_drain_window: 0,
             whisper_compat_0_5: false,
             // Cabby only: per-connection limits, off (D-200).

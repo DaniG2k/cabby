@@ -114,6 +114,15 @@ impl Context {
         }
     }
 
+    /// `fut`'s output, or `None` when the context is done first.
+    pub async fn until_done<F: Future>(&self, fut: F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            _ = self.done() => None,
+            out = fut => Some(out),
+        }
+    }
+
     /// Runs `call` until it completes or the context is done; a done context
     /// yields the gRPC status a real transport reports (`CANCELED` /
     /// `DEADLINE_EXCEEDED`). A call that completes in the same poll wins.

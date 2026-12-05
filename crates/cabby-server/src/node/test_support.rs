@@ -3,6 +3,7 @@
 //! pub/sub subscriber whose subscriptions become active when the test says so.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -37,8 +38,11 @@ pub(crate) fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
 }
 
 /// Subscribing to the identifier `<stream>` streams from `<stream>` and
-/// transmits the confirmation.
-struct StreamController;
+/// transmits the confirmation; Disconnect calls are counted.
+#[derive(Default)]
+struct StreamController {
+    disconnects: AtomicUsize,
+}
 
 impl Controller for StreamController {
     fn start(&self) -> Result<(), ControllerError> {
@@ -69,6 +73,7 @@ impl Controller for StreamController {
         Outcome { result: None, error: Some(ControllerError::new("not used")) }
     }
     fn disconnect(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &[String]) -> Result<(), ControllerError> {
+        self.disconnects.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -235,6 +240,8 @@ pub(super) struct Fixture {
     /// The node's metrics.
     pub metrics: Arc<Metrics>,
     conns: Mutex<HashMap<String, Arc<Rec>>>,
+    /// The default controller, when the fixture has it.
+    streams: Option<Arc<StreamController>>,
 }
 
 impl Fixture {
@@ -259,7 +266,8 @@ impl Fixture {
     }
 
     fn build(config: Config, history: bool) -> Self {
-        Self::build_with(config, history, Arc::new(StreamController))
+        let streams = Arc::new(StreamController::default());
+        Self { streams: Some(streams.clone()), ..Self::build_with(config, history, streams) }
     }
 
     fn build_with(config: Config, history: bool, controller: Arc<dyn Controller>) -> Self {
@@ -278,7 +286,12 @@ impl Fixture {
             Arc::new(Legacy::new(pubsub.clone()))
         };
         node.set_broker(broker);
-        Self { node, pubsub, metrics, conns: Mutex::default() }
+        Self { node, pubsub, metrics, conns: Mutex::default(), streams: None }
+    }
+
+    /// The Disconnect calls the default controller got.
+    pub fn disconnect_calls(&self) -> usize {
+        self.streams.as_ref().expect("the default controller").disconnects.load(Ordering::SeqCst)
     }
 
     /// The value of the node's counter `name`.

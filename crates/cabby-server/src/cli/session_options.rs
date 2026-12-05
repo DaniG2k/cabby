@@ -32,7 +32,8 @@ pub fn is_extended_action_cable_protocol(protocol: &str) -> bool {
     protocol == ACTION_CABLE_V1_EXT_JSON
 }
 
-fn secs(v: i64) -> Duration {
+/// Seconds as a duration; 0 or less is none.
+pub(super) fn secs(v: i64) -> Duration {
     Duration::from_secs(u64::try_from(v).unwrap_or(0))
 }
 

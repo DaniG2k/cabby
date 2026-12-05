@@ -67,7 +67,6 @@ pub use config::{
     DisconnectQueueConfig, MAX_DISCONNECT_RATE,
 };
 pub use deps::{Hub, LegacySubscriber};
-pub(crate) use disconnect_queue::until_done;
 pub use disconnect_queue::{DisconnectQueue, Disconnector, InlineDisconnector, NoopDisconnectQueue};
 pub use disconnect_reason::DisconnectReason;
 pub(crate) use limits::{Bucket, Charge, SessionLimits};

@@ -79,13 +79,14 @@ pub(super) fn context_done(ctx: &Context) -> bool {
     ctx.cancel.is_cancelled() || ctx.deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
 }
 
-/// `fut`'s output, or `None` when `ctx` ends first.
-pub(crate) async fn until_done<F: Future>(ctx: &Context, fut: F) -> Option<F::Output> {
-    tokio::select! {
-        biased;
-        _ = ctx.done() => None,
-        out = fut => Some(out),
-    }
+/// How long [`InFlight::wait`] waits with a context that has no deadline
+/// (the default `--shutdown_timeout`): a call that never returns cannot hold
+/// a shutdown longer.
+const NO_DEADLINE_WAIT: Duration = Duration::from_secs(30);
+
+/// `m`'s guard, also when a thread panicked holding it.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Calls in progress, which a shutdown waits for: each [`InFlight::enter`]
@@ -98,25 +99,32 @@ pub(super) struct Entered(InFlight);
 
 impl Drop for Entered {
     fn drop(&mut self) {
-        let (count, idle) = &*(self.0).0;
-        *count.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
-        idle.notify_all();
+        *lock(&self.0.0.0) -= 1;
+        self.0.0.1.notify_all();
     }
 }
 
 impl InFlight {
     pub(super) fn enter(&self) -> Entered {
-        *self.0.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        *lock(&self.0.0) += 1;
         Entered(self.clone())
     }
 
-    /// Waits until no call is in progress or `ctx` ends; whether none is.
+    /// Waits until no call is in progress or `ctx` ends, and at most
+    /// [`NO_DEADLINE_WAIT`] when `ctx` has no deadline; whether none is.
     /// The context has no blocking notification, so the wait re-checks it at
     /// a short interval (only while calls are in progress).
     pub(super) fn wait(&self, ctx: &Context) -> bool {
         const CONTEXT_CHECK: Duration = Duration::from_millis(20);
+        let bounded;
+        let ctx = if ctx.deadline.is_some() {
+            ctx
+        } else {
+            bounded = ctx.with_timeout(NO_DEADLINE_WAIT);
+            &bounded
+        };
         let (count, idle) = &*self.0;
-        let mut left = count.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut left = lock(count);
         while *left > 0 && !context_done(ctx) {
             left = idle.wait_timeout(left, CONTEXT_CHECK).unwrap_or_else(PoisonError::into_inner).0;
         }
@@ -139,9 +147,15 @@ pub struct DisconnectQueue {
     rate: Duration,
     workers: usize,
     queue: Queue<Arc<Session>>,
-    /// The workers' calls in progress, counted before a worker takes its
-    /// session from the queue: once the shutdown has emptied the queue, a
-    /// session taken by a worker is one this count includes.
+    /// The session each worker took from the queue and holds while it waits
+    /// for a throttle tick, by worker. A worker takes a session from the
+    /// queue and puts it here, and the shutdown takes the queue and these
+    /// sessions, under this lock: each session is in one place or the other.
+    held: Mutex<Vec<Option<Arc<Session>>>>,
+    /// The workers' calls in progress, counted when a worker takes its
+    /// session back from [`DisconnectQueue::held`] after its tick, under the
+    /// same lock: a session the shutdown does not find there is one this
+    /// count includes. A worker waiting for a tick is not counted.
     in_flight: InFlight,
     limit: usize,
     stopped: Mutex<bool>,
@@ -175,6 +189,7 @@ impl DisconnectQueue {
             rate,
             workers,
             queue: Queue::lazy(capacity),
+            held: Mutex::new(vec![None; workers]),
             in_flight: InFlight::default(),
             limit: config.max_backlog.max(0) as usize,
             stopped: Mutex::new(false),
@@ -192,7 +207,7 @@ impl DisconnectQueue {
     }
 
     fn stopped(&self) -> MutexGuard<'_, bool> {
-        self.stopped.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.stopped)
     }
 
     /// Removes the front session without calling Disconnect (upstream tests call
@@ -202,7 +217,8 @@ impl DisconnectQueue {
     }
 
     /// Stops accepting sessions and makes the queued calls one by one, until
-    /// `ctx` ends.
+    /// `ctx` ends: first those of the sessions workers hold while they wait
+    /// for a tick, then the queue's.
     fn call_remaining(&self, ctx: &Context) -> Result<(), NodeError> {
         let sessions = {
             let mut stopped = self.stopped();
@@ -211,7 +227,8 @@ impl DisconnectQueue {
             }
             *stopped = true;
 
-            let mut sessions = Vec::with_capacity(self.queue.len());
+            let mut held = lock(&self.held);
+            let mut sessions: Vec<_> = held.iter_mut().filter_map(Option::take).collect();
             while let Some(item) = self.queue.remove() {
                 sessions.push(item.data);
             }
@@ -256,18 +273,27 @@ impl Disconnector for DisconnectQueue {
         let throttle = self.clock.ticker(self.rate);
 
         std::thread::scope(|scope| {
-            for _ in 0..self.workers {
+            for worker in 0..self.workers {
                 let throttle = throttle.clone();
                 scope.spawn(move || {
                     loop {
                         if !self.queue.wait() {
                             return;
                         }
-                        let _call = self.in_flight.enter();
-                        // Another worker took the item, or the queue closed (`wait` reports it next).
-                        let Some(item) = self.queue.remove() else { continue };
+                        {
+                            let mut held = lock(&self.held);
+                            // Another worker took the item, or the queue closed (`wait` reports it next).
+                            let Some(item) = self.queue.remove() else { continue };
+                            held[worker] = Some(item.data);
+                        }
                         throttle.recv();
-                        self.disconnect_now(&item.data);
+                        // The shutdown took the session back meanwhile, and calls it.
+                        let Some((session, _call)) =
+                            lock(&self.held)[worker].take().map(|s| (s, self.in_flight.enter()))
+                        else {
+                            continue;
+                        };
+                        self.disconnect_now(&session);
                     }
                 });
             }
@@ -277,8 +303,10 @@ impl Disconnector for DisconnectQueue {
         Ok(())
     }
 
-    /// Stops throttling and makes the remaining calls one by one, then waits
-    /// for the workers' calls in progress, until `ctx` ends.
+    /// Stops throttling and makes the remaining calls one by one (also those
+    /// of the sessions workers hold while they wait for a tick), then waits
+    /// for the workers' calls in progress, until `ctx` ends: a call that does
+    /// not return holds the shutdown until its deadline, or 30 s without one.
     fn shutdown(&self, ctx: &Context) -> Result<(), NodeError> {
         let res = self.call_remaining(ctx);
         if !self.in_flight.wait(ctx) && res.is_ok() {
@@ -658,5 +686,91 @@ mod tests {
 
         release.send(()).expect("the call is held");
         assert!(matches!(run.join(), Ok(Ok(()))));
+    }
+
+    /// The system clock, but with a ticker that ticks only when its sender is
+    /// dropped (each receiver then returns at once).
+    struct Stalled(Mutex<Option<mpsc::Receiver<()>>>);
+
+    struct StalledTicker(Mutex<mpsc::Receiver<()>>);
+
+    impl crate::node::Ticker for StalledTicker {
+        fn recv(&self) {
+            let _ = self.0.lock().unwrap().recv();
+        }
+        fn stop(&self) {}
+    }
+
+    impl Clock for Stalled {
+        fn now(&self) -> Instant {
+            crate::node::SystemClock.now()
+        }
+        fn after(&self, delay: Duration, f: Box<dyn FnOnce() + Send>) -> Box<dyn crate::node::Timer> {
+            crate::node::SystemClock.after(delay, f)
+        }
+        fn ticker(&self, _: Duration) -> Arc<dyn crate::node::Ticker> {
+            Arc::new(StalledTicker(Mutex::new(self.0.lock().unwrap().take().expect("one ticker"))))
+        }
+    }
+
+    /// Pins D-201: a worker waiting for a throttle tick with a session it took is not a
+    /// call in progress: the shutdown takes the session back and makes its
+    /// call without waiting for the tick, and returns at once, also with a
+    /// context without a deadline.
+    #[test]
+    fn the_shutdown_makes_the_call_of_a_worker_waiting_for_its_tick() {
+        let (tick, ticks) = mpsc::channel::<()>();
+        let (started_tx, started) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let held = Held { started: Mutex::new(started_tx), release: Mutex::new(release_rx) };
+        release.send(()).expect("the call returns at once");
+        let node = Node::new(
+            Config::new(),
+            vec![NodeOption::Controller(Arc::new(held)), NodeOption::Clock(Arc::new(Stalled(Mutex::new(Some(ticks)))))],
+        );
+        let mut config = DisconnectQueueConfig::new();
+        config.workers_num = 1;
+        let queue = Arc::new(DisconnectQueue::new(node.clone(), &config));
+        let run = {
+            let queue = queue.clone();
+            std::thread::spawn(move || queue.run())
+        };
+        queue.enqueue(Session::new(&node, Arc::new(Idle), "/cable", None, "s", Vec::new())).expect("queued");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while queue.size() > 0 {
+            assert!(std::time::Instant::now() < deadline, "the worker takes the session");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let begun = std::time::Instant::now();
+        assert_eq!(Ok(()), queue.shutdown(&Context::default()));
+        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+        started.try_recv().expect("the shutdown made the call");
+
+        drop(tick);
+        assert!(matches!(run.join(), Ok(Ok(()))));
+        assert!(started.try_recv().is_err(), "the worker made no second call");
+    }
+
+    /// With a context without a deadline, the wait for calls in progress
+    /// ends after 30 s: a call that never returns cannot hold a shutdown
+    /// longer.
+    #[tokio::test(start_paused = true)]
+    async fn without_a_deadline_the_wait_for_calls_in_progress_is_bounded() {
+        let in_flight = InFlight::default();
+        let stuck = in_flight.enter();
+        let (done_tx, done) = mpsc::channel();
+        let waiting = in_flight.clone();
+        let wait = tokio::task::spawn_blocking(move || {
+            let _ = done_tx.send(waiting.wait(&Context::default()));
+        });
+        // The wait has computed its deadline (real time: the paused clock stands still).
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(done.try_recv().is_err(), "the wait waits");
+
+        tokio::time::advance(NO_DEADLINE_WAIT).await;
+        assert_eq!(Ok(false), done.recv_timeout(Duration::from_secs(5)), "the wait gave up");
+        wait.await.unwrap();
+        drop(stuck);
     }
 }

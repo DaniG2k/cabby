@@ -30,7 +30,7 @@ use super::adapters::{
     ShutdownContext, ShutdownFn, SubscriberBroadcaster, block_on, forward_errors_verbatim, shut_down_server,
 };
 use super::drain::{self, Timeline};
-use super::session_options::default_websocket_handler;
+use super::session_options::{default_websocket_handler, secs};
 use super::{
     BroadcastHandler, Broadcaster, BroadcastersFactory, Broker, BrokerFactory, CliError, ControllerFactory, LogSink,
     RunnerOption, Shutdownable, Subscriber, SubscriberFactory, SubscriberHandler,
@@ -142,7 +142,7 @@ impl Runner {
     /// the metrics.
     pub fn new(config: Config, options: Vec<RunnerOption>) -> Result<Runner, CliError> {
         let (events, events_rx) = mpsc::channel();
-        let timeout = Duration::from_secs(u64::try_from(config.app.shutdown_timeout).unwrap_or(0));
+        let timeout = secs(config.app.shutdown_timeout);
         let mut r = Runner {
             name: String::new(),
             config,
@@ -461,7 +461,7 @@ impl Runner {
         super::signals::listen(
             self.shutdownables.clone(),
             self.shutdown_ctx.clone(),
-            Duration::from_secs(u64::try_from(c.app.shutdown_timeout).unwrap_or(0)),
+            secs(c.app.shutdown_timeout),
             self.events.clone(),
         )?;
 
