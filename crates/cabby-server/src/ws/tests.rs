@@ -971,6 +971,64 @@ fn frames_stay_intact_over_tls() {
     server.shutdown();
 }
 
+/// Deviation D-195: part of a frame that reached the socket since a probe's
+/// ping was written is not "nothing", with or without TLS: over TLS, the
+/// bytes of a TLS record not yet whole (no plaintext yet) count. The
+/// connection was not free of them at its verdict; once whole, the frame (a
+/// ping here) is handled and the connection goes on.
+#[test]
+fn deviation_d195_part_of_a_frame_on_the_socket_is_not_nothing() {
+    for tls in [false, true] {
+        let (server, addr, rx) = ws_server_with(&Config::new(), tls.then(ssl).as_ref());
+        let mut client = if tls { Ok(connect_tls(addr)) } else { Err(connect(addr)) };
+        match &mut client {
+            Ok(stream) => upgrade(stream, "/cable"),
+            Err(stream) => upgrade(stream, "/cable"),
+        }
+        let (conn, _) = session(&rx);
+        let (written_tx, written) = mpsc::channel();
+        conn.write_probe(IO_DEADLINE, Box::new(move || written_tx.send(()).unwrap())).expect("queued");
+        let ping = match &mut client {
+            Ok(stream) => read_server_frame(stream),
+            Err(stream) => read_server_frame(stream),
+        };
+        assert_eq!(Some((9, Vec::new())), ping, "tls={tls}");
+        written.recv_timeout(IO_DEADLINE).expect("the ping written");
+
+        // The bytes on the wire: a TLS record, or the frame itself.
+        let frame = raw_frame(0x89, b"hello", false);
+        let (wire, socket) = match &mut client {
+            Ok(stream) => {
+                stream.conn.writer().write_all(&frame).unwrap();
+                let mut record = Vec::new();
+                stream.conn.write_tls(&mut record).unwrap();
+                (record, &mut stream.sock)
+            }
+            Err(stream) => (frame, stream),
+        };
+        let (part, rest) = wire.split_at(wire.len() / 2);
+        let before = conn.socket_reads();
+        socket.write_all(part).unwrap();
+        let read = Instant::now() + IO_DEADLINE;
+        while conn.socket_reads() == before {
+            assert!(Instant::now() < read, "the server reads the part, tls={tls}");
+            std::thread::yield_now();
+        }
+        let (verdict_tx, verdict) = mpsc::channel();
+        conn.probe_verdict(Box::new(move |free| verdict_tx.send(free).unwrap()));
+        assert_eq!(Ok(false), verdict.recv_timeout(IO_DEADLINE), "tls={tls}");
+
+        socket.write_all(rest).unwrap();
+        let pong = match &mut client {
+            Ok(stream) => read_server_frame(stream),
+            Err(stream) => read_server_frame(stream),
+        };
+        assert_eq!(Some((10, b"hello".to_vec())), pong, "tls={tls}");
+        assert!(!conn.is_closed());
+        server.shutdown();
+    }
+}
+
 /// Offers `frame` without blocking until the connection takes it, as a session does
 /// when the transport is writable again. Panics if the connection neither takes it nor
 /// fails for a long time.

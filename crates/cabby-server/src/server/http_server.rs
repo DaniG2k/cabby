@@ -55,7 +55,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -141,6 +141,71 @@ where
 {
     fn call(&self, req: Request) -> ResponseFuture {
         Box::pin(self(req))
+    }
+}
+
+/// The bytes read from a connection's socket, below TLS (a partial TLS
+/// record counts), available as a request extension: whether anything came
+/// from the client since some point (D-195).
+#[derive(Debug, Clone, Default)]
+pub struct SocketReads(Arc<AtomicU64>);
+
+impl SocketReads {
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Only the socket's reader counts, so a plain load and store do (no
+    /// locked read-modify-write); a reader on the same task sees each count.
+    fn add(&self, n: usize) {
+        self.0.store(self.get() + n as u64, Ordering::Relaxed);
+    }
+}
+
+/// A socket whose reads are counted ([`SocketReads`]).
+pub(crate) struct ReadCounted<I> {
+    io: I,
+    reads: SocketReads,
+}
+
+impl<I> ReadCounted<I> {
+    pub(crate) fn new(io: I, reads: SocketReads) -> Self {
+        Self { io, reads }
+    }
+}
+
+impl<I: AsyncRead + Unpin> AsyncRead for ReadCounted<I> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.io).poll_read(cx, buf);
+        self.reads.add(buf.filled().len() - before);
+        read
+    }
+}
+
+impl<I: AsyncWrite + Unpin> AsyncWrite for ReadCounted<I> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
@@ -851,8 +916,12 @@ async fn accept_loop(
         let tls = tls.clone();
         tokio::spawn(async move {
             let info = ConnInfo { remote_addr: Some(peer), tls: tls.is_some() };
+            let reads = SocketReads::default();
+            let stream = ReadCounted::new(stream, reads.clone());
             match tls {
-                None => serve_conn(Slotted { io: stream, _permit: permit }, info, inner, active, idle_timeout).await,
+                None => {
+                    serve_conn(Slotted { io: stream, _permit: permit }, info, reads, inner, active, idle_timeout).await;
+                }
                 // Boxed: the TLS handshake and the TLS connection's state are
                 // several times the size of a plain connection's, and the
                 // task of every connection would otherwise be that large.
@@ -860,8 +929,8 @@ async fn accept_loop(
                     Box::pin(async move {
                         match tokio::time::timeout(READ_HEADER_TIMEOUT, acceptor.accept(stream)).await {
                             Ok(Ok(stream)) => {
-                                serve_conn(Slotted { io: stream, _permit: permit }, info, inner, active, idle_timeout)
-                                    .await;
+                                let io = Slotted { io: stream, _permit: permit };
+                                serve_conn(io, info, reads, inner, active, idle_timeout).await;
                             }
                             Ok(Err(e)) => {
                                 log(
@@ -880,8 +949,14 @@ async fn accept_loop(
     }
 }
 
-async fn serve_conn<I>(io: I, info: ConnInfo, inner: Arc<Inner>, _active: ActiveGuard, idle_timeout: Option<Duration>)
-where
+async fn serve_conn<I>(
+    io: I,
+    info: ConnInfo,
+    reads: SocketReads,
+    inner: Arc<Inner>,
+    _active: ActiveGuard,
+    idle_timeout: Option<Duration>,
+) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let shutdown = inner.shutdown.clone();
@@ -898,6 +973,7 @@ where
         let large_head =
             state.head_bytes.swap(state.last_read.load(Ordering::Relaxed), Ordering::Relaxed) > LARGE_HEAD_BYTES;
         req.extensions_mut().insert(info);
+        req.extensions_mut().insert(reads.clone());
         let bodyless = hyper::body::Body::is_end_stream(req.body());
         // A body of unknown size (chunked), or one no larger than a large
         // head, is read in short reads too: a head that follows it is then
@@ -1558,8 +1634,8 @@ pub(crate) fn socket_options_handler() -> impl Handler {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpStream;
 
-    type Plain = TokioIo<HeaderTimeout<Slotted<TcpStream>>>;
-    type Tls = TokioIo<HeaderTimeout<Slotted<tokio_rustls::server::TlsStream<TcpStream>>>>;
+    type Plain = TokioIo<HeaderTimeout<Slotted<ReadCounted<TcpStream>>>>;
+    type Tls = TokioIo<HeaderTimeout<Slotted<tokio_rustls::server::TlsStream<ReadCounted<TcpStream>>>>>;
 
     fn describe(tcp: &TcpStream) -> String {
         let sock = SockRef::from(tcp);
@@ -1587,12 +1663,12 @@ pub(crate) fn socket_options_handler() -> impl Handler {
             match on_upgrade.await.expect("upgraded").downcast::<Plain>() {
                 Ok(parts) => {
                     let io = parts.io.into_inner();
-                    let line = describe(&io.io.io);
+                    let line = describe(&io.io.io.io);
                     reply(io, line).await;
                 }
                 Err(upgraded) => {
                     let io = upgraded.downcast::<Tls>().expect("a TCP or TLS connection").io.into_inner();
-                    let line = describe(io.io.io.get_ref().0);
+                    let line = describe(&io.io.io.get_ref().0.io);
                     reply(io, line).await;
                 }
             }

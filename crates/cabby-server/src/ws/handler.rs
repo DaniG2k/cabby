@@ -15,7 +15,7 @@ use super::connection::{self, CLOSE_ABNORMAL_CLOSURE, WsConnection};
 use super::{Config, OriginCheck, check_origin};
 use crate::server::{
     self, ConnInfo, Handler, HeadersExtractor, HttpRequest, Request, RequestInfo, Response, ResponseFuture,
-    logged_protocols,
+    SocketReads, logged_protocols,
 };
 
 /// Called when a session ends (upstream `callback`).
@@ -197,6 +197,7 @@ impl Inner {
         on_upgrade: hyper::upgrade::OnUpgrade,
         request: HttpRequest,
         subprotocol: String,
+        reads: SocketReads,
     ) {
         let upgraded = match on_upgrade.await {
             Ok(upgraded) => upgraded,
@@ -207,7 +208,7 @@ impl Inner {
         };
         let socket = connection::GorillaFrames::new(TokioIo::new(upgraded));
         let stream = WebSocketStream::from_raw_socket(socket, Role::Server, Some(self.ws_config)).await;
-        let (conn, io_loop) = connection::connect(stream, subprotocol);
+        let (conn, io_loop) = connection::connect(stream, subprotocol, reads);
 
         let extractor = self.extractor.as_deref().map(|e| e as &dyn HeadersExtractor);
         match RequestInfo::for_session(&request, extractor, self.request_id_as_session_id) {
@@ -256,6 +257,8 @@ impl Handler for WebsocketHandler {
 
         let on_upgrade = hyper::upgrade::on(&mut req);
         let conn: ConnInfo = server::conn_info(&req);
+        // A request built elsewhere has no socket to count.
+        let reads = req.extensions().get::<SocketReads>().cloned().unwrap_or_default();
         let (parts, _body) = req.into_parts();
         let request = HttpRequest::from_parts(&parts, &conn);
 
@@ -277,7 +280,7 @@ impl Handler for WebsocketHandler {
         }
         headers.insert("x-cabby-version", http::HeaderValue::from_static(crate::version::CABBY));
 
-        tokio::spawn(Arc::clone(&self.inner).serve_upgraded(on_upgrade, request, subprotocol));
+        tokio::spawn(Arc::clone(&self.inner).serve_upgraded(on_upgrade, request, subprotocol, reads));
         Box::pin(std::future::ready(resp))
     }
 }

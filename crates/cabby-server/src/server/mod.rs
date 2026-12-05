@@ -13,6 +13,8 @@ mod response_writer;
 #[cfg(test)]
 pub(crate) mod tests;
 
+#[cfg(test)]
+pub(crate) use http_server::ReadCounted;
 pub use mounts::{api_handler, metrics_handler};
 pub(crate) use origins::OriginMatch;
 pub use origins::{AllowedOrigins, EntryProblem, InvalidEntry};
@@ -20,8 +22,8 @@ pub use origins::{AllowedOrigins, EntryProblem, InvalidEntry};
 pub use cabby_core::logger::TomlError;
 pub use http_server::{
     BODY_READ_TIMEOUT, Body, BodyError, BoxError, ConnInfo, Handler, HttpServer, Request, Response, ResponseFuture,
-    ServerDefaults, ServerError, client_closed, conn_info, current_defaults, empty, error_response, for_port, full,
-    not_found, read_body, read_body_within, runtime_handle, set_defaults, status_response,
+    ServerDefaults, ServerError, SocketReads, client_closed, conn_info, current_defaults, empty, error_response,
+    for_port, full, not_found, read_body, read_body_within, runtime_handle, set_defaults, status_response,
 };
 pub use request::{
     CORS_ALLOW_HEADERS, CORS_ALLOW_METHODS, DefaultHeadersExtractor, HEALTH_MESSAGE, HeadersExtractor, HttpRequest,

@@ -123,6 +123,7 @@ use tungstenite::{Message, Utf8Bytes};
 
 use super::{FrameType, SentFrame};
 use crate::node::{Connection, ConnectionError, SessionReader, deadline_after};
+use crate::server::SocketReads;
 
 /// Upstream `CloseNormalClosure`.
 pub const CLOSE_NORMAL_CLOSURE: i32 = 1000;
@@ -372,6 +373,9 @@ struct Shared {
     /// The io loop's task, so a close requested from it does not wait for itself.
     io_task: OnceLock<tokio::task::Id>,
     subprotocol: String,
+    /// The bytes read from the socket (below TLS): whether anything came
+    /// since a probe's ping was written.
+    reads: SocketReads,
 }
 
 impl State {
@@ -468,15 +472,22 @@ impl std::fmt::Debug for WsConnection {
 
 impl WsConnection {
     /// A connection and the shared state its io loop ([`run`]) needs.
-    fn new(subprotocol: String) -> (WsConnection, Arc<Shared>) {
+    fn new(subprotocol: String, reads: SocketReads) -> (WsConnection, Arc<Shared>) {
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             cond: Condvar::new(),
             wake: Notify::new(),
             io_task: OnceLock::new(),
             subprotocol,
+            reads,
         });
         (WsConnection { owner: Arc::new(Owner(Arc::clone(&shared))) }, shared)
+    }
+
+    /// The bytes read from the socket so far (tests).
+    #[cfg(test)]
+    pub(crate) fn socket_reads(&self) -> u64 {
+        self.shared().reads.get()
     }
 
     fn shared(&self) -> &Shared {
@@ -651,8 +662,9 @@ impl Connection for WsConnection {
     }
 
     /// The io loop gives the verdict in its next iteration with nothing to
-    /// write, after one look at the socket: free when it could read and
-    /// nothing had arrived. Dropped when the connection has ended.
+    /// write, after one look at the socket: free when it could read and the
+    /// socket had read no byte since the ping was written (not even part of
+    /// a frame or of a TLS record). Dropped when the connection has ended.
     fn probe_verdict(&self, verdict: Box<dyn FnOnce(bool) + Send>) {
         let shared = self.shared();
         let mut state = shared.lock();
@@ -771,16 +783,18 @@ struct Work {
     probe_verdict: Option<Box<dyn FnOnce(bool) + Send>>,
 }
 
-/// A connection over an established WebSocket stream: the handle, and the io
-/// loop to run (on the current task) until the connection ends.
+/// A connection over an established WebSocket stream, whose socket counts
+/// its reads in `reads`: the handle, and the io loop to run (on the current
+/// task) until the connection ends.
 pub(crate) fn connect<S>(
     stream: WebSocketStream<GorillaFrames<S>>,
     subprotocol: String,
+    reads: SocketReads,
 ) -> (WsConnection, impl std::future::Future<Output = ()> + Send)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (conn, shared) = WsConnection::new(subprotocol);
+    let (conn, shared) = WsConnection::new(subprotocol, reads);
     (conn, run(shared, stream))
 }
 
@@ -800,7 +814,7 @@ where
     let mut batch: VecDeque<Outbound> = VecDeque::new();
     // A batch was written since the reader was last polled.
     let mut behind = false;
-    // The bytes read when a probe's ping had been written.
+    // The socket's bytes read when a probe's ping had been written.
     let mut probe_mark: Option<u64> = None;
     let reason = loop {
         let work = {
@@ -842,7 +856,7 @@ where
                 break err;
             }
             if let Some(written) = work.probe_written {
-                probe_mark = Some(ws.get_ref().bytes_read());
+                probe_mark = Some(shared.reads.get());
                 written();
             }
             behind = true;
@@ -866,7 +880,7 @@ where
                     break err;
                 }
             }
-            free &= probe_mark.take().is_none_or(|mark| ws.get_ref().bytes_read() == mark);
+            free &= probe_mark.take().is_none_or(|mark| shared.reads.get() == mark);
             verdict(free);
             continue;
         }
@@ -1115,9 +1129,6 @@ pub(crate) struct GorillaFrames<S> {
     protocol_error: Option<String>,
     /// The close frame received: code (1005 without one) and text.
     close: Option<(u16, String)>,
-    /// Bytes read from the socket so far, partial frames included: whether
-    /// anything arrived since a probe's ping was written.
-    bytes_read: u64,
 }
 
 impl<S> GorillaFrames<S> {
@@ -1134,12 +1145,7 @@ impl<S> GorillaFrames<S> {
             read_final: true,
             protocol_error: None,
             close: None,
-            bytes_read: 0,
         }
-    }
-
-    fn bytes_read(&self) -> u64 {
-        self.bytes_read
     }
 
     /// gorilla's checks of a frame's first two bytes.
@@ -1281,7 +1287,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for GorillaFrames<S> {
             Poll::Ready(Ok(())) => {}
             other => return other,
         }
-        this.bytes_read += (buf.filled().len() - before) as u64;
         if let Err((keep, e)) = this.scan(&buf.filled()[before..]) {
             buf.set_filled(before + keep);
             this.protocol_error = Some(e.clone());
@@ -1351,6 +1356,7 @@ mod tests {
     use tungstenite::protocol::Role;
 
     use super::*;
+    use crate::server::ReadCounted;
 
     #[test]
     fn formats_close_errors_like_gorilla() {
@@ -1432,9 +1438,10 @@ mod tests {
 
         /// A connection over this socket and its io loop, not running yet.
         async fn connect(&self) -> (WsConnection, impl Future<Output = ()> + Send + use<>) {
-            let stream = GorillaFrames::new(self.clone());
+            let reads = SocketReads::default();
+            let stream = GorillaFrames::new(ReadCounted::new(self.clone(), reads.clone()));
             let ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
-            connect(ws, String::new())
+            connect(ws, String::new(), reads)
         }
 
         async fn connection(&self) -> WsConnection {
@@ -2452,7 +2459,7 @@ mod tests {
         let counts = Arc::new([const { AtomicUsize::new(0) }; 2]);
         let io = Counted { stream: server.unwrap().0, counts: Arc::clone(&counts) };
         let ws = WebSocketStream::from_raw_socket(GorillaFrames::new(io), Role::Server, None).await;
-        let (conn, io_loop) = connect(ws, String::new());
+        let (conn, io_loop) = connect(ws, String::new(), SocketReads::default());
         let left = refill_queue(&conn, FRAMES);
         tokio::spawn(io_loop);
         let expected = texts(std::iter::repeat_n("frame", FRAMES));

@@ -68,12 +68,15 @@ Differences from the AnyCable Go server are listed by ID in
   network: the server pings that connection and, if nothing comes within 1 s of the ping being
   written, disconnects the old session and restores it for the new connection, about 1 s after it
   connected. A connection that answers, sends anything (even part of a message), or is busy with a
-  message of the client's keeps its session, and the new connection gets a new one, as before; so
-  does one whose answer the server could not check before the new connection gave up waiting (1.3
-  s). The session is then not pinged again for `--sessions_ttl` (at least 60 s). With the Redis,
-  NATS and Postgres brokers, the server the session is connected to sends the ping, asked through
-  pub/sub, and answers whether the session stays; a restore whose request no server answers within
-  150 ms gets a new session (D-195).
+  message of the client's keeps its session, and the new connection gets a new one, as before;
+  the session is then not pinged again for `--sessions_ttl` (at least 60 s). A connection not
+  decided on when the new connection stops waiting (1.3 s) keeps its session too: the old session
+  is never disconnected after the new connection got a new one. With the Redis, NATS and Postgres
+  brokers, the server the session is connected to sends the ping, asked through pub/sub, and
+  answers whether the session stays; a restore whose request no server answers within 150 ms gets
+  a new session. Before that server disconnects the old session, it asks the restoring server
+  whether it still waits, and disconnects only on an answer within 150 ms; the restore that
+  answers waits 450 ms longer for it, so the servers' clocks need not agree (D-195).
 
 ### Fixed
 

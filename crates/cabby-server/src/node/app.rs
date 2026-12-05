@@ -28,8 +28,9 @@ use cabby_core::{log_debug, log_error, log_info, log_warn};
 use super::call_context::with_close_context;
 use super::disconnect_queue::context_done;
 use super::probe::{
-    PROBE_ACK_TIMEOUT, PROBE_COMMAND, PROBE_HOLDOFF_FLOOR, PROBE_MARGIN, PROBE_POLL, PROBE_REPLY_COMMAND,
-    PROBE_TIMEOUT, Probe, ProbeAnswer, ProbeReply, ProbeRequest, ProbeState, SERVER_COMMANDS, decode,
+    PROBE_ACK_TIMEOUT, PROBE_CHECK_COMMAND, PROBE_CHECK_WINDOW, PROBE_COMMAND, PROBE_HOLDOFF_FLOOR, PROBE_MARGIN,
+    PROBE_POLL, PROBE_REPLY_COMMAND, PROBE_TIMEOUT, PROBE_WAITING_COMMAND, Probe, ProbeAnswer, ProbeChecks, ProbeReply,
+    ProbeRequest, ProbeState, SERVER_COMMANDS, decode,
 };
 use super::revocations::Revocations;
 use super::session::{CacheEntryIn, EntryState, NOT_RECOVERABLE, decode_cache_entry, go_value_text};
@@ -201,15 +202,19 @@ struct RemoteProbe {
 }
 
 /// The restore that waits for the probe of a session (one per session):
-/// [`Node::probing`] names it until it ends.
+/// [`Node::probing`] names it until it ends. When it ends, however it does,
+/// the probe is settled: one not yet settled, the session stays (the probe
+/// can no longer disconnect it).
 struct ProbeWaiter<'a> {
     node: &'a Node,
     sid: String,
+    probe: Arc<Probe>,
 }
 
 impl Drop for ProbeWaiter<'_> {
     fn drop(&mut self) {
         lock(&self.node.probing).remove(&self.sid);
+        self.probe.settle(ProbeState::Stays);
     }
 }
 
@@ -565,6 +570,9 @@ pub struct Node {
     /// The last attempt number of a restore that asked another server for a
     /// probe.
     probe_attempts: AtomicU64,
+    /// The questions to other servers' restores this server awaits answers
+    /// to before it disconnects a session probed for them.
+    probe_checks: Arc<ProbeChecks>,
 }
 
 /// What a session that may write its cache entry was authenticated with
@@ -625,6 +633,7 @@ impl Node {
             touches: Touches::new(touches_log),
             probing: Mutex::new(HashMap::new()),
             probe_attempts: AtomicU64::new(0),
+            probe_checks: Arc::default(),
         });
 
         if registered {
@@ -1353,10 +1362,17 @@ impl Node {
         };
         let now = self.clock.now();
         let left = |until: Option<Instant>| until.map(|until| until.saturating_duration_since(now));
+        // Stopping settles the probe as the session staying, unless the session
+        // went first or the restore promised another server to wait longer.
+        let give_up = || probe.as_ref().is_none_or(|probe| probe.give_up(now));
         let state = probe.as_ref().map(|probe| probe.state());
+        // Until when it tries: the probe's time, or longer if it promised so.
+        let until = release.until.max(probe.as_ref().and_then(|probe| probe.held_until()));
         match state {
             Some(ProbeState::Stays) => return false,
-            Some(ProbeState::Asked) if left(release.ack_until).is_some_and(|left| left.is_zero()) => return false,
+            Some(ProbeState::Asked) if left(release.ack_until).is_some_and(|left| left.is_zero()) && give_up() => {
+                return false;
+            }
             // Its disconnect writes the entry within a broker round trip.
             Some(ProbeState::Gone) if !release.gone => {
                 release.gone = true;
@@ -1366,13 +1382,19 @@ impl Node {
         }
         let mut pause = match release.waits.next() {
             Some(pause) => *pause,
-            None => match left(release.until).filter(|left| !left.is_zero()) {
+            None => match left(until).filter(|left| !left.is_zero()) {
                 // The last try comes when the probe's time is up.
                 Some(left) => left.min(PROBE_POLL),
-                None => return false,
+                None if release.gone || give_up() => return false,
+                // The session went as the time ran out.
+                None => {
+                    release.gone = true;
+                    release.waits = RELEASE_WAITS.iter();
+                    *release.waits.next().expect("release waits")
+                }
             },
         };
-        if state == Some(ProbeState::Asked)
+        if probe.as_ref().is_some_and(|probe| probe.state() == ProbeState::Asked)
             && let Some(left) = left(release.ack_until)
         {
             pause = pause.min(left);
@@ -1405,26 +1427,28 @@ impl Node {
         let probe = match &remote {
             Some(remote) => remote.probe.clone(),
             None => match self.hub.find_session(ids, sid).and_then(|s| s.probe(PROBE_TIMEOUT, self.probe_holdoff())) {
-                Some(probe) => probe,
+                Some(probe) => {
+                    probe.await_here();
+                    probe
+                }
                 None => return Some(Probing::Not),
             },
         };
-        let attempt = remote.as_ref().map(|remote| remote.attempt);
+        let request = remote.as_ref().map(|remote| ProbeRequest {
+            sid: sid.to_owned(),
+            identifiers: ids.to_owned(),
+            run: run.to_owned(),
+            from: self.instance.clone(),
+            attempt: remote.attempt,
+        });
         probing.insert(sid.to_owned(), remote);
         drop(probing);
-        let waiter = ProbeWaiter { node: self, sid: sid.to_owned() };
-        if let Some(attempt) = attempt {
-            let request = ProbeRequest {
-                sid: sid.to_owned(),
-                identifiers: ids.to_owned(),
-                run: run.to_owned(),
-                from: self.instance.clone(),
-                attempt,
-            };
-            if let Err(e) = broker.handle_command(&request.command()) {
-                log_debug!(self.log, "failed to ask for a session probe", "old_sid" => sid, "error" => e.message);
-                return Some(Probing::Not);
-            }
+        let waiter = ProbeWaiter { node: self, sid: sid.to_owned(), probe: probe.clone() };
+        if let Some(request) = request
+            && let Err(e) = broker.handle_command(&request.command())
+        {
+            log_debug!(self.log, "failed to ask for a session probe", "old_sid" => sid, "error" => e.message);
+            return Some(Probing::Not);
         }
         Some(Probing::Probe { probe, _waiter: waiter })
     }
@@ -1436,25 +1460,24 @@ impl Node {
     /// stays. A session that cannot be probed stays; one no longer here is
     /// leaving, and its entry is written once it has gone.
     fn probe_for_restore(&self, cmd: &RemoteCommandMessage) {
-        let request: ProbeRequest = match decode(cmd) {
-            Ok(request) => request,
-            Err(e) => {
-                log_warn!(self.log, "failed to parse session probe", "data" => cmd.log_value(), "error" => e.to_string());
-                return;
-            }
-        };
-        if request.run != self.instance {
+        let Some(request) =
+            self.decode_probe_command::<ProbeRequest>(cmd).filter(|request| request.run == self.instance)
+        else {
             return;
-        }
+        };
         let broker = self.broker();
         let session = self.hub.find_session(&request.identifiers, &request.sid);
         let answer = match session.map(|s| (s.probe(PROBE_TIMEOUT, self.probe_holdoff()), s)) {
             Some((Some(probe), s)) => {
                 log_debug!(s.logger(), "probing the session for a restore on another server");
+                // Asked before the session is disconnected for it.
+                let (checks, check, asker, clock) =
+                    (self.probe_checks.clone(), request.clone(), broker.clone(), self.clock.clone());
+                probe.add_check(Box::new(move || checks.ask(&check, asker.as_ref(), clock.as_ref())));
                 let (broker, alive) = (broker.clone(), request.reply(ProbeAnswer::Alive));
                 probe.on_settled(Box::new(move |outcome| {
                     if outcome == ProbeState::Stays {
-                        answer_probe(broker, alive);
+                        publish_probe_command(broker, alive);
                     }
                 }));
                 (probe.state() != ProbeState::Stays).then_some(ProbeAnswer::Pending)
@@ -1465,8 +1488,49 @@ impl Node {
             Some((None, _)) | None => Some(ProbeAnswer::Pending),
         };
         if let Some(answer) = answer {
-            answer_probe(broker, request.reply(answer));
+            publish_probe_command(broker, request.reply(answer));
         }
+    }
+
+    /// A [`PROBE_CHECK_COMMAND`] for a restore of this run of the server:
+    /// the session's server is about to disconnect the session. A restore
+    /// still waiting for that attempt promises to wait
+    /// [`PROBE_CHECK_WINDOW`] and [`PROBE_MARGIN`] more, and says so; one
+    /// that has stopped says nothing.
+    fn probe_checked(&self, cmd: &RemoteCommandMessage) {
+        let Some(request) =
+            self.decode_probe_command::<ProbeRequest>(cmd).filter(|request| request.from == self.instance)
+        else {
+            return;
+        };
+        let waiting = lock(&self.probing)
+            .get(&request.sid)
+            .cloned()
+            .flatten()
+            .filter(|remote| remote.attempt == request.attempt)
+            .is_some_and(|remote| remote.probe.hold(self.clock.now() + PROBE_CHECK_WINDOW + PROBE_MARGIN));
+        if waiting {
+            publish_probe_command(self.broker(), request.waiting());
+        }
+    }
+
+    /// A [`PROBE_WAITING_COMMAND`]: a restore on another server answered this
+    /// run of the server's question.
+    fn probe_still_waited(&self, cmd: &RemoteCommandMessage) {
+        if let Some(request) =
+            self.decode_probe_command::<ProbeRequest>(cmd).filter(|request| request.run == self.instance)
+        {
+            self.probe_checks.answered(&request.attempt_key());
+        }
+    }
+
+    /// What a probe command carries.
+    fn decode_probe_command<T: for<'de> serde::Deserialize<'de>>(&self, cmd: &RemoteCommandMessage) -> Option<T> {
+        decode(cmd)
+            .inspect_err(|e| {
+                log_warn!(self.log, "failed to parse a session probe command", "data" => cmd.log_value(), "error" => e.to_string());
+            })
+            .ok()
     }
 
     /// How long a session that stayed through a probe is not probed again:
@@ -1477,16 +1541,9 @@ impl Node {
 
     /// A [`PROBE_REPLY_COMMAND`] for a restore of this run of the server.
     fn probe_answered(&self, cmd: &RemoteCommandMessage) {
-        let reply: ProbeReply = match decode(cmd) {
-            Ok(reply) => reply,
-            Err(e) => {
-                log_warn!(self.log, "failed to parse session probe answer", "data" => cmd.log_value(), "error" => e.to_string());
-                return;
-            }
-        };
-        if reply.to != self.instance {
+        let Some(reply) = self.decode_probe_command::<ProbeReply>(cmd).filter(|reply| reply.to == self.instance) else {
             return;
-        }
+        };
         // A reply to an earlier attempt for the session (late) is not this one's.
         let Some(RemoteProbe { probe, .. }) =
             lock(&self.probing).get(&reply.sid).cloned().flatten().filter(|remote| remote.attempt == reply.attempt)
@@ -2060,6 +2117,8 @@ impl Node {
             WHISPER_COMMAND => return self.deliver_whisper(msg),
             PROBE_COMMAND => return self.probe_for_restore(msg),
             PROBE_REPLY_COMMAND => return self.probe_answered(msg),
+            PROBE_CHECK_COMMAND => return self.probe_checked(msg),
+            PROBE_WAITING_COMMAND => return self.probe_still_waited(msg),
             _ => {}
         }
         self.metrics.counter_increment(METRICS_REMOTE_COMMANDS);
@@ -2492,15 +2551,15 @@ fn process_stats() -> (u64, u64) {
     (field("Threads:"), field("VmRSS:") * 1024)
 }
 
-/// Sends `reply` to the server that asked for a probe, from the command pool
-/// (publishing may wait for room in the queue; the caller may be a pub/sub
-/// or io thread).
-fn answer_probe(broker: Arc<dyn Broker>, reply: RemoteCommandMessage) {
+/// Sends `cmd` (a probe command: an answer, a question or its answer) to the
+/// other servers, from the command pool (publishing may wait for room in the
+/// queue; the caller may be a pub/sub or io thread).
+fn publish_probe_command(broker: Arc<dyn Broker>, cmd: RemoteCommandMessage) {
     super::tasks::execute(Box::new(move || {
-        if let Err(e) = broker.handle_command(&reply) {
+        if let Err(e) = broker.handle_command(&cmd) {
             crate::metrics::log(
                 cabby_core::logger::Level::Debug,
-                "failed to answer a session probe",
+                "failed to send a session probe command",
                 &[cabby_core::logger::Attr::new("error", LogValue::String(e.message))],
             );
         }

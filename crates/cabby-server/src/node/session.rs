@@ -141,9 +141,10 @@ pub trait Connection: Send + Sync {
 
     /// Gives the verdict on a probe whose time is up ([`Session::probe`]):
     /// `verdict(true)` when the transport was free to read the client's
-    /// frames and nothing had arrived, `false` when an answer could not have
-    /// been read (a message it handed over still being handled, frames being
-    /// written) or something arrived. A transport that answers pings takes it
+    /// frames and no byte came from the client since the ping was written,
+    /// `false` when an answer could not have been read (a message it handed
+    /// over still being handled, frames being written) or bytes came (part
+    /// of a frame counts). A transport that answers pings takes it
     /// where it reads, between its writes.
     fn probe_verdict(&self, verdict: Box<dyn FnOnce(bool) + Send>) {
         verdict(true);
@@ -362,6 +363,9 @@ struct Timers {
     /// The last probe of the connection ([`Session::probe`]); none for a
     /// session never probed.
     probe: Option<Box<ProbeSlot>>,
+    /// Runs before a probe's disconnect is decided (tests: holds it back).
+    #[cfg(test)]
+    probe_commit_hold: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// A probe of the session's connection, kept while it is pending and, once
@@ -382,12 +386,6 @@ struct ProbeSlot {
 }
 
 impl ProbeSlot {
-    /// When the restore that asked for the probe gives up: past it, the
-    /// probe can no longer disconnect the session for that restore.
-    fn restore_deadline(&self) -> Instant {
-        self.asked_at + self.timeout + PROBE_MARGIN
-    }
-
     /// The session stays (now): the probe, to settle outside the lock,
     /// unless it was settled already.
     fn stays(&mut self, now: Instant) -> Option<Arc<Probe>> {
@@ -1290,10 +1288,15 @@ impl Session {
             if t.stopped {
                 return None;
             }
+            // The pending probe, or one the session stayed through within
+            // the holdoff (not one a restore merely stopped waiting for).
             if let Some(slot) = t.probe.as_deref()
-                && slot.holdoff_until.is_none_or(|until| now < until)
+                && (!slot.probe.state().is_settled() || slot.holdoff_until.is_some_and(|until| now < until))
             {
                 return Some(slot.probe.clone());
+            }
+            if let Some(timer) = t.probe.take().and_then(|slot| slot.timer) {
+                timer.stop();
             }
             let probe = Arc::new(Probe::new(ProbeState::Pending));
             t.probe = Some(Box::new(ProbeSlot {
@@ -1371,34 +1374,58 @@ impl Session {
     }
 
     /// The verdict on `probe`, whose time is up (possibly on the transport's
-    /// io loop): unless its client answered meanwhile, a connection that was
-    /// free to read, with the verdict in before the restore gave up (a slow
-    /// write can hold it back), is gone, and the session is disconnected (on
-    /// the command pool); otherwise it stays.
+    /// io loop): a connection that was not free to read could not tell (the
+    /// session stays); otherwise the session is disconnected, on the command
+    /// pool, if that still may be ([`Session::commit_probe`]).
     fn probe_verdict(self: &Arc<Self>, probe: &Arc<Probe>, free: bool) {
-        if probe.state().is_settled() {
+        if !free {
+            self.probe_inconclusive(probe);
             return;
         }
-        let now = self.clock_now();
-        let inconclusive = {
-            let mut t = lock(&self.timers);
-            let slot = t.probe.as_deref_mut().filter(|slot| Arc::ptr_eq(&slot.probe, probe));
-            match slot {
-                Some(slot) if free && now <= slot.restore_deadline() => None,
-                Some(slot) => Some(slot.stays(now)),
-                None => return,
-            }
-        };
-        if let Some(inconclusive) = inconclusive {
-            log_debug!(self.logger(), "the probe could not tell in time");
-            settle_stays(inconclusive);
+        let (me, probe) = (self.clone(), probe.clone());
+        super::tasks::execute(Box::new(move || me.commit_probe(&probe)));
+    }
+
+    /// Disconnects the session for its unanswered `probe`, if a restore still
+    /// waits for it: restores on other servers are asked first
+    /// ([`Probe::confirmed`]); one on this server that stopped waiting has
+    /// settled the probe, as a pong that came meanwhile has. No clocks are
+    /// compared: the session goes only where it settles the probe as gone.
+    fn commit_probe(self: &Arc<Self>, probe: &Arc<Probe>) {
+        #[cfg(test)]
+        if let Some(hold) = lock(&self.timers).probe_commit_hold.take() {
+            hold();
+        }
+        if !probe.confirmed() {
+            log_debug!(self.logger(), "no restore waits for the probe any more");
+            settle_stays(Some(probe.clone()));
             return;
         }
         if probe.settle(ProbeState::Gone) {
             log_debug!(self.logger(), "the connection did not answer its probe");
-            let me = self.clone();
-            super::tasks::execute(Box::new(move || me.disconnect_for_no_pong()));
+            self.disconnect_for_no_pong();
         }
+    }
+
+    /// `probe` could not tell (its connection was not free to read): the
+    /// session stays, and is held off.
+    fn probe_inconclusive(&self, probe: &Arc<Probe>) {
+        let now = self.clock_now();
+        let stays = lock(&self.timers)
+            .probe
+            .as_deref_mut()
+            .filter(|slot| Arc::ptr_eq(&slot.probe, probe))
+            .and_then(|slot| slot.stays(now));
+        if stays.is_some() {
+            log_debug!(self.logger(), "the probe could not tell");
+        }
+        settle_stays(stays);
+    }
+
+    /// Holds the next probe's disconnect back until `hold` returns (tests).
+    #[cfg(test)]
+    pub(super) fn hold_probe_commit(&self, hold: Box<dyn FnOnce() + Send>) {
+        lock(&self.timers).probe_commit_hold = Some(hold);
     }
 
     /// Answers a client ping (upstream `handleClientPing`).
