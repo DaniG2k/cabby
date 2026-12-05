@@ -110,6 +110,7 @@ test('a numeric presence user_id is the member with that id as text', async (t) 
   const addedLater = record(roomA, 'pusher:member_added');
   const roomC = await subscribe(c, channel);
   assert.deepEqual(members(roomC), { 1: member('1').user_info, 10: numeric.user_info });
+  await flushed(c);
   const marker = nextEvent(roomA, 'marker');
   await trigger(server.cabby, channel, 'marker');
   await marker;

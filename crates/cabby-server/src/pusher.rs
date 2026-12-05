@@ -401,7 +401,12 @@ fn go_field<'a>(obj: &'a Map<String, Value>, name: &'static str) -> Option<&'a V
 
 /// A `string` struct field: absent or `null` is `""`, another type an error.
 fn go_string_field(obj: &Map<String, Value>, name: &'static str, ty: &str) -> Result<String, EncodeError> {
-    match go_field(obj, name) {
+    go_string_value(go_field(obj, name), name, ty)
+}
+
+/// The value of the `string` struct field `name` (see [`go_string_field`]).
+fn go_string_value(value: Option<&Value>, name: &'static str, ty: &str) -> Result<String, EncodeError> {
+    match value {
         None | Some(Value::Null) => Ok(String::new()),
         Some(Value::String(s)) => Ok(s.clone()),
         Some(v) => Err(encode_error(format!(
@@ -830,10 +835,13 @@ fn decode_user_presence(raw: &str) -> Result<PresenceEvent, ControllerError> {
 /// is written with, so that `10` and `"10"` are one user and `1.50` is the
 /// user `"1.50"` (D-198). `serde_json`'s `arbitrary_precision` keeps the
 /// digits; it writes an exponent as `e` with its sign (`1E3` is `1e+3`).
+/// With that feature, `serde_json` also reads its private number and raw
+/// value forms (`{"$serde_json::private::Number":"10"}`) as numbers; the
+/// data carries the application's signature all the same.
 fn presence_user_id(obj: &Map<String, Value>, ty: &str) -> Result<String, EncodeError> {
     match go_field(obj, "user_id") {
         Some(Value::Number(n)) => Ok(n.to_string()),
-        _ => go_string_field(obj, "user_id", ty),
+        other => go_string_value(other, "user_id", ty),
     }
 }
 

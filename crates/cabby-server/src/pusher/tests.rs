@@ -561,6 +561,16 @@ fn a_pusher_session_takes_the_websocket_write_timeout() {
     drop(client);
 }
 
+/// The REST event `name` (data `{}`) on `presence-room`, as a subscriber gets it.
+fn room_event(name: &str) -> String {
+    format!(r#"{{"event":"{name}","data":"{{}}","channel":"presence-room"}}"#)
+}
+
+/// The `pusher_internal:<event>` frame on `presence-room` for `user`, who has no user info.
+fn room_member_event(event: &str, user: &str) -> String {
+    format!(r#"{{"event":"pusher_internal:{event}","data":"{{\"user_id\":\"{user}\"}}","channel":"presence-room"}}"#)
+}
+
 fn recv(ws: &mut Client) -> String {
     let deadline = std::time::Instant::now() + IO_DEADLINE;
     loop {
@@ -678,7 +688,6 @@ fn deviation_d136_presence_joiner_gets_no_member_added_for_itself() {
             r#"{{"event":"pusher_internal:member_added","data":"{{\"user_id\":\"{user}\",\"user_info\":{{\"name\":\"{user}\"}}}}","channel":"presence-room"}}"#
         )
     };
-    let marker = |name: &str| format!(r#"{{"event":"{name}","data":"{{}}","channel":"presence-room"}}"#);
     let join = |ws: &mut Client, socket: &str, user: &str| {
         let data = format!(r#"{{"user_id":"{user}","user_info":{{"name":"{user}"}}}}"#);
         let confirmed = app.subscribe(ws, socket, "presence-room", Some(&data));
@@ -689,14 +698,14 @@ fn deviation_d136_presence_joiner_gets_no_member_added_for_itself() {
     join(&mut a, "1.1", "alice");
     app.wait_for_users("presence-room", &["alice"]);
     app.trigger("presence-room", "after-alice");
-    assert_eq!(marker("after-alice"), recv(&mut a));
+    assert_eq!(room_event("after-alice"), recv(&mut a));
 
     let mut b = app.connect("2.2");
     join(&mut b, "2.2", "bob");
     assert_eq!(added("bob"), recv(&mut a));
     app.trigger("presence-room", "after-bob");
-    assert_eq!(marker("after-bob"), recv(&mut a));
-    assert_eq!(marker("after-bob"), recv(&mut b));
+    assert_eq!(room_event("after-bob"), recv(&mut a));
+    assert_eq!(room_event("after-bob"), recv(&mut b));
 
     let mut a2 = app.connect("3.3");
     join(&mut a2, "3.3", "alice");
@@ -707,7 +716,7 @@ fn deviation_d136_presence_joiner_gets_no_member_added_for_itself() {
     assert_eq!(client_marker, recv(&mut b));
     app.trigger("presence-room", "after-alice-again");
     for ws in [&mut a, &mut b, &mut a2] {
-        assert_eq!(marker("after-alice-again"), recv(ws));
+        assert_eq!(room_event("after-alice-again"), recv(ws));
     }
     assert_eq!(vec!["alice", "bob"], app.users("presence-room"));
 }
@@ -982,21 +991,15 @@ fn a_duplicate_presence_subscription_keeps_the_held_channel_data() {
     let mut b = app.connect("1234.4321");
     let confirmed = app.subscribe(&mut b, "1234.4321", "presence-room", Some(r#"{"user_id":"42"}"#));
     assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
-    let member = |event: &str, user: &str| {
-        format!(
-            r#"{{"event":"pusher_internal:{event}","data":"{{\"user_id\":\"{user}\"}}","channel":"presence-room"}}"#
-        )
-    };
-    assert_eq!(member("member_added", "42"), recv(&mut a));
+    assert_eq!(room_member_event("member_added", "42"), recv(&mut a));
 
     app.send_subscribe(&mut a, "1234.1234", "presence-room", Some(r#"{"user_id":"11","user_info":{"name":"Y"}}"#));
     // Commands run in order: once this one is confirmed, the duplicate is done.
     let confirmed = app.subscribe(&mut a, "1234.1234", "public-chat", None);
     assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
     app.trigger("presence-room", "marker");
-    let marker = r#"{"event":"marker","data":"{}","channel":"presence-room"}"#;
-    assert_eq!(marker, recv(&mut a));
-    assert_eq!(marker, recv(&mut b));
+    assert_eq!(room_event("marker"), recv(&mut a));
+    assert_eq!(room_event("marker"), recv(&mut b));
 
     let state = app.channel_state("1234.1234", "presence-room").expect("the held channel's state");
     assert_eq!(Some(x), state.get("channel_data").map(String::as_str), "{state:?}");
@@ -1005,11 +1008,11 @@ fn a_duplicate_presence_subscription_keeps_the_held_channel_data() {
     let confirmed = app.subscribe(&mut c, "1234.5678", "presence-room", Some(r#"{"user_id":"7"}"#));
     assert!(confirmed.contains(r#"\"10\":{\"name\":\"X\"}"#), "{confirmed}");
     assert!(!confirmed.contains(r#"\"11\""#), "{confirmed}");
-    assert_eq!(member("member_added", "7"), recv(&mut b));
+    assert_eq!(room_member_event("member_added", "7"), recv(&mut b));
 
     // a leaves as the user it joined as.
     send(&mut a, r#"{"event":"pusher:unsubscribe","data":{"channel":"presence-room"}}"#);
-    assert_eq!(member("member_removed", "10"), recv(&mut b));
+    assert_eq!(room_member_event("member_removed", "10"), recv(&mut b));
 }
 
 /// A validly signed subscribe to a private channel the socket holds is
@@ -1041,10 +1044,6 @@ fn a_duplicate_private_subscription_is_refused() {
 #[test]
 fn deviation_d198_numeric_and_string_user_ids_are_one_member() {
     let app = app();
-    let member = |event: &str| {
-        format!(r#"{{"event":"pusher_internal:{event}","data":"{{\"user_id\":\"10\"}}","channel":"presence-room"}}"#)
-    };
-    let marker = |name: &str| format!(r#"{{"event":"{name}","data":"{{}}","channel":"presence-room"}}"#);
 
     let mut c = app.connect("3.3");
     let confirmed = app.subscribe(&mut c, "3.3", "presence-room", Some(r#"{"user_id":"42"}"#));
@@ -1054,23 +1053,23 @@ fn deviation_d198_numeric_and_string_user_ids_are_one_member() {
     let mut a = app.connect("1.1");
     let confirmed = app.subscribe(&mut a, "1.1", "presence-room", Some(r#"{"user_id":10}"#));
     assert!(confirmed.contains(r#"\"ids\":[\"42\",\"10\"]"#), "{confirmed}");
-    assert_eq!(member("member_added"), recv(&mut c));
+    assert_eq!(room_member_event("member_added", "10"), recv(&mut c));
     app.wait_for_users("presence-room", &["10", "42"]);
 
     let mut b = app.connect("2.2");
     let confirmed = app.subscribe(&mut b, "2.2", "presence-room", Some(r#"{"user_id":"10"}"#));
     assert!(confirmed.contains(r#"\"count\":2"#), "{confirmed}");
     app.trigger("presence-room", "after-b");
-    assert_eq!(marker("after-b"), recv(&mut c));
+    assert_eq!(room_event("after-b"), recv(&mut c));
     assert_eq!(vec!["10", "42"], app.users("presence-room"));
 
     // The user stays while one of its sockets holds the channel.
     send(&mut a, r#"{"event":"pusher:unsubscribe","data":{"channel":"presence-room"}}"#);
     app.wait_for_users("presence-room", &["10", "42"]);
     app.trigger("presence-room", "after-a");
-    assert_eq!(marker("after-a"), recv(&mut c));
+    assert_eq!(room_event("after-a"), recv(&mut c));
     send(&mut b, r#"{"event":"pusher:unsubscribe","data":{"channel":"presence-room"}}"#);
-    assert_eq!(member("member_removed"), recv(&mut c));
+    assert_eq!(room_member_event("member_removed", "10"), recv(&mut c));
     app.wait_for_users("presence-room", &["42"]);
 }
 
@@ -1097,6 +1096,16 @@ fn deviation_d198_numeric_user_ids_keep_their_text() {
             err.message.starts_with("failed to unmarshal presence data, cause: json: cannot unmarshal"),
             "{other}: {err:?}"
         );
+    }
+}
+
+/// D-198: `serde_json` reads its private number and raw value forms as
+/// numbers, so a `user_id` written in them is the user of that text.
+#[test]
+fn deviation_d198_serde_json_private_number_forms_read_as_numbers() {
+    for form in ["$serde_json::private::Number", "$serde_json::private::RawValue"] {
+        let data = format!(r#"{{"user_id":{{"{form}":"10"}}}}"#);
+        assert_eq!("10", decode_user_presence(&data).expect(&data).id, "{form}");
     }
 }
 

@@ -29,10 +29,11 @@ endpoint refuses the subscription (a 403, for example), before anything reaches 
 
 `user_id` in `channel_data` is a string or a JSON number. A number is the user whose id is the
 number's text: `10` and `"10"` are one member, whichever sockets join with which, and the member
-list, `member_added` and `member_removed` carry `"10"`. The text keeps the number's digits as
-written, trailing zeros included (`1.50` is `"1.50"`, another member than `1.5`), and writes an
-exponent as `e` followed by its sign (`1E3` and `1e+3` are both `"1e+3"`). Another type (`true`, an
-array, an object) fails the subscription, and the client is sent nothing.
+list, `member_added` and `member_removed` carry `"10"`. The text keeps the number's digits and
+sign as written, trailing zeros included: `1.50` is `"1.50"`, another member than `1.5`; `10.0` is
+not `10`, and `-0` is not `0`. An exponent is written as `e` followed by its sign (`1E3` and
+`1e+3` are both `"1e+3"`). A `user_id` that is missing, `null` or `""`, or of another type
+(`true`, an array, an object), fails the subscription, and the client is sent nothing.
 
 ## Client events
 
@@ -45,5 +46,5 @@ and the sender gets no reply.
 
 A socket that unsubscribes leaves at once: when it was the user's last socket on the channel, the
 other subscribers get `member_removed`. A socket that disconnects stays a member until its
-presence expires, `--presence_ttl` seconds (default 15) after its last keepalive; then the others
-get `member_removed`.
+presence expires: the disconnect is its last touch, so the others get `member_removed` about
+`--presence_ttl` seconds (default 15) after it.

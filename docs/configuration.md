@@ -359,8 +359,6 @@ WRN Turbo Streams signed names are also accepted by $pubsub (the same key verifi
 
 ## Pusher public channels
 
-The other behaviours of Pusher clients are in [`pusher.md`](pusher.md).
-
 A Pusher public channel (a name without `private-` or `presence-`) is a stream. A client that
 knows the application key can subscribe to any public channel name, without a signature, and
 public channel names share the stream names that Action Cable channels, signed streams and Turbo
@@ -385,6 +383,8 @@ events to `public-...` streams (`public-orders`), and a Pusher client can subscr
 a signature), and so are broadcasts, the Pusher REST API and Action Cable clients. Empty, the
 default, allows every public channel name. It is a Cabby-only setting with no `ANYCABLE_*` name,
 and `--print-config` writes `# public_channel_prefix = ""` when it is empty.
+
+For subscriptions, client events and presence, see [`pusher.md`](pusher.md).
 
 ## Whispers
 
