@@ -365,7 +365,7 @@ fn wait_listed(
 }
 
 /// regression-for: broker/memory_test.go#TestMemory_Presence
-/// note: Deviation D-143: two servers on a Redis Sentinel group (a master, a replica, one Sentinel, in a container `cabby-presence-*`) keep one list; the master is stopped and the Sentinel promotes the replica: within 30 s both servers list both members again, a leave after the failover reaches the other server, and the announcements each client received, replayed, give the list.
+/// note: Deviation D-143: two servers on a Redis Sentinel group (a master, a replica, one Sentinel, in a container `cabby-presence-*`) keep one list; the master is stopped and the Sentinel promotes the replica: within 30 s both servers list both members again, a leave after the failover (once both servers listen to the stream on the new master) reaches the other server, and the announcements each client received, replayed, give the list.
 /// note: about 20 s with the container's start. not_observable on Go: AnyCable rejects --broker=redis.
 #[test]
 fn deviation_d143_presence_survives_a_sentinel_failover() {
@@ -382,12 +382,16 @@ fn deviation_d143_presence_survives_a_sentinel_failover() {
     let id = ext::subscribe(&mut alice, &stream);
     let (mut bob, _) = connect(&two);
     ext::subscribe(&mut bob, &stream);
+    // A server confirms a subscription at once while its pub/sub is still
+    // connecting: both listen to the stream before the joins are announced.
+    let first_master = t.master_port().expect("the master");
+    t.wait_subscribers(&[first_master], &stream, 2).unwrap_or_else(|e| panic!("{e:#}"));
     let mut events = vec![Vec::new(), Vec::new()];
     join(&mut alice, &id, "alice", "Alice");
     join(&mut bob, &id, "bob", "Bob");
     wait_listed(&mut [&mut alice, &mut bob], &id, &["alice", "bob"], &mut events, Duration::from_secs(10));
 
-    t.fail_over().unwrap_or_else(|e| panic!("{e:#}"));
+    let master = t.fail_over().unwrap_or_else(|e| panic!("{e:#}"));
     wait_listed(&mut [&mut alice, &mut bob], &id, &["alice", "bob"], &mut events, Duration::from_secs(30));
     for (c, ev) in [&mut alice, &mut bob].into_iter().zip(events.iter_mut()) {
         ev.extend(events_within(c, Duration::from_secs(1)));
@@ -395,6 +399,9 @@ fn deviation_d143_presence_survives_a_sentinel_failover() {
     for ev in &events {
         assert_eq!(vec!["alice", "bob"], replay(ev), "{ev:?}");
     }
+    // The leave reaches server two over its pub/sub, which reconnects on its
+    // own schedule: both servers listen to the stream on the new master first.
+    t.wait_subscribers(&[master], &stream, 2).unwrap_or_else(|e| panic!("{e:#}"));
     alice.send(&json!({"command": "leave", "identifier": id}));
     let until = Instant::now() + Duration::from_secs(10);
     loop {
@@ -438,6 +445,11 @@ fn deviation_d143_presence_on_a_three_master_cluster_with_a_restart() {
             id
         })
         .collect();
+    // As in the Sentinel case: both servers listen to both streams (on any
+    // master) before the joins are announced.
+    for (s, _) in &streams {
+        t.wait_subscribers(&t.ports, s, 2).unwrap_or_else(|e| panic!("{e:#}"));
+    }
     let mut events = vec![Vec::new(), Vec::new()];
     for id in &ids {
         join(&mut alice, id, "alice", "Alice");

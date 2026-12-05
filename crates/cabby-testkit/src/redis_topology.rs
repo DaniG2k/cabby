@@ -138,6 +138,19 @@ impl Topology {
         Ok(new.unwrap_or(old))
     }
 
+    /// Waits until `count` connections listen to `channel` on the servers on
+    /// `ports` together (`PUBSUB NUMSUB` on each: a Cluster node counts its
+    /// own connections).
+    pub fn wait_subscribers(&self, ports: &[u16], channel: &str, count: u64) -> Result<()> {
+        let on = |port: &u16| -> u64 {
+            let reply = self.cli(*port, &["PUBSUB", "NUMSUB", channel]).unwrap_or_default();
+            reply.lines().nth(1).and_then(|n| n.trim().parse().ok()).unwrap_or_default()
+        };
+        self.wait(&format!("{count} subscriber(s) of {channel} on {ports:?}"), || {
+            ports.iter().map(on).sum::<u64>() == count
+        })
+    }
+
     /// Three masters, all slots assigned, no replicas.
     pub fn cluster(tag: &str) -> Result<Self> {
         Self::cluster_with(tag, false, "")
