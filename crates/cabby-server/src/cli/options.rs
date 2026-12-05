@@ -670,6 +670,12 @@ fn with_env(f: Flag, env: &[&str]) -> Flag {
     Flag { env_vars: env.iter().map(|s| (*s).to_owned()).collect(), ..f }
 }
 
+/// A Cabby-only flag: its `CABBY_<NAME>` variable only, no `ANYCABLE_*` alias.
+fn cabby_only(f: Flag) -> Flag {
+    let env = format!("CABBY_{}", f.name.to_uppercase());
+    with_env(f, &[env.as_str()])
+}
+
 /// Upstream `withDefaults`: the help category and, unless set, the
 /// `CABBY_<NAME>` and `ANYCABLE_<NAME>` environment variables (D-061).
 fn with_defaults(category: &'static str, flags: Vec<Flag>) -> Vec<Flag> {
@@ -759,15 +765,12 @@ fn server_flags(c: &Config) -> Vec<Flag> {
                 |s, v| s.c.server.allowed_origins = v,
             ),
             // Cabby only (D-137): no `ANYCABLE_*` alias.
-            with_env(
-                bool_flag(
-                    "request_id_as_session_id",
-                    c.server.request_id_as_session_id,
-                    "Use a valid X-Request-ID header as the session id; otherwise the server generates every session id (Cabby only)",
-                    |s, v| s.c.server.request_id_as_session_id = v,
-                ),
-                &["CABBY_REQUEST_ID_AS_SESSION_ID"],
-            ),
+            cabby_only(bool_flag(
+                "request_id_as_session_id",
+                c.server.request_id_as_session_id,
+                "Use a valid X-Request-ID header as the session id; otherwise the server generates every session id (Cabby only)",
+                |s, v| s.c.server.request_id_as_session_id = v,
+            )),
             str_flag("secret", &c.secret, "A common secret key used by all features by default", |s, v| s.c.secret = v),
             str_flag("broadcast_key", &c.broadcast_key, "An authentication key for broadcast requests", |s, v| {
                 s.c.broadcast_key = v
@@ -784,16 +787,12 @@ fn server_flags(c: &Config) -> Vec<Flag> {
             int_flag("max-conn", 0, "Limit simultaneous server connections (0 – without limit)", |s, v| {
                 s.c.server.max_conn = v
             }),
-            // Cabby only: no `ANYCABLE_*` alias.
-            with_env(
-                int_flag(
-                    "idle_timeout",
-                    c.server.idle_timeout,
-                    "Close an HTTP keep-alive connection that waits longer than this for its next request, in seconds (0 – without limit) (Cabby only)",
-                    |s, v| s.c.server.idle_timeout = v,
-                ),
-                &["CABBY_IDLE_TIMEOUT"],
-            ),
+            cabby_only(int_flag(
+                "idle_timeout",
+                c.server.idle_timeout,
+                "Close an HTTP keep-alive connection that waits longer than this for its next request, in seconds (0 – without limit) (Cabby only)",
+                |s, v| s.c.server.idle_timeout = v,
+            )),
             str_flag(
                 "path",
                 &c.ws.paths.join(","),
@@ -910,12 +909,12 @@ fn broker_flags(c: &Config) -> Vec<Flag> {
 fn sqlite_flags(c: &Config) -> Vec<Flag> {
     with_defaults(
         SQLITE,
-        vec![with_env(
-            str_flag("sqlite_path", &c.sqlite.path, "Database file for --broker=sqlite (Cabby only)", |s, v| {
-                s.c.sqlite.path = v
-            }),
-            &["CABBY_SQLITE_PATH"],
-        )],
+        vec![cabby_only(str_flag(
+            "sqlite_path",
+            &c.sqlite.path,
+            "Database file for --broker=sqlite (Cabby only)",
+            |s, v| s.c.sqlite.path = v,
+        ))],
     )
 }
 
@@ -924,24 +923,18 @@ fn redis_broker_flags(c: &Config) -> Vec<Flag> {
     with_defaults(
         REDIS_BROKER,
         vec![
-            with_env(
-                str_flag(
-                    "redis_broker_key_prefix",
-                    &c.redis_broker.key_prefix,
-                    "Prefix of the keys --broker=redis writes (Cabby only)",
-                    |s, v| s.c.redis_broker.key_prefix = v,
-                ),
-                &["CABBY_REDIS_BROKER_KEY_PREFIX"],
-            ),
-            with_env(
-                int_flag(
-                    "redis_broker_timeout",
-                    c.redis_broker.timeout,
-                    "Timeout of one --broker=redis operation (seconds, Cabby only)",
-                    |s, v| s.c.redis_broker.timeout = v,
-                ),
-                &["CABBY_REDIS_BROKER_TIMEOUT"],
-            ),
+            cabby_only(str_flag(
+                "redis_broker_key_prefix",
+                &c.redis_broker.key_prefix,
+                "Prefix of the keys --broker=redis writes (Cabby only)",
+                |s, v| s.c.redis_broker.key_prefix = v,
+            )),
+            cabby_only(int_flag(
+                "redis_broker_timeout",
+                c.redis_broker.timeout,
+                "Timeout of one --broker=redis operation (seconds, Cabby only)",
+                |s, v| s.c.redis_broker.timeout = v,
+            )),
         ],
     )
 }
@@ -953,81 +946,54 @@ fn postgres_flags(c: &Config) -> Vec<Flag> {
     with_defaults(
         POSTGRES,
         vec![
-            with_env(
-                str_flag(
-                    "postgres_url",
-                    &p.url,
-                    "Postgres connection URL for the postgres adapters (Cabby only)",
-                    |s, v| s.c.postgres.url = v,
-                ),
-                &["CABBY_POSTGRES_URL"],
-            ),
-            with_env(
-                str_flag("postgres_schema", &p.schema, "Postgres schema for Cabby's tables", |s, v| {
-                    s.c.postgres.schema = v
-                }),
-                &["CABBY_POSTGRES_SCHEMA"],
-            ),
-            with_env(
-                str_flag(
-                    "postgres_table_prefix",
-                    &p.table_prefix,
-                    "Prefix for Cabby's Postgres table names",
-                    |s, v| s.c.postgres.table_prefix = v,
-                ),
-                &["CABBY_POSTGRES_TABLE_PREFIX"],
-            ),
-            with_env(
-                str_flag("postgres_channel", &p.channel, "Base Postgres LISTEN/NOTIFY channel name", |s, v| {
-                    s.c.postgres.channel = v
-                }),
-                &["CABBY_POSTGRES_CHANNEL"],
-            ),
-            with_env(
-                bool_flag(
-                    "postgres_auto_migrate",
-                    p.auto_migrate,
-                    "Create Cabby's Postgres tables at startup",
-                    |s, v| s.c.postgres.auto_migrate = v,
-                ),
-                &["CABBY_POSTGRES_AUTO_MIGRATE"],
-            ),
-            with_env(
-                int_flag(
-                    "postgres_keepalive_interval",
-                    p.keepalive_interval,
-                    "Heartbeat interval of the Postgres LISTEN connection (seconds, 0 to disable)",
-                    |s, v| s.c.postgres.keepalive_interval = v,
-                ),
-                &["CABBY_POSTGRES_KEEPALIVE_INTERVAL"],
-            ),
-            with_env(
-                bool_flag(
-                    "postgres_tls_verify",
-                    p.tls_verify,
-                    "Verify the Postgres server's TLS certificate",
-                    |s, v| s.c.postgres.tls_verify = v,
-                ),
-                &["CABBY_POSTGRES_TLS_VERIFY"],
-            ),
-            with_env(
-                str_flag(
-                    "postgres_tls_ca_cert_path",
-                    &p.tls_ca_cert_path,
-                    "CA certificates (PEM file) to verify the Postgres server with",
-                    |s, v| s.c.postgres.tls_ca_cert_path = v,
-                ),
-                &["CABBY_POSTGRES_TLS_CA_CERT_PATH"],
-            ),
-            with_env(
-                bool_flag(
-                    "postgres_unlogged",
-                    p.unlogged,
-                    "Create Cabby's ephemeral Postgres tables as UNLOGGED",
-                    |s, v| s.c.postgres.unlogged = v,
-                ),
-                &["CABBY_POSTGRES_UNLOGGED"],
-            ),
+            cabby_only(str_flag(
+                "postgres_url",
+                &p.url,
+                "Postgres connection URL for the postgres adapters (Cabby only)",
+                |s, v| s.c.postgres.url = v,
+            )),
+            cabby_only(str_flag("postgres_schema", &p.schema, "Postgres schema for Cabby's tables", |s, v| {
+                s.c.postgres.schema = v
+            })),
+            cabby_only(str_flag(
+                "postgres_table_prefix",
+                &p.table_prefix,
+                "Prefix for Cabby's Postgres table names",
+                |s, v| s.c.postgres.table_prefix = v,
+            )),
+            cabby_only(str_flag("postgres_channel", &p.channel, "Base Postgres LISTEN/NOTIFY channel name", |s, v| {
+                s.c.postgres.channel = v
+            })),
+            cabby_only(bool_flag(
+                "postgres_auto_migrate",
+                p.auto_migrate,
+                "Create Cabby's Postgres tables at startup",
+                |s, v| s.c.postgres.auto_migrate = v,
+            )),
+            cabby_only(int_flag(
+                "postgres_keepalive_interval",
+                p.keepalive_interval,
+                "Heartbeat interval of the Postgres LISTEN connection (seconds, 0 to disable)",
+                |s, v| s.c.postgres.keepalive_interval = v,
+            )),
+            cabby_only(bool_flag(
+                "postgres_tls_verify",
+                p.tls_verify,
+                "Verify the Postgres server's TLS certificate",
+                |s, v| s.c.postgres.tls_verify = v,
+            )),
+            cabby_only(str_flag(
+                "postgres_tls_ca_cert_path",
+                &p.tls_ca_cert_path,
+                "CA certificates (PEM file) to verify the Postgres server with",
+                |s, v| s.c.postgres.tls_ca_cert_path = v,
+            )),
+            cabby_only(bool_flag(
+                "postgres_unlogged",
+                p.unlogged,
+                "Create Cabby's ephemeral Postgres tables as UNLOGGED",
+                |s, v| s.c.postgres.unlogged = v,
+            )),
         ],
     )
 }
@@ -1082,26 +1048,19 @@ fn redis_flags(c: &Config) -> Vec<Flag> {
                 "Path to the client TLS private key file for mutual TLS with Redis",
                 |s, v| s.c.redis.tls_client_key_path = v,
             ),
-            // Cabby only: no `ANYCABLE_*` alias.
-            with_env(
-                str_flag(
-                    "redis_pubsub_channel_prefix",
-                    &c.redis_pubsub.channel_prefix,
-                    "Prefix of the Redis pub/sub channels, so applications can share one Redis (Cabby only)",
-                    |s, v| s.c.redis_pubsub.channel_prefix = v,
-                ),
-                &["CABBY_REDIS_PUBSUB_CHANNEL_PREFIX"],
-            ),
+            cabby_only(str_flag(
+                "redis_pubsub_channel_prefix",
+                &c.redis_pubsub.channel_prefix,
+                "Prefix of the Redis pub/sub channels, so applications can share one Redis (Cabby only)",
+                |s, v| s.c.redis_pubsub.channel_prefix = v,
+            )),
             // Cabby only (D-115): no `ANYCABLE_*` alias.
-            with_env(
-                bool_flag(
-                    "redis_sentinel_tls",
-                    c.redis.sentinel_tls,
-                    "Use TLS for the connections to the Redis Sentinel nodes too (Cabby only)",
-                    |s, v| s.c.redis.sentinel_tls = v,
-                ),
-                &["CABBY_REDIS_SENTINEL_TLS"],
-            ),
+            cabby_only(bool_flag(
+                "redis_sentinel_tls",
+                c.redis.sentinel_tls,
+                "Use TLS for the connections to the Redis Sentinel nodes too (Cabby only)",
+                |s, v| s.c.redis.sentinel_tls = v,
+            )),
             hidden(bool_flag("redis_disable_cache", c.redis.disable_cache, "Disable client-side caching", |s, v| {
                 s.c.redis.disable_cache = v
             })),
@@ -1411,15 +1370,12 @@ fn metrics_flags(c: &Config) -> Vec<Flag> {
                 |s, v| s.c.app.stats_refresh_interval = v,
             ),
             // Cabby only (D-133): no `ANYCABLE_*` alias.
-            with_env(
-                str_flag(
-                    "metrics_namespace",
-                    &c.metrics.namespace,
-                    "Metrics namespace, anycable_go or cabby: the prefix of Prometheus metric names and of the default StatsD prefix (Cabby only)",
-                    |s, v| s.c.metrics.namespace = v,
-                ),
-                &["CABBY_METRICS_NAMESPACE"],
-            ),
+            cabby_only(str_flag(
+                "metrics_namespace",
+                &c.metrics.namespace,
+                "Metrics namespace, anycable_go or cabby: the prefix of Prometheus metric names and of the default StatsD prefix (Cabby only)",
+                |s, v| s.c.metrics.namespace = v,
+            )),
         ],
     )
 }
@@ -1506,10 +1462,6 @@ fn ping_flags(c: &Config) -> Vec<Flag> {
 /// Per-connection limits (D-200), Cabby only: no `ANYCABLE_*` aliases.
 fn limits_flags(c: &Config) -> Vec<Flag> {
     let a = &c.app;
-    let cabby_only = |f: Flag| {
-        let env = format!("CABBY_{}", f.name.to_uppercase());
-        with_env(f, &[env.as_str()])
-    };
     with_defaults(
         LIMITS,
         vec![
@@ -1578,16 +1530,12 @@ fn signed_streams_flags(c: &Config) -> Vec<Flag> {
             bool_flag("streams_whisper", st.whisper, "Enable whispering for signed pub/sub streams", |s, v| {
                 s.c.streams.whisper = v
             }),
-            // Cabby only: no `ANYCABLE_*` alias.
-            with_env(
-                bool_flag(
-                    "whisper_compat_0_5",
-                    c.app.whisper_compat_0_5,
-                    "While upgrading from Cabby 0.5: also send whispers in the form Cabby 0.5 servers deliver (Cabby only)",
-                    |s, v| s.c.app.whisper_compat_0_5 = v,
-                ),
-                &["CABBY_WHISPER_COMPAT_0_5"],
-            ),
+            cabby_only(bool_flag(
+                "whisper_compat_0_5",
+                c.app.whisper_compat_0_5,
+                "While upgrading from Cabby 0.5: also send whispers in the form Cabby 0.5 servers deliver (Cabby only)",
+                |s, v| s.c.app.whisper_compat_0_5 = v,
+            )),
             bool_flag("streams_presence", st.presence, "Enable presence for signed pub/sub streams", |s, v| {
                 s.c.streams.presence = v
             }),
@@ -1628,15 +1576,12 @@ fn pusher_flags() -> Vec<Flag> {
                 s.c.pusher.api_port = v
             }),
             // Cabby only (D-168): no `ANYCABLE_*` alias.
-            with_env(
-                str_flag(
-                    "pusher_public_channel_prefix",
-                    "",
-                    "Let Pusher clients subscribe only to the public channels whose names start with this prefix (empty: any name) (Cabby only)",
-                    |s, v| s.c.pusher.public_channel_prefix = v,
-                ),
-                &["CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX"],
-            ),
+            cabby_only(str_flag(
+                "pusher_public_channel_prefix",
+                "",
+                "Let Pusher clients subscribe only to the public channels whose names start with this prefix (empty: any name) (Cabby only)",
+                |s, v| s.c.pusher.public_channel_prefix = v,
+            )),
         ],
     )
 }
