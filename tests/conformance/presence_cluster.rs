@@ -272,12 +272,11 @@ fn events_within(client: &mut CableClient, d: Duration) -> Vec<Value> {
 
 /// The members from replaying the `events` of the stream `id`.
 fn replay_of(events: &[Value], id: &str) -> Vec<String> {
-    let of: Vec<Value> = events.iter().filter(|e| e["identifier"] == id).cloned().collect();
-    replay(&of)
+    replay(events.iter().filter(|e| e["identifier"] == id))
 }
 
 /// The members from replaying `events` (joins add, leaves remove).
-fn replay(events: &[Value]) -> Vec<String> {
+fn replay<'a>(events: impl IntoIterator<Item = &'a Value>) -> Vec<String> {
     let mut members = std::collections::BTreeSet::new();
     for e in events {
         let id = e["message"]["id"].as_str().unwrap_or_default().to_owned();
@@ -346,14 +345,24 @@ fn topology_server(redis: &[String], prefix: &str) -> Sut {
     Sut::try_start(&args, &[]).unwrap_or_else(|e| panic!("{e:#}"))
 }
 
+/// What [`wait_listed`] waits for besides both servers' lists.
+#[derive(Clone, Copy, PartialEq)]
+enum Until {
+    /// The lists alone.
+    Listed,
+    /// The announcements each client received in the stream replay to the
+    /// lists too: a restart or a failover must not overtake one on its way.
+    Announced,
+}
+
 /// Waits (bounded) until both clients' servers list `expected` in the stream
-/// and the announcements each client received there replay to it: a restart
-/// or a failover must not overtake an announcement on its way.
+/// (and, per `until`, the announcements replay to it).
 fn wait_listed(
     clients: &mut [&mut CableClient],
     id: &str,
     expected: &[&str],
     events: &mut [Vec<Value>],
+    until: Until,
     within: Duration,
 ) {
     let deadline = Instant::now() + within;
@@ -363,7 +372,7 @@ fn wait_listed(
             let (list, seen) = members(c, id);
             ev.extend(seen);
             all &= list.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>() == expected;
-            all &= replay_of(ev, id) == expected;
+            all &= until == Until::Listed || replay_of(ev, id) == expected;
         }
         if all {
             return;
@@ -398,10 +407,24 @@ fn deviation_d143_presence_survives_a_sentinel_failover() {
     let mut events = vec![Vec::new(), Vec::new()];
     join(&mut alice, &id, "alice", "Alice");
     join(&mut bob, &id, "bob", "Bob");
-    wait_listed(&mut [&mut alice, &mut bob], &id, &["alice", "bob"], &mut events, Duration::from_secs(10));
+    wait_listed(
+        &mut [&mut alice, &mut bob],
+        &id,
+        &["alice", "bob"],
+        &mut events,
+        Until::Announced,
+        Duration::from_secs(10),
+    );
 
     let master = t.fail_over().unwrap_or_else(|e| panic!("{e:#}"));
-    wait_listed(&mut [&mut alice, &mut bob], &id, &["alice", "bob"], &mut events, Duration::from_secs(30));
+    wait_listed(
+        &mut [&mut alice, &mut bob],
+        &id,
+        &["alice", "bob"],
+        &mut events,
+        Until::Listed,
+        Duration::from_secs(30),
+    );
     for (c, ev) in [&mut alice, &mut bob].into_iter().zip(events.iter_mut()) {
         ev.extend(events_within(c, Duration::from_secs(1)));
     }
@@ -465,12 +488,26 @@ fn deviation_d143_presence_on_a_three_master_cluster_with_a_restart() {
         join(&mut bob, id, "bob", "Bob");
     }
     for id in &ids {
-        wait_listed(&mut [&mut alice, &mut bob], id, &["alice", "bob"], &mut events, Duration::from_secs(10));
+        wait_listed(
+            &mut [&mut alice, &mut bob],
+            id,
+            &["alice", "bob"],
+            &mut events,
+            Until::Announced,
+            Duration::from_secs(10),
+        );
     }
 
     t.restart(streams[0].1).unwrap_or_else(|e| panic!("{e:#}"));
     for id in &ids {
-        wait_listed(&mut [&mut alice, &mut bob], id, &["alice", "bob"], &mut events, Duration::from_secs(30));
+        wait_listed(
+            &mut [&mut alice, &mut bob],
+            id,
+            &["alice", "bob"],
+            &mut events,
+            Until::Listed,
+            Duration::from_secs(30),
+        );
     }
     for (c, ev) in [&mut alice, &mut bob].into_iter().zip(events.iter_mut()) {
         ev.extend(events_within(c, Duration::from_secs(1)));

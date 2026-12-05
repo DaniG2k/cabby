@@ -18,13 +18,15 @@
 //! number on the host, so the address a Sentinel gives for its master, or a
 //! cluster for its nodes, is the one the host connects to.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use rustls::pki_types::PrivateKeyDer;
+use rustls::pki_types::pem::PemObject;
 
 use crate::ports::{self, Port};
 use crate::services::{Resp, RespConn, wait_until};
@@ -80,20 +82,18 @@ impl Pki {
              [ext]\nbasicConstraints = critical,CA:true\nkeyUsage = critical,keyCertSign,cRLSign\n"
         );
         std::fs::write(self.dir.join(format!("{name}.cnf")), config).expect("writing the CA configuration");
+        let key = self.new_key(name);
         openssl(
             &self.dir,
             &[
                 "req",
+                "-new",
                 "-x509",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-nodes",
+                "-sha256",
+                "-key",
+                &key,
                 "-days",
                 "2",
-                "-keyout",
-                &format!("{name}.key"),
                 "-out",
                 &format!("{name}.crt"),
                 "-config",
@@ -102,6 +102,36 @@ impl Pki {
                 "ext",
             ],
         );
+    }
+
+    /// Writes a new P-256 key to `<name>.key`, and returns that file name.
+    /// The curve is written by name, as some `openssl` builds (LibreSSL)
+    /// otherwise write its parameters in full; and a key is made again until
+    /// rustls can load it, as those builds also write about one key in 256
+    /// with a private scalar a byte short, which rustls refuses.
+    fn new_key(&self, name: &str) -> String {
+        let file = format!("{name}.key");
+        for _ in 0..KEY_ATTEMPTS {
+            openssl(
+                &self.dir,
+                &[
+                    "genpkey",
+                    "-algorithm",
+                    "EC",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:P-256",
+                    "-pkeyopt",
+                    "ec_param_enc:named_curve",
+                    "-out",
+                    &file,
+                ],
+            );
+            let key = PrivateKeyDer::from_pem_file(self.path(&file)).expect("reading the new key");
+            if rustls::crypto::ring::sign::any_supported_type(&key).is_ok() {
+                return file;
+            }
+        }
+        panic!("openssl made no key that rustls loads in {KEY_ATTEMPTS} attempts");
     }
 
     /// A certificate and key signed by the test CA, valid for `names`
@@ -114,18 +144,15 @@ impl Pki {
              extendedKeyUsage = serverAuth,clientAuth\n{san}"
         );
         std::fs::write(self.dir.join(format!("{name}.cnf")), config).expect("writing the certificate configuration");
+        let key = self.new_key(name);
         openssl(
             &self.dir,
             &[
                 "req",
                 "-new",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-nodes",
-                "-keyout",
-                &format!("{name}.key"),
+                "-sha256",
+                "-key",
+                &key,
                 "-out",
                 &format!("{name}.csr"),
                 "-config",
@@ -138,6 +165,9 @@ impl Pki {
             &[
                 "x509",
                 "-req",
+                // Some `openssl` builds (LibreSSL) sign with SHA-1 otherwise,
+                // which rustls refuses.
+                "-sha256",
                 "-in",
                 &format!("{name}.csr"),
                 "-CA",
@@ -179,6 +209,10 @@ impl Pki {
         self.dir.join(name)
     }
 }
+
+/// How many keys [`Pki::new_key`] makes at most before it gives up (each
+/// one is refused with a chance of about 1 in 256).
+const KEY_ATTEMPTS: usize = 8;
 
 static SERIAL: AtomicUsize = AtomicUsize::new(0);
 
@@ -236,11 +270,11 @@ fn redis_image() -> String {
 
 /// A container of the pinned Redis image that runs `start.sh` from a
 /// certificate directory (copied to `/t`), with each port published on the
-/// same port of the host, on both loopback addresses: `localhost` names both,
-/// and a client tries every address of a name at once and reports the error
-/// of the attempt that fails last, so an address that refuses connections
-/// would decide which error a scenario sees. It is removed with its volumes
-/// when the value is dropped.
+/// same port of the host, on both loopback addresses (IPv6 where the host has
+/// it): `localhost` names both, and a client tries every address of a name at
+/// once and reports the error of the attempt that fails last, so an address
+/// that refuses connections would decide which error a scenario sees. It is
+/// removed with its volumes when the value is dropped.
 struct Container {
     name: String,
 }
@@ -253,8 +287,11 @@ impl Container {
         // Removed on drop from here on, also when a step below fails.
         let container = Container { name: format!("cabby-tls-redis-{}", unique(tag)) };
         let mut args = vec!["create".to_owned(), "--name".to_owned(), container.name.clone()];
+        // `[::1]` only where the host has IPv6 loopback.
+        let hosts: &[&str] =
+            if TcpListener::bind(("::1", 0)).is_ok() { &["127.0.0.1", "[::1]"] } else { &["127.0.0.1"] };
         for port in ports {
-            for host in ["127.0.0.1", "[::1]"] {
+            for host in hosts {
                 args.push("-p".to_owned());
                 args.push(format!("{host}:{0}:{0}", port.get()));
             }

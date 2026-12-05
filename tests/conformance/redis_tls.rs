@@ -256,7 +256,7 @@ fn deviation_d138_mutual_tls_with_verification_on_and_off() {
 
 /// regression-for: redis/config_test.go#TestTLS
 /// note: Deviation D-138 (with D-069): the Redis broker verifies the certificate by default. A certificate no trusted CA signed stops the server at startup (failed to start broker, cause: failed to start the Redis broker, cause: invalid peer certificate: UnknownIssuer); with --redis_tls_ca_cert_path the broker is ready, and with --redis_tls_verify=false it is ready and the server warns that the certificate is not verified.
-/// note: With Redis pub/sub on the same Redis, the broker's broadcast script publishes what it stores (D-144) over the broker's verified connection: a broadcast reaches a subscriber with its offset, and the subscriber's presence is listed and kept past the presence TTL by the broker's touches, with --redis_tls_ca_cert_path and with --redis_tls_verify=false.
+/// note: With Redis pub/sub on the same Redis, the broker's broadcast script publishes what it stores (D-144) over the broker's verified connection: a broadcast reaches a subscriber with its offset, and the subscriber's presence is listed and kept past the presence TTL by the broker's touches, and its leave is announced, with --redis_tls_ca_cert_path and with --redis_tls_verify=false.
 /// note: not_observable on Go: AnyCable rejects --broker=redis (Unsupported broker adapter: redis).
 #[test]
 fn deviation_d138_the_redis_broker_verifies_by_default() {
@@ -360,13 +360,24 @@ fn presence_users(client: &mut CableClient, identifier: &str) -> Vec<String> {
 }
 
 /// Joins `identifier`'s presence and checks that the server lists the user,
-/// and still does after twice the presence TTL.
+/// and still does after twice the presence TTL; then leaves, and waits for
+/// the leave's announcement. A user left behind would leave once its client
+/// is gone, announced in the stream to the scenario's next subscriber, or
+/// later by the presence expiry should the scenario make Redis fail.
 fn assert_presence_kept(client: &mut CableClient, identifier: &str) {
     let join = json!({"command": "join", "identifier": identifier, "presence": {"id": "alice", "info": {}}});
     client.send(&join);
     assert_eq!(vec!["alice"], presence_users(client, identifier));
     std::thread::sleep(Duration::from_secs(4));
     assert_eq!(vec!["alice"], presence_users(client, identifier), "kept by the broker's touches");
+    client.send(&json!({"command": "leave", "identifier": identifier}));
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let m = client.receive_within(deadline.saturating_duration_since(Instant::now())).expect("alice's leave");
+        if m["type"] == "presence" && m["message"]["type"] == "leave" {
+            return;
+        }
+    }
 }
 
 fn as_str(args: &[String]) -> Vec<&str> {
@@ -692,7 +703,8 @@ fn deviation_d138_cluster_redirect_to_a_node_with_another_name_is_refused() {
         assert!(Instant::now() < deadline, "broadcasts are still refused:\n{}", sut.process.output());
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(2, order::receive_cable(&mut client, 1)[0].offset);
+    let received = order::receive_cable(&mut client, 1);
+    assert_eq!(2, received[0].offset, "{received:?}");
     // Another broadcast to the moved stream fails the same way; the node is
     // reported once.
     assert_eq!(501, broadcast_status(&sut, moved, &order::data("moved", 0, 2)));
