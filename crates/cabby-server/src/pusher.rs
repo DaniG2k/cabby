@@ -818,12 +818,23 @@ fn decode_user_presence(raw: &str) -> Result<PresenceEvent, ControllerError> {
     let value = parse_json(raw.as_bytes()).map_err(decorate)?;
     let empty = Map::new();
     let obj = go_struct(&value, TY).map_err(decorate)?.unwrap_or(&empty);
-    let id = go_string_field(obj, "user_id", TY).map_err(decorate)?;
+    let id = presence_user_id(obj, TY).map_err(decorate)?;
     let info = go_interface_field(obj, "user_info").map_err(decorate)?;
     if id.is_empty() {
         return Err(ControllerError::new("presence data must contain user_id"));
     }
     Ok(PresenceEvent { kind: common::PRESENCE_JOIN_TYPE.to_owned(), id, info })
+}
+
+/// The `user_id` of presence data: a string, or a JSON number as the text it
+/// is written with, so that `10` and `"10"` are one user and `1.50` is the
+/// user `"1.50"` (D-198). `serde_json`'s `arbitrary_precision` keeps the
+/// digits; it writes an exponent as `e` with its sign (`1E3` is `1e+3`).
+fn presence_user_id(obj: &Map<String, Value>, ty: &str) -> Result<String, EncodeError> {
+    match go_field(obj, "user_id") {
+        Some(Value::Number(n)) => Ok(n.to_string()),
+        _ => go_string_field(obj, "user_id", ty),
+    }
 }
 
 fn error_outcome(message: String) -> Outcome<CommandResult> {

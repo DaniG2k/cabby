@@ -411,8 +411,20 @@ impl App {
 
     /// Sends a signed `pusher:subscribe`.
     fn send_subscribe(&self, ws: &mut Client, socket_id: &str, channel: &str, channel_data: Option<&str>) {
+        self.send_subscribe_signed_for(ws, socket_id, channel, channel_data, channel_data);
+    }
+
+    /// Sends a `pusher:subscribe` with `channel_data`, signed for `signed_data`.
+    fn send_subscribe_signed_for(
+        &self,
+        ws: &mut Client,
+        socket_id: &str,
+        channel: &str,
+        signed_data: Option<&str>,
+        channel_data: Option<&str>,
+    ) {
         let verifier = Verifier::new(&self.conf.app_key, &self.conf.secret);
-        let auth = match channel_data {
+        let auth = match signed_data {
             Some(data) => format!("{}:{}", self.conf.app_key, verifier.sign(&format!("{socket_id}:{channel}:{data}"))),
             None => format!("{}:{}", self.conf.app_key, verifier.sign(&format!("{socket_id}:{channel}"))),
         };
@@ -1018,4 +1030,94 @@ fn a_duplicate_private_subscription_is_refused() {
 
     let state = app.channel_state("1234.1234", "private-chat").expect("the held channel's state");
     assert_eq!(Some("1"), state.get(VERIFIED_STATE_FIELD).map(String::as_str), "{state:?}");
+}
+
+// --- D-198: numeric presence user ids ---
+
+/// D-198: a numeric `user_id` is the user whose id is the number's text, so
+/// `10` and `"10"` from two sockets are one member: one `member_added` for the
+/// others (with the id as a string), none for the second socket, and one
+/// `member_removed` once both have left.
+#[test]
+fn deviation_d198_numeric_and_string_user_ids_are_one_member() {
+    let app = app();
+    let member = |event: &str| {
+        format!(r#"{{"event":"pusher_internal:{event}","data":"{{\"user_id\":\"10\"}}","channel":"presence-room"}}"#)
+    };
+    let marker = |name: &str| format!(r#"{{"event":"{name}","data":"{{}}","channel":"presence-room"}}"#);
+
+    let mut c = app.connect("3.3");
+    let confirmed = app.subscribe(&mut c, "3.3", "presence-room", Some(r#"{"user_id":"42"}"#));
+    assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
+    app.wait_for_users("presence-room", &["42"]);
+
+    let mut a = app.connect("1.1");
+    let confirmed = app.subscribe(&mut a, "1.1", "presence-room", Some(r#"{"user_id":10}"#));
+    assert!(confirmed.contains(r#"\"ids\":[\"42\",\"10\"]"#), "{confirmed}");
+    assert_eq!(member("member_added"), recv(&mut c));
+    app.wait_for_users("presence-room", &["10", "42"]);
+
+    let mut b = app.connect("2.2");
+    let confirmed = app.subscribe(&mut b, "2.2", "presence-room", Some(r#"{"user_id":"10"}"#));
+    assert!(confirmed.contains(r#"\"count\":2"#), "{confirmed}");
+    app.trigger("presence-room", "after-b");
+    assert_eq!(marker("after-b"), recv(&mut c));
+    assert_eq!(vec!["10", "42"], app.users("presence-room"));
+
+    // The user stays while one of its sockets holds the channel.
+    send(&mut a, r#"{"event":"pusher:unsubscribe","data":{"channel":"presence-room"}}"#);
+    app.wait_for_users("presence-room", &["10", "42"]);
+    app.trigger("presence-room", "after-a");
+    assert_eq!(marker("after-a"), recv(&mut c));
+    send(&mut b, r#"{"event":"pusher:unsubscribe","data":{"channel":"presence-room"}}"#);
+    assert_eq!(member("member_removed"), recv(&mut c));
+    app.wait_for_users("presence-room", &["42"]);
+}
+
+/// D-198: a numeric `user_id` keeps the text it is written with (no rounding,
+/// trailing zeros kept), except that an exponent is written `e` with its sign.
+#[test]
+fn deviation_d198_numeric_user_ids_keep_their_text() {
+    for (number, id) in [
+        ("10", "10"),
+        ("-7", "-7"),
+        ("-0", "-0"),
+        ("1.5", "1.5"),
+        ("1.50", "1.50"),
+        ("12345678901234567890123456789", "12345678901234567890123456789"),
+        ("1e3", "1e+3"),
+        ("1E+3", "1e+3"),
+        ("2.5E-1", "2.5e-1"),
+    ] {
+        assert_eq!(id, decode_user_presence(&format!(r#"{{"user_id":{number}}}"#)).expect(number).id);
+    }
+    for other in ["true", "[10]", r#"{"id":10}"#] {
+        let err = decode_user_presence(&format!(r#"{{"user_id":{other}}}"#)).expect_err(other);
+        assert!(
+            err.message.starts_with("failed to unmarshal presence data, cause: json: cannot unmarshal"),
+            "{other}: {err:?}"
+        );
+    }
+}
+
+/// D-198: the signature covers `channel_data` as the client sent it: data
+/// that names the same user in other text (`"10"` for `10`, other spacing) or
+/// another user is refused, and the data signed is confirmed.
+#[test]
+fn deviation_d198_the_signature_covers_channel_data_as_sent() {
+    let app = app();
+    let rejected = r#"{"event":"pusher:error","data":{"message":"rejected","code":4009}}"#;
+    let signed = r#"{"user_id":10}"#;
+    let mut a = app.connect("1.1");
+
+    for sent in [r#"{"user_id":"10"}"#, r#"{"user_id": 10}"#, r#"{"user_id":11}"#, r#"{"user_id":10.0}"#] {
+        app.send_subscribe_signed_for(&mut a, "1.1", "presence-room", Some(signed), Some(sent));
+        assert_eq!(rejected, recv(&mut a), "{sent}");
+    }
+    assert_eq!(Vec::<String>::new(), app.users("presence-room"));
+
+    app.send_subscribe_signed_for(&mut a, "1.1", "presence-room", Some(signed), Some(signed));
+    let confirmed = recv(&mut a);
+    assert!(confirmed.contains(r#"\"ids\":[\"10\"]"#), "{confirmed}");
+    app.wait_for_users("presence-room", &["10"]);
 }

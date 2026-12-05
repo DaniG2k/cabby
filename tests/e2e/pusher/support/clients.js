@@ -41,12 +41,14 @@ function connectionOptions(cabby) {
 
 /**
  * A pusher-js client of `server` connected as `user` (the bearer token the
- * authorization endpoint sees); it disconnects when the test `t` ends.
+ * authorization endpoint sees), with other pusher-js `options` if given; it
+ * disconnects when the test `t` ends.
  */
-export async function connect(t, { cabby, endpoint }, user) {
+export async function connect(t, { cabby, endpoint }, user, options = {}) {
   const pusher = new Pusher(APP_KEY, {
     ...connectionOptions(cabby),
     channelAuthorization: { endpoint, transport: 'ajax', headers: { Authorization: `Bearer ${user}` } },
+    ...options,
   });
   t.after(() => pusher.disconnect());
   await connected(pusher);
