@@ -154,10 +154,10 @@ struct RecordingBroker {
     /// The remote commands published, in order, each once the nodes have
     /// had it.
     commands: Mutex<Vec<RemoteCommandMessage>>,
-    /// Remote commands of one kind held back from the nodes (a slow
-    /// pub/sub), and that kind.
+    /// Remote commands of some kinds held back from the nodes (a slow
+    /// pub/sub), and those kinds.
     held_commands: Held<RemoteCommandMessage>,
-    held_kind: Mutex<&'static str>,
+    held_kinds: Mutex<Vec<&'static str>>,
 }
 
 impl RecordingBroker {
@@ -186,7 +186,7 @@ impl RecordingBroker {
             nodes: Mutex::new(Vec::new()),
             commands: Mutex::new(Vec::new()),
             held_commands: Held::default(),
-            held_kind: Mutex::new(""),
+            held_kinds: Mutex::new(Vec::new()),
         })
     }
 
@@ -245,14 +245,15 @@ impl RecordingBroker {
         nodes.iter().for_each(|node| node.execute_remote_command(msg));
     }
 
-    /// Holds the remote commands `kind` back from the nodes until
-    /// [`RecordingBroker::release_commands`].
+    /// Holds the remote commands `kind` (with those held already) back from
+    /// the nodes until [`RecordingBroker::release_commands`].
     fn hold_commands(&self, kind: &'static str) {
-        *lock(&self.held_kind) = kind;
+        lock(&self.held_kinds).push(kind);
         self.held_commands.hold();
     }
 
     fn release_commands(&self) {
+        lock(&self.held_kinds).clear();
         self.held_commands.release().iter().for_each(|msg| self.deliver(msg));
     }
 
@@ -312,7 +313,7 @@ impl Broker for RecordingBroker {
         self.memory.handle_broadcast(msg)
     }
     fn handle_command(&self, msg: &RemoteCommandMessage) -> Result<(), BrokerError> {
-        let pass = if msg.command == *lock(&self.held_kind) {
+        let pass = if lock(&self.held_kinds).contains(&msg.command.as_str()) {
             self.held_commands.pass(msg.clone())
         } else {
             Some(msg.clone())
@@ -2063,6 +2064,39 @@ fn deviation_d195_a_restore_that_joins_while_others_are_asked_is_looked_at() {
     assert_eq!(RESTORED_ALICE, joining.join().expect("restored").1);
     assert!(alice.session.is_closed());
     assert_eq!(1, alice.pings(), "one probe for both");
+}
+
+/// Pins D-195: a question from the session's server that comes before its
+/// `pending` reply (delayed here) confirms the probe: the restore, which
+/// says it waits, does not poll the broker without pause once the time to
+/// confirm has passed, and restores the session once the answers come.
+#[test]
+fn deviation_d195_a_question_before_the_confirmation_confirms_the_probe() {
+    let broker = RecordingBroker::with_sharing(true);
+    let (one, two) = (rig_on(broker.clone()), rig_on(broker.clone()));
+    let alice = alice_on_websocket(&one, "alice-1");
+    broker.hold_commands(PROBE_REPLY_COMMAND);
+    broker.hold_commands(PROBE_WAITING_COMMAND);
+
+    let restoring = two.connect_later("alice-2", None, Some("alice-1"));
+    test_support::wait_until("the probe's ping", || alice.pings() == 1);
+    one.clock.advance(PROBE_TIMEOUT);
+    test_support::wait_until("the restore's answer", || broker.published(PROBE_WAITING_COMMAND));
+    two.clock.advance(PROBE_ACK_TIMEOUT);
+    // The second try from now began after the time to confirm had passed.
+    let tries = lock(&broker.takes).len();
+    test_support::wait_until("tries after the time to confirm", || lock(&broker.takes).len() > tries + 1);
+    // A window to count the tries in (not a wait for an event): one per
+    // 100 ms, not a broker call without pause.
+    let tries = lock(&broker.takes).len();
+    std::thread::sleep(Duration::from_millis(300));
+    let polled = lock(&broker.takes).len() - tries;
+    assert!(polled <= 10, "{polled} tries in 300 ms");
+    assert!(!restoring.is_finished(), "the restore waits as it said");
+
+    broker.release_commands();
+    assert_eq!(RESTORED_ALICE, restoring.join().expect("restored").1);
+    assert!(alice.session.is_closed());
 }
 
 /// Pins D-195: the disconnect a timely verdict asks for is decided when it

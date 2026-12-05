@@ -170,6 +170,10 @@ impl Unrestored {
 /// probe of the session is pending (D-195), every [`PROBE_POLL`].
 const RELEASE_WAITS: [Duration; 3] = [Duration::from_millis(10), Duration::from_millis(30), Duration::from_millis(60)];
 
+/// The shortest wait between a restore's tries, whatever deadline is near:
+/// the restore never polls the broker without pause.
+const RELEASE_PAUSE_FLOOR: Duration = Duration::from_millis(1);
+
 /// A restore's wait for a session found connected ([`Node::await_release`]).
 struct ReleaseWait<'a> {
     waits: std::slice::Iter<'static, Duration>,
@@ -1399,6 +1403,7 @@ impl Node {
         {
             pause = pause.min(left);
         }
+        let pause = pause.max(RELEASE_PAUSE_FLOOR);
         match (probe, state) {
             (Some(probe), Some(from)) => {
                 cabby_core::utils::blocking::wait(|| probe.wait_change(from, pause)) != ProbeState::Stays

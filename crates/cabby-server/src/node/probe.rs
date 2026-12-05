@@ -255,13 +255,19 @@ impl Probe {
     }
 
     /// The restore awaiting this probe promises to wait until `until`, if it
-    /// still waits (the probe is not settled). Whether it does.
+    /// still waits (the probe is not settled). Whether it does. The question
+    /// it answers shows the other server probes the session: a probe still
+    /// [`ProbeState::Asked`] is confirmed, as by a `pending` reply.
     pub(super) fn hold(&self, until: Instant) -> bool {
         let mut st = self.lock();
         if st.state.is_settled() {
             return false;
         }
         st.held_until = Some(st.held_until.map_or(until, |held| held.max(until)));
+        if st.state == ProbeState::Asked {
+            st.state = ProbeState::Pending;
+            self.changed.notify_all();
+        }
         true
     }
 
@@ -550,6 +556,15 @@ mod tests {
         let unwaited = Probe::new(ProbeState::Pending);
         assert!(!unwaited.confirmed(), "nobody waits");
         assert_eq!(ProbeState::Stays, unwaited.state());
+    }
+
+    /// A restore that promises to wait has its probe confirmed: the question
+    /// came from the server probing the session.
+    #[test]
+    fn a_promise_confirms_a_probe_still_asked() {
+        let probe = Probe::new(ProbeState::Asked);
+        assert!(probe.hold(Instant::now() + Duration::from_millis(450)));
+        assert_eq!(ProbeState::Pending, probe.wait_change(ProbeState::Asked, Duration::ZERO));
     }
 
     /// A settled probe lets go of the checks and the broker it would have
