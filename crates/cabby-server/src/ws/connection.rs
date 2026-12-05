@@ -1387,6 +1387,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct Gate(Arc<Mutex<Wire>>);
 
+    impl crate::server::SendBuffer for Gate {}
+
     /// The bytes of a client frame (masked with zeros).
     fn client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
         [&[0x80 | opcode, 0x80 | u8::try_from(payload.len()).unwrap(), 0, 0, 0, 0], payload].concat()

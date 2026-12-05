@@ -18,7 +18,13 @@
 //!   keep-alive connection that waits `idle_timeout` for its next request
 //!   (620 s by default); the idle timer never runs while a
 //!   request is read or answered (streamed responses and long polls included)
-//!   or on an upgraded connection. There is no read or write timeout.
+//!   or on an upgraded connection. There is no read timeout, and no write
+//!   timeout except on a connection serving a stream response (SSE, Durable
+//!   Streams): there a write that waits the stall limit
+//!   ([`STALL_WRITE_TIMEOUTS`] write timeouts) with the socket taking nothing
+//!   ends the connection ([`WriteStall`]); that timer exists only while a
+//!   write waits. A live stream's socket gets a send buffer of
+//!   [`STREAM_SEND_BUFFER`] for the rest of the connection.
 //!   Accepted sockets get `TCP_NODELAY` and
 //!   TCP keep-alive (a probe after 15 s idle, then every 15 s, 9 in all), as
 //!   Go's listener sets them, so a peer that vanishes without closing is
@@ -160,19 +166,36 @@ impl SocketReads {
 
     /// `io` with its reads counted, and their count (tests).
     #[cfg(test)]
-    pub(crate) fn counted<I>(io: I) -> (ReadCounted<I>, Self) {
+    pub(crate) fn counted<I>(io: I) -> (WatchedSocket<I>, Self) {
         let state = Arc::new(ConnState::default());
-        (ReadCounted { io, state: state.clone() }, Self(Some(state)))
+        (WatchedSocket::new(io, state.clone()), Self(Some(state)))
     }
 }
 
-/// A socket whose reads its connection's state counts ([`SocketReads`]).
-pub(crate) struct ReadCounted<I> {
+/// A connection's socket as its state sees it. Reads are counted
+/// ([`SocketReads`]). Writes are watched for a write stall while the
+/// connection serves a stream response ([`WriteStall`]): a write the socket
+/// takes none of starts the stall timer, a write it takes some of stops it,
+/// and when it passes, the write fails, which ends the connection. The timer
+/// exists only while a write waits (boxed: most connections never have one),
+/// so a connection with nothing to write holds none, and writes the socket
+/// takes read no clock.
+pub(crate) struct WatchedSocket<I> {
     io: I,
     state: Arc<ConnState>,
+    /// The timer of the write that waits, if one does.
+    stall: Option<Box<Stall>>,
+    /// The send buffer was capped for a live stream response.
+    capped: bool,
 }
 
-impl<I: AsyncRead + Unpin> AsyncRead for ReadCounted<I> {
+impl<I> WatchedSocket<I> {
+    fn new(io: I, state: Arc<ConnState>) -> Self {
+        Self { io, state, stall: None, capped: false }
+    }
+}
+
+impl<I: AsyncRead + Unpin> AsyncRead for WatchedSocket<I> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let read = Pin::new(&mut self.io).poll_read(cx, buf);
@@ -184,17 +207,127 @@ impl<I: AsyncRead + Unpin> AsyncRead for ReadCounted<I> {
     }
 }
 
-impl<I: AsyncWrite + Unpin> AsyncWrite for ReadCounted<I> {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
+/// How many write timeouts the socket of a stream response may take nothing
+/// while data waits before the connection ends: the stall limit (see
+/// [`WriteStall`]). A client that reads keeps its receive window closed
+/// until it has freed a step of its receive buffer, so the slowest reader
+/// kept while data waits is about one step per stall limit. With the
+/// default buffers, steps are up to about 240 KB on Linux and about
+/// 500 KiB on macOS: with three write timeouts (15 s), Linux clients reading
+/// 12 KiB/s and macOS clients reading 32 KiB/s were kept, Linux clients
+/// reading 8 KiB/s and macOS clients reading 24 KiB/s were not.
+pub(crate) const STALL_WRITE_TIMEOUTS: u32 = 3;
+
+/// The send buffer of a socket that serves a live stream response
+/// (`SO_SNDBUF`): with it, a client that stops reading leaves at most this
+/// much in the socket, plus what its own receive buffer holds, before a
+/// write waits.
+pub(crate) const STREAM_SEND_BUFFER: usize = 64 * 1024;
+
+/// The `SO_SNDBUF` value that gives [`STREAM_SEND_BUFFER`]: Linux doubles the
+/// size set (the rest is its bookkeeping), other systems take it as set.
+const STREAM_SEND_BUFFER_REQUEST: usize =
+    if cfg!(target_os = "linux") { STREAM_SEND_BUFFER / 2 } else { STREAM_SEND_BUFFER };
+
+/// A socket whose send buffer can be capped (one that has none takes no cap).
+pub(crate) trait SendBuffer {
+    /// Caps the send buffer at `bytes` (a socket that refuses keeps its own).
+    fn cap_send_buffer(&self, _bytes: usize) {}
+}
+
+impl SendBuffer for tokio::net::TcpStream {
+    fn cap_send_buffer(&self, bytes: usize) {
+        let _ = socket2::SockRef::from(self).set_send_buffer_size(bytes);
+    }
+}
+
+/// The stall timer of a waiting write.
+struct Stall {
+    /// Since when the write waits.
+    since: tokio::time::Instant,
+    /// Since when it waits with the response winding down: when the write
+    /// saw the wind-down, or started to wait, whichever came later.
+    winding_down_since: Option<tokio::time::Instant>,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl Stall {
+    fn new() -> Box<Self> {
+        let since = tokio::time::Instant::now();
+        Box::new(Self { since, winding_down_since: None, deadline: Box::pin(tokio::time::sleep_until(since)) })
+    }
+
+    /// Whether the write has waited out its time under `watch`: the stall
+    /// limit from when it started to wait and, once the response winds down,
+    /// at most one write timeout from then. Until then the task is woken
+    /// when it has.
+    fn passed(&mut self, write_timeout: Duration, watch: Watch, cx: &mut Context<'_>) -> bool {
+        let mut deadline = self.since + write_timeout * STALL_WRITE_TIMEOUTS;
+        if watch.winding_down() {
+            let since = *self.winding_down_since.get_or_insert_with(tokio::time::Instant::now);
+            deadline = deadline.min(since + write_timeout);
+        }
+        if self.deadline.deadline() != deadline {
+            self.deadline.as_mut().reset(deadline);
+        }
+        self.deadline.as_mut().poll(cx).is_ready()
+    }
+}
+
+/// The error of a write that waited out its time with the socket taking
+/// nothing.
+fn write_stall_error() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "write timeout")
+}
+
+impl<I: AsyncWrite + SendBuffer + Unpin> WatchedSocket<I> {
+    /// `write` on the socket, watched for a write stall (see
+    /// [`WatchedSocket`]).
+    fn write_watched(
+        &mut self,
+        cx: &mut Context<'_>,
+        write: impl FnOnce(Pin<&mut I>, &mut Context<'_>) -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        if !self.capped && self.state.watch().send_buffer_capped() {
+            self.io.cap_send_buffer(STREAM_SEND_BUFFER_REQUEST);
+            self.capped = true;
+        }
+        let written = write(Pin::new(&mut self.io), cx);
+        match &written {
+            Poll::Ready(Ok(n)) if *n > 0 => self.stall = None,
+            Poll::Pending if self.state.watch().write_timeout().is_some() => {
+                // Registered before the watch is read again, so that a change
+                // made meanwhile (a wind-down) wakes the task.
+                self.state.stall_waker.register(cx.waker());
+                let watch = self.state.watch();
+                match watch.write_timeout() {
+                    Some(timeout) if self.stall.get_or_insert_with(Stall::new).passed(timeout, watch, cx) => {
+                        self.stall = None;
+                        self.state.write_stalled.store(true, Ordering::Release);
+                        return Poll::Ready(Err(write_stall_error()));
+                    }
+                    Some(_) => {}
+                    None => self.stall = None,
+                }
+            }
+            Poll::Pending => self.stall = None,
+            Poll::Ready(_) => {}
+        }
+        written
+    }
+}
+
+impl<I: AsyncWrite + SendBuffer + Unpin> AsyncWrite for WatchedSocket<I> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.get_mut().write_watched(cx, |io, cx| io.poll_write(cx, buf))
     }
 
     fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+        self.get_mut().write_watched(cx, |io, cx| io.poll_write_vectored(cx, bufs))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -208,6 +341,112 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for ReadCounted<I> {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.io).poll_shutdown(cx)
     }
+}
+
+/// The write stall watch of the request a connection serves, in one word, so
+/// that a change made for one request never applies to the next: the
+/// request's generation (the high 32 bits), the write timeout in milliseconds
+/// (0: not watched), whether the response winds down, and whether the
+/// socket's send buffer is to be capped (see [`WriteStall`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Watch(u64);
+
+impl Watch {
+    const CAP_SEND_BUFFER: u64 = 1;
+    const WINDING_DOWN: u64 = 1 << 1;
+    const TIMEOUT_SHIFT: u32 = 2;
+    const TIMEOUT_MAX_MILLIS: u64 = (1 << 30) - 1;
+    const GENERATION_SHIFT: u32 = 32;
+
+    fn generation(self) -> u64 {
+        self.0 >> Self::GENERATION_SHIFT
+    }
+
+    /// The watch of the next request: not watched.
+    fn next_request(self) -> Self {
+        Self((self.generation() + 1) << Self::GENERATION_SHIFT)
+    }
+
+    fn write_timeout(self) -> Option<Duration> {
+        match (self.0 >> Self::TIMEOUT_SHIFT) & Self::TIMEOUT_MAX_MILLIS {
+            0 => None,
+            millis => Some(Duration::from_millis(millis)),
+        }
+    }
+
+    fn with_write_timeout(self, timeout: Duration) -> Self {
+        let millis = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX).clamp(1, Self::TIMEOUT_MAX_MILLIS);
+        Self(self.0 & !(Self::TIMEOUT_MAX_MILLIS << Self::TIMEOUT_SHIFT) | millis << Self::TIMEOUT_SHIFT)
+    }
+
+    fn winding_down(self) -> bool {
+        self.0 & Self::WINDING_DOWN != 0
+    }
+
+    fn send_buffer_capped(self) -> bool {
+        self.0 & Self::CAP_SEND_BUFFER != 0
+    }
+
+    fn with(self, flag: u64) -> Self {
+        Self(self.0 | flag)
+    }
+}
+
+/// The write stall watch of a request's connection (see [`write_stall`]). A
+/// write stall is data waiting while the socket takes none of it. Changes
+/// made through it apply only while the connection serves its request.
+#[derive(Clone)]
+pub(crate) struct WriteStall {
+    state: Arc<ConnState>,
+    generation: u64,
+}
+
+impl WriteStall {
+    /// Applies `change` to the watch, unless the connection serves another
+    /// request by now, and wakes a waiting write for it.
+    fn update(&self, change: impl Fn(Watch) -> Watch) {
+        let changed = self.state.watch.try_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+            let watch = Watch(word);
+            (watch.generation() == self.generation).then(|| change(watch).0)
+        });
+        if changed.is_ok() {
+            self.state.stall_waker.wake();
+        }
+    }
+
+    /// The response is a stream response: a write that waits the stall limit
+    /// ([`STALL_WRITE_TIMEOUTS`] times `write_timeout`) with the socket
+    /// taking nothing fails, which ends the connection.
+    pub(crate) fn start(&self, write_timeout: Duration) {
+        self.update(|watch| watch.with_write_timeout(write_timeout));
+    }
+
+    /// The response winds down (its session closes): what is left of it has
+    /// one write timeout from now (or from when a write starts to wait, if
+    /// later), and no more than the stall limit.
+    pub(crate) fn wind_down(&self) {
+        self.update(|watch| watch.with(Watch::WINDING_DOWN));
+    }
+
+    /// The response is a long-lived live stream: the socket's send buffer is
+    /// [`STREAM_SEND_BUFFER`] from the next write on, so a client that stops
+    /// reading is found after a bounded number of bytes. The cap lasts for
+    /// the rest of the connection, later requests and an upgrade included;
+    /// on Linux, setting the send buffer also ends its automatic sizing.
+    pub(crate) fn cap_send_buffer(&self) {
+        self.update(|watch| watch.with(Watch::CAP_SEND_BUFFER));
+    }
+
+    /// Whether the connection failed with a write stall.
+    pub(crate) fn stalled(&self) -> bool {
+        self.state.write_stalled.load(Ordering::Acquire)
+    }
+}
+
+/// The write stall watch of the connection of `req`, if the request came from
+/// an [`HttpServer`].
+pub(crate) fn write_stall<B>(req: &http::Request<B>) -> Option<WriteStall> {
+    req.extensions().get::<ConnControl>().map(|c| WriteStall { state: c.state.clone(), generation: c.generation })
 }
 
 /// The connection a request arrived on, available as a request extension
@@ -935,7 +1174,7 @@ async fn accept_loop(
         tokio::spawn(async move {
             let info = ConnInfo { remote_addr: Some(peer), tls: tls.is_some() };
             let state = Arc::new(ConnState::default());
-            let stream = ReadCounted { io: stream, state: state.clone() };
+            let stream = WatchedSocket::new(stream, state.clone());
             match tls {
                 None => {
                     serve_conn(Slotted { io: stream, _permit: permit }, info, state, inner, active, idle_timeout).await;
@@ -1001,7 +1240,7 @@ async fn serve_conn<I>(
             hyper::body::Body::size_hint(req.body()).upper().is_none_or(|len| len <= LARGE_HEAD_BYTES as u64);
         state.short_reads.store(short_body, Ordering::Relaxed);
         req.extensions_mut().insert(ClientClosed(state.next_request(bodyless)));
-        req.extensions_mut().insert(AbortConnection(state.abort.clone()));
+        req.extensions_mut().insert(ConnControl { state: state.clone(), generation: state.watch().generation() });
         #[cfg(test)]
         req.extensions_mut().insert(TestConn(Arc::clone(&state)));
         let http10_keep_alive = (req.version() == http::Version::HTTP_10)
@@ -1104,10 +1343,17 @@ struct ConnState {
     hide_eof: AtomicBool,
     /// The reader waiting for the response to finish after a hidden EOF.
     reader: Mutex<Option<std::task::Waker>>,
-    /// Cancelled to drop the connection (see [`AbortConnection`]).
+    /// Cancelled to drop the connection (see [`abort_connection`]).
     abort: CancellationToken,
     /// Bytes read from the socket, below TLS ([`SocketReads`]).
     socket_reads: AtomicU64,
+    /// The write stall watch of the request served ([`Watch`]).
+    watch: AtomicU64,
+    /// A write waited out its time with the socket taking nothing.
+    write_stalled: AtomicBool,
+    /// The connection's task while a watched write waits, woken when the
+    /// watch changes.
+    stall_waker: futures_util::task::AtomicWaker,
 }
 
 impl Default for ConnState {
@@ -1122,6 +1368,9 @@ impl Default for ConnState {
             reader: Mutex::new(None),
             abort: CancellationToken::new(),
             socket_reads: AtomicU64::new(0),
+            watch: AtomicU64::new(0),
+            write_stalled: AtomicBool::new(false),
+            stall_waker: futures_util::task::AtomicWaker::new(),
         }
     }
 }
@@ -1129,9 +1378,17 @@ impl Default for ConnState {
 impl ConnState {
     fn next_request(&self, bodyless: bool) -> CancellationToken {
         self.hide_eof.store(bodyless, Ordering::Release);
+        // Writes are watched again only if this request gets a stream
+        // response, and nothing done for the last request applies to it.
+        self.watch.update(Ordering::AcqRel, Ordering::Acquire, |word| Watch(word).next_request().0);
         let token = CancellationToken::new();
         *self.closed.lock().unwrap_or_else(|e| e.into_inner()) = token.clone();
         token
+    }
+
+    /// The write stall watch of the request served.
+    fn watch(&self) -> Watch {
+        Watch(self.watch.load(Ordering::Acquire))
     }
 
     /// Enough was read since hyper's buffer was last empty for the next
@@ -1146,13 +1403,14 @@ impl ConnState {
         self.wake_reader();
     }
 
-    /// The socket is taken over (WebSocket): no more HTTP heads. The reader's
-    /// waker goes too: the upgraded stream keeps this state for the life of
-    /// the WebSocket, and a waker kept here would keep the finished
-    /// connection task's memory with it.
+    /// The socket is taken over (WebSocket): no more HTTP heads. The wakers
+    /// of the reader and of a waiting write go too: the upgraded stream keeps
+    /// this state for the life of the WebSocket, and a waker kept here would
+    /// keep the finished connection task's memory with it.
     fn upgraded(&self) {
         self.phase.store(PHASE_UPGRADED, Ordering::Release);
         self.wake_reader();
+        drop(self.stall_waker.take());
     }
 
     /// Wakes (and forgets) the reader waiting for the response to end.
@@ -1196,16 +1454,21 @@ impl TestConn {
     }
 }
 
-/// Cancelling it drops the request's HTTP connection: a request extension (see
-/// [`abort_connection`]).
-#[derive(Debug, Clone)]
-pub(crate) struct AbortConnection(CancellationToken);
+/// What a handler may do to the request's HTTP connection: drop it
+/// ([`abort_connection`]) or watch its writes ([`write_stall`]). A request
+/// extension.
+#[derive(Clone)]
+struct ConnControl {
+    state: Arc<ConnState>,
+    /// The request's generation ([`Watch`]).
+    generation: u64,
+}
 
 /// The token that drops the HTTP connection of `req` when cancelled (a
 /// response that cannot be completed), if the request came from an
 /// [`HttpServer`].
 pub(crate) fn abort_connection<B>(req: &http::Request<B>) -> Option<CancellationToken> {
-    req.extensions().get::<AbortConnection>().map(|a| a.0.clone())
+    req.extensions().get::<ConnControl>().map(|c| c.state.abort.clone())
 }
 
 /// Go `http.Server` with `ReadHeaderTimeout` and no idle or read timeout: the
@@ -1656,8 +1919,8 @@ pub(crate) fn socket_options_handler() -> impl Handler {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpStream;
 
-    type Plain = TokioIo<HeaderTimeout<Slotted<ReadCounted<TcpStream>>>>;
-    type Tls = TokioIo<HeaderTimeout<Slotted<tokio_rustls::server::TlsStream<ReadCounted<TcpStream>>>>>;
+    type Plain = TokioIo<HeaderTimeout<Slotted<WatchedSocket<TcpStream>>>>;
+    type Tls = TokioIo<HeaderTimeout<Slotted<tokio_rustls::server::TlsStream<WatchedSocket<TcpStream>>>>>;
 
     fn describe(tcp: &TcpStream) -> String {
         let sock = SockRef::from(tcp);
@@ -2112,5 +2375,169 @@ mod tests {
             assert_eq!(status, crate::server::tests::support::get(addr, path).status, "GET {path}");
         }
         server.shutdown();
+    }
+
+    impl SendBuffer for tokio::io::DuplexStream {}
+
+    /// The write stall watch of the request a connection serves now.
+    fn stall_of(state: &Arc<ConnState>) -> WriteStall {
+        WriteStall { state: state.clone(), generation: state.watch().generation() }
+    }
+
+    /// A socket that takes at most 64 bytes until they are read, serving a
+    /// stream response with `write_timeout` (a stall limit of three), and its
+    /// other end.
+    fn watched_socket(
+        write_timeout: Duration,
+    ) -> (WatchedSocket<tokio::io::DuplexStream>, tokio::io::DuplexStream, WriteStall) {
+        let state = Arc::new(ConnState::default());
+        let (client, server) = tokio::io::duplex(64);
+        let stall = stall_of(&state);
+        stall.start(write_timeout);
+        (WatchedSocket::new(server, state), client, stall)
+    }
+
+    /// The write timeout of these tests: the stall limit is
+    /// [`STALL_WRITE_TIMEOUTS`] of them.
+    use crate::server::WRITE_TIMEOUT;
+
+    /// Pins D-202: a write the socket takes nothing of for the stall limit
+    /// fails, which ends the connection, and the connection records the stall
+    /// (the response then fails with it). A vectored write is watched the
+    /// same way.
+    #[tokio::test(start_paused = true)]
+    async fn deviation_d202_a_write_the_socket_takes_nothing_of_fails_at_the_stall_limit() {
+        use tokio::io::AsyncWriteExt as _;
+        for vectored in [false, true] {
+            let (mut socket, _client, stall) = watched_socket(WRITE_TIMEOUT);
+            socket.write_all(&[b'a'; 64]).await.expect("the socket takes 64 bytes");
+            let waits = tokio::time::Instant::now();
+            let err = if vectored {
+                let bufs = [io::IoSlice::new(b"b"), io::IoSlice::new(b"c")];
+                socket.write_vectored(&bufs).await.expect_err("the socket takes nothing more")
+            } else {
+                socket.write_all(b"b").await.expect_err("the socket takes nothing more")
+            };
+            assert_eq!((io::ErrorKind::TimedOut, "write timeout"), (err.kind(), err.to_string().as_str()));
+            assert_eq!(WRITE_TIMEOUT * STALL_WRITE_TIMEOUTS, waits.elapsed(), "vectored: {vectored}");
+            assert!(stall.stalled());
+        }
+    }
+
+    /// D-202: once the response winds down (its session closes), a write
+    /// has one write timeout from then: a write already waiting is woken for
+    /// it, and a write that starts to wait later has it from then.
+    #[tokio::test(start_paused = true)]
+    async fn a_wind_down_gives_one_write_timeout_from_then() {
+        use tokio::io::AsyncWriteExt as _;
+        let (mut socket, _client, stall) = watched_socket(WRITE_TIMEOUT);
+        socket.write_all(&[b'a'; 64]).await.expect("the socket takes 64 bytes");
+        let waits = tokio::time::Instant::now();
+        let writer = tokio::spawn(async move { socket.write_all(b"b").await });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        stall.wind_down();
+        writer.await.unwrap().expect_err("the socket takes nothing more");
+        assert_eq!(Duration::from_secs(2) + WRITE_TIMEOUT, waits.elapsed());
+
+        let (mut socket, _client, stall) = watched_socket(WRITE_TIMEOUT);
+        stall.wind_down();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        socket.write_all(&[b'a'; 64]).await.expect("the socket takes 64 bytes");
+        let waits = tokio::time::Instant::now();
+        socket.write_all(b"b").await.expect_err("the socket takes nothing more");
+        assert_eq!(WRITE_TIMEOUT, waits.elapsed());
+    }
+
+    /// D-202: a watch kept from a request applies to none after it, however
+    /// late it is changed (a session that closes after its response ended).
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_applies_to_its_request_only() {
+        let state = Arc::new(ConnState::default());
+        let stall = stall_of(&state);
+        stall.start(WRITE_TIMEOUT);
+        let _ = state.next_request(true);
+        let unwatched = state.watch();
+        for change in [WriteStall::wind_down, WriteStall::cap_send_buffer] {
+            change(&stall);
+        }
+        stall.start(WRITE_TIMEOUT);
+        assert_eq!(unwatched, state.watch());
+        assert_eq!(None, state.watch().write_timeout());
+        let current = stall_of(&state);
+        current.start(WRITE_TIMEOUT);
+        assert_eq!(Some(WRITE_TIMEOUT), state.watch().write_timeout());
+    }
+
+    /// Pins D-202: progress is what the socket takes. A client that reads one
+    /// byte every 14 s, under the 15 s stall limit, keeps a writer that
+    /// always has more to write than it takes; the stall timer stops at each
+    /// byte taken, so none is left once the writer is done.
+    #[tokio::test(start_paused = true)]
+    async fn deviation_d202_a_client_that_takes_a_byte_within_each_stall_limit_is_kept() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut socket, mut client, stall) = watched_socket(WRITE_TIMEOUT);
+        let reader = tokio::spawn(async move {
+            let mut read = Vec::new();
+            let mut byte = [0u8; 1];
+            while client.read(&mut byte).await.expect("open") == 1 {
+                read.push(byte[0]);
+                tokio::time::sleep(WRITE_TIMEOUT * STALL_WRITE_TIMEOUTS - Duration::from_secs(1)).await;
+            }
+            read
+        });
+        let data = vec![b'x'; 64 + 8];
+        socket.write_all(&data).await.expect("the client keeps reading");
+        assert!(socket.stall.is_none(), "no timer once the socket took the last write");
+        socket.shutdown().await.unwrap();
+        drop(socket);
+        assert_eq!(data, reader.await.unwrap());
+        assert!(!stall.stalled());
+    }
+
+    /// D-202 applies to stream responses only: a connection that serves none
+    /// (or no longer does: the next request clears the watch) has no write
+    /// timeout and holds no timer.
+    #[tokio::test(start_paused = true)]
+    async fn writes_of_other_responses_wait_without_a_timer() {
+        use tokio::io::AsyncWriteExt as _;
+        let state = Arc::new(ConnState::default());
+        let (_client, server) = tokio::io::duplex(64);
+        stall_of(&state).start(WRITE_TIMEOUT);
+        let _ = state.next_request(true);
+        let mut socket = WatchedSocket::new(server, state);
+        socket.write_all(&[b'a'; 64]).await.unwrap();
+        let blocked = tokio::time::timeout(Duration::from_secs(60), socket.write_all(b"b")).await;
+        assert!(blocked.is_err(), "the write waits for the client");
+        assert!(socket.stall.is_none());
+    }
+
+    /// D-202: the send buffer of a socket serving a live stream response is
+    /// [`STREAM_SEND_BUFFER`] from the next write on; other sockets, those of
+    /// stream responses that are not live included, keep theirs.
+    #[tokio::test]
+    async fn a_live_stream_caps_the_socket_send_buffer() {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let size = |s: &tokio::net::TcpStream| socket2::SockRef::from(s).send_buffer_size().unwrap();
+        for live in [false, true] {
+            let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (tcp, _) = listener.accept().await.unwrap();
+            let before = size(&tcp);
+            let state = Arc::new(ConnState::default());
+            let stall = stall_of(&state);
+            stall.start(WRITE_TIMEOUT);
+            if live {
+                stall.cap_send_buffer();
+            }
+            let mut socket = WatchedSocket::new(tcp, state);
+            socket.write_all(b"x").await.unwrap();
+            let after = size(&socket.io);
+            if live {
+                assert_eq!(STREAM_SEND_BUFFER, after);
+            } else {
+                assert_eq!(before, after);
+            }
+        }
     }
 }

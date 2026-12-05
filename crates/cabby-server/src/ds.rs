@@ -787,8 +787,9 @@ fn frame_position(offset: &str) -> Option<(u64, &str)> {
 /// history is written, then compared with the watermark (D-089).
 #[derive(Debug, Default)]
 struct LiveGate {
-    /// The frames written while held, in order.
-    held: Option<Vec<Vec<u8>>>,
+    /// The frames written while held, in order (shared with the other
+    /// sessions they were written to, not copied).
+    held: Option<Vec<Bytes>>,
     /// Bytes of the held frames.
     held_bytes: u64,
     mark: Watermark,
@@ -804,20 +805,16 @@ impl LiveGate {
         self.held.is_some()
     }
 
-    /// Keeps a copy of `frame` while held; false once open.
-    fn keep(&mut self, frame: &[u8]) -> bool {
-        match &mut self.held {
-            Some(held) => {
-                held.push(frame.to_vec());
-                self.held_bytes += frame.len() as u64;
-                true
-            }
-            None => false,
+    /// Keeps `frame` while held (see [`LiveGate::is_held`]).
+    fn hold(&mut self, frame: Bytes) {
+        if let Some(held) = &mut self.held {
+            self.held_bytes += frame.len() as u64;
+            held.push(frame);
         }
     }
 
     /// Opens at `mark`; returns the frames held, to be written now.
-    fn open(&mut self, mark: Watermark) -> Vec<Vec<u8>> {
+    fn open(&mut self, mark: Watermark) -> Vec<Bytes> {
         self.mark = mark;
         self.held_bytes = 0;
         self.held.take().unwrap_or_default()
@@ -894,7 +891,7 @@ impl SseStream {
         let (flushed, refused) = {
             let mut gate = lock(&self.gate);
             for frame in gate.live.open(mark) {
-                if let Some(event) = self.event(&mut gate.live, Bytes::from(frame)) {
+                if let Some(event) = self.event(&mut gate.live, frame) {
                     gate.ready.push_back(event);
                 }
             }
@@ -954,7 +951,8 @@ impl SseStream {
             gate.refused = true;
             return Ok(false);
         }
-        if gate.live.keep(&frame) {
+        if gate.live.is_held() {
+            gate.live.hold(frame);
             return Ok(true);
         }
         if !self.flush(&mut gate)? {
@@ -1002,6 +1000,10 @@ impl Connection for SseStream {
 
     fn close(&self, code: i32, reason: &str) {
         self.conn.close(code, reason);
+    }
+
+    fn closing(&self) {
+        Connection::closing(&*self.conn);
     }
 
     fn nonblocking(&self) -> bool {
@@ -1241,7 +1243,8 @@ impl Connection for PollConnection {
             if st.done {
                 return Ok(());
             }
-            if st.gate.keep(msg) {
+            if st.gate.is_held() {
+                st.gate.hold(Bytes::copy_from_slice(msg));
                 if st.hold_limit > 0 && st.gate.held_bytes > st.hold_limit {
                     // As when the poll interval elapses: the client polls again.
                     st.gate = LiveGate::default();
@@ -1287,6 +1290,8 @@ pub struct Handler {
     extractor: Option<SharedHeadersExtractor>,
     config: Config,
     allowed_hosts: AllowedOrigins,
+    /// The response's write timeout ([`server::WRITE_TIMEOUT`]; shorter in tests).
+    write_timeout: Duration,
 }
 
 /// Builds the endpoint (upstream `DSHandler(n, brk, st, m, shutdownCtx,
@@ -1315,7 +1320,17 @@ pub fn ds_handler(
         m.register_gauge(METRICS_SSE_NUM, "The number of active durable streams SSE clients");
     }
 
-    Ok(Handler { node, broker, streams, metrics, shutdown, extractor, config: config.clone(), allowed_hosts })
+    Ok(Handler {
+        node,
+        broker,
+        streams,
+        metrics,
+        shutdown,
+        extractor,
+        config: config.clone(),
+        allowed_hosts,
+        write_timeout: server::WRITE_TIMEOUT,
+    })
 }
 
 /// The endpoint as a server handler: mount it at `<config.path>/*` (upstream
@@ -1673,6 +1688,7 @@ impl Handler {
         }
 
         self.count_history(&s.params, Some(0));
+        lock_writer(w).live_stream();
         poll.release(mark);
         Some(Live::LongPoll(poll.clone()))
     }
@@ -1791,6 +1807,7 @@ impl Handler {
             set_header(h, "cache-control", "private, no-cache, no-store, must-revalidate, max-age=0");
             set_header(h, "x-content-type-options", "nosniff");
             set_header(h, "x-accel-buffering", "no");
+            w.live_stream();
         }
 
         if let Some(m) = &self.metrics {
@@ -1869,9 +1886,11 @@ impl Handler {
                         conn.close(CLOSE_GOING_AWAY, "Server shutdown");
                     }
                     () = request_done.cancelled() => {
-                        log_debug!(slog, "client disconnected");
-                        // Closed synchronously, so no write happens after the handler returns.
-                        conn.close(CLOSE_NORMAL_CLOSURE, "Client disconnected");
+                        if !sse::report_write_timeout(&active.guard.session, conn).await {
+                            log_debug!(slog, "client disconnected");
+                            // Closed synchronously, so no write happens after the handler returns.
+                            conn.close(CLOSE_NORMAL_CLOSURE, "Client disconnected");
+                        }
                     }
                     () = closed.cancelled() => {
                         log_debug!(slog, "connection closed");
@@ -1938,7 +1957,7 @@ struct Endpoint(Arc<Handler>);
 impl server::Handler for Endpoint {
     fn call(&self, req: server::Request) -> ResponseFuture {
         let handler = self.0.clone();
-        let (writer, client_gone, response) = server::channel_response_for(&req);
+        let (writer, client_gone, response) = server::channel_response_for(&req, handler.write_timeout);
         let conn = server::conn_info(&req);
         let (parts, _body) = req.into_parts();
         let request = HttpRequest::from_parts(&parts, &conn);
@@ -2103,6 +2122,15 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             controller: Option<Arc<dyn cabby_core::common::Controller>>,
             configure: impl FnOnce(&mut Config),
         ) -> Self {
+            Self::with_write_timeout(controller, configure, server::WRITE_TIMEOUT)
+        }
+
+        /// [`Served::with_config`] with the responses' write timeout.
+        fn with_write_timeout(
+            controller: Option<Arc<dyn cabby_core::common::Controller>>,
+            configure: impl FnOnce(&mut Config),
+            write_timeout: Duration,
+        ) -> Self {
             let mut nconf = node::Config::new();
             nconf.disconnect_mode = node::DISCONNECT_MODE_NEVER.into();
             let mut sconf = cabby_core::streams::Config::new();
@@ -2132,8 +2160,11 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             memory.handle_broadcast(&message(r#"{"n":1}"#)).unwrap();
 
             let srv = server::HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
-            let ep = handler(node.clone(), memory.clone(), Some(streams), None, srv.shutdown_token(), None, &conf);
-            srv.setup_handler("/ds/*", ep.unwrap());
+            let mut ep =
+                ds_handler(node.clone(), memory.clone(), Some(streams), None, srv.shutdown_token(), None, &conf)
+                    .unwrap();
+            ep.write_timeout = write_timeout;
+            srv.setup_handler("/ds/*", endpoint(Arc::new(ep)));
             srv.start().unwrap();
             let addr = srv.local_addr().unwrap();
             Self { node, memory, metrics, addr, _server: srv }
@@ -2320,6 +2351,31 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         let slow = endpoint.metrics.counter(node::METRICS_DISCONNECTED_SLOW_CLIENTS).expect("the counter");
         assert_eq!(1, slow.value(), "disconnected as too slow");
         drop(client);
+    }
+
+    /// The endpoint with the D-202 tests' write timeout, run by `test` as a
+    /// [`StreamEndpoint`](server::tests::support::StreamEndpoint) of SSE reads.
+    fn with_stall_test_endpoint(test: impl FnOnce(&server::tests::support::StreamEndpoint)) {
+        let served = Served::with_write_timeout(None, |_| {}, server::tests::support::STALL_TEST_WRITE_TIMEOUT);
+        test(&server::tests::support::StreamEndpoint {
+            addr: served.addr,
+            target: "/ds/s?offset=now&live=sse",
+            sessions: &|| served.node.size(),
+            publish: &|data: &str| served.memory.handle_broadcast(&message(&format!(r#"{{"p":"{data}"}}"#))).unwrap(),
+            metrics: &served.metrics,
+        });
+    }
+
+    /// Pins D-202 on Durable Streams SSE reads.
+    #[test]
+    fn deviation_d202_a_stopped_sse_reader_is_disconnected_and_counted() {
+        with_stall_test_endpoint(|endpoint| endpoint.assert_a_stopped_reader_is_disconnected());
+    }
+
+    /// Pins D-202 on Durable Streams SSE reads.
+    #[test]
+    fn deviation_d202_a_slow_sse_reader_is_kept() {
+        with_stall_test_endpoint(|endpoint| endpoint.assert_a_slow_reader_is_kept());
     }
 
     /// The endpoint with streams routed through `routed` only (other channels

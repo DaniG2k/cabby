@@ -172,6 +172,18 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Fixed
 
+- SSE and Durable Streams: a client that stops reading is disconnected once data has waited 15 s
+  (three write timeouts) with its connection taking nothing, also with less than the 1 MiB queue
+  waiting, and counts a write timeout and a `too_slow` disconnect (D-202). Before, such a client
+  kept its connection until 1 MiB waited. The socket of a live stream gets a 64 KiB send buffer,
+  so a stopped client is found after at most that much plus its own receive buffer: 16 s at 64
+  KiB/s of events. A client is kept while its connection takes bytes within each 15 s, which
+  clients do in steps: with the default buffers, Linux clients reading 12 KiB/s and macOS
+  clients reading 32 KiB/s while data waited for them were kept, slower ones may not be. A
+  finished response (a catch-up read) keeps the 15 s to its end; once the session closes, the
+  rest has 5 s. The timer runs only while a write waits, so idle streams cost nothing for it.
+  Durable Streams messages held during a history read are shared, not copied. See "Clients that
+  read slowly or stop reading" in [`docs/configuration.md`](docs/configuration.md).
 - A duplicate subscription to a Pusher presence channel now preserves the `channel_data` from the
   original subscription. Previously, a validly signed duplicate could overwrite that data even
   though the subscription was refused.

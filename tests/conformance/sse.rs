@@ -342,7 +342,7 @@ fn read_fills(s: &mut EventStream) -> (usize, bool) {
 }
 
 /// regression-for: sse/connection_test.go#TestConnection_Write
-/// note: Deviation D-141 (with D-031): an SSE client that reads nothing while the server's writes to it wait is disconnected once it has taken nothing for the write timeout (5 s): the session closes (sse_clients_num 0), counts a write timeout (timeout_server_msg_total 1, as for a WebSocket client), and the connection is closed, so the client gets what was already sent and then the end of the response, without the rest. Go's write waits for the client without a deadline: the session stays open, no timeout is counted, and the client gets every event once it reads.
+/// note: Deviation D-141 (with D-031 and D-202): an SSE client that reads nothing while the server's writes to it wait is disconnected once it has taken nothing for the stall limit (three write timeouts, 15 s), or for one write timeout (5 s) from when its session closes, as here when it holds more refused events than --max_pending_size: the session closes (sse_clients_num 0), counts a write timeout (timeout_server_msg_total 1), and the connection is closed, so the client gets what was already sent and then the end of the response, without the rest.
 #[test]
 fn deviation_d141_a_stalled_client_is_disconnected_and_counted() {
     let sut = start(&["--noauth", "--public_streams", "--metrics_http=/metrics"]);
@@ -350,7 +350,7 @@ fn deviation_d141_a_stalled_client_is_disconnected_and_counted() {
     let mut s = stalled_client(&sut);
     match cabby_testkit::backend() {
         cabby_testkit::Backend::Rust => {
-            let timeouts = await_metric(&sut, "timeout_server_msg_total", 1, WRITE_TIMEOUT * 3);
+            let timeouts = await_metric(&sut, "timeout_server_msg_total", 1, WRITE_TIMEOUT * 5);
             assert_eq!(Some(1), timeouts, "a write timeout is counted");
             assert!(filling.elapsed() >= WRITE_TIMEOUT, "disconnected after {:?}", filling.elapsed());
             assert_eq!(Some(0), await_metric(&sut, "sse_clients_num", 0, Duration::from_secs(5)));
@@ -369,7 +369,7 @@ fn deviation_d141_a_stalled_client_is_disconnected_and_counted() {
 }
 
 /// regression-for: sse/handler_test.go#TestSSEHandler/POST_request_without_commands_+_server_shutdown
-/// note: Deviation D-141: a graceful shutdown (SIGTERM, --shutdown_timeout=15) with an SSE client that reads nothing does not wait for the shutdown timeout: the client's connection is closed once it has taken nothing for the write timeout (5 s), and the server exits within 10 s. Go waits for the response, whose write waits for the client, until the shutdown timeout.
+/// note: Deviation D-141: a graceful shutdown (SIGTERM, --shutdown_timeout=15) with an SSE client that reads nothing does not wait for the shutdown timeout: the shutdown closes the session, and what is left of its response has one write timeout (5 s) from then; the client takes nothing of it, so its connection is closed, and the server exits within 10 s.
 #[test]
 fn deviation_d141_shutdown_does_not_wait_for_a_stalled_client() {
     let mut sut = start(&["--noauth", "--public_streams", "--metrics_http=/metrics", "--shutdown_timeout=15"]);

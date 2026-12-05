@@ -694,6 +694,36 @@ disconnected: it gets the disconnect message with reason `rate_limited` and `rec
 At start-up, the server warns of a setting that is no limit though it looks set: a negative value,
 a rate over 1000000000 a second, or a burst without its rate.
 
+### Clients that read slowly or stop reading (SSE, Durable Streams)
+
+Each SSE or Durable Streams response queues up to 1 MiB for its client. When data waits in the
+server and the connection takes none of it for 15 s (three write timeouts), the session
+disconnects, counts `timeout_server_msg_total`, `failed_server_msg_total` and a `too_slow`
+disconnect, and the connection is closed (deviation D-202). A finished response (a catch-up read,
+the end of a long poll) keeps the 15 s to its end. Once the session closes (a disconnect,
+`sse_ttl`, shutdown, more refused events than `--max_pending_size`), what is left of the response
+has 5 s from then.
+
+The socket of a live stream (an SSE read, a long poll) has a 64 KiB send buffer for the rest of
+the connection, so a client that stops reading is found once that buffer and the client's
+receive buffer are full, plus the 15 s:
+
+| Client stops reading, 4 KiB receive buffer | Disconnected after |
+|---|---:|
+| 1 KiB/s of events | 64-70 s |
+| 64 KiB/s of events | 16 s |
+
+- **Readers are seen in steps.** A client's system opens its receive window again only after the
+  application has read a step of its buffer, so a client is kept while data waits for it only if
+  it reads about one step per 15 s. With the default buffers, steps are up to about 240 KB on
+  Linux and about 500 KiB on macOS: Linux clients reading 12 KiB/s and macOS clients reading
+  32 KiB/s were kept, Linux clients reading 8 KiB/s and macOS clients reading 24 KiB/s were not.
+- **Behind a proxy**, the bytes the proxy accepts count as taken: the time runs from when the
+  proxy's buffer is full.
+- **A stream of pings only** fills a stopped client's receive buffer slowly (Linux grows it to
+  several MiB as data arrives), so such a client can stay connected for hours, until the server
+  has data waiting for it.
+
 ## Shutdown
 
 On `SIGTERM` or `SIGINT` the server shuts down within `--shutdown_timeout` seconds (30 by

@@ -544,6 +544,12 @@ impl Connection {
         self.state().done
     }
 
+    /// Whether the response failed with a write stall: data waited while the
+    /// connection took nothing for the write timeout.
+    pub(crate) fn timed_out(&self) -> bool {
+        lock_writer(&self.writer).timed_out()
+    }
+
     /// Marks the response as started and flushes buffered messages, then runs
     /// the writable handler if a write was refused meanwhile. The writer is
     /// taken first, so a write that sees the response started comes after the
@@ -594,6 +600,12 @@ impl node::Connection for Connection {
 
     fn close(&self, code: i32, reason: &str) {
         Connection::close(self, code, reason);
+    }
+
+    fn closing(&self) {
+        if let Some(stop) = &self.stop_waits {
+            stop.wind_down();
+        }
     }
 
     fn nonblocking(&self) -> bool {
@@ -858,6 +870,8 @@ pub struct Handler {
     allowed_hosts: AllowedOrigins,
     /// How long reading a POST body may take ([`BODY_READ_TIMEOUT`]; shorter in tests).
     body_timeout: Duration,
+    /// The response's write timeout ([`server::WRITE_TIMEOUT`]; shorter in tests).
+    write_timeout: Duration,
 }
 
 /// Builds the SSE endpoint (upstream `SSEHandler(n, m, shutdownCtx,
@@ -885,6 +899,7 @@ pub fn sse_handler(
         config: config.clone(),
         allowed_hosts,
         body_timeout: BODY_READ_TIMEOUT,
+        write_timeout: server::WRITE_TIMEOUT,
     }
 }
 
@@ -967,6 +982,32 @@ pub(crate) async fn node_call<R: Send + 'static>(
 /// [`node_call`] for a call whose result is not needed.
 async fn blocking(f: impl FnOnce() + Send + 'static) {
     let _ = node_call(f).await;
+}
+
+/// For a request that ended (the client went away, or the server ended the
+/// connection of a response that failed): when the response failed with a
+/// write stall, the session finds out through a write of its own
+/// ([`probe_writes`]), so it counts a write timeout and a failed send and
+/// disconnects. `true` once it has, within the write timeout.
+pub(crate) async fn report_write_timeout(session: &Arc<Session>, conn: &Arc<Connection>) -> bool {
+    let (session, stalled) = (session.clone(), conn.clone());
+    let probed = node_call(move || {
+        let failed = stalled.timed_out();
+        if failed {
+            probe_writes(&session);
+        }
+        failed
+    })
+    .await;
+    probed.unwrap_or(false) && tokio::time::timeout(server::WRITE_TIMEOUT, conn.context().cancelled()).await.is_ok()
+}
+
+/// Makes `session` write, so that it finds out how its connection's writes
+/// fail: the write is a ping, and its failure is handled as that of any
+/// write (counted, then the session disconnects). The ping only probes: a
+/// connection whose writes fail sends nothing.
+fn probe_writes(session: &Arc<Session>) {
+    session.send_ping();
 }
 
 impl Handler {
@@ -1195,6 +1236,7 @@ impl Handler {
 
         {
             let mut w = lock_writer(w);
+            w.live_stream();
             w.write_header(200);
             w.flush();
         }
@@ -1230,6 +1272,9 @@ impl Handler {
                     .await;
                 }
                 () = request_done.cancelled() => {
+                    if report_write_timeout(&active.session, &active.conn).await {
+                        return;
+                    }
                     log(Level::Debug, "request terminated", ids, &[]);
                     let session = active.session.clone();
                     blocking(move || session.disconnect_now("Closed", CLOSE_NORMAL_CLOSURE)).await;
@@ -1256,7 +1301,7 @@ struct Endpoint(Arc<Handler>);
 impl server::Handler for Endpoint {
     fn call(&self, req: server::Request) -> ResponseFuture {
         let handler = self.0.clone();
-        let (writer, client_gone, response) = server::channel_response_for(&req);
+        let (writer, client_gone, response) = server::channel_response_for(&req, handler.write_timeout);
         let conn = server::conn_info(&req);
         let (parts, body) = req.into_parts();
         let mut req = http::Request::from_parts(parts, Vec::new());
@@ -2077,6 +2122,43 @@ mod tests {
         node.set_broker(Arc::new(cabby_core::broker::Legacy::new(subscriber)));
         node.start().unwrap();
         (node, metrics)
+    }
+
+    /// The endpoint with the D-202 tests' write timeout over a node with
+    /// metrics, run by `test` as a
+    /// [`StreamEndpoint`](server::tests::support::StreamEndpoint) for stream `s1`.
+    fn with_stall_test_endpoint(test: impl FnOnce(&server::tests::support::StreamEndpoint)) {
+        let (node, metrics) = node_with_metrics();
+        let srv = server::HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+        let mut h = sse_handler(node.clone(), None, srv.shutdown_token(), None, &Config::new());
+        h.write_timeout = server::tests::support::STALL_TEST_WRITE_TIMEOUT;
+        srv.setup_handler("/events", Endpoint(Arc::new(h)));
+        test(&server::tests::support::StreamEndpoint {
+            addr: server::tests::support::start(&srv),
+            target: "/events?stream=s1",
+            sessions: &|| node.size(),
+            publish: &|data: &str| {
+                node.broadcast(&cabby_core::common::StreamMessage {
+                    stream: "s1".into(),
+                    data: format!(r#"{{"p":"{data}"}}"#),
+                    ..Default::default()
+                });
+            },
+            metrics: &metrics,
+        });
+        srv.shutdown();
+    }
+
+    /// Pins D-202 on SSE.
+    #[test]
+    fn deviation_d202_a_stopped_reader_is_disconnected_and_counted() {
+        with_stall_test_endpoint(|endpoint| endpoint.assert_a_stopped_reader_is_disconnected());
+    }
+
+    /// Pins D-202 on SSE.
+    #[test]
+    fn deviation_d202_a_slow_reader_is_kept() {
+        with_stall_test_endpoint(|endpoint| endpoint.assert_a_slow_reader_is_kept());
     }
 
     /// Before the response starts (the subscriptions of the request are still

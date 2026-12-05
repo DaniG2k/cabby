@@ -257,6 +257,152 @@ pub(crate) mod support {
         None
     }
 
+    /// A connection to `addr` with a receive buffer of `rcvbuf` bytes (the
+    /// system's own when `None`) that sent `GET target` and has read nothing.
+    pub(crate) fn stream_request(addr: SocketAddr, target: &str, rcvbuf: Option<usize>) -> TcpStream {
+        use crate::tcp_keepalive::socket2::{Domain, Socket, Type};
+        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None).expect("a socket");
+        if let Some(size) = rcvbuf {
+            socket.set_recv_buffer_size(size).expect("a receive buffer size");
+        }
+        socket.connect_timeout(&addr.into(), IO_DEADLINE).expect("connect");
+        let mut stream = TcpStream::from(socket);
+        stream.set_read_timeout(Some(IO_DEADLINE)).unwrap();
+        write!(stream, "GET {target} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        stream
+    }
+
+    /// Reads `stream` at about `rate` bytes a second, in reads of a hundredth
+    /// of that, until `done` holds for what was read, the server closes the
+    /// connection, or `within` passes: what was read.
+    pub(crate) fn read_at_rate(
+        stream: &mut TcpStream,
+        rate: usize,
+        within: Duration,
+        mut done: impl FnMut(&[u8]) -> bool,
+    ) -> Vec<u8> {
+        let started = std::time::Instant::now();
+        stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let mut data = Vec::new();
+        let mut buf = vec![0u8; (rate / 100).max(1)];
+        while !done(&data) && started.elapsed() < within {
+            let due = started + Duration::from_secs_f64(data.len() as f64 / rate as f64);
+            if let Some(ahead) = due.checked_duration_since(std::time::Instant::now()) {
+                std::thread::sleep(ahead);
+            }
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => data.extend_from_slice(&buf[..n]),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(_) => break,
+            }
+        }
+        data
+    }
+
+    /// A stream endpoint (SSE, Durable Streams) served with a write timeout of
+    /// [`STALL_TEST_WRITE_TIMEOUT`], for the D-202 tests.
+    pub(crate) struct StreamEndpoint<'a> {
+        pub addr: SocketAddr,
+        /// A request whose response streams the messages of [`Self::publish`].
+        pub target: &'a str,
+        /// The number of sessions of the node.
+        pub sessions: &'a dyn Fn() -> usize,
+        /// Publishes a message carrying `data`.
+        pub publish: &'a (dyn Fn(&str) + Sync),
+        /// The node's metrics.
+        pub metrics: &'a crate::metrics::Metrics,
+    }
+
+    /// The write timeout of the D-202 tests over a server: a write stall is
+    /// [`STALL_WRITE_TIMEOUTS`](crate::server::STALL_WRITE_TIMEOUTS)
+    /// of them. A reader is seen taking bytes only when its kernel opens its
+    /// receive window again, in steps of up to about half its receive buffer.
+    pub(crate) const STALL_TEST_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// The end of every message of [`StreamEndpoint::publish`] in these tests.
+    const MESSAGE_END: &str = "@@";
+
+    impl StreamEndpoint<'_> {
+        /// The write timeouts counted (`timeout_server_msg_total`).
+        fn write_timeouts(&self) -> u64 {
+            self.metrics.counter(crate::node::METRICS_WRITE_TIMEOUT).map_or(0, |c| c.value())
+        }
+
+        fn wait_for_sessions(&self, n: usize, within: Duration) {
+            let started = std::time::Instant::now();
+            while (self.sessions)() != n {
+                assert!(started.elapsed() < within, "{} sessions, not {n}, after {within:?}", (self.sessions)());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Publishes `n` messages of about 8 KiB, each ending in
+        /// [`MESSAGE_END`], `pause` apart.
+        fn publish_8_kib(publish: &(dyn Fn(&str) + Sync), n: usize, pause: Duration) {
+            let data = format!("{}{MESSAGE_END}", "x".repeat(8 * 1024));
+            for _ in 0..n {
+                std::thread::sleep(pause);
+                publish(&data);
+            }
+        }
+
+        /// Pins D-202: a client that stops reading is disconnected once data
+        /// has waited in the server for the stall limit (three write timeouts)
+        /// with the connection taking nothing, and its session counts a write
+        /// timeout and one `too_slow` disconnect. 800 KiB
+        /// are published, below the response queue's bound: nothing is
+        /// refused, and more than the client's receive buffer and the socket's
+        /// send buffer hold.
+        pub(crate) fn assert_a_stopped_reader_is_disconnected(&self) {
+            let client = stream_request(self.addr, self.target, Some(4096));
+            self.wait_for_sessions(1, IO_DEADLINE);
+            Self::publish_8_kib(self.publish, 100, Duration::ZERO);
+            self.wait_for_sessions(0, Duration::from_secs(10));
+            assert_eq!(1, self.write_timeouts());
+            crate::node::test_support::assert_counted(self.metrics, Some(crate::node::DisconnectReason::TooSlow));
+            drop(client);
+        }
+
+        /// Pins D-202: a client that keeps reading is kept while data waits
+        /// in the server for longer than the stall limit. It reads 256 KiB/s
+        /// while a 1.5 MiB burst waits for it (the queue holds 1 MiB, the
+        /// session the rest): its receive window opens again well within
+        /// each stall limit, and the last message waits about 6 s, more than
+        /// the stall limit plus what the socket and the client's receive
+        /// buffer can hold (checked). It gets every message, and no write
+        /// timeout is counted.
+        pub(crate) fn assert_a_slow_reader_is_kept(&self) {
+            const MESSAGES: usize = 192;
+            const RATE: usize = 256 * 1024;
+            /// At least what the client's receive buffer holds: Linux gives
+            /// twice the 64 KiB asked, macOS about 320 KiB whatever is asked.
+            const CLIENT_BUFFER: usize = 512 * 1024;
+            let mut client = stream_request(self.addr, self.target, Some(64 * 1024));
+            self.wait_for_sessions(1, IO_DEADLINE);
+            let published = std::time::Instant::now();
+            let (mut seen, mut scanned, mut last_read) = (0, 0usize, Duration::ZERO);
+            std::thread::scope(|scope| {
+                let publish = self.publish;
+                scope.spawn(move || Self::publish_8_kib(publish, MESSAGES, Duration::ZERO));
+                read_at_rate(&mut client, RATE, Duration::from_secs(30), |data| {
+                    let from = scanned.saturating_sub(MESSAGE_END.len() - 1);
+                    seen += data[from..].windows(MESSAGE_END.len()).filter(|w| *w == MESSAGE_END.as_bytes()).count();
+                    scanned = data.len();
+                    last_read = published.elapsed();
+                    seen >= MESSAGES
+                });
+            });
+            assert_eq!(MESSAGES, seen, "messages read");
+            let held =
+                Duration::from_secs_f64((crate::server::STREAM_SEND_BUFFER + CLIENT_BUFFER) as f64 / RATE as f64);
+            let stall_limit = STALL_TEST_WRITE_TIMEOUT * crate::server::STALL_WRITE_TIMEOUTS;
+            assert!(last_read > stall_limit + held, "the last message came after {last_read:?}");
+            assert_eq!(1, (self.sessions)(), "the session stays");
+            assert_eq!(0, self.write_timeouts());
+        }
+    }
+
     /// CORS settings with, for each, origins and the answer to them: the
     /// `Access-Control-Allow-Origin` and whether credentials are allowed (D-186).
     pub(crate) type CorsCase = (&'static str, Option<&'static str>, bool);
@@ -1599,7 +1745,7 @@ fn deviation_d187_valid_hosts_reach_the_handlers() {
 fn responds_after_a_client_half_close() {
     let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
     server.setup_handler("/wait", |req: Request| async move {
-        let (mut writer, gone, response) = channel_response_for(&req);
+        let (mut writer, gone, response) = channel_response_for(&req, crate::server::WRITE_TIMEOUT);
         std::thread::spawn(move || {
             let seen = runtime_handle()
                 .block_on(async { tokio::time::timeout(Duration::from_secs(3), gone.cancelled()).await.is_ok() });

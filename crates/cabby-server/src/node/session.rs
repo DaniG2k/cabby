@@ -117,6 +117,10 @@ pub trait Connection: Send + Sync {
     fn read(&self) -> Result<Vec<u8>, ConnectionError>;
     fn close(&self, code: i32, reason: &str);
 
+    /// The session is closing: what is left to write has the transport's
+    /// write timeout to go, not more (a stream response's stall limit, D-202).
+    fn closing(&self) {}
+
     /// Writes a shared frame: text, binary, or close (with its code and reason).
     /// Transports that can reference the payload instead of copying it (the hub
     /// encodes a broadcast once for every session) override this.
@@ -1176,7 +1180,8 @@ impl Session {
         self.disconnect("Idle Timeout", CLOSE_NORMAL_CLOSURE);
     }
 
-    fn send_ping(self: &Arc<Self>) {
+    /// Writes a ping now (and schedules the next one), as the ping timer does.
+    pub(crate) fn send_ping(self: &Arc<Self>) {
         if self.is_closed() {
             return;
         }
@@ -2156,6 +2161,7 @@ impl Session {
             }
             l.closed = true;
         }
+        self.conn.closing();
 
         let probe = {
             let mut t = lock(&self.timers);
@@ -4045,11 +4051,12 @@ mod tests {
         assert_eq!(1, clock.pending(), "the next ping is armed");
     }
 
-    /// D-141: a stalled SSE session closed because its client took nothing
-    /// for the write timeout counts a write timeout
-    /// (`timeout_server_msg_total`) and a failed send, as a WebSocket session
-    /// does. Before, the failure's text (`timed out`) did not read as a
-    /// timeout, and only the failed send was counted.
+    /// D-141: a stalled SSE session whose response failed because its client
+    /// took nothing for the write timeout (here a write that waited for room
+    /// fails it) counts a write timeout (`timeout_server_msg_total`) and a
+    /// failed send, as a WebSocket session does. Before, the failure's text
+    /// (`timed out`) did not read as a timeout, and only the failed send was
+    /// counted.
     #[test]
     fn deviation_d141_a_stalled_sse_session_counts_a_write_timeout() {
         let metrics = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
@@ -4058,6 +4065,11 @@ mod tests {
         let sse = StalledSse::new(64, Duration::from_millis(50), vec![SessionOption::Metrics(metrics.clone())]);
         sse.session.send_messages();
         sse.send(10);
+        crate::node::test_support::wait_until("the writer waits for the client", || {
+            sse.writer_state() == WRITER_WAIT_WRITABLE
+        });
+        let waited = crate::server::lock_writer(&sse.writer).write(b"data: late\n\n").map_err(|e| e.to_string());
+        assert_eq!(Err("i/o timeout".to_owned()), waited);
         crate::node::test_support::wait_until("the session is closed", || sse.session.is_closed());
         crate::node::test_support::wait_until("a write timeout is counted", || {
             metrics.counter(METRICS_WRITE_TIMEOUT).unwrap().value() == 1

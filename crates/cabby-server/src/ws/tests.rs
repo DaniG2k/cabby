@@ -842,7 +842,7 @@ fn only_upgrades_get_the_socket_read_count() {
     let (upgrade, reads, plain_extensions) = rx.recv_timeout(IO_DEADLINE).unwrap();
     assert!(!upgrade);
     assert_eq!(None, reads, "no read count for an ordinary request");
-    assert_eq!(3, plain_extensions, "the connection's info, its close and abort signals only");
+    assert_eq!(3, plain_extensions, "the connection's info, its close signal and its controls only");
     request(addr, &format!("GET /probe HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket"), b"");
     let (upgrade, reads, _) = rx.recv_timeout(IO_DEADLINE).unwrap();
     assert!(upgrade);
