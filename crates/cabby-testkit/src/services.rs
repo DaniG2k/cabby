@@ -517,6 +517,19 @@ impl RedisClusterService {
         Ok(conn)
     }
 
+    /// Runs a keyed command on the node that holds its key (the others answer
+    /// MOVED).
+    pub fn keyed_command(&self, args: &[&str]) -> Result<Resp> {
+        let mut last = anyhow!("Redis Cluster without nodes");
+        for node in &self.nodes {
+            match RespConn::connect(*node, None, 0).and_then(|mut c| c.ok(args)) {
+                Ok(reply) => return Ok(reply),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
     /// Deletes every key starting with `prefix` (on the node that holds it).
     pub fn delete_keys(&self, prefix: &str) {
         let pattern = format!("{prefix}*");

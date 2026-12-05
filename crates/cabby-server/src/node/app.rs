@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use cabby_core::broadcast::Undelivered;
 use cabby_core::broker::{
     Broker, BrokerError, Cacheable, DeliveredPresence, PresenceInfoOptions, Presenter, SESSION_KEPT_CHANGING,
     TouchFailures,
@@ -32,7 +33,7 @@ use super::probe::{
     PROBE_MARGIN, PROBE_POLL, PROBE_REPLY_COMMAND, PROBE_TIMEOUT, PROBE_WAITING_COMMAND, Probe, ProbeAnswer,
     ProbeChecks, ProbeReply, ProbeRequest, ProbeState, SERVER_COMMANDS, decode,
 };
-use super::revocations::Revocations;
+use super::revocations::{self, Revocations};
 use super::session::{CacheEntryIn, EntryState, NOT_RECOVERABLE, decode_cache_entry, go_value_text};
 use super::touches::Touches;
 use super::*;
@@ -122,11 +123,15 @@ enum Unrestored {
     Unrecoverable,
     /// Its identifiers were disconnected remotely since (D-084).
     Revoked,
+    /// The broker's revocations could not be read (D-084): the session is
+    /// authenticated instead.
+    RevocationStore(String),
     /// It is still connected, to the server run `run` (its entry's `live`),
-    /// with the identifiers `ids`.
+    /// with the identifiers `ids`, authenticated at `authenticated_at`.
     Connected {
         run: String,
         ids: String,
+        authenticated_at: Option<i64>,
     },
     /// It holds a stream the pub/sub no longer carries (D-178, D-194): an
     /// entry an earlier server wrote.
@@ -149,6 +154,10 @@ impl Unrestored {
             }
             Unrestored::Revoked => {
                 log_debug!(s.logger(), "session not restored: disconnected remotely", "old_sid" => prev_sid);
+            }
+            Unrestored::RevocationStore(e) => {
+                log_warn!(s.logger(), "session not restored: failed to read remote disconnects from the broker",
+                    "old_sid" => prev_sid, "error" => e.as_str());
             }
             Unrestored::Connected { .. } => {
                 log_debug!(s.logger(), "session not restored: still connected", "old_sid" => prev_sid);
@@ -766,6 +775,10 @@ impl Node {
             METRICS_FAILED_RESTORES,
             "The total number of session restores requested by clients that did not restore the session",
         );
+        m.register_counter(
+            METRICS_FAILED_RESTORES_REVOCATION_STORE,
+            "The total number of session restores refused because the broker could not tell the remote disconnects",
+        );
     }
 
     /// Disconnects active sessions, then stops the hub, the disconnector and the
@@ -939,21 +952,49 @@ impl Node {
     /// Parses an application broadcast and passes it to the broker (upstream
     /// `HandleBroadcast`). Unparseable payloads are counted and ignored.
     pub fn handle_broadcast(&self, raw: &[u8]) -> Result<(), NodeError> {
+        self.parse_broadcast(raw).map_or(Ok(()), |msg| self.publish_broadcast(msg))
+    }
+
+    /// [`Node::handle_broadcast`] for an endpoint that answers its caller
+    /// (the HTTP broadcast endpoint, the API): a remote disconnect is kept by
+    /// the broker ([`Broker::record_revocation`]) before it is delivered, so
+    /// that a success answer means the sessions it ends are not restored
+    /// after a restart either (D-084). When the broker cannot keep it,
+    /// nothing is delivered ([`Undelivered::NotKept`]): the caller is
+    /// answered 503 and sends it again.
+    pub fn handle_acknowledged_broadcast(&self, raw: &[u8]) -> Result<(), Undelivered> {
+        let Some(msg) = self.parse_broadcast(raw) else { return Ok(()) };
+        if let PubSubMessage::RemoteCommand(c) = &msg
+            && c.command == "disconnect"
+            && let Ok(d) = c.to_remote_disconnect_message()
+            && let Err(e) = self.broker().record_revocation(&d.identifier, self.clock.unix_micros())
+        {
+            log_error!(self.log, "failed to keep a remote disconnect", "error" => e.message.as_str());
+            return Err(Undelivered::NotKept(format!("failed to keep a remote disconnect, cause: {}", e.message)));
+        }
+        self.publish_broadcast(msg).map_err(|e| Undelivered::Failed(e.0))
+    }
+
+    /// An application broadcast, parsed: `None` when it cannot be (counted
+    /// and logged) or is a command only servers send.
+    fn parse_broadcast(&self, raw: &[u8]) -> Option<PubSubMessage> {
         let msg = match pub_sub_message_from_json(raw) {
             Ok(msg) => msg,
             Err(e) => {
                 self.metrics.counter_increment(METRICS_UNKNOWN_BROADCAST);
                 log_warn!(self.log, "failed to parse pubsub message",
                     "data" => compact_value_bytes(raw).log_value(), "error" => e.to_string());
-                return Ok(());
+                return None;
             }
         };
-
-        if let PubSubMessage::RemoteCommand(c) = &msg
-            && self.refuses_from_application(c)
-        {
-            return Ok(());
+        match &msg {
+            PubSubMessage::RemoteCommand(c) if self.refuses_from_application(c) => None,
+            _ => Some(msg),
         }
+    }
+
+    /// Passes a parsed application broadcast to the broker.
+    fn publish_broadcast(&self, msg: PubSubMessage) -> Result<(), NodeError> {
         self.metrics.counter_increment(METRICS_PUBLICATIONS);
 
         let broker = self.broker();
@@ -1224,7 +1265,8 @@ impl Node {
 
     /// The entry of a previous session, when it can be restored now: not
     /// marked unrecoverable, not of identifiers disconnected remotely since
-    /// (D-084), holding no stream the pub/sub refuses (D-178, D-194; such an
+    /// (D-084; by the node's own record, the broker's is asked next,
+    /// [`Node::check_broker_revocations`]), holding no stream the pub/sub refuses (D-178, D-194; such an
     /// entry never can be, so it is checked before the session's connection),
     /// and not of a session still connected. A session connected to
     /// this server says so in its entry until its disconnect writes it
@@ -1247,7 +1289,7 @@ impl Node {
             return Err(Unrestored::RefusedStream(stream.to_owned(), reason));
         }
         if let Some(run) = entry.live.take_if(|run| *run == self.instance || broker.shares_history()) {
-            return Err(Unrestored::Connected { run, ids: entry.ids });
+            return Err(Unrestored::Connected { run, ids: entry.ids, authenticated_at: entry.authenticated_at });
         }
         Ok(entry)
     }
@@ -1276,6 +1318,40 @@ impl Node {
             (None, Some(Err(refusal))) => Err(refusal),
             // Nothing cached, or taken by another restore meanwhile.
             _ => Err(Unrestored::NotFound),
+        }
+    }
+
+    /// `taken` (what [`Node::take_restorable`] found), unless the broker's
+    /// revocations refuse it (D-084): the node's own record did not, and the
+    /// broker keeps those of every server, across restarts. Asked before an
+    /// entry taken is restored and before a session found connected is
+    /// probed, so that a refused restore never disconnects a session; once
+    /// per restore for the identifiers and authentication time in
+    /// `checked`. A broker that cannot answer refuses: the client is
+    /// authenticated instead. An entry taken stays taken: its client gets a
+    /// new session.
+    fn check_broker_revocations(
+        &self,
+        broker: &dyn Broker,
+        checked: &mut Option<(String, Option<i64>)>,
+        taken: Result<(CacheEntryIn, Vec<u8>), Unrestored>,
+    ) -> Result<(CacheEntryIn, Vec<u8>), Unrestored> {
+        let (ids, authenticated_at) = match &taken {
+            Ok((entry, _)) => (&entry.ids, entry.authenticated_at),
+            Err(Unrestored::Connected { ids, authenticated_at, .. }) => (ids, *authenticated_at),
+            Err(_) => return taken,
+        };
+        if checked.as_ref().is_some_and(|(i, a)| i == ids && *a == authenticated_at) {
+            return taken;
+        }
+        // The later of the two times decides: the node's own did not refuse.
+        match broker.revoked_at(ids) {
+            Err(e) => Err(Unrestored::RevocationStore(e.message)),
+            Ok(Some(at)) if revocations::covers(at, authenticated_at) => Err(Unrestored::Revoked),
+            Ok(_) => {
+                *checked = Some((ids.clone(), authenticated_at));
+                taken
+            }
         }
     }
 
@@ -1591,14 +1667,16 @@ impl Node {
         let broker = self.broker();
         let mut release =
             ReleaseWait { waits: RELEASE_WAITS.iter(), probing: None, until: None, ack_until: None, gone: false };
+        let mut checked = None;
         let (entry, data) = loop {
-            let why = match self.take_restorable(broker.as_ref(), &prev_sid) {
+            let taken = self.take_restorable(broker.as_ref(), &prev_sid);
+            let why = match self.check_broker_revocations(broker.as_ref(), &mut checked, taken) {
                 Ok(entry) => break entry,
                 Err(why) => why,
             };
             let again = match &why {
                 _ if s.is_closed() => false,
-                Unrestored::Connected { run, ids } => {
+                Unrestored::Connected { run, ids, .. } => {
                     self.await_release(&mut release, broker.as_ref(), &prev_sid, run, ids)
                 }
                 // It promised another server to wait (D-195): it keeps trying
@@ -1610,6 +1688,9 @@ impl Node {
             };
             if !again {
                 why.log(s, &prev_sid);
+                if matches!(why, Unrestored::RevocationStore(_)) && !s.is_closed() {
+                    self.metrics.counter_increment(METRICS_FAILED_RESTORES_REVOCATION_STORE);
+                }
                 return false;
             }
         };
@@ -2309,12 +2390,31 @@ impl Node {
     /// Disconnects the identifiers' sessions (upstream `RemoteDisconnect`).
     /// Recorded first: for the sessions TTL, the sessions of these identifiers
     /// authenticated before now, connected or cached, are authenticated by the
-    /// application instead of restored (D-084).
+    /// application instead of restored (D-084). The broker keeps it too
+    /// ([`Node::record_revocation_later`]).
     pub fn remote_disconnect(&self, msg: &RemoteDisconnectMessage) {
         self.metrics.counter_increment(METRICS_BROADCAST_MSG);
         log_debug!(self.log, "incoming pubsub command", "data" => msg.log_value());
-        self.revocations.revoke(&msg.identifier, self.clock.unix_micros(), self.clock.now(), self.sessions_ttl());
+        let at = self.clock.unix_micros();
+        self.revocations.revoke(&msg.identifier, at, self.clock.now(), self.sessions_ttl());
+        self.record_revocation_later(&msg.identifier, at);
         self.hub.remote_disconnect(msg.clone());
+    }
+
+    /// Writes a remote disconnect of `identifiers` at `at` to the broker's
+    /// revocations, from the command pool (the caller is a pub/sub thread,
+    /// which does not wait for the broker). Every server that gets the
+    /// command writes it, and the broker keeps the latest: a remote
+    /// disconnect that came through a broadcast adapter, which answers the
+    /// application nothing, is kept once any server has written it. A
+    /// failure is logged.
+    fn record_revocation_later(&self, identifiers: &str, at: i64) {
+        let (broker, identifiers, log) = (self.broker(), identifiers.to_owned(), self.log.clone());
+        super::tasks::execute(Box::new(move || {
+            if let Err(e) = broker.record_revocation(&identifiers, at) {
+                log_warn!(log, "failed to keep a remote disconnect", "error" => e.message.as_str());
+            }
+        }));
     }
 
     /// Interest is -1 (none), 0 (unknown) or 1 (interested); the disconnect mode

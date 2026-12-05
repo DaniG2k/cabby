@@ -280,6 +280,7 @@ pub(crate) const BROADCASTS: &str = "broadcasts";
 pub(crate) const STREAMS: &str = "streams";
 pub(crate) const HISTORY: &str = "history";
 pub(crate) const SESSIONS: &str = "sessions";
+pub(crate) const REVOCATIONS: &str = "revocations";
 
 impl Names {
     /// Validates the configured names; errors name the flag.

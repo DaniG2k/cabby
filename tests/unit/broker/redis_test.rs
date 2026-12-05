@@ -25,7 +25,7 @@ use cabby_testkit::redis_broker::{self as rb, Recorder, RedisBroker};
 use cabby_testkit::redis_topology::Topology;
 use cabby_testkit::reference::broker::{MockPresenter, PresenterMethod, TestCacheable, new_memory_broker};
 use cabby_testkit::services::{self, RedisScope};
-use cabby_testkit::session_take;
+use cabby_testkit::{revocations, session_take};
 
 /// The longest a test waits for Redis to expire a key.
 const EXPIRY_DEADLINE: Duration = Duration::from_secs(10);
@@ -2390,4 +2390,41 @@ mod presence_moves {
         assert!(!holds(&scope, "room", "old"), "presence moved elsewhere does not: {:?}", events.all());
         assert_eq!(vec!["alice", "bob"], ids(&a, "room"));
     }
+}
+
+/// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
+/// note: Deviation D-084: the Redis broker keeps the latest remote disconnect of each identifiers: two brokers on one Redis read what either writes, an earlier time written later leaves the later one, and of 8 writes at the same moment the latest stays; the key lasts the sessions TTL and 30 s. not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d084_redis_keeps_the_later_remote_disconnect() {
+    rb::rust_only();
+    let scope = scope();
+    let config = Config::new();
+    let (a, b) = (started(&scope, &config), started(&scope, &config));
+    revocations::keeps_the_later_time(&a, &b, "redis");
+    revocations::keeps_the_later_time_at_the_same_moment(&a, &b, "redis", 8);
+
+    let key = format!("{}:rev:{}", scope.prefix, revocations::identifiers("redis", "x"));
+    let ttl = scope.command(&["TTL", &key]).expect("TTL").as_int().expect("a TTL");
+    assert!((320..=330).contains(&ttl), "the sessions TTL (300 s) and 30 s, got {ttl}");
+}
+
+/// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
+/// note: Deviation D-084: on a real three-node Redis Cluster, remote disconnects of identifiers whose keys fall on different masters are each written and read on their key's node, with the later time kept, also for 8 writes at the same moment. not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d084_redis_keeps_remote_disconnects_on_a_redis_cluster() {
+    rb::rust_only();
+    let cluster = services::redis_cluster();
+    let prefix = services::unique("d084cluster");
+    let options = rb::RedisBrokerConfig { key_prefix: prefix.clone(), ..rb::RedisBrokerConfig::new() };
+    let started = || {
+        let broker = rb::try_new_broker(&cluster.url, &Config::new(), &options, None, None).expect("broker");
+        broker.start().expect("start");
+        broker
+    };
+    let (a, b) = (started(), started());
+    for tag in ["one", "two", "three", "four"] {
+        revocations::keeps_the_later_time(&a, &b, tag);
+    }
+    revocations::keeps_the_later_time_at_the_same_moment(&a, &b, "cluster", 8);
+    cluster.delete_keys(&prefix);
 }

@@ -9,6 +9,11 @@
 //! the last batch and marks the file clean, so the next start keeps the
 //! epoch; after a crash the next start rotates it.
 //!
+//! Remote disconnects (D-084) do not go through the queue: they are written
+//! to the file before `record_revocation` returns, on a connection of their
+//! own (`revocations`), and read from it, so a server killed right after
+//! keeps them.
+//!
 //! Units: history timestamps and stream deadlines are unix seconds, session
 //! expiries unix milliseconds (`units`).
 
@@ -116,6 +121,10 @@ pub struct SqliteBroker {
     /// Held while a session change is made in memory and queued, so the file
     /// gets session changes in the order memory had them.
     session_writes: Mutex<()>,
+    /// The connection revocations are written and read on; `None` once the
+    /// broker stops (the persister closes the file last).
+    revocations: Mutex<Option<rusqlite::Connection>>,
+    clock: Arc<dyn Clock>,
 }
 
 enum Writer {
@@ -160,12 +169,16 @@ impl SqliteBroker {
     ) -> Result<Self, BrokerError> {
         let memory = Memory::new(broadcaster, presenter, config, clock.clone());
         let loaded = loader::load(&memory, config, options, clock.as_ref())?;
+        let revocations = store::open_side(&options.path).map_err(|e| BrokerError {
+            message: format!("failed to open the SQLite database {}: {e}", options.path.display()),
+        })?;
         let queue = Arc::new(WriteQueue::with_max_bytes(
             options.queue_capacity,
             options.queue_max_bytes,
             persister::BATCH_SIZE,
         ));
-        let persister = Persister::new(loaded.db, queue.clone(), config, clock, observer.clone(), Timing::standard());
+        let persister =
+            Persister::new(loaded.db, queue.clone(), config, clock.clone(), observer.clone(), Timing::standard());
         Ok(Self {
             memory,
             config: config.clone(),
@@ -175,6 +188,23 @@ impl SqliteBroker {
             report: loaded.report,
             writer: Mutex::new(Writer::Ready(Box::new(persister))),
             session_writes: Mutex::new(()),
+            revocations: Mutex::new(Some(revocations)),
+            clock,
+        })
+    }
+
+    /// `f` on the revocations connection, off the runtime (it may wait for
+    /// the persister's transaction, [`store::BUSY_TIMEOUT`]); `what` names
+    /// the operation in errors.
+    fn with_revocations<T>(
+        &self,
+        what: &str,
+        f: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, store::StoreError>,
+    ) -> Result<T, BrokerError> {
+        let now_ms = units::now_millis(self.clock.as_ref());
+        crate::utils::blocking::wait(|| match lock(&self.revocations).as_ref() {
+            Some(conn) => f(conn, now_ms).map_err(|e| BrokerError { message: format!("{what}, cause: {e}") }),
+            None => Err(BrokerError { message: format!("{what}, cause: the SQLite broker is shut down") }),
         })
     }
 
@@ -198,6 +228,8 @@ impl SqliteBroker {
     /// [`SqliteBroker::shutdown_within`], saying how the writer ended.
     fn stop(&self, budget: Duration) -> Ending {
         let _ = Broker::shutdown(&self.memory);
+        // Closed before the persister's last close, which removes the WAL.
+        lock(&self.revocations).take();
         let deadline = Instant::now() + budget;
         self.queue.close(deadline);
         let path = self.path.display().to_string();
@@ -358,6 +390,20 @@ impl Broker for SqliteBroker {
         self.memory.delete_session(sid)?;
         self.enqueue(WriteOp::SessionDelete { sid: sid.to_owned() });
         Ok(())
+    }
+
+    /// Written to the file before it returns ([`store::record_revocation`]).
+    fn record_revocation(&self, identifiers: &str, at: i64) -> Result<(), BrokerError> {
+        let ttl_ms = i64::try_from(super::revocation_ttl(&self.config).as_millis()).unwrap_or(i64::MAX);
+        self.with_revocations("failed to keep a remote disconnect in SQLite", |conn, now_ms| {
+            store::record_revocation(conn, identifiers, at, now_ms.saturating_add(ttl_ms), now_ms)
+        })
+    }
+
+    fn revoked_at(&self, identifiers: &str) -> Result<Option<i64>, BrokerError> {
+        self.with_revocations("failed to read remote disconnects from SQLite", |conn, now_ms| {
+            store::revoked_at(conn, identifiers, now_ms)
+        })
     }
 
     /// Presence lives in memory only: every connection drops on restart.
@@ -555,6 +601,81 @@ mod tests {
 
     fn history(broker: &SqliteBroker, stream: &str) -> Vec<(u64, String)> {
         broker.history_since(stream, 0).unwrap().unwrap_or_default().into_iter().map(|m| (m.offset, m.data)).collect()
+    }
+
+    const AT: i64 = T0 * 1_000_000;
+
+    /// Pins D-084: a remote disconnect keeps the later time of those written
+    /// (a server that writes an earlier one later leaves the later one).
+    #[test]
+    fn deviation_d084_a_revocation_keeps_the_later_time() {
+        let dir = TempDir::new();
+        let broker = open(&dir, &TestClock::new());
+        assert_eq!(None, broker.revoked_at("x").unwrap());
+
+        broker.record_revocation("x", AT + 5).unwrap();
+        broker.record_revocation("x", AT).unwrap();
+        assert_eq!(Some(AT + 5), broker.revoked_at("x").unwrap(), "the later time stays");
+        broker.record_revocation("x", AT + 9).unwrap();
+        assert_eq!(Some(AT + 9), broker.revoked_at("x").unwrap());
+        assert_eq!(None, broker.revoked_at("y").unwrap(), "other identifiers");
+    }
+
+    /// Pins D-084: a revocation is on disk once written, without the write
+    /// queue: a server that stops without a shutdown (a crash) keeps it, and
+    /// the next start reads it.
+    #[test]
+    fn deviation_d084_a_revocation_survives_a_crash() {
+        let dir = TempDir::new();
+        let clock = TestClock::new();
+        let broker = open(&dir, &clock);
+        broker.start().unwrap();
+        broker.record_revocation("x", AT).unwrap();
+        drop(broker);
+
+        assert_eq!(Some(AT), open(&dir, &clock).revoked_at("x").unwrap());
+    }
+
+    /// Pins D-084: a revocation lasts the sessions TTL and 30 s from its
+    /// latest write; an expired one is replaced by the next write, whatever
+    /// its time, and the sweep removes it.
+    #[test]
+    fn deviation_d084_a_revocation_expires_after_the_sessions_ttl_and_a_margin() {
+        let dir = TempDir::new();
+        let clock = TestClock::new();
+        let broker = open(&dir, &clock);
+        let ttl = super::super::revocation_ttl(&Config::new());
+        broker.record_revocation("x", AT + 5).unwrap();
+
+        clock.advance(ttl - Duration::from_millis(1));
+        assert_eq!(Some(AT + 5), broker.revoked_at("x").unwrap());
+        clock.advance(Duration::from_millis(1));
+        assert_eq!(None, broker.revoked_at("x").unwrap(), "expired");
+
+        broker.record_revocation("x", AT).unwrap();
+        assert_eq!(Some(AT), broker.revoked_at("x").unwrap(), "an expired one is replaced");
+
+        clock.advance(ttl + Duration::from_millis(1));
+        let now_ms = units::now_millis(clock.as_ref());
+        let rows: i64 = broker
+            .with_revocations("prune", |conn, _| {
+                conn.execute(store::PRUNE_REVOCATIONS, [now_ms])?;
+                Ok(conn.query_row("SELECT count(*) FROM revocations", [], |r| r.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(0, rows, "swept");
+    }
+
+    /// A broker that has stopped answers revocation calls with an error
+    /// (its file is closed): a restore is then refused.
+    #[test]
+    fn revocations_fail_once_the_broker_has_stopped() {
+        let dir = TempDir::new();
+        let broker = open(&dir, &TestClock::new());
+        broker.start().unwrap();
+        broker.shutdown().unwrap();
+        assert!(broker.revoked_at("x").is_err());
+        assert!(broker.record_revocation("x", AT).is_err());
     }
 
     #[test]

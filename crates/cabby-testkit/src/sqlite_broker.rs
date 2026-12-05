@@ -243,6 +243,14 @@ pub fn meta(db: &Path, key: &str) -> Option<String> {
     open_db(db).query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional().expect("meta")
 }
 
+/// The cache entry of the session `sid` on disk, as text.
+pub fn session_data(db: &Path, sid: &str) -> Option<String> {
+    open_db(db)
+        .query_row("SELECT CAST(data AS TEXT) FROM sessions WHERE sid = ?1", [sid], |r| r.get(0))
+        .optional()
+        .expect("sessions")
+}
+
 pub fn session_expiry_ms(db: &Path, sid: &str) -> Option<i64> {
     open_db(db)
         .query_row("SELECT expires_at_ms FROM sessions WHERE sid = ?1", [sid], |r| r.get(0))

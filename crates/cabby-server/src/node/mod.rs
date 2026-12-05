@@ -121,6 +121,9 @@ pub const METRICS_HISTORY_MSG: &str = "history_msg_total";
 pub const METRICS_RESTORED_SESSIONS: &str = "restored_sessions_total";
 /// Restores asked for (a previous session ID) that did not happen.
 pub const METRICS_FAILED_RESTORES: &str = "failed_session_restores_total";
+/// Of those, the restores refused because the broker's revocations could not
+/// be read (D-084): the reason `revocation_store`.
+pub const METRICS_FAILED_RESTORES_REVOCATION_STORE: &str = "failed_session_restores_revocation_store_total";
 
 /// Client connections the server refused or closed, by [`DisconnectReason`]
 /// (D-199).

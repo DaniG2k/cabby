@@ -17,7 +17,7 @@ pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Schema migrations: entry `i` takes a file from version `i` to `i + 1`, so
 /// the current version is `MIGRATIONS.len()`. Append new versions; never edit
 /// a released one.
-pub(super) const MIGRATIONS: &[&str] = &[SCHEMA_V1];
+pub(super) const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2];
 
 /// `meta` holds `schema_version`, `epoch` and `clean_shutdown`. It exists in
 /// every version, so the version can be read before migrating.
@@ -54,6 +54,17 @@ CREATE TABLE sessions (
   expires_at_ms INTEGER NOT NULL   -- unix milliseconds
 );
 CREATE INDEX sessions_expires ON sessions (expires_at_ms);
+";
+
+/// Version 2 (Cabby 0.7): the latest remote disconnect of each identifiers
+/// (D-084), swept like `sessions`.
+const SCHEMA_V2: &str = "
+CREATE TABLE revocations (
+  identifiers   TEXT    PRIMARY KEY,
+  revoked_at    INTEGER NOT NULL,  -- unix microseconds
+  expires_at_ms INTEGER NOT NULL   -- unix milliseconds
+) WITHOUT ROWID;
+CREATE INDEX revocations_expires ON revocations (expires_at_ms);
 ";
 
 /// A database failure, classified by what startup does with the file.
@@ -105,6 +116,47 @@ pub(super) fn open(path: &Path) -> Result<Connection, StoreError> {
     migrate(&conn, MIGRATIONS)?;
     convert_at_open(&conn, path);
     Ok(conn)
+}
+
+/// A second connection to the database `open` prepared, for the writes that
+/// must be on disk before the broker answers (revocations), next to the
+/// persister's: WAL lets it read while the persister writes, and its writes
+/// wait for the persister's transaction ([`BUSY_TIMEOUT`]).
+pub(super) fn open_side(path: &Path) -> Result<Connection, StoreError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    Ok(conn)
+}
+
+/// Keeps the later time of a live revocation; an expired one is replaced.
+/// Every write sets the expiry.
+const UPSERT_REVOCATION: &str = "INSERT INTO revocations (identifiers, revoked_at, expires_at_ms) VALUES (?1, ?2, ?3)
+  ON CONFLICT (identifiers) DO UPDATE SET
+    revoked_at = CASE WHEN revocations.expires_at_ms > ?4 THEN max(revocations.revoked_at, excluded.revoked_at)
+                      ELSE excluded.revoked_at END,
+    expires_at_ms = excluded.expires_at_ms";
+/// A revocation not yet expired.
+const SELECT_REVOCATION: &str = "SELECT revoked_at FROM revocations WHERE identifiers = ?1 AND expires_at_ms > ?2";
+
+/// Writes a remote disconnect of `identifiers` at `at` (unix microseconds),
+/// expiring at `expires_at_ms`; `now_ms` tells whether the stored one has
+/// expired.
+pub(super) fn record_revocation(
+    conn: &Connection,
+    identifiers: &str,
+    at: i64,
+    expires_at_ms: i64,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    conn.prepare_cached(UPSERT_REVOCATION)?.execute(params![identifiers, at, expires_at_ms, now_ms])?;
+    Ok(())
+}
+
+/// The time of the revocation of `identifiers` not expired at `now_ms`.
+pub(super) fn revoked_at(conn: &Connection, identifiers: &str, now_ms: i64) -> Result<Option<i64>, StoreError> {
+    Ok(conn.prepare_cached(SELECT_REVOCATION)?.query_row(params![identifiers, now_ms], |r| r.get(0)).optional()?)
 }
 
 /// The auto-vacuum conversion at open, logged before it starts (it blocks
@@ -309,6 +361,8 @@ pub(super) const PRUNE_BY_LIMIT: &str =
 pub(super) const PRUNE_STREAMS: &str = "DELETE FROM streams WHERE deadline < ?1";
 /// Expired sessions (index `sessions_expires`).
 pub(super) const PRUNE_SESSIONS: &str = "DELETE FROM sessions WHERE expires_at_ms < ?1";
+/// Expired revocations (index `revocations_expires`).
+pub(super) const PRUNE_REVOCATIONS: &str = "DELETE FROM revocations WHERE expires_at_ms < ?1";
 /// Streams the memory broker would still keep (`Memory::expire` keeps
 /// `deadline >= now`).
 pub(super) const LOAD_STREAMS: &str = "SELECT stream, max_seq, deadline FROM streams WHERE deadline >= ?1";
@@ -324,7 +378,8 @@ pub(super) struct Prune<'a> {
     pub(super) history_cutoff: i64,
     /// Streams whose deadline is before this (unix seconds) are dropped.
     pub(super) now_secs: i64,
-    /// Sessions expiring before this (unix milliseconds) are dropped.
+    /// Sessions and revocations expiring before this (unix milliseconds)
+    /// are dropped.
     pub(super) now_ms: i64,
     pub(super) history_limit: i64,
     /// Streams written since the last prune.
@@ -343,6 +398,7 @@ pub(super) fn prune(conn: &mut Connection, p: &Prune<'_>) -> Result<(), StoreErr
     }
     tx.execute(PRUNE_STREAMS, [p.now_secs])?;
     tx.execute(PRUNE_SESSIONS, [p.now_ms])?;
+    tx.execute(PRUNE_REVOCATIONS, [p.now_ms])?;
     tx.commit()?;
     Ok(())
 }
@@ -396,13 +452,15 @@ mod tests {
         let dir = TempDir::new();
         let conn = open(&dir.file("cabby.db")).unwrap();
 
-        assert_eq!(1, schema_version(&conn).unwrap());
+        assert_eq!(2, schema_version(&conn).unwrap());
         assert_eq!(
             vec![
                 "history",
                 "history_stream_seq",
                 "history_ts",
                 "meta",
+                "revocations",
+                "revocations_expires",
                 "sessions",
                 "sessions_expires",
                 "streams",
@@ -426,19 +484,22 @@ mod tests {
 
         let conn = open(&path).unwrap();
         assert_eq!(Some("abcd".to_owned()), meta_get(&conn, "epoch").unwrap());
-        assert_eq!(1, schema_version(&conn).unwrap());
+        assert_eq!(2, schema_version(&conn).unwrap());
     }
 
     #[test]
     fn migrations_run_forward_from_the_stored_version() {
         let dir = TempDir::new();
-        let conn = open(&dir.file("cabby.db")).unwrap();
+        // A file of version 1 (Cabby 0.6).
+        let conn = Connection::open(dir.file("cabby.db")).unwrap();
+        migrate(&conn, &[SCHEMA_V1]).unwrap();
         conn.execute("INSERT INTO streams (stream, max_seq, deadline) VALUES ('s', 3, 10)", []).unwrap();
 
-        migrate(&conn, &[SCHEMA_V1, "CREATE TABLE extra (x INTEGER)"]).unwrap();
+        migrate(&conn, &[SCHEMA_V1, SCHEMA_V2, "CREATE TABLE extra (x INTEGER)"]).unwrap();
 
-        assert_eq!(2, schema_version(&conn).unwrap());
-        assert!(schema_objects(&conn).contains(&"extra".to_owned()));
+        assert_eq!(3, schema_version(&conn).unwrap());
+        let objects = schema_objects(&conn);
+        assert!(["revocations", "extra"].iter().all(|t| objects.contains(&(*t).to_owned())), "{objects:?}");
         let max_seq: i64 = conn.query_row("SELECT max_seq FROM streams WHERE stream = 's'", [], |r| r.get(0)).unwrap();
         assert_eq!(3, max_seq, "rows survive a migration");
     }
@@ -450,7 +511,7 @@ mod tests {
         meta_set(&open(&path).unwrap(), "schema_version", "99").unwrap();
 
         match open(&path) {
-            Err(StoreError::NewerSchema { found: 99, supported: 1 }) => {}
+            Err(StoreError::NewerSchema { found: 99, supported: 2 }) => {}
             other => panic!("expected NewerSchema, got {other:?}"),
         }
     }
@@ -648,10 +709,11 @@ mod tests {
     fn prune_and_load_statements_use_indexes() {
         let dir = TempDir::new();
         let conn = open(&dir.file("cabby.db")).unwrap();
-        let single: [(&str, &str); 5] = [
+        let single: [(&str, &str); 6] = [
             (PRUNE_BY_TTL, "history_ts"),
             (PRUNE_STREAMS, "streams_deadline"),
             (PRUNE_SESSIONS, "sessions_expires"),
+            (PRUNE_REVOCATIONS, "revocations_expires"),
             (LOAD_STREAMS, "streams_deadline"),
             (LOAD_SESSIONS, "sessions_expires"),
         ];

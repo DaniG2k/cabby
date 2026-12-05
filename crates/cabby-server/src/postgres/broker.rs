@@ -32,8 +32,13 @@
 //!   results and a background task checks it every second: when the row is
 //!   gone (an `UNLOGGED` table emptied by a database crash), a new one is
 //!   created and clients resynchronize.
+//! - **Revocations.** The latest remote disconnect of each identifiers
+//!   (D-084) is a row of `<prefix>revocations`, upserted with the later of
+//!   the two times and an expiry of the sessions TTL and 30 s from the
+//!   write; reads skip expired rows.
 //! - **Pruning.** Every 30 s, one node (the one holding a transaction-level
-//!   advisory lock) deletes expired history, streams and sessions and trims
+//!   advisory lock) deletes expired history, streams, sessions and
+//!   revocations and trims
 //!   history beyond `history_limit`, 10000 rows per transaction (each with a
 //!   server-side statement timeout and a 2 s lock timeout) for at most 20 s
 //!   per pass, shared by the four steps; a step that fails is reported and
@@ -51,7 +56,7 @@ use std::time::{Duration, Instant};
 
 use cabby_core::broker::{
     Broadcaster, Broker, BrokerError, Cacheable, Config as BrokerConfig, DeliveryOrder, PresenceInfoOptions,
-    StreamPosition, StreamsTracker, TouchFailures, take_by_compare,
+    StreamPosition, StreamsTracker, TouchFailures, revocation_ttl, take_by_compare,
 };
 use cabby_core::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use cabby_core::logger::Logger;
@@ -62,8 +67,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::connect::{self, ConnectSpec, Params, Pool};
 use super::{
-    HISTORY, Lock, META, Metrics, Names, PgError, PostgresConfig, SESSIONS, STREAMS, UNSTORABLE, limit_text, no_answer,
-    schema, seconds, unstorable,
+    HISTORY, Lock, META, Metrics, Names, PgError, PostgresConfig, REVOCATIONS, SESSIONS, STREAMS, UNSTORABLE,
+    limit_text, no_answer, schema, seconds, unstorable,
 };
 
 /// Command connections shared by the broker's callers.
@@ -84,13 +89,18 @@ const TX_NOW_S: &str = "EXTRACT(EPOCH FROM now())::bigint";
 const TX_NOW_MS: &str = "(EXTRACT(EPOCH FROM now()) * 1000)::bigint";
 
 /// The selections of expired rows in the pruning steps, by TTL: history
-/// entries (`$1`: history_ttl), streams, sessions. Each reads through an index.
-fn expired_rows(n: &Names) -> [String; 3] {
-    let (streams, history, sessions) = (n.table(STREAMS), n.table(HISTORY), n.table(SESSIONS));
+/// entries (`$1`: history_ttl), streams, sessions, revocations. Each reads
+/// through an index.
+fn expired_rows(n: &Names) -> [String; 4] {
+    let (streams, history) = (n.table(STREAMS), n.table(HISTORY));
+    let expired = |table: &str| {
+        format!("SELECT ctid FROM {} WHERE expires_at_ms <= {TX_NOW_MS} LIMIT {PRUNE_BATCH}", n.table(table))
+    };
     [
         format!("SELECT ctid FROM {history} WHERE ts_sec < {TX_NOW_S} - $1 LIMIT {PRUNE_BATCH}"),
         format!("SELECT stream FROM {streams} WHERE deadline_sec < {TX_NOW_S} LIMIT {PRUNE_BATCH}"),
-        format!("SELECT ctid FROM {sessions} WHERE expires_at_ms <= {TX_NOW_MS} LIMIT {PRUNE_BATCH}"),
+        expired(SESSIONS),
+        expired(REVOCATIONS),
     ]
 }
 
@@ -126,6 +136,11 @@ struct Sql {
     /// that has not expired.
     touch: String,
     delete: String,
+    /// `$1`: the identifiers, `$2`: the time (unix microseconds), `$3`: the
+    /// TTL in ms. Keeps the later time.
+    revoke: String,
+    /// `$1`: the identifiers. Their time, unless expired.
+    revoked_at: String,
     prune: Vec<Prune>,
 }
 
@@ -137,8 +152,8 @@ enum Prune {
     Ttl(String),
     /// Expired streams, then their history (`$1`: the deleted streams).
     Streams { streams: String, history: String },
-    /// Expired sessions.
-    Plain(String),
+    /// Expired rows of a table (sessions, revocations).
+    Expired { sql: String, table: &'static str },
 }
 
 impl Prune {
@@ -152,7 +167,7 @@ impl Prune {
                 n.table_display(STREAMS),
                 n.table_display(HISTORY)
             ),
-            Prune::Plain(_) => format!("deleting expired sessions from {}", n.table_display(SESSIONS)),
+            Prune::Expired { table, .. } => format!("deleting expired {table} from {}", n.table_display(table)),
         }
     }
 }
@@ -171,7 +186,8 @@ const PRUNE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 impl Sql {
     fn new(n: &Names) -> Self {
         let (meta, streams, history, sessions) = (n.table(META), n.table(STREAMS), n.table(HISTORY), n.table(SESSIONS));
-        let [expired_history, expired_streams, expired_sessions] = expired_rows(n);
+        let revocations = n.table(REVOCATIONS);
+        let [expired_history, expired_streams, expired_sessions, expired_revocations] = expired_rows(n);
         // $1 stream, $2 history_ttl, $3 history_limit; `kept` is the retained
         // history (rows past `max_seq` are left from an earlier run).
         let state = |filter: &str| {
@@ -234,6 +250,17 @@ impl Sql {
                 "UPDATE {sessions} SET expires_at_ms = {NOW_MS} + $2 WHERE sid = ANY($1) AND expires_at_ms > {NOW_MS}"
             ),
             delete: format!("DELETE FROM {sessions} WHERE sid = $1"),
+            // An expired row is replaced, whatever its time.
+            revoke: format!(
+                "INSERT INTO {revocations} AS r (identifiers, revoked_at, expires_at_ms) VALUES ($1, $2, {NOW_MS} + $3) \
+                 ON CONFLICT (identifiers) DO UPDATE SET \
+                   revoked_at = CASE WHEN r.expires_at_ms > {NOW_MS} THEN GREATEST(r.revoked_at, EXCLUDED.revoked_at) \
+                                     ELSE EXCLUDED.revoked_at END, \
+                   expires_at_ms = EXCLUDED.expires_at_ms"
+            ),
+            revoked_at: format!(
+                "SELECT revoked_at FROM {revocations} WHERE identifiers = $1 AND expires_at_ms > {NOW_MS}"
+            ),
             prune: vec![
                 Prune::Limit(format!(
                     "DELETE FROM {history} WHERE ctid IN (SELECT h.ctid FROM {history} h JOIN {streams} s \
@@ -249,7 +276,14 @@ impl Sql {
                     ),
                     history: format!("DELETE FROM {history} WHERE stream = ANY($1)"),
                 },
-                Prune::Plain(format!("DELETE FROM {sessions} WHERE ctid IN ({expired_sessions})")),
+                Prune::Expired {
+                    sql: format!("DELETE FROM {sessions} WHERE ctid IN ({expired_sessions})"),
+                    table: SESSIONS,
+                },
+                Prune::Expired {
+                    sql: format!("DELETE FROM {revocations} WHERE ctid IN ({expired_revocations})"),
+                    table: REVOCATIONS,
+                },
             ],
         }
     }
@@ -371,9 +405,10 @@ impl PostgresBroker {
     }
 
     /// The selections of expired history entries (`$1`: history_ttl),
-    /// streams and sessions that pruning runs, for `pg` (tests read their plans).
+    /// streams, sessions and revocations that pruning runs, for `pg` (tests
+    /// read their plans).
     #[doc(hidden)]
-    pub fn expired_rows_sql(pg: &PostgresConfig) -> Result<[String; 3], BrokerError> {
+    pub fn expired_rows_sql(pg: &PostgresConfig) -> Result<[String; 4], BrokerError> {
         Names::from_config(pg).map(|n| expired_rows(&n)).map_err(err)
     }
 
@@ -613,7 +648,7 @@ impl Inner {
         let deleted = match step {
             Prune::Limit(sql) => tx.execute(sql.as_str(), &[&limit]).await?,
             Prune::Ttl(sql) => tx.execute(sql.as_str(), &[&ttl]).await?,
-            Prune::Plain(sql) => tx.execute(sql.as_str(), &[]).await?,
+            Prune::Expired { sql, .. } => tx.execute(sql.as_str(), &[]).await?,
             Prune::Streams { streams, history } => {
                 let gone: Vec<String> =
                     tx.query(streams.as_str(), &[]).await?.iter().map(|r| r.try_get(0)).collect::<Result<_, _>>()?;
@@ -829,6 +864,22 @@ impl Broker for PostgresBroker {
         let params: Params = vec![Box::new(sid.to_owned())];
         run(&self.inner, |inner| async move { inner.pool.query(&inner.sql.delete, &params).await.map(drop) })
             .map_err(|e| decorate("failed to delete session from Postgres", &e))
+    }
+
+    fn record_revocation(&self, identifiers: &str, at: i64) -> Result<(), BrokerError> {
+        let ttl_ms = i64::try_from(revocation_ttl(&self.inner.conf).as_millis()).unwrap_or(i64::MAX);
+        let params: Params = vec![Box::new(identifiers.to_owned()), Box::new(at), Box::new(ttl_ms)];
+        run(&self.inner, |inner| async move { inner.pool.query(&inner.sql.revoke, &params).await.map(drop) })
+            .map_err(|e| decorate("failed to keep a remote disconnect in Postgres", &e))
+    }
+
+    fn revoked_at(&self, identifiers: &str) -> Result<Option<i64>, BrokerError> {
+        let params: Params = vec![Box::new(identifiers.to_owned())];
+        run(&self.inner, |inner| async move {
+            let rows = inner.pool.query(&inner.sql.revoked_at, &params).await?;
+            Ok(rows.first().map(|r| r.try_get::<_, i64>(0)).transpose()?)
+        })
+        .map_err(|e| decorate("failed to read remote disconnects from Postgres", &e))
     }
 
     fn supports_presence(&self) -> bool {

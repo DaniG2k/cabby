@@ -43,6 +43,7 @@ pub mod process;
 pub mod redis_broker;
 pub mod redis_topology;
 pub mod reference;
+pub mod revocations;
 pub mod rpc_doubles;
 pub mod runtime;
 pub mod services;

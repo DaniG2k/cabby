@@ -418,7 +418,7 @@ mod tests {
         };
         assert_eq!(&files::sibling(&db, &format!(".corrupt-{T0}")), moved);
         assert_eq!(vec![0x42_u8; 8192], std::fs::read(moved).unwrap(), "the corrupt file is kept for inspection");
-        assert_eq!(1, store::schema_version(&loaded.db.conn).unwrap(), "a new database");
+        assert_eq!(2, store::schema_version(&loaded.db.conn).unwrap(), "a new database");
     }
 
     #[test]
@@ -428,7 +428,7 @@ mod tests {
 
         let err = load_into(&dir, &Config::new(), &TestClock::new()).err().expect("refused");
 
-        assert!(err.message.contains("schema version 99 is newer than this Cabby supports (1)"), "{}", err.message);
+        assert!(err.message.contains("schema version 99 is newer than this Cabby supports (2)"), "{}", err.message);
         assert!(dir.db().exists());
         assert!(corrupt_files(&dir).is_empty());
     }
@@ -553,7 +553,7 @@ mod tests {
         assert_eq!((0, 0, 0), (r.messages, r.streams, r.sessions), "a new database");
         assert_eq!(None, memory.history_since("s", 0).unwrap(), "nothing from the corrupt file reached memory");
         assert_eq!(None, memory.restore_session("live").unwrap());
-        assert_eq!(1, store::schema_version(&loaded.db.conn).unwrap());
+        assert_eq!(2, store::schema_version(&loaded.db.conn).unwrap());
     }
 
     #[test]

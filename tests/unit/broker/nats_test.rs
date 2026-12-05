@@ -20,7 +20,7 @@ use cabby_core::common::StreamMessage;
 use cabby_testkit::jwt::unix_from_now;
 use cabby_testkit::nats::NatsServer;
 use cabby_testkit::reference::broker::*;
-use cabby_testkit::{session_take, session_touch};
+use cabby_testkit::{revocations, session_take, session_touch};
 
 /// Upstream `jetstreamReadyTimeout` (unexported, broker/nats.go).
 const JETSTREAM_READY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -468,4 +468,26 @@ fn test_nats_broker_epoch_local_broker() {
 
     another_broker.shutdown().expect("shutdown");
     broker.shutdown().expect("shutdown");
+}
+
+/// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
+/// note: Deviation D-084: the NATS broker keeps the latest remote disconnect of each identifiers in a KV bucket (`_cabby_revocations_`, TTL the sessions TTL and 30 s), keyed by the identifiers' SHA-256: two brokers on one NATS server read what either writes, an earlier time written later leaves the later one, and of 8 writes at the same moment the latest stays (each write at the revision it read). not_observable on Go: Cabby only (`Broker::record_revocation`).
+#[test]
+fn deviation_d084_nats_keeps_the_later_remote_disconnect() {
+    if cabby_testkit::backend() == cabby_testkit::Backend::Go {
+        unimplemented!("not_observable: Broker::record_revocation is Cabby's");
+    }
+    let _serial = serial();
+    let server = NatsServer::start();
+    let started = || {
+        let broker = Nats::new(None, &new_config(), &nats_config(&server));
+        broker.start().expect("start");
+        broker.ready(JETSTREAM_READY_TIMEOUT).expect("ready");
+        broker
+    };
+    let (a, b) = (started(), started());
+    revocations::keeps_the_later_time(&a, &b, "nats");
+    revocations::keeps_the_later_time_at_the_same_moment(&a, &b, "nats", 8);
+    a.shutdown().expect("shutdown");
+    b.shutdown().expect("shutdown");
 }

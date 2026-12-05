@@ -5,8 +5,11 @@
 //! consumer copying its messages into a node-local [`Memory`] broker, which
 //! answers history queries. Sessions are cached in a JetStream key-value
 //! bucket (`_anycable_`, TTL = sessions TTL) and the epoch is shared through
-//! another bucket (`_anycable_epoch_`) and watched for changes. TTLs are
-//! enforced by the NATS server on its own clock.
+//! another bucket (`_anycable_epoch_`) and watched for changes. The latest
+//! remote disconnect of each identifiers (D-084) is kept in a third bucket
+//! (`_cabby_revocations_`, TTL = sessions TTL + 30 s), under the SHA-256 of
+//! the identifiers (hex). TTLs are enforced by the NATS server on its own
+//! clock.
 //!
 //! JetStream is initialized in the background after [`Broker::start`]
 //! (upstream waits for a JetStream cluster to become ready); operations that
@@ -34,7 +37,7 @@ use tokio_stream::StreamExt;
 
 use super::{
     Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, Memory, NatsConfig, PresenceInfoOptions,
-    StreamPosition, StreamsTracker, SystemClock, TouchFailures, lock, read, take_by_compare, write,
+    StreamPosition, StreamsTracker, SystemClock, TouchFailures, lock, read, revocation_ttl, take_by_compare, write,
 };
 use crate::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use crate::logger::{Level, Logger};
@@ -46,6 +49,10 @@ use crate::{log_at, log_debug, log_error, log_info, log_warn};
 const KV_BUCKET: &str = "_anycable_";
 const EPOCH_BUCKET: &str = "_anycable_epoch_";
 const EPOCH_KEY: &str = "_epoch_";
+const REVOCATIONS_BUCKET: &str = "_cabby_revocations_";
+/// How many times a revocation is written over one that changed meanwhile
+/// to an earlier time before the write gives up.
+const REVOKE_ATTEMPTS: usize = 16;
 const SESSIONS_PREFIX: &str = "";
 
 /// How long operations wait for JetStream to be initialized (upstream
@@ -133,6 +140,8 @@ fn secs(n: i64) -> Duration {
 struct Js {
     js: jetstream::Context,
     kv: kv::Store,
+    /// The remote disconnects kept ([`REVOCATIONS_BUCKET`]).
+    revocations: kv::Store,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -865,11 +874,14 @@ impl Inner {
         let kv = fetch_bucket_with_ttl(&js, KV_BUCKET, secs(self.conf.sessions_ttl))
             .await
             .map_err(|e| format!("failed to connect to JetStream KV, cause: {e}"))?;
+        let revocations = fetch_bucket_with_ttl(&js, REVOCATIONS_BUCKET, revocation_ttl(&self.conf))
+            .await
+            .map_err(|e| format!("failed to connect to JetStream KV, cause: {e}"))?;
         let (epoch, epoch_kv) =
             self.calculate_epoch(&js).await.map_err(|e| format!("failed to calculate epoch, cause: {e}"))?;
         self.write_epoch(&epoch);
         self.local.start().map_err(|e| format!("failed to start internal memory broker, cause: {e}"))?;
-        *write(&self.js) = Some(Js { js, kv });
+        *write(&self.js) = Some(Js { js, kv, revocations });
         // A failed watcher is not fatal.
         match epoch_kv.watch_with_history(EPOCH_KEY).await {
             Err(e) => log_warn!(log(), "failed to set up epoch watcher", "error" => e.to_string()),
@@ -1029,10 +1041,15 @@ impl Inner {
         changed
     }
 
-    /// [`Inner::after_stream_loss`]'s work: the session bucket and the epoch.
+    /// [`Inner::after_stream_loss`]'s work: the session and revocation
+    /// buckets and the epoch.
     async fn refresh_after_loss(self: &Arc<Self>, js: &Js) -> bool {
-        if let Err(e) = fetch_bucket_with_ttl(&js.js, KV_BUCKET, secs(self.conf.sessions_ttl)).await {
-            log_error!(log(), "failed to connect to JetStream KV", "error" => e.message);
+        for (bucket, ttl) in
+            [(KV_BUCKET, secs(self.conf.sessions_ttl)), (REVOCATIONS_BUCKET, revocation_ttl(&self.conf))]
+        {
+            if let Err(e) = fetch_bucket_with_ttl(&js.js, bucket, ttl).await {
+                log_error!(log(), "failed to connect to JetStream KV", "error" => e.message);
+            }
         }
         match self.calculate_epoch(&js.js).await {
             Ok((epoch, _)) if epoch == self.epoch() => false,
@@ -1578,6 +1595,43 @@ async fn delete_at_revision(kv: &kv::Store, key: &str, revision: u64) -> Result<
     }
 }
 
+/// The key of the revocation of `identifiers`: the SHA-256 of the
+/// identifiers in hex (a key may hold only some characters).
+fn revocation_key(identifiers: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(identifiers.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Writes the later of `at` and the time kept under `key` (unix
+/// microseconds, as text), at the revision read, so that a write made
+/// meanwhile is read again. Every write restarts the entry's age; a write
+/// made meanwhile of `at` or later does too, so it is enough. One of an
+/// earlier time is written over ([`REVOKE_ATTEMPTS`] times at most).
+async fn keep_later_revocation(kv: &kv::Store, key: &str, at: i64) -> Result<(), String> {
+    for attempt in 0..REVOKE_ATTEMPTS {
+        let kept = kv.latest(key).await?;
+        let later = |value: i64| bytes::Bytes::from(value.to_string());
+        let written = match kept {
+            Some((value, revision)) => {
+                let stored = std::str::from_utf8(&value).ok().and_then(|v| v.parse::<i64>().ok());
+                if attempt > 0 && stored.is_some_and(|s| s >= at) {
+                    return Ok(());
+                }
+                SessionKv::update(kv, key, later(stored.map_or(at, |s| s.max(at))), revision).await?
+            }
+            None => match kv.create(key, later(at)).await {
+                Ok(_) => true,
+                Err(e) if e.kind() == kv::CreateErrorKind::AlreadyExists => false,
+                Err(e) => return Err(e.to_string()),
+            },
+        };
+        if written {
+            return Ok(());
+        }
+    }
+    Err("the revocation changed on every attempt to write it".to_owned())
+}
+
 /// Upstream `fetchBucketWithTTL`: creates the bucket, or reuses an existing
 /// one, recreating it when its TTL differs from `ttl`.
 async fn fetch_bucket_with_ttl(js: &jetstream::Context, key: &str, ttl: Duration) -> Result<kv::Store, BrokerError> {
@@ -1790,6 +1844,26 @@ impl Broker for Nats {
         let js = self.inner.js_ready().map_err(|e| TouchFailures::all(sids.len(), e))?;
         let keys = sids.iter().map(|sid| format!("{SESSIONS_PREFIX}{sid}")).collect();
         TouchFailures::of(block_on(refresh_sessions(Arc::new(js.kv), keys)))
+    }
+
+    /// A read, then a write of the later time at the revision read
+    /// ([`keep_later_revocation`]).
+    fn record_revocation(&self, identifiers: &str, at: i64) -> Result<(), BrokerError> {
+        let kv = self.inner.js_ready()?.revocations;
+        let key = revocation_key(identifiers);
+        block_on(async move { keep_later_revocation(&kv, &key, at).await })
+            .map_err(|e| decorate("failed to keep a remote disconnect in NATS", e))
+    }
+
+    fn revoked_at(&self, identifiers: &str) -> Result<Option<i64>, BrokerError> {
+        let kv = self.inner.js_ready()?.revocations;
+        let key = revocation_key(identifiers);
+        let value = block_on(async move { kv.get(key).await })
+            .map_err(|e| decorate("failed to read remote disconnects from NATS", e))?;
+        value
+            .map(|v| std::str::from_utf8(&v).ok().and_then(|v| v.parse().ok()))
+            .map(|at| at.ok_or_else(|| err("failed to read remote disconnects from NATS, cause: not a time")))
+            .transpose()
     }
 
     fn delete_session(&self, sid: &str) -> Result<(), BrokerError> {
@@ -2681,13 +2755,13 @@ mod tests {
         let Some(bin) = nats_server_binary() else { return };
         let server = NatsProcess::start(&bin, true, "reopen-closed");
         let broker = ready_broker(&server.url());
-        let kv = broker.inner.js().unwrap().kv;
+        let kept = broker.inner.js().unwrap();
         broker.shutdown().unwrap();
         let unreachable = nats_config(unique_port());
         let inner = Arc::downgrade(&broker.inner);
         let reopened = block_on(async move {
             let client = client::connect(&unreachable, Logger::root(), |_| {}).await.unwrap();
-            let js = Js { js: jetstream::new(Client::clone(&client)), kv };
+            let js = Js { js: jetstream::new(Client::clone(&client)), ..kept };
             let state = CopyState::default();
             let reopen = Inner::reopen(&inner, &js, "s", 0, &state);
             tokio::time::timeout(Duration::from_secs(2), reopen).await.map(|opened| opened.is_none())
@@ -2854,12 +2928,12 @@ mod tests {
         let Some(bin) = nats_server_binary() else { return };
         let server = NatsProcess::start(&bin, true, "made-after-shutdown");
         let broker = ready_broker(&server.url());
-        let kv = broker.inner.js().unwrap().kv;
+        let kept = broker.inner.js().unwrap();
         broker.shutdown().unwrap();
         let (inner, config) = (broker.inner.clone(), nats_config(server.port));
         let (made, task) = block_on(async move {
             let client = client::connect(&config, Logger::root(), |_| {}).await.unwrap();
-            let js = Js { js: jetstream::new(Client::clone(&client)), kv };
+            let js = Js { js: jetstream::new(Client::clone(&client)), ..kept };
             let made = inner.make_stream_consumer(&js, "s").await;
             (made, inner.jconsumers.peek("s").map(|handle| handle.task))
         });

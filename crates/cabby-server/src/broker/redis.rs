@@ -10,6 +10,9 @@
 //!   the explicit IDs `<offset>-0`; every entry records the epoch it was
 //!   written in.
 //! * `<prefix>:sess:<sid>`: a session's cached state.
+//! * `<prefix>:rev:<identifiers>`: the latest remote disconnect of the
+//!   identifiers (unix microseconds), kept for the sessions TTL and 30 s
+//!   (D-084).
 //!
 //! The hash tag keeps a stream's keys in one Redis Cluster slot, so one Lua
 //! script assigns the offset, appends and sets the expiries atomically.
@@ -50,7 +53,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cabby_core::broker::{
     Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, PresenceInfoOptions, Presenter, StreamPosition,
-    StreamsTracker, TouchFailures, take_by_compare,
+    StreamsTracker, TouchFailures, revocation_ttl, take_by_compare,
 };
 use cabby_core::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use cabby_core::logger::Logger;
@@ -152,6 +155,11 @@ impl Keys {
 
     pub(crate) fn session(&self, sid: &str) -> String {
         format!("{}:sess:{sid}", self.prefix)
+    }
+
+    /// The latest remote disconnect of `identifiers` (D-084).
+    pub(crate) fn revocation(&self, identifiers: &str) -> String {
+        format!("{}:rev:{identifiers}", self.prefix)
     }
 
     /// The stream's state: last offset, epoch and Redis instance.
@@ -449,6 +457,8 @@ enum Lua {
     Record,
     /// See [`TAKE_LUA`].
     Take,
+    /// See [`REVOKE_LUA`].
+    Revoke,
 }
 
 /// The node's instance, read in a script. Two single-section `INFO` calls:
@@ -593,8 +603,22 @@ end
 return 0
 "#;
 
+/// A remote disconnect kept (D-084). KEYS: the identifiers' revocation.
+/// ARGV: its time (unix microseconds), the revocation TTL (seconds). Keeps
+/// the later of the stored time and this one, for the TTL from now. The time
+/// stays the text it was written as (a Lua number would print it rounded).
+pub const REVOKE_LUA: &str = r#"
+local at = ARGV[1]
+local kept = redis.call('GET', KEYS[1])
+if kept and tonumber(kept) and tonumber(kept) > tonumber(at) then
+  at = kept
+end
+redis.call('SET', KEYS[1], at, 'EX', ARGV[2])
+return 1
+"#;
+
 impl Lua {
-    const ALL: [Lua; 12] = [
+    const ALL: [Lua; 13] = [
         Lua::Add,
         Lua::Read,
         Lua::Join,
@@ -607,6 +631,7 @@ impl Lua {
         Lua::Claim,
         Lua::Record,
         Lua::Take,
+        Lua::Revoke,
     ];
 
     fn body(self) -> &'static str {
@@ -623,6 +648,7 @@ impl Lua {
             Lua::Claim => presence::CLAIM_LUA,
             Lua::Record => presence::RECORD_LUA,
             Lua::Take => TAKE_LUA,
+            Lua::Revoke => REVOKE_LUA,
         }
     }
 
@@ -2112,6 +2138,30 @@ impl Broker for RedisBroker {
 
     /// One `HMGET` of each stream's meta hash, pipelined (on a Redis Cluster,
     /// sent at once to the nodes that hold them). Reads no message.
+    /// [`REVOKE_LUA`] on the identifiers' key (one Redis Cluster slot).
+    fn record_revocation(&self, identifiers: &str, at: i64) -> Result<(), BrokerError> {
+        let ttl = revocation_ttl(&self.conf).as_secs();
+        let call = Call::Eval {
+            lua: Lua::Revoke,
+            keys: vec![self.inner.keys.revocation(identifiers)],
+            args: vec![at.to_string().into_bytes(), ttl.to_string().into_bytes()],
+        };
+        self.inner.op(|| "failed to keep a remote disconnect in Redis".to_owned(), vec![call], Mode::RETRY, |_| Ok(()))
+    }
+
+    fn revoked_at(&self, identifiers: &str) -> Result<Option<i64>, BrokerError> {
+        let c = Call::keyed("GET", self.inner.keys.revocation(identifiers));
+        self.inner.op(
+            || "failed to read remote disconnects from Redis".to_owned(),
+            vec![c.into()],
+            Mode::RETRY,
+            |v| match &v[0] {
+                Value::Nil => Ok(None),
+                other => int(other).map(Some).ok_or_else(|| unexpected("revocation", other)),
+            },
+        )
+    }
+
     fn stream_positions(&self, streams: &[&str]) -> Result<Vec<StreamPosition>, BrokerError> {
         if streams.is_empty() {
             return Ok(Vec::new());
@@ -2217,7 +2267,7 @@ mod tests {
         for (i, lua) in Lua::ALL.iter().enumerate() {
             assert_eq!(i, lua.index(), "{lua:?}");
         }
-        assert_eq!(Lua::ALL.len(), Lua::Take.index() + 1);
+        assert_eq!(Lua::ALL.len(), Lua::Revoke.index() + 1);
     }
 
     #[test]

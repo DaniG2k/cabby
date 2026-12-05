@@ -158,6 +158,13 @@ struct RecordingBroker {
     /// pub/sub), and those kinds.
     held_commands: Held<RemoteCommandMessage>,
     held_kinds: Mutex<Vec<&'static str>>,
+    /// The remote disconnects kept (D-084): the latest time of each
+    /// identifiers.
+    revocations: Mutex<HashMap<String, i64>>,
+    /// Reads of `revocations`.
+    revocation_reads: AtomicUsize,
+    /// Revocations can be neither written nor read.
+    fail_revocations: AtomicBool,
 }
 
 impl RecordingBroker {
@@ -187,7 +194,22 @@ impl RecordingBroker {
             commands: Mutex::new(Vec::new()),
             held_commands: Held::default(),
             held_kinds: Mutex::new(Vec::new()),
+            revocations: Mutex::new(HashMap::new()),
+            revocation_reads: AtomicUsize::new(0),
+            fail_revocations: AtomicBool::new(false),
         })
+    }
+
+    /// The time of the remote disconnect of `identifiers` kept, if any.
+    fn kept_revocation(&self, identifiers: &str) -> Option<i64> {
+        lock(&self.revocations).get(identifiers).copied()
+    }
+
+    fn revocation_failure(&self) -> Result<(), BrokerError> {
+        match self.fail_revocations.load(Ordering::SeqCst) {
+            true => Err(BrokerError { message: "no answer".into() }),
+            false => Ok(()),
+        }
     }
 
     /// Session cache calls wait until [`RecordingBroker::resume`].
@@ -432,6 +454,18 @@ impl Broker for RecordingBroker {
     }
     fn shares_history(&self) -> bool {
         self.shared
+    }
+    fn record_revocation(&self, identifiers: &str, at: i64) -> Result<(), BrokerError> {
+        self.revocation_failure()?;
+        let mut kept = lock(&self.revocations);
+        let latest = kept.entry(identifiers.to_owned()).or_insert(at);
+        *latest = (*latest).max(at);
+        Ok(())
+    }
+    fn revoked_at(&self, identifiers: &str) -> Result<Option<i64>, BrokerError> {
+        self.revocation_reads.fetch_add(1, Ordering::SeqCst);
+        self.revocation_failure()?;
+        Ok(self.kept_revocation(identifiers))
     }
 }
 
@@ -1108,13 +1142,15 @@ fn deviation_d084_an_entry_read_just_after_its_ttl_is_refused() {
 
 /// Deviation D-084: the record of a remote disconnect expires the sessions TTL
 /// plus a margin after it, when every entry written before it is gone (the
-/// memory broker here keeps them, as it is not started).
+/// memory broker here keeps them, as it is not started). The broker's record
+/// lasts as long (`revocation_ttl`): it is dropped here when it expires.
 #[test]
 fn deviation_d084_the_record_expires_after_the_sessions_ttl_and_a_margin() {
     let rig = rig();
     let alice = alice_subscribed(&rig, "alice-1");
     rig.drop_connection(&alice);
     remote_disconnect(&rig, ALICE);
+    test_support::wait_until("the broker's record", || rig.broker.kept_revocation(ALICE).is_some());
 
     let kept = SESSIONS_TTL + super::revocations::EXPIRY_MARGIN;
     rig.clock.advance(kept - Duration::from_secs(1));
@@ -1122,6 +1158,7 @@ fn deviation_d084_the_record_expires_after_the_sessions_ttl_and_a_margin() {
     assert!(!is_restored(&first), "{first}");
 
     rig.clock.advance(Duration::from_secs(1));
+    lock(&rig.broker.revocations).clear();
     let (_, first) = rig.connect("alice-3", None, Some("alice-1"));
     assert!(is_restored(&first), "{first}");
 }
@@ -2821,4 +2858,172 @@ fn a_restore_whose_welcome_the_connection_refuses_leaves_the_session_restorable(
     let (restored, first) = rig.connect("alice-3", None, Some("alice-1"));
     assert_eq!(r#"{"type":"welcome","sid":"alice-3","restored":true,"restored_ids":["chat"]}"#, first);
     assert_eq!(ALICE, restored.session.get_identifiers());
+}
+
+const SEC_MICROS: i64 = 1_000_000;
+
+/// A remote disconnect of `identifiers` `secs` seconds after the clocks'
+/// start, kept by the broker only (written by another server, or before a
+/// restart).
+fn kept_by_the_broker(rig: &Rig, identifiers: &str, secs: i64) {
+    rig.broker.record_revocation(identifiers, UNIX_START_MICROS + secs * SEC_MICROS).unwrap();
+}
+
+/// Alice, authenticated `secs` seconds after the clocks' start, subscribed
+/// and gone: her session `sid` is cached.
+fn alice_gone_at(rig: &Rig, sid: &str, secs: u64) {
+    rig.clock.advance(Duration::from_secs(secs));
+    let alice = alice_subscribed(rig, sid);
+    rig.drop_connection(&alice);
+}
+
+/// Pins D-084: node A holds a remote disconnect of Alice at t1, and the
+/// broker a later one at t2 (another server's, written after A's). A session
+/// of Alice authenticated between t1 and t2 is refused on A, whose own record
+/// does not refuse it, and on B, which has no record of its own: the later
+/// time decides. A session authenticated after t2 is restored on either.
+#[test]
+fn deviation_d084_a_later_remote_disconnect_kept_by_the_broker_refuses_the_restore() {
+    let broker = RecordingBroker::new();
+    let (a, b) = (rig_on(broker.clone()), rig_on(broker));
+    remote_disconnect(&a, ALICE);
+    alice_gone_at(&a, "alice-1", 3);
+    alice_gone_at(&b, "alice-2", 3);
+    kept_by_the_broker(&a, ALICE, 5);
+
+    for (rig, prev_sid, sid) in [(&a, "alice-1", "alice-3"), (&b, "alice-2", "alice-4")] {
+        let (again, first) = rig.connect(sid, Some("alice"), Some(prev_sid));
+        assert_eq!(format!(r#"{{"type":"welcome","sid":"{sid}"}}"#), first, "authenticated again");
+        assert!(again.session.subscriptions().channels().is_empty(), "nothing restored");
+        assert_eq!([0, 1], rig.restore_counters());
+    }
+
+    // Past t2 and the clock margin.
+    alice_gone_at(&a, "alice-5", 4);
+    alice_gone_at(&b, "alice-6", 4);
+    for (rig, prev_sid, sid) in [(&a, "alice-5", "alice-7"), (&b, "alice-6", "alice-8")] {
+        let (_, first) = rig.connect(sid, None, Some(prev_sid));
+        assert!(is_restored(&first), "{first}");
+    }
+}
+
+/// Pins D-084: a restore that the node's own record refuses does not ask the
+/// broker; one it does not refuse asks it once.
+#[test]
+fn deviation_d084_the_broker_is_asked_only_when_the_nodes_record_does_not_refuse() {
+    let rig = rig();
+    alice_gone_at(&rig, "alice-1", 0);
+    remote_disconnect(&rig, ALICE);
+    let (_, first) = rig.connect("alice-2", None, Some("alice-1"));
+    assert!(!is_restored(&first), "{first}");
+    assert_eq!(0, rig.broker.revocation_reads.load(Ordering::SeqCst));
+
+    alice_gone_at(&rig, "alice-3", 2);
+    let (_, first) = rig.connect("alice-4", None, Some("alice-3"));
+    assert!(is_restored(&first), "{first}");
+    assert_eq!(1, rig.broker.revocation_reads.load(Ordering::SeqCst));
+}
+
+/// Pins D-084: a broker that cannot tell its remote disconnects refuses the
+/// restore (fail closed): the client is authenticated instead, and the
+/// failure counts with the reason `revocation_store`.
+#[test]
+fn deviation_d084_a_broker_that_cannot_tell_refuses_the_restore_and_counts_it() {
+    let rig = rig();
+    alice_gone_at(&rig, "alice-1", 0);
+    rig.broker.fail_revocations.store(true, Ordering::SeqCst);
+
+    let (again, first) = rig.connect("alice-2", Some("alice"), Some("alice-1"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-2"}"#, first);
+    assert_eq!(ALICE, again.session.get_identifiers());
+    assert!(again.session.subscriptions().channels().is_empty(), "nothing restored");
+    assert_eq!(2, rig.app.authentications());
+    assert_eq!([0, 1], rig.restore_counters());
+    let reason = rig.metrics.counter(METRICS_FAILED_RESTORES_REVOCATION_STORE).expect("registered");
+    assert_eq!(1, reason.value());
+}
+
+/// Pins D-084 with D-195: a restore that the broker's remote disconnects
+/// refuse is refused before the session, still connected, is probed: the
+/// restoring connection gets a new session at once, and the session is
+/// neither pinged nor disconnected.
+#[test]
+fn deviation_d084_a_restore_the_broker_refuses_does_not_probe_the_session() {
+    let rig = rig();
+    let alice = alice_on_websocket(&rig, "alice-1");
+    kept_by_the_broker(&rig, ALICE, 0);
+
+    let restoring = rig.connect_later("alice-2", Some("alice"), Some("alice-1"));
+    test_support::wait_until("a new session, without a probe", || restoring.is_finished());
+    assert_eq!(r#"{"type":"welcome","sid":"alice-2"}"#, restoring.join().expect("connected").1);
+    assert_eq!(0, alice.pings());
+    assert!(!alice.session.is_closed());
+}
+
+/// Pins D-084 with D-195: a restore that probes a connected session and
+/// tries again once it has gone asks the broker once.
+#[test]
+fn deviation_d084_a_restore_that_tries_again_asks_the_broker_once() {
+    let rig = rig();
+    let alice = alice_on_websocket(&rig, "alice-1");
+
+    let restoring = rig.connect_later("alice-2", None, Some("alice-1"));
+    test_support::wait_until("the probe's ping", || alice.pings() == 1);
+    rig.clock.advance(PROBE_TIMEOUT);
+    let (_, first) = restoring.join().expect("restored");
+    assert_eq!(RESTORED_ALICE, first);
+    assert_eq!(1, rig.broker.revocation_reads.load(Ordering::SeqCst));
+}
+
+/// Pins D-084: a remote disconnect that reaches the node through pub/sub is
+/// written to the broker too (from the command pool), at the time it arrived.
+#[test]
+fn deviation_d084_a_remote_disconnect_is_written_to_the_broker() {
+    let rig = rig();
+    rig.clock.advance(Duration::from_secs(7));
+    remote_disconnect(&rig, ALICE);
+    let at = UNIX_START_MICROS + 7 * SEC_MICROS;
+    test_support::wait_until("the broker's record", || rig.broker.kept_revocation(ALICE) == Some(at));
+}
+
+fn disconnect_payload(identifiers: &str) -> Vec<u8> {
+    serde_json::json!({"command": "disconnect", "payload": {"identifier": identifiers, "reconnect": true}})
+        .to_string()
+        .into_bytes()
+}
+
+/// Pins D-084: a remote disconnect that an endpoint answers for (the HTTP
+/// broadcast endpoint, the API) is kept by the broker before it is
+/// delivered.
+#[test]
+fn deviation_d084_an_acknowledged_remote_disconnect_is_kept_before_it_is_delivered() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+    rig.clock.advance(Duration::from_secs(3));
+
+    rig.node.handle_acknowledged_broadcast(&disconnect_payload(ALICE)).expect("delivered");
+    assert!(rig.broker.kept_revocation(ALICE).is_some_and(|at| at >= UNIX_START_MICROS + 3 * SEC_MICROS));
+    assert!(rig.broker.published("disconnect"));
+    let frames = alice.until_close();
+    assert!(frames.contains(&r#"{"type":"disconnect","reason":"remote","reconnect":true}"#.to_owned()), "{frames:?}");
+}
+
+/// Pins D-084: when the broker cannot keep a remote disconnect that an
+/// endpoint answers for, nothing is delivered and the endpoint is told
+/// ([`Undelivered::NotKept`], answered 503): the caller sends it again.
+/// Other broadcasts are delivered as before.
+#[test]
+fn deviation_d084_a_remote_disconnect_the_broker_cannot_keep_is_not_delivered() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+    rig.broker.fail_revocations.store(true, Ordering::SeqCst);
+
+    let refused = rig.node.handle_acknowledged_broadcast(&disconnect_payload(ALICE));
+    let Err(e @ cabby_core::broadcast::Undelivered::NotKept(_)) = refused else { panic!("{refused:?}") };
+    assert_eq!(503, e.status());
+    assert!(!rig.broker.published("disconnect"), "not delivered");
+    assert!(!alice.session.is_closed());
+
+    let stream = br#"{"stream":"stream:chat","data":"\"hi\""}"#;
+    rig.node.handle_acknowledged_broadcast(stream).expect("a broadcast is delivered");
 }

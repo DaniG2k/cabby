@@ -168,6 +168,10 @@ impl core_broadcast::Handler for NodeHandler {
     fn handle_pubsub(&self, json: &[u8]) {
         self.0.handle_pub_sub(json);
     }
+
+    fn handle_acknowledged(&self, json: &[u8]) -> Result<(), core_broadcast::Undelivered> {
+        self.0.handle_acknowledged_broadcast(json)
+    }
 }
 
 impl crate::api::BroadcastHandler for NodeHandler {
@@ -177,6 +181,10 @@ impl crate::api::BroadcastHandler for NodeHandler {
 
     fn handle_pubsub(&self, payload: &[u8]) {
         self.0.handle_pub_sub(payload);
+    }
+
+    fn handle_acknowledged(&self, payload: &[u8]) -> Result<(), core_broadcast::Undelivered> {
+        self.0.handle_acknowledged_broadcast(payload)
     }
 }
 

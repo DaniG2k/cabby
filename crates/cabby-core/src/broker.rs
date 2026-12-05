@@ -307,6 +307,35 @@ pub trait Broker: Send + Sync {
     fn stream_positions(&self, streams: &[&str]) -> Result<Vec<StreamPosition>, BrokerError> {
         Ok(vec![StreamPosition::Unknown; streams.len()])
     }
+    /// Keeps a remote disconnect of `identifiers` at `at` (unix
+    /// microseconds), so that the sessions authenticated before it are not
+    /// restored after a restart, or by another server (D-084). A later one
+    /// kept already stays, and the record lasts [`revocation_ttl`] from the
+    /// latest write. The default keeps nothing: the memory broker's sessions
+    /// go with the server, and the server keeps its own record.
+    fn record_revocation(&self, _identifiers: &str, _at: i64) -> Result<(), BrokerError> {
+        Ok(())
+    }
+    /// The latest remote disconnect of `identifiers` kept
+    /// ([`Broker::record_revocation`]), in unix microseconds; `None` when
+    /// none is (or it has expired). The default keeps none.
+    fn revoked_at(&self, _identifiers: &str) -> Result<Option<i64>, BrokerError> {
+        Ok(None)
+    }
+}
+
+/// How long a broker keeps a revocation beyond the sessions TTL
+/// ([`revocation_ttl`]): it outlives every cache entry written before it,
+/// also those a broker returns a little after their TTL (the memory and
+/// SQLite brokers until their sweep removes them, NATS KV until the server's
+/// age check runs).
+pub const REVOCATION_TTL_MARGIN: Duration = Duration::from_secs(30);
+
+/// How long a broker with the settings `config` keeps a revocation
+/// ([`Broker::record_revocation`]): the sessions TTL and
+/// [`REVOCATION_TTL_MARGIN`].
+pub fn revocation_ttl(config: &Config) -> Duration {
+    Duration::from_secs(u64::try_from(config.sessions_ttl).unwrap_or(0)).saturating_add(REVOCATION_TTL_MARGIN)
 }
 
 /// How many times [`take_by_compare`] reads an entry written again between its

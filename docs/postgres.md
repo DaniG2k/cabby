@@ -24,7 +24,7 @@ in Cabby (deviations D-070 and D-071 in [`compat/deviations.md`](../compat/devia
   transaction pooling.)
 - A role that can create tables in the schema, or the tables created beforehand (see
   [Creating the tables yourself](#creating-the-tables-yourself)). With
-  `--postgres_auto_migrate` (the default) Cabby creates all six tables whichever Postgres
+  `--postgres_auto_migrate` (the default) Cabby creates all seven tables whichever Postgres
   adapters are on, and creates the schema first if it doesn't exist, which needs the `CREATE`
   privilege on the database. Since PostgreSQL 15 only the owner of the `public` schema (by
   default the database owner) may create tables in it: a role that doesn't own it needs
@@ -86,6 +86,13 @@ wait for it; a build that fails is logged as a warning (`failed to create an ind
 again at the next start. With `--postgres_auto_migrate=false`, create it yourself:
 `CREATE INDEX CONCURRENTLY IF NOT EXISTS "cabby_streams_deadline_sec" ON "public"."cabby_streams"
 (deadline_sec);`
+
+Cabby 0.7.0 adds `<prefix>revocations`, the remote disconnects the broker keeps across restarts
+(D-084): one row per identifiers with the latest time, until `--sessions_ttl` and 30 s after its
+last write; the maintenance pass deletes expired rows with the expired sessions. A start with
+`--postgres_auto_migrate` creates it; with `--postgres_auto_migrate=false`, create it and its
+index (see [Creating the tables yourself](#creating-the-tables-yourself)) before upgrading, or the
+start stops with an error naming the table.
 
 ## Settings
 
@@ -466,6 +473,14 @@ CREATE UNLOGGED TABLE IF NOT EXISTS "public"."cabby_sessions" (
 
 CREATE INDEX IF NOT EXISTS "cabby_sessions_expires_at_ms" ON "public"."cabby_sessions" (expires_at_ms);
 
+CREATE UNLOGGED TABLE IF NOT EXISTS "public"."cabby_revocations" (
+  identifiers   TEXT PRIMARY KEY,
+  revoked_at    BIGINT NOT NULL,
+  expires_at_ms BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS "cabby_revocations_expires_at_ms" ON "public"."cabby_revocations" (expires_at_ms);
+
 CREATE TRIGGER "cabby_broadcasts_notify" AFTER INSERT ON "public"."cabby_broadcasts" FOR EACH STATEMENT EXECUTE FUNCTION "public"."cabby_broadcasts_notify"();
 
 INSERT INTO "public"."cabby_meta" (key, value) VALUES ('schema_version', '1') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
@@ -474,7 +489,7 @@ INSERT INTO "public"."cabby_meta" (key, value) VALUES ('schema_version', '1') ON
 
 Without the trigger the broadcaster still works, by polling every 5 seconds, and logs a warning at
 startup. The pub/sub adapter needs `cabby_pubsub_overflow`, the broadcaster `cabby_broadcasts`, and
-the broker `cabby_meta`, `cabby_streams`, `cabby_history` and `cabby_sessions`. The role Cabby
+the broker `cabby_meta`, `cabby_streams`, `cabby_history`, `cabby_sessions` and `cabby_revocations`. The role Cabby
 connects as needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` on them and `USAGE` on the sequences.
 
 ## Metrics

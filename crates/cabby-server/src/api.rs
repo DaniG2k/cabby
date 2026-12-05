@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use cabby_core::broadcast::Undelivered;
 use cabby_core::broker::{Broker, PresenceInfoOptions};
 use cabby_core::logger::Logger;
 use cabby_core::toml_config::toml_quote;
@@ -194,6 +195,13 @@ impl HttpResponse {
 pub trait BroadcastHandler: Send + Sync {
     fn handle_broadcast(&self, payload: &[u8]) -> Result<(), ApiError>;
     fn handle_pubsub(&self, payload: &[u8]);
+    /// A payload of the publish endpoint, which answers its caller: the
+    /// node keeps a remote disconnect across restarts before it delivers
+    /// it, and delivers nothing when it cannot ([`Undelivered::NotKept`]).
+    /// The default handles it as a broadcast.
+    fn handle_acknowledged(&self, payload: &[u8]) -> Result<(), Undelivered> {
+        self.handle_broadcast(payload).map_err(|e| Undelivered::Failed(e.message))
+    }
 }
 
 /// The API server (upstream `api.Server`).
@@ -330,11 +338,12 @@ impl Server {
                 413
             }
             PublishBody::Failed => 422,
-            PublishBody::Read(body) => match self.handler.handle_broadcast(body) {
+            // 503 for a remote disconnect that was not kept (D-084).
+            PublishBody::Read(body) => match self.handler.handle_acknowledged(body) {
                 Ok(()) => 201,
                 Err(e) => {
-                    log_error!(self.log, "failed to handle broadcast", "error" => e.message);
-                    501
+                    log_error!(self.log, "failed to handle broadcast", "error" => e.to_string());
+                    e.status()
                 }
             },
         };
@@ -432,6 +441,38 @@ fn presence_users_stream(path: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pins D-084: a publish whose remote disconnect the broker could not
+    /// keep is answered 503 (nothing was delivered: the caller sends it
+    /// again); one the node fails to handle, 501; one delivered, 201.
+    #[test]
+    fn deviation_d084_a_remote_disconnect_that_was_not_kept_is_answered_503() {
+        struct Answers;
+        impl BroadcastHandler for Answers {
+            fn handle_broadcast(&self, _: &[u8]) -> Result<(), ApiError> {
+                unreachable!("publishes are acknowledged")
+            }
+            fn handle_acknowledged(&self, json: &[u8]) -> Result<(), Undelivered> {
+                match json {
+                    b"kept" => Ok(()),
+                    b"not kept" => Err(Undelivered::NotKept("no answer".into())),
+                    _ => Err(Undelivered::Failed("invalid".into())),
+                }
+            }
+            fn handle_pubsub(&self, _: &[u8]) {}
+        }
+        let broker = cabby_core::broker::Memory::new(
+            None,
+            None,
+            &cabby_core::broker::Config::new(),
+            Arc::new(cabby_core::broker::SystemClock),
+        );
+        let api = Server::new(&mut Config::new(), Arc::new(broker), Arc::new(Answers)).unwrap();
+        let publish = |body: &[u8]| api.finish_publish(HttpResponse::with_status(200), PublishBody::Read(body)).status;
+        assert_eq!(201, publish(b"kept"));
+        assert_eq!(503, publish(b"not kept"));
+        assert_eq!(501, publish(b"garbage"));
+    }
 
     #[test]
     fn presence_path_matches_the_upstream_pattern() {

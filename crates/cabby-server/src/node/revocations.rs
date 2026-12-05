@@ -20,6 +20,10 @@
 //! that refuses every session authenticated before it, whatever its
 //! identifiers: a full record refuses more restores (they fall back to
 //! authentication), never fewer.
+//!
+//! A broker that keeps revocations (`Broker::record_revocation`) holds them
+//! across restarts and for every server that shares it: a restore that this
+//! record does not refuse asks it ([`covers`] decides with its time).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,11 +38,18 @@ pub(super) const CAPACITY: usize = 16_384;
 pub(super) const CLOCK_MARGIN_MICROS: i64 = 1_000_000;
 
 /// How long a record outlives the sessions TTL: covers brokers that return an
-/// entry after its TTL, with room to spare.
-pub(super) const EXPIRY_MARGIN: Duration = Duration::from_secs(30);
+/// entry after its TTL, with room to spare (brokers keep theirs as long).
+pub(super) const EXPIRY_MARGIN: Duration = cabby_core::broker::REVOCATION_TTL_MARGIN;
 
 /// Where expiries beyond what `Instant` can represent go.
 const FAR_FUTURE: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+
+/// Whether a session authenticated at `authenticated_at` (`None`: at an
+/// unknown time) predates a revocation at `at` (unix microseconds), within
+/// [`CLOCK_MARGIN_MICROS`].
+pub(super) fn covers(at: i64, authenticated_at: Option<i64>) -> bool {
+    authenticated_at.is_none_or(|t| t <= at.saturating_add(CLOCK_MARGIN_MICROS))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Revocation {
@@ -52,7 +63,7 @@ impl Revocation {
     /// Whether a session authenticated at `authenticated_at` (`None`: at an
     /// unknown time) predates this revocation.
     fn covers(&self, authenticated_at: Option<i64>, now: Instant) -> bool {
-        now < self.until && authenticated_at.is_none_or(|t| t <= self.at.saturating_add(CLOCK_MARGIN_MICROS))
+        now < self.until && covers(self.at, authenticated_at)
     }
 
     fn merge(&mut self, other: Revocation) {

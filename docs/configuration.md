@@ -324,6 +324,43 @@ that reconnects with its previous session id gets that session back without the 
 A rolling restart restores sessions as before: each server disconnects its sessions on
 shutdown, which releases their entries, before the clients come back.
 
+### Remote disconnects
+
+A remote disconnect (`{"command":"disconnect","payload":{"identifier":...}}`, broadcast to the
+HTTP endpoint, the API or a broadcast adapter) closes the identifiers' sessions and refuses the
+restore of every session of those identifiers authenticated before it, or within 1 s after it (for
+clocks a little apart). A refused restore is not a lockout: the client gets a new session through
+the application's `connect`. A session authenticated later restores as usual (D-084).
+
+The refusal lasts `--sessions_ttl` and 30 s, and is kept across restarts and across servers by a
+broker that keeps sessions (Redis, Postgres, SQLite, NATS; the memory broker's sessions go with the
+server):
+
+- Each server keeps the remote disconnects it has seen. A restore that this record refuses is
+  refused without asking the broker. Otherwise the server asks the broker once before restoring
+  (one read per restore, nothing on other paths), and the later of the two times decides. A
+  restore that the broker refuses is decided before a still-connected session is probed.
+- When the broker cannot tell (it does not answer, or what it keeps is not a time), the restore is
+  refused and the client authenticated again. `failed_session_restores_revocation_store_total`
+  counts these refusals.
+- A remote disconnect sent to the HTTP broadcast endpoint or the API is written to the broker
+  before the endpoint answers 201. When the write fails, nothing is delivered and the endpoint
+  answers 503, so the caller can send it again.
+- A remote disconnect that arrives through the Redis, NATS or Postgres broadcast adapters is
+  written by every server that handles it, after it has disconnected the sessions: the write keeps
+  the later time, so the repeats are harmless. These writes are best effort: a write that fails is
+  logged at warn level (`failed to keep a remote disconnect`), and the servers that saw the
+  command still refuse the restores, until they restart.
+
+Where the brokers keep them: Redis, the key `<prefix>:rev:<identifiers>` (a script keeps the later
+time; [`docs/redis-broker.md`](redis-broker.md#what-it-stores)); Postgres, the table
+`<prefix>revocations` ([`docs/postgres.md`](postgres.md)); SQLite, the table `revocations` of the
+file (schema version 2), written before the call returns rather than through the write queue, and
+swept with expired sessions; NATS, the key-value bucket `_cabby_revocations_` (its TTL
+`--sessions_ttl` and 30 s), keyed by the SHA-256 of the identifiers, each write made at the
+revision it read. A SQLite file of schema version 2 is refused by Cabby 0.6 (`newer than this
+Cabby supports`).
+
 ## Public streams
 
 `--public_streams` (`CABBY_PUBLIC_STREAMS`, `public` under `[streams]`) lets a client subscribe
@@ -624,6 +661,7 @@ or `cabby_history_requests_total` with `--metrics_namespace=cabby`) and start at
 | `history_msg_total` | Messages sent from history | A history request is answered, by the number of messages it sends (none for a Durable Streams `304 Not Modified`, or a long-poll that finds none and waits) |
 | `restored_sessions_total` | Sessions restored from the session cache | A client that gives a previous session ID gets its session back (`welcome` with `"restored":true`) |
 | `failed_session_restores_total` | Restores asked for that did not happen | A client gives a previous session ID and is not restored: the session is not in the cache (expired, never cached, or restored already), is still connected, was disconnected remotely (D-084) or cannot be read, or the cache read fails. The client is then authenticated as a new one. A client that leaves during the restore is not counted |
+| `failed_session_restores_revocation_store_total` | Restores refused because the broker could not tell its remote disconnects | Of `failed_session_restores_total`: the broker did not answer the read of the session's remote disconnects, or what it keeps is not a time, so the client was authenticated again (D-084) |
 
 Each request counts once, on the node that serves it. Pusher clients have no stream history or
 session restore, so they move none of these counters.

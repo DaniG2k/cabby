@@ -307,9 +307,11 @@ impl HttpInner {
         Ok(headers)
     }
 
-    /// Hands the payload to the node: 201, or 501 when it fails.
+    /// Hands the payload to the node: 201; 501 when it fails; 503 when a
+    /// remote disconnect it carries could not be kept across restarts, and
+    /// nothing was delivered (D-084: the caller sends it again).
     fn deliver(&self, body: &[u8]) -> u16 {
-        if self.node.handle_broadcast(body).is_ok() { 201 } else { 501 }
+        self.node.handle_acknowledged(body).map_or_else(|e| e.status(), |()| 201)
     }
 }
 
@@ -679,6 +681,7 @@ impl Broadcaster for LegacyNatsBroadcaster {
 mod tests {
     use super::*;
     use crate::server::tests::support::{request, start};
+    use cabby_core::broadcast::Undelivered;
 
     #[derive(Default)]
     struct Recorder(Mutex<Vec<Vec<u8>>>);
@@ -690,6 +693,37 @@ mod tests {
         }
 
         fn handle_pubsub(&self, _json: &[u8]) {}
+    }
+
+    /// Pins D-084: a broadcast whose remote disconnect the broker could not
+    /// keep is answered 503 (nothing was delivered: the caller sends it
+    /// again); one the node fails to handle, 501.
+    #[test]
+    fn deviation_d084_a_remote_disconnect_that_was_not_kept_is_answered_503() {
+        struct Answers;
+        impl Handler for Answers {
+            fn handle_broadcast(&self, _: &[u8]) -> Result<(), BroadcastError> {
+                unreachable!("broadcasts over HTTP are acknowledged")
+            }
+            fn handle_acknowledged(&self, json: &[u8]) -> Result<(), Undelivered> {
+                match json {
+                    b"kept" => Ok(()),
+                    b"not kept" => Err(Undelivered::NotKept("no answer".into())),
+                    _ => Err(Undelivered::Failed("invalid".into())),
+                }
+            }
+            fn handle_pubsub(&self, _: &[u8]) {}
+        }
+        let broadcaster = HttpBroadcaster::new(Arc::new(Answers) as Arc<dyn Handler>, &HttpConfig::new());
+        broadcaster.prepare().unwrap();
+        let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+        server.setup_handler(DEFAULT_HTTP_PATH, broadcaster.http_handler());
+        let addr = start(&server);
+        let post = |body: &[u8]| request(addr, &format!("POST /_broadcast HTTP/1.1\r\nHost: {addr}"), body).status;
+        assert_eq!(201, post(b"kept"));
+        assert_eq!(503, post(b"not kept"));
+        assert_eq!(501, post(b"garbage"));
+        server.shutdown();
     }
 
     /// Pins D-186 on the HTTP broadcast endpoint (`--http_broadcast_cors`).

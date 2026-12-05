@@ -40,6 +40,7 @@ mod recovery_metrics;
 mod redis_broker;
 mod redis_channel_prefix;
 mod redis_tls;
+mod revocations;
 mod rpc_sessions;
 mod session_ids;
 mod session_probe;

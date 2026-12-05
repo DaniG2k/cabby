@@ -13,6 +13,9 @@
 //! - `<prefix>streams`, `<prefix>history`, `<prefix>sessions`: the broker.
 //!   `<prefix>streams.epoch` is the stream's own epoch (NULL in rows written
 //!   by Cabby 0.5, which uses the shared one).
+//! - `<prefix>revocations`: the latest remote disconnect of each identifiers
+//!   (D-084), added to schema version 1 in Cabby 0.7: a start with
+//!   `auto_migrate` creates it; without, a missing table fails the start.
 //!
 //! With `unlogged`, every table but the outbox is `UNLOGGED`: PostgreSQL
 //! empties such tables after a crash, the epoch goes with them, and the next
@@ -42,8 +45,8 @@ use tokio_postgres::error::SqlState;
 
 use super::connect::ConnectSpec;
 use super::{
-    BROADCASTS, HISTORY, Lock, META, Names, OVERFLOW, PgError, SESSIONS, STREAMS, error_text, limit_text, quote,
-    seconds,
+    BROADCASTS, HISTORY, Lock, META, Names, OVERFLOW, PgError, REVOCATIONS, SESSIONS, STREAMS, error_text, limit_text,
+    quote, seconds,
 };
 
 /// The schema version this Cabby creates and reads.
@@ -52,7 +55,7 @@ pub(crate) const SCHEMA_VERSION: i64 = 1;
 /// The tables an adapter needs.
 pub(crate) const PUBSUB_TABLES: &[&str] = &[OVERFLOW];
 pub(crate) const BROADCAST_TABLES: &[&str] = &[BROADCASTS];
-pub(crate) const BROKER_TABLES: &[&str] = &[META, STREAMS, HISTORY, SESSIONS];
+pub(crate) const BROKER_TABLES: &[&str] = &[META, STREAMS, HISTORY, SESSIONS, REVOCATIONS];
 
 /// Indexes added to schema version 1 after its first release, as `(table,
 /// index name without the prefix)`: older nodes ignore them.
@@ -115,6 +118,15 @@ pub(crate) fn ddl(n: &Names) -> Vec<String> {
             "CREATE INDEX IF NOT EXISTS {} ON {} (expires_at_ms)",
             quote(&format!("{p}sessions_expires_at_ms")),
             n.table(SESSIONS)
+        ),
+        format!(
+            "CREATE {unlogged}TABLE IF NOT EXISTS {} (\n  identifiers   TEXT PRIMARY KEY,\n  revoked_at    BIGINT NOT NULL,\n  expires_at_ms BIGINT NOT NULL\n)",
+            n.table(REVOCATIONS)
+        ),
+        format!(
+            "CREATE INDEX IF NOT EXISTS {} ON {} (expires_at_ms)",
+            quote(&format!("{p}revocations_expires_at_ms")),
+            n.table(REVOCATIONS)
         ),
     ]
 }
@@ -536,7 +548,8 @@ mod tests {
                 "cabby_pubsub_overflow_expires_at",
                 "cabby_streams_deadline_sec",
                 "cabby_history_ts_sec",
-                "cabby_sessions_expires_at_ms"
+                "cabby_sessions_expires_at_ms",
+                "cabby_revocations_expires_at_ms"
             ],
             found
         );
@@ -650,7 +663,7 @@ mod tests {
         let mut c = PostgresConfig::new();
         let names = Names::from_config(&c).unwrap();
         let all = ddl(&names).join("\n");
-        assert_eq!(5, all.matches("CREATE UNLOGGED TABLE").count(), "{all}");
+        assert_eq!(6, all.matches("CREATE UNLOGGED TABLE").count(), "{all}");
         assert!(all.contains("CREATE TABLE IF NOT EXISTS \"public\".\"cabby_broadcasts\""), "{all}");
 
         c.unlogged = false;
