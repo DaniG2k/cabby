@@ -1636,7 +1636,8 @@ mod tests {
 
         let runner =
             Runner::new(cli_config(&["cabby", "--public"]), super::super::default_runner_options()).expect("a runner");
-        let handler = Arc::new(runner.embed().expect("embedded").websocket_handler());
+        let embedded = runner.embed().expect("embedded");
+        let handler = Arc::new(embedded.websocket_handler());
         let rt = server::runtime_handle();
         let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).expect("a listener");
         let addr = listener.local_addr().expect("its address");
@@ -1660,6 +1661,7 @@ mod tests {
         assert!(welcome.to_text().is_ok_and(|text| text.contains(r#""type":"welcome""#)), "{welcome:?}");
         ws.send(Message::Ping("are you there".into())).expect("a ping");
         assert_eq!(Message::Pong("are you there".into()), ws.read().expect("its pong"));
+        embedded.shutdown(&Context::default().with_timeout(Duration::from_secs(5))).expect("shut down");
     }
 
     /// Pins D-066: with `--secret` alone, Pusher is mounted with that secret.

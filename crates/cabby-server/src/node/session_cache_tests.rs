@@ -1563,6 +1563,23 @@ fn deviation_d195_a_session_whose_connection_does_not_answer_is_restored() {
     rig.await_teardown(&alice);
 }
 
+/// Pins D-195 with D-194: a restore that cannot succeed (the entry holds a
+/// stream the pub/sub now refuses) does not probe the session, still
+/// connected: the restoring connection gets a new session at once, and the
+/// session is neither pinged nor disconnected.
+#[test]
+fn deviation_d195_a_restore_of_a_refused_stream_does_not_probe() {
+    let rig = rig();
+    let alice = alice_on_websocket(&rig, "alice-1");
+    crate::pubsub::refuse_stream(&rig.node, "stream:chat");
+
+    let restoring = rig.connect_later("alice-2", Some("alice"), Some("alice-1"));
+    test_support::wait_until("a new session, without a probe", || restoring.is_finished());
+    assert_eq!(r#"{"type":"welcome","sid":"alice-2"}"#, restoring.join().expect("connected").1);
+    assert_eq!(0, alice.pings());
+    assert!(!alice.session.is_closed());
+}
+
 /// Pins D-195: a session whose client answers the probe (here the pong of a
 /// WebSocket ping, which its client does not see as a message) stays
 /// connected and is not restored: the restoring connection gets a new
