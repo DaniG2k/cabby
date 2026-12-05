@@ -217,10 +217,15 @@ subscriber's connection settings), and the first `PONG` starts one early reconne
 The rate is per engine: a server running Redis pub/sub and the legacy Redis broadcaster
 (`--broadcast_adapter=redis`) has two. A regular connection attempt already in progress can still
 take its configured timeout, and delivery resumes only after resubscription. An early reconnect
-that fails before the subscription is confirmed doesn't count against `max_reconnect_attempts`:
-the scheduled attempts keep their times, so the server gives up no sooner. PostgreSQL's `LISTEN`
-connection is checked every `--postgres_keepalive_interval`; a NATS connection notices a dead
-server through the client's pings, and reconnects as [`docs/nats.md`](nats.md) describes.
+that fails before the subscription is confirmed doesn't count against `max_reconnect_attempts`,
+and one still running when the scheduled attempt is due is that attempt, with the next wait (or
+giving up) later by as much as it started early: the server never gives up sooner than on the
+schedule. Each check asks the Sentinels from the next one in turn, and cluster seeds from a random
+one: a first Sentinel or seed that takes connections but never answers makes only the checks that
+start at it time out, and the reconnect may first wait the dial timeout on that Sentinel, which it
+asks first. PostgreSQL's `LISTEN` connection is checked every `--postgres_keepalive_interval`; a
+NATS connection notices a dead server through the client's pings, and reconnects as
+[`docs/nats.md`](nats.md) describes.
 
 ## Presence across servers
 

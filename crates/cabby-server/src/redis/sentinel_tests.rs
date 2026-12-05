@@ -643,3 +643,24 @@ fn a_master_that_does_not_answer_role_fails_the_connection_in_time() {
     assert!(matches!(opened, Some(Err(_))), "{opened:?}");
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
 }
+
+/// Pins D-196: check `n` asks the Sentinels from the one at `n`. With the
+/// first Sentinel taking connections but never answering, the checks that
+/// start at it run out of their time and the others reach the master.
+#[test]
+fn deviation_d196_checks_take_turns_at_the_sentinels() {
+    let master = Fake::start(None);
+    let sentinel = Fake::start(Some(master.addr));
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let sentinels = format!("redis://{},redis://{}", silent.local_addr().unwrap(), sentinel.addr);
+    let spec = config(&format!("redis://{MASTER_SET}"), &sentinels).connect_spec().unwrap();
+    let answers: Vec<Option<bool>> = (0..4)
+        .map(|n| {
+            let spec = spec.clone();
+            connect::wait_on(Duration::from_secs(5), async move {
+                tokio::time::timeout(Duration::from_secs(1), spec.answers_ping(n)).await.unwrap_or(false)
+            })
+        })
+        .collect();
+    assert_eq!(vec![Some(false), Some(true), Some(false), Some(true)], answers);
+}

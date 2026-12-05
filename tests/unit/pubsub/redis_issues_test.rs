@@ -231,25 +231,30 @@ fn broadcasts_made_before_shutdown_reach_redis() {
     }
 }
 
-/// regression-for: pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast
-/// note: Deviation D-196: Redis cannot be reached for 30 s: the fault proxy holds the open connections and closes new ones at once, so the subscriber loses its connection, each reconnect attempt fails at once, and it waits several seconds between attempts. Once the proxy forwards again, the subscriber starts a reconnect within about 2 s (its `SUBSCRIBE` reaches the proxy), and delivery resumes once Redis confirms the subscriptions. The 30 s are the scenario: nothing is expected to happen in them.
-/// note: not_observable on Go: D-196 is pinned for Cabby only.
-#[test]
-fn deviation_d196_a_reconnect_starts_within_2_s_of_redis_answering() {
+/// How soon after Redis answers again a subscriber in backoff starts a
+/// reconnect (D-196).
+const RECONNECT_WITHIN: Duration = Duration::from_secs(2);
+
+/// D-196: Redis cannot be reached through the proxy for `outage` (the proxy
+/// holds every connection; with `refuse_new`, it closes new ones at once),
+/// long enough for the subscriber to lose its connection and wait several
+/// seconds between attempts; then Redis answers again. The reconnect must
+/// start (its `SUBSCRIBE` reaches the proxy) within [`RECONNECT_WITHIN`], and
+/// delivery resume once Redis confirms the subscriptions.
+fn reconnect_after_outage(tag: &str, outage: Duration, refuse_new: bool) {
     if backend() == Backend::Go {
         unimplemented!("not_observable: D-196 is pinned for Cabby only");
     }
-    const UNREACHABLE: Duration = Duration::from_secs(30);
-    let s = setup("d196");
+    let s = setup(tag);
     let stream = s.scope.name("orders");
     s.subscriber.0.subscribe(&stream);
     s.scope.wait_numsub(&stream, 1, WAIT).expect("stream subscribed");
     assert!(delivered_within(&s, &stream, "before", WAIT), "baseline delivery failed");
 
     s.proxy.freeze();
-    s.proxy.refuse_new(true);
-    std::thread::sleep(UNREACHABLE);
-    let thawed = Instant::now();
+    s.proxy.refuse_new(refuse_new);
+    std::thread::sleep(outage);
+    let answering = Instant::now();
     s.proxy.refuse_new(false);
     s.proxy.thaw();
 
@@ -257,21 +262,38 @@ fn deviation_d196_a_reconnect_starts_within_2_s_of_redis_answering() {
     // again are delivered.
     let payload = json!({"stream": stream, "data": "after"}).to_string();
     let delivered = loop {
-        assert!(thawed.elapsed() < Duration::from_secs(60), "nothing delivered within 60 s after the thaw");
+        assert!(answering.elapsed() < Duration::from_secs(60), "nothing delivered within 60 s after Redis answered");
         s.scope.publish(&stream, &payload).expect("PUBLISH");
         if s.handler
             .receive()
             .within(Duration::from_millis(50))
             .is_some_and(|m| m.stream == stream && m.data == "after")
         {
-            break thawed.elapsed();
+            break answering.elapsed();
         }
     };
-    let reconnect = s.proxy.subscribed_since(thawed).into_iter().find(|c| c.confirmed.is_some()).expect("a reconnect");
-    let (started, confirmed) = (reconnect.at - thawed, reconnect.confirmed.expect("confirmed") - thawed);
+    let reconnect =
+        s.proxy.subscribed_since(answering).into_iter().find(|c| c.confirmed.is_some()).expect("a reconnect");
+    let (started, confirmed) = (reconnect.at - answering, reconnect.confirmed.expect("confirmed") - answering);
     eprintln!(
-        "D-196 after Redis answers again: reconnect {started:?}, confirmation {confirmed:?}, first delivery {delivered:?}"
+        "D-196 {tag} after Redis answers again: reconnect {started:?}, confirmation {confirmed:?}, first delivery {delivered:?}"
     );
-    assert!(started <= Duration::from_millis(2500), "the reconnect started {started:?} after Redis answered");
+    assert!(started <= RECONNECT_WITHIN, "the reconnect started {started:?} after Redis answered");
     assert!(confirmed <= delivered, "delivered before the subscriptions were confirmed");
+}
+
+/// regression-for: pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast
+/// note: Deviation D-196: Redis stops answering for 36 s (the fault proxy holds every connection, new ones included): the subscriber loses its connection and each reconnect attempt runs out its timeout, with several seconds between attempts. Once the proxy forwards again, the subscriber starts a reconnect within 2 s, and delivery resumes once Redis confirms the subscriptions. The 36 s are the scenario: nothing is expected to happen in them.
+/// note: not_observable on Go: D-196 is pinned for Cabby only.
+#[test]
+fn deviation_d196_a_reconnect_starts_within_2_s_after_a_freeze() {
+    reconnect_after_outage("d196freeze", Duration::from_secs(36), false);
+}
+
+/// regression-for: pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast
+/// note: Deviation D-196: Redis cannot be reached for 30 s (the fault proxy holds the open connections and closes new ones at once): the subscriber loses its connection, each reconnect attempt fails at once, and it waits several seconds between attempts. Once the proxy forwards again, the subscriber starts a reconnect within 2 s, and delivery resumes once Redis confirms the subscriptions. The 30 s are the scenario: nothing is expected to happen in them.
+/// note: not_observable on Go: D-196 is pinned for Cabby only.
+#[test]
+fn deviation_d196_a_reconnect_starts_within_2_s_after_refused_connections() {
+    reconnect_after_outage("d196refused", Duration::from_secs(30), true);
 }

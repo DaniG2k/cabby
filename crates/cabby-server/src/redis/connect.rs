@@ -714,11 +714,13 @@ impl ConnectSpec {
     /// turn lists the masters it monitors (`SENTINEL MASTERS`, as the `redis`
     /// crate asks), and the first master of the set that is up and answers
     /// `ROLE` as a master is used. An error from a master outranks one from a
-    /// Sentinel, which outranks finding no master.
+    /// Sentinel, which outranks finding no master. The Sentinels are asked in
+    /// order from the one at `first` (wrapping around).
     async fn sentinel_master(
         &self,
         protocol: ProtocolVersion,
         config: &AsyncConnectionConfig,
+        first: usize,
     ) -> RedisResult<MultiplexedConnection> {
         let Topology::Sentinel { sentinels, master, username, password, tls } = &self.topology else {
             return Err(RedisError::from((ErrorKind::InvalidClientConfig, "not a Sentinel configuration")));
@@ -726,7 +728,8 @@ impl ConnectSpec {
         install_crypto_provider();
         let tls_config = self.tls.as_ref().map(|t| self.master_tls_config(t)).transpose()?;
         let (mut master_err, mut sentinel_err) = (None, None);
-        for sentinel in sentinels {
+        let turn = first % sentinels.len().max(1);
+        for sentinel in sentinels.iter().cycle().skip(turn).take(sentinels.len()) {
             let masters = match self.sentinel_masters(sentinel, username, password, tls.as_ref()).await {
                 Ok(masters) => masters,
                 Err(e) => {
@@ -918,13 +921,16 @@ impl ConnectSpec {
             .set_response_timeout(response_timeout)
     }
 
+    /// A connection to the master: through the Sentinels (asked from the one
+    /// at `first_sentinel`), or to the first node that accepts one.
     async fn first_connection(
         &self,
         protocol: ProtocolVersion,
         config: &AsyncConnectionConfig,
+        first_sentinel: usize,
     ) -> RedisResult<MultiplexedConnection> {
         let mut conn = if matches!(self.topology, Topology::Sentinel { .. }) {
-            self.sentinel_master(protocol, config).await?
+            self.sentinel_master(protocol, config, first_sentinel).await?
         } else {
             self.first_node(protocol, config).await?
         };
@@ -966,16 +972,23 @@ impl ConnectSpec {
         response_timeout: Duration,
     ) -> RedisResult<MultiplexedConnection> {
         let config = self.connection_config(Some(response_timeout)).set_push_sender(pushes);
-        self.first_connection(ProtocolVersion::RESP3, &config).await
+        self.first_connection(ProtocolVersion::RESP3, &config, 0).await
     }
 
     /// Whether Redis answers `PING` with `PONG` on a connection opened as
     /// [`Self::subscriber`] opens one (same discovery, TLS and
     /// authentication), closed right after. The caller bounds the time it
-    /// takes (D-196).
-    pub(crate) async fn answers_ping(&self) -> bool {
+    /// takes (D-196). Check `n` asks the Sentinels from the one at `n`, so
+    /// that a Sentinel that does not answer stalls one check in each round,
+    /// not all of them; cluster seeds are tried from a random one, as for
+    /// the subscriber.
+    ///
+    /// Each check opens its connection from scratch: a TLS handshake each
+    /// time, and a host name lookup, which runs on a blocking thread and is
+    /// not cut short when the check is (it ends on its own).
+    pub(crate) async fn answers_ping(&self, n: usize) -> bool {
         let pong = async {
-            let mut conn = self.first_connection(ProtocolVersion::RESP3, &self.connection_config(None)).await?;
+            let mut conn = self.first_connection(ProtocolVersion::RESP3, &self.connection_config(None), n).await?;
             redis::cmd("PING").query_async::<String>(&mut conn).await
         };
         pong.await.is_ok_and(|reply| reply == "PONG")
@@ -993,7 +1006,7 @@ impl ConnectSpec {
             return self.cluster_commands(addrs, response_timeout).await;
         }
         let config = self.connection_config(response_timeout);
-        let mut conn = self.first_connection(ProtocolVersion::RESP2, &config).await?;
+        let mut conn = self.first_connection(ProtocolVersion::RESP2, &config, 0).await?;
         if let Topology::Single(addr @ Addr::Tcp(..)) = &self.topology
             && self.within_dial_timeout(is_cluster_node(&mut conn)).await?
         {
