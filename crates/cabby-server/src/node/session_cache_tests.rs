@@ -526,6 +526,8 @@ struct Socket {
     writes: Held<Box<dyn FnOnce() + Send>>,
     verdicts: Held<Box<dyn FnOnce(bool) + Send>>,
     paused: AtomicBool,
+    /// Runs once the next probe's ping has been written (and counted).
+    on_ping: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Socket {
@@ -610,7 +612,11 @@ impl Connection for Wire {
         if let Some(written) = pass(written) {
             written();
         }
-        self.write_ping(Instant::now())
+        self.write_ping(Instant::now())?;
+        if let Some(on_ping) = self.socket.as_ref().and_then(|socket| lock(&socket.on_ping).take()) {
+            on_ping();
+        }
+        Ok(())
     }
     fn probe_verdict(&self, verdict: Box<dyn FnOnce(bool) + Send>) {
         let Some(socket) = &self.socket else { return verdict(true) };
@@ -2008,6 +2014,55 @@ fn deviation_d195_all_restores_on_other_servers_are_asked_at_once() {
     test_support::wait_until("both questions", || questions() == 2);
     checks.answered(&requests[1].attempt_key());
     assert!(confirming.join().expect("confirmed"), "the second restore waits");
+}
+
+/// Pins D-195: the restore that awaits a probe is known before its ping
+/// goes out: a verdict that comes as the ping is written (here the time to
+/// answer runs out at once) finds it waiting, on this server and across
+/// servers, and the session is restored.
+#[test]
+fn deviation_d195_a_verdict_as_the_ping_is_written_finds_the_restore_waiting() {
+    for across in [false, true] {
+        let broker = RecordingBroker::with_sharing(true);
+        let (one, two) = (rig_on(broker.clone()), rig_on(broker));
+        let alice = alice_on_websocket(&one, "alice-1");
+        let decision = Decision::hook(&alice, false);
+        let clock = one.clock.clone();
+        *lock(&alice.socket.on_ping) = Some(Box::new(move || {
+            clock.advance(PROBE_TIMEOUT);
+            decision.wait_made();
+        }));
+        let restoring = if across { &two } else { &one }.connect_later("alice-2", None, Some("alice-1"));
+        assert_eq!(RESTORED_ALICE, restoring.join().expect("restored").1, "across servers: {across}");
+        assert!(alice.session.is_closed());
+    }
+}
+
+/// Pins D-195: a restore that joins a probe while the restores on other
+/// servers are asked whether they still wait is looked at too: here the
+/// only one asked has stopped, and the restore that joined meanwhile on the
+/// session's server has the session disconnected and restores it.
+#[test]
+fn deviation_d195_a_restore_that_joins_while_others_are_asked_is_looked_at() {
+    let broker = RecordingBroker::with_sharing(true);
+    let (one, two) = (rig_on(broker.clone()), rig_on(broker.clone()));
+    let alice = alice_on_websocket(&one, "alice-1");
+    broker.hold_commands(PROBE_COMMAND);
+    let stopped = two.connect_later("mallory-1", Some("mallory"), Some("alice-1"));
+    broker.wait_probing("alice-1", 1);
+    two.clock.advance(PROBE_ACK_TIMEOUT);
+    assert!(!is_restored(&stopped.join().expect("authenticated").1), "the first restore stops");
+    broker.release_commands();
+    assert_eq!(1, alice.pings(), "probed for the restore that stopped");
+
+    one.clock.advance(PROBE_TIMEOUT);
+    test_support::wait_until("the question", || broker.published(PROBE_CHECK_COMMAND));
+    let joining = one.connect_later("alice-2", None, Some("alice-1"));
+    broker.wait_probing("alice-1", 2);
+    one.clock.advance(PROBE_CHECK_WINDOW);
+    assert_eq!(RESTORED_ALICE, joining.join().expect("restored").1);
+    assert!(alice.session.is_closed());
+    assert_eq!(1, alice.pings(), "one probe for both");
 }
 
 /// Pins D-195: the disconnect a timely verdict asks for is decided when it

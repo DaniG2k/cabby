@@ -1316,7 +1316,9 @@ impl Embedded {
     }
 
     /// The WebSocket endpoint, to mount on the embedding application's server
-    /// (upstream `WebSocketHandler`).
+    /// (upstream `WebSocketHandler`). That server does not count its sockets'
+    /// reads for Cabby, so a probe of a session there (D-195) sees whole
+    /// frames from the client, not part of one.
     pub fn websocket_handler(&self) -> crate::ws::WebsocketHandler {
         default_websocket_handler(self.node.clone(), &self.runner.config)
     }

@@ -257,12 +257,11 @@ impl Handler for WebsocketHandler {
 
         let on_upgrade = hyper::upgrade::on(&mut req);
         let conn: ConnInfo = server::conn_info(&req);
-        // The server gives every upgrade request (one with an `Upgrade` header,
-        // which the handshake requires) its socket's read count; a request
-        // built elsewhere has no socket to upgrade either.
-        let reads = req.extensions().get::<SocketReads>().cloned();
-        debug_assert!(reads.is_some(), "an upgrade request carries its socket's read count");
-        let reads = reads.unwrap_or_default();
+        // Cabby's own server gives every upgrade request (one with an
+        // `Upgrade` header, which the handshake requires) its socket's read
+        // count. On an embedding application's server there is none: a probe
+        // (D-195) then cannot see part of a frame, only whole ones.
+        let reads = req.extensions().get::<SocketReads>().cloned().unwrap_or_default();
         let (parts, _body) = req.into_parts();
         let request = HttpRequest::from_parts(&parts, &conn);
 

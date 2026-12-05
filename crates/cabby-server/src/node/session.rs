@@ -1295,31 +1295,34 @@ impl Session {
             }
             // The pending probe, or one the session stayed through within
             // the holdoff (not one a restore merely stopped waiting for).
-            if let Some(slot) = t.probe.as_deref()
-                && (!slot.probe.state().is_settled() || slot.holdoff_until.is_some_and(|until| now < until))
-            {
-                if let Some(awaiting) = awaiting {
-                    slot.probe.awaited_by(awaiting);
+            let existing = t
+                .probe
+                .as_deref()
+                .filter(|slot| !slot.probe.state().is_settled() || slot.holdoff_until.is_some_and(|until| now < until))
+                .map(|slot| slot.probe.clone());
+            let probe = existing.clone().unwrap_or_else(|| {
+                if let Some(timer) = t.probe.take().and_then(|slot| slot.timer) {
+                    timer.stop();
                 }
-                return Some(slot.probe.clone());
-            }
-            if let Some(timer) = t.probe.take().and_then(|slot| slot.timer) {
-                timer.stop();
-            }
-            let probe = Arc::new(Probe::new(ProbeState::Pending));
-            // Known before the ping goes out: its verdict needs a restore
-            // that waits.
+                let probe = Arc::new(Probe::new(ProbeState::Pending));
+                t.probe = Some(Box::new(ProbeSlot {
+                    probe: probe.clone(),
+                    timeout,
+                    holdoff,
+                    asked_at: now,
+                    timer: None,
+                    holdoff_until: None,
+                }));
+                probe
+            });
+            // Known before a new probe's ping goes out: its verdict needs a
+            // restore that waits.
             if let Some(awaiting) = awaiting {
                 probe.awaited_by(awaiting);
             }
-            t.probe = Some(Box::new(ProbeSlot {
-                probe: probe.clone(),
-                timeout,
-                holdoff,
-                asked_at: now,
-                timer: None,
-                holdoff_until: None,
-            }));
+            if existing.is_some() {
+                return existing;
+            }
             probe
         };
         log_debug!(self.logger(), "probing the connection");
@@ -1421,7 +1424,6 @@ impl Session {
     fn decide_probe(self: &Arc<Self>, probe: &Arc<Probe>) {
         if !probe.confirmed() {
             log_debug!(self.logger(), "no restore waits for the probe any more");
-            settle_stays(Some(probe.clone()));
             return;
         }
         if probe.settle(ProbeState::Gone) {

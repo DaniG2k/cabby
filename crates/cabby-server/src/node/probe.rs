@@ -286,16 +286,30 @@ impl Probe {
 
     /// Whether the session may be disconnected for this probe: a restore on
     /// this server awaits it, or one on another server still waits (all of
-    /// them are asked at once). Not when no restore is known to wait.
+    /// them are asked at once). Otherwise, once no restore is known to wait,
+    /// the probe is settled: the session stays. A restore that joins while
+    /// the others are asked is looked at in turn.
     pub(super) fn confirmed(&self) -> bool {
-        let (askers, ask) = {
-            let mut st = self.lock();
-            if st.awaited_here {
+        loop {
+            let (askers, ask) = {
+                let mut st = self.lock();
+                if st.awaited_here {
+                    return true;
+                }
+                (std::mem::take(&mut st.askers), st.ask.clone())
+            };
+            if askers.is_empty() {
+                // Unless a restore joined since: then it is looked at.
+                let nobody = |st: &ProbeInner| !st.awaited_here && st.askers.is_empty();
+                if self.settle_if(ProbeState::Stays, nobody) || self.state().is_settled() {
+                    return false;
+                }
+                continue;
+            }
+            if ask.is_some_and(|(checks, broker)| checks.ask(&askers, broker.as_ref())) {
                 return true;
             }
-            (std::mem::take(&mut st.askers), st.ask.clone())
-        };
-        ask.is_some_and(|(checks, broker)| checks.ask(&askers, broker.as_ref()))
+        }
     }
 
     /// Runs `observe` with the outcome once there is one (now, if there is).
@@ -525,13 +539,39 @@ mod tests {
     }
 
     /// Before a disconnect, a restore here confirms it; with no restore
-    /// known to wait, nothing does.
+    /// known to wait, nothing does, and the session stays.
     #[test]
     fn a_disconnect_needs_a_restore_that_waits() {
+        let waited = Probe::new(ProbeState::Pending);
+        waited.awaited_by(Awaiting::Here);
+        assert!(waited.confirmed(), "a restore here waits");
+        assert_eq!(ProbeState::Pending, waited.state());
+
+        let unwaited = Probe::new(ProbeState::Pending);
+        assert!(!unwaited.confirmed(), "nobody waits");
+        assert_eq!(ProbeState::Stays, unwaited.state());
+    }
+
+    /// A settled probe lets go of the checks and the broker it would have
+    /// asked through.
+    #[test]
+    fn a_settled_probe_lets_go_of_its_askers() {
+        use cabby_core::broker::{Config as BrokerConfig, Memory, SystemClock as BrokerClock};
+
+        let checks = Arc::new(ProbeChecks::new(Arc::new(LateClock(Mutex::new(Instant::now())))));
+        let broker: Arc<dyn Broker> = Arc::new(Memory::new(None, None, &BrokerConfig::new(), Arc::new(BrokerClock)));
+        let request = ProbeRequest {
+            sid: "s1".into(),
+            identifiers: "{}".into(),
+            run: "r1".into(),
+            from: "r2".into(),
+            attempt: 1,
+        };
         let probe = Probe::new(ProbeState::Pending);
-        assert!(!probe.confirmed(), "nobody waits");
-        probe.awaited_by(Awaiting::Here);
-        assert!(probe.confirmed(), "a restore here waits");
+        probe.awaited_by(Awaiting::Remote(request, checks.clone(), broker.clone()));
+        assert_eq!((2, 2), (Arc::strong_count(&checks), Arc::strong_count(&broker)));
+        assert!(probe.settle(ProbeState::Stays));
+        assert_eq!((1, 1), (Arc::strong_count(&checks), Arc::strong_count(&broker)));
     }
 
     #[test]
