@@ -236,8 +236,11 @@ fn redis_image() -> String {
 
 /// A container of the pinned Redis image that runs `start.sh` from a
 /// certificate directory (copied to `/t`), with each port published on the
-/// same port of the host. It is removed with its volumes when the value is
-/// dropped.
+/// same port of the host, on both loopback addresses: `localhost` names both,
+/// and a client tries every address of a name at once and reports the error
+/// of the attempt that fails last, so an address that refuses connections
+/// would decide which error a scenario sees. It is removed with its volumes
+/// when the value is dropped.
 struct Container {
     name: String,
 }
@@ -251,8 +254,10 @@ impl Container {
         let container = Container { name: format!("cabby-tls-redis-{}", unique(tag)) };
         let mut args = vec!["create".to_owned(), "--name".to_owned(), container.name.clone()];
         for port in ports {
-            args.push("-p".to_owned());
-            args.push(format!("127.0.0.1:{0}:{0}", port.get()));
+            for host in ["127.0.0.1", "[::1]"] {
+                args.push("-p".to_owned());
+                args.push(format!("{host}:{0}:{0}", port.get()));
+            }
         }
         args.extend(["--entrypoint".to_owned(), "sh".to_owned(), redis_image(), "/t/start.sh".to_owned()]);
         docker(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
