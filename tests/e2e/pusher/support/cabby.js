@@ -57,25 +57,37 @@ export class Cabby {
   }
 
   /**
-   * Starts the process and waits until its health endpoint answers. Another
-   * server on the port would answer too, so the process must still be running.
+   * Starts the process and waits until its health endpoint answers; on
+   * failure, stops the process before throwing.
    */
   async start() {
     const child = spawn(BINARY, this.args, { stdio: ['ignore', 'inherit', 'inherit'] });
     this.#process = child;
+    try {
+      await this.#healthy(child);
+    } catch (error) {
+      await this.stop();
+      throw error;
+    }
+  }
+
+  /**
+   * Polls the health endpoint, each request bounded by the startup time left.
+   * Another server on the port would answer too, so `child` must still be running.
+   */
+  async #healthy(child) {
     let spawnError;
     child.on('error', (error) => (spawnError = error));
-
     const deadline = Date.now() + START_TIMEOUT_MS;
-    while (Date.now() < deadline) {
+    for (let left = START_TIMEOUT_MS; left > 0; left = deadline - Date.now()) {
       if (spawnError || child.exitCode !== null || child.signalCode !== null) {
         const cause = spawnError?.message ?? `code ${child.exitCode}, signal ${child.signalCode}`;
         throw new Error(`cabby exited during startup (${cause})`);
       }
       try {
-        if ((await fetch(`${this.url}/health`)).ok) return;
+        if ((await fetch(`${this.url}/health`, { signal: AbortSignal.timeout(left) })).ok) return;
       } catch {
-        // Not listening yet.
+        // Not listening yet, or the request ran out of time.
       }
       await sleep(25);
     }
@@ -86,7 +98,8 @@ export class Cabby {
   async stop() {
     const child = this.#process;
     this.#process = null;
-    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    // No pid: the process never started.
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
     const exited = once(child, 'exit');
     child.kill('SIGTERM');
     const kill = setTimeout(() => child.kill('SIGKILL'), STOP_GRACE_MS);
