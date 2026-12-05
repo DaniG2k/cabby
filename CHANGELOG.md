@@ -17,7 +17,6 @@ Differences from the AnyCable Go server are listed by ID in
   after the sixth was 31.5-31.6 MiB with the cap and 44.4 MiB without, and freezes 4 to 6 added
   0.5-0.7 MiB instead of 2.9 MiB; under steady load total CPU and latency stayed within
   run-to-run range. The image does not set it.
-
 - Fault scenarios: `compat/scripts/faults.sh` runs `cabby-bench soak --fault-schedule` in bounded
   containers (a Redis freeze, a Postgres sever, a Sentinel failover, the RPC application down or
   answering 500s, clients that stop reading), with the limits that `cargo xtask stress limits`
