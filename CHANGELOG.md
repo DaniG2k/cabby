@@ -12,6 +12,10 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Added
 
+- [`docs/pusher.md`](docs/pusher.md) describes Pusher clients: a bad subscription signature gives
+  `pusher:error` 4009 on the connection, which stays open; a client event that is not delivered
+  gets no reply; unsubscribing leaves a presence channel at once, disconnecting after
+  `--presence_ttl`.
 - The configuration guide and the Kamal guide describe `MALLOC_ARENA_MAX=4` for glibc builds (the
   image and the `linux-gnu` archives) that see backend outages: across six Redis freezes, RSS
   after the sixth was 31.5-31.6 MiB with the cap and 44.4 MiB without, and freezes 4 to 6 added
@@ -32,6 +36,10 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Changed
 
+- A Pusher presence subscription whose `channel_data` has a number as `user_id` (as Laravel signs
+  `$user->id`) now succeeds: the member's id is the number's text, so `10` and `"10"` are one
+  member across sockets (D-198). Before, the subscription failed and the client got no answer.
+  The signature is still checked on `channel_data` exactly as sent.
 - **Breaking:** A server listening on `0.0.0.0` (`--host=0.0.0.0`, the Docker image's default,
   the `fly` and `heroku` presets, or `--metrics_host=0.0.0.0`) now accepts IPv6 connections too:
   it listens on one socket for IPv4 and IPv6. Existing deployments on `0.0.0.0` become reachable

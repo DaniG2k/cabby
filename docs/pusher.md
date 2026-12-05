@@ -1,0 +1,49 @@
+# Pusher clients
+
+With `--pusher_app_id`, `--pusher_app_key` and a secret (`--pusher_secret`, or `--secret`), Cabby
+serves Pusher clients (pusher-js, Laravel Echo) at `/app/<app_key>` and the Pusher REST API at
+`/apps/<app_id>/...` (or on `--pusher_api_port`). Public channel names:
+[Pusher public channels](configuration.md#pusher-public-channels). Presence and the broker:
+[Presence and the broker](configuration.md#presence-and-the-broker).
+
+## Private and presence subscriptions
+
+A `private-` or `presence-` subscription carries the application's signature (`auth`) of
+`<socket_id>:<channel>`, and for a presence channel `<socket_id>:<channel>:<channel_data>`, with
+`channel_data` exactly as the client sends it: the same member written with other spacing, or with
+`"10"` for `10`, needs its own signature.
+
+A subscription with a missing or bad signature is answered on the connection with
+
+```json
+{"event":"pusher:error","data":{"message":"rejected","code":4009}}
+```
+
+The socket stays open and keeps its other subscriptions; the channel is not subscribed. pusher-js
+reports this frame as an `error` of the connection (`pusher.connection.bind('error', ...)`), not
+as the channel's `pusher:subscription_error`, so Laravel Echo's `.error()` callback does not run
+for it. `pusher:subscription_error` comes from the client when the application's authorization
+endpoint refuses the subscription (a 403, for example), before anything reaches Cabby.
+
+## Presence user ids
+
+`user_id` in `channel_data` is a string or a JSON number. A number is the user whose id is the
+number's text: `10` and `"10"` are one member, whichever sockets join with which, and the member
+list, `member_added` and `member_removed` carry `"10"`. The text keeps the number's digits as
+written, trailing zeros included (`1.50` is `"1.50"`, another member than `1.5`), and writes an
+exponent as `e` followed by its sign (`1E3` and `1e+3` are both `"1e+3"`). Another type (`true`, an
+array, an object) fails the subscription, and the client is sent nothing.
+
+## Client events
+
+A `client-*` event on a `private-` or `presence-` channel the socket is subscribed to reaches the
+channel's other subscribers, never the sender. Client events are always on for these channels.
+A client event on a public channel, or on a channel the socket is not subscribed to, is dropped,
+and the sender gets no reply.
+
+## Leaving a presence channel
+
+A socket that unsubscribes leaves at once: when it was the user's last socket on the channel, the
+other subscribers get `member_removed`. A socket that disconnects stays a member until its
+presence expires, `--presence_ttl` seconds (default 15) after its last keepalive; then the others
+get `member_removed`.

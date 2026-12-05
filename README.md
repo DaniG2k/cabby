@@ -84,7 +84,8 @@ and [building from source](docs/development.md#build-from-source).
 - **Several nodes:** Redis, PostgreSQL or NATS pub/sub
 - **Security and operations:** JWT, signed streams, presence, Prometheus metrics
 
-Configuration: [`docs/configuration.md`](docs/configuration.md). Compatibility and migrating from
+Configuration: [`docs/configuration.md`](docs/configuration.md). Pusher clients:
+[`docs/pusher.md`](docs/pusher.md). Compatibility and migrating from
 AnyCable: [`docs/compatibility.md`](docs/compatibility.md). Building and testing:
 [`docs/development.md`](docs/development.md). Third-party licenses:
 [`docs/third-party.md`](docs/third-party.md).
