@@ -130,7 +130,13 @@ Differences from the AnyCable Go server are listed by ID in
   channel prefix) worked before and is now refused: subscriptions to it are rejected, as its
   channel carries remote commands. A stream named like the legacy Redis broadcaster's channel
   (`--redis_channel`, whether or not that broadcaster is enabled) is refused too, so a broadcast
-  published to that channel no longer reaches its stream's subscribers twice (D-194).
+  published to that channel no longer reaches its stream's subscribers twice (D-194). The Redis
+  broker on the same Redis stores broadcasts to such a stream and publishes nothing from its
+  broadcast script.
+- Redis and NATS pub/sub: a refused stream that an action's reply starts is left out, and the
+  channel keeps its other streams. A cached session holding a refused stream (written by an
+  earlier version) is not restored: its client connects afresh and subscribes again (D-178,
+  D-194).
 
 ## [0.6.2] - 2026-12-03
 

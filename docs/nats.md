@@ -78,10 +78,10 @@ default, whether or not that broadcaster is enabled): a subscription to such a s
 (`reject_subscription`; Pusher, SSE and Durable Streams clients get their usual rejection), logged
 at debug level as `subscription rejected` with the reason, and broadcasts to it are not published
 (deviation D-178). The application has run `subscribed` for such a subscription and gets no
-`unsubscribed` for it. A stream that an action starts later, and a restored session's cached
-streams, are not checked this way: such a stream is not subscribed to (`ERR failed to subscribe`),
-and the client stays subscribed to the channel. Inside a token, `*` and `>` are
-ordinary characters (`a*`, `b>`). The internal channel stays subscribed whatever streams clients
+`unsubscribed` for it. A stream that an action's reply starts is left out (`ERR failed to
+subscribe`), and the channel keeps its other streams. A cached session holding such a stream,
+written by an earlier server, is not restored: its client connects afresh and subscribes again.
+Inside a token, `*` and `>` are ordinary characters (`a*`, `b>`). The internal channel stays subscribed whatever streams clients
 use (deviation D-177). A publication NATS refuses (larger than the server's
 `max_payload`, 1 MB by default) is logged, `ERR failed to publish message` with the error.
 

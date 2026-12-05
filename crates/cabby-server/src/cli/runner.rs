@@ -87,8 +87,9 @@ type BrokerPair = (Arc<dyn Broker>, Arc<dyn core_broker::Broker>);
 struct RunnerSubscriber {
     runner: Arc<dyn Subscriber>,
     broadcaster: Arc<dyn core_broker::Broadcaster>,
-    /// The default Redis pub/sub subscriber, on these Redis settings.
-    redis: Option<crate::redis::RedisConfig>,
+    /// The default Redis pub/sub subscriber, on these Redis settings, and
+    /// that subscriber.
+    redis: Option<(crate::redis::RedisConfig, Arc<dyn core_pubsub::Subscriber>)>,
 }
 
 /// Assembles and runs a server node (upstream `cli.Runner`).
@@ -719,8 +720,8 @@ impl Runner {
                     ),
                     other => return Err(illegal_argument(&format!("Unsupported subscriber adapter: {other}"))),
                 };
-                let redis =
-                    (c.pubsub_adapter == "redis").then(|| crate::redis::or_defaults(c.redis_pubsub.redis.as_ref()));
+                let redis = (c.pubsub_adapter == "redis")
+                    .then(|| (crate::redis::or_defaults(c.redis_pubsub.redis.as_ref()), inner.clone()));
                 let core = Arc::new(CoreSubscriber { inner, events: self.events.clone() });
                 Ok(RunnerSubscriber { runner: core.clone(), broadcaster: Arc::new(SubscriberBroadcaster(core)), redis })
             }
@@ -772,12 +773,14 @@ impl Runner {
                             Some(self.metrics.clone() as Arc<dyn Instrumenter>),
                         )
                         .map_err(|e| CliError(e.message))?;
-                        // Redis pub/sub on the same Redis: the broadcast script publishes (D-144).
-                        let same_redis = subscriber.redis.as_ref() == Some(&c.redis);
-                        Arc::new(if same_redis {
-                            broker.publishing().channel_prefix(&c.redis_pubsub.channel_prefix)
-                        } else {
-                            broker
+                        // Redis pub/sub on the same Redis: the broadcast script
+                        // publishes (D-144), what pub/sub carries only (D-194).
+                        Arc::new(match &subscriber.redis {
+                            Some((redis, pubsub)) if *redis == c.redis => broker
+                                .publishing()
+                                .channel_prefix(&c.redis_pubsub.channel_prefix)
+                                .refused_by(pubsub.clone()),
+                            _ => broker,
                         })
                     }
                     // Cabby only (D-071).

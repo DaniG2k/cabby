@@ -310,6 +310,46 @@ fn a_publishing_redis_broker_publishes_under_the_channel_prefix() {
     assert_eq!(vec![b"marker".to_vec()], published(&mut bare, 1), "nothing on the bare channel");
 }
 
+/// A Redis pub/sub handler that drops what it is given.
+struct Dropping;
+
+impl cabby_core::pubsub::Handler for Dropping {
+    fn broadcast(&self, _: &StreamMessage) {}
+    fn execute_remote_command(&self, _: &RemoteCommandMessage) {}
+}
+
+/// regression-for: pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast
+/// note: Deviation D-194: a publishing Redis broker given Redis pub/sub's subscriber stores a broadcast to a stream named like pub/sub's internal channel or the legacy Redis broadcaster's channel and publishes nothing there from its script (a marker published there afterwards is the first message there); an ordinary stream's message is published exactly once. not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d194_a_publishing_redis_broker_publishes_nothing_on_pubsub_channels() {
+    rb::rust_only();
+    let scope = services::redis().scope("refusedpub");
+    let (internal, broadcaster, chat) = (scope.name("internal"), scope.name("bcast"), scope.name("chat"));
+    let mut redis = cabby_server::redis::RedisConfig::new();
+    redis.url = scope.url();
+    let config =
+        cabby_server::pubsub::RedisConfig { channel: internal.clone(), redis: Some(redis), ..Default::default() };
+    let pubsub = cabby_server::pubsub::RedisSubscriber::new(Arc::new(Dropping), &config)
+        .expect("subscriber")
+        .with_broadcast_channel(&broadcaster);
+    let mut watched: Vec<RespConn> =
+        [&internal, &broadcaster, &chat].iter().map(|c| scope.subscriber(c).expect("subscriber")).collect();
+    let broker = rb::new_broker(&scope, &Config::new(), None).publishing().refused_by(Arc::new(pubsub));
+    broker.start().expect("start");
+
+    for stream in [&internal, &broadcaster, &chat] {
+        broker.handle_broadcast(&msg(stream, 0, 0)).expect("broadcast");
+    }
+    for (conn, channel) in watched.iter_mut().zip([&internal, &broadcaster]) {
+        scope.publish(channel, "marker").expect("PUBLISH");
+        assert_eq!(vec![b"marker".to_vec()], published(conn, 1), "nothing from the script on {channel}");
+    }
+    let chat_conn = &mut watched[2];
+    assert_eq!(vec![1], published_offsets(&published(chat_conn, 1), &chat));
+    scope.publish(&chat, "marker").expect("PUBLISH");
+    assert_eq!(vec![b"marker".to_vec()], published(chat_conn, 1), "one publication on {chat}");
+}
+
 /// regression-for: broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch
 /// note: With a channel prefix, the documented ACL (`ACL_COMMANDS`, keys under the key prefix, `acl_channels(<channel prefix>)`: the channels under the prefix) lets a publishing broker store and publish; a user limited to the stream's bare channel can't, and the broadcast is not stored (Redis 7 and later check the permission before the script writes). not_observable on Go: AnyCable rejects --broker=redis.
 #[test]

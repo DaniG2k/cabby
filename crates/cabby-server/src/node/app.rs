@@ -118,6 +118,9 @@ enum Unrestored {
     Revoked,
     /// It is still connected.
     Connected,
+    /// It holds a stream the pub/sub no longer carries (D-178, D-194): an
+    /// entry an earlier server wrote.
+    RefusedStream(String, &'static str),
     /// Its entry was written again on every attempt to take it.
     KeptChanging,
 }
@@ -139,6 +142,10 @@ impl Unrestored {
             }
             Unrestored::Connected => {
                 log_debug!(s.logger(), "session not restored: still connected", "old_sid" => prev_sid);
+            }
+            Unrestored::RefusedStream(stream, reason) => {
+                log_debug!(s.logger(), "session not restored: a stream is refused", "old_sid" => prev_sid,
+                    "stream" => stream.as_str(), "error" => *reason);
             }
             Unrestored::KeptChanging => {
                 log_debug!(s.logger(), "session not restored: its cache entry kept changing", "old_sid" => prev_sid);
@@ -1134,6 +1141,12 @@ impl Node {
         if entry.live.as_deref().is_some_and(|run| run == self.instance || broker.shares_history()) {
             return Err(Unrestored::Connected);
         }
+        // The client subscribes again, and is told of the refusal.
+        if let Some((stream, reason)) =
+            entry.streams().find_map(|stream| self.stream_refusal(stream).map(|reason| (stream, reason)))
+        {
+            return Err(Unrestored::RefusedStream(stream.to_owned(), reason));
+        }
         Ok(entry)
     }
 
@@ -1422,12 +1435,11 @@ impl Node {
     /// confirmed on a stream that gets no broadcasts. What the application
     /// answered for the connection (its state, broadcasts) still applies.
     fn reject_refused_streams(&self, s: &Session, id: &str, res: CommandResult) -> CommandResult {
-        if res.status != Status::Success || res.streams.is_empty() {
+        if res.status != Status::Success {
             return res;
         }
-        let Some(subscriber) = self.subscriber.get() else { return res };
         let Some((stream, reason)) =
-            res.streams.iter().find_map(|stream| subscriber.stream_refusal(stream).map(|reason| (stream, reason)))
+            res.streams.iter().find_map(|stream| self.stream_refusal(stream).map(|reason| (stream, reason)))
         else {
             return res;
         };
@@ -1440,6 +1452,29 @@ impl Node {
             presence: None,
             ..res
         }
+    }
+
+    /// Why the pub/sub subscriber cannot carry `stream`, if it cannot (D-178,
+    /// D-194); only a subscriber that refuses streams is asked.
+    fn stream_refusal(&self, stream: &str) -> Option<&'static str> {
+        self.subscriber.get()?.stream_refusal(stream)
+    }
+
+    /// The streams of a successful reply that the pub/sub carries: a refused
+    /// one (an action's reply started it) is logged and left out, and the
+    /// channel keeps its other streams (D-178, D-194).
+    fn carried_streams<'a>(&self, s: &Session, streams: &'a [String]) -> std::borrow::Cow<'a, [String]> {
+        if streams.iter().all(|stream| self.stream_refusal(stream).is_none()) {
+            return streams.into();
+        }
+        let carried = streams.iter().filter(|stream| match self.stream_refusal(stream) {
+            Some(reason) => {
+                log_error!(s.logger(), "failed to subscribe", "stream" => stream.as_str(), "error" => reason);
+                false
+            }
+            None => true,
+        });
+        carried.cloned().collect::<Vec<_>>().into()
     }
 
     /// Reserves `$pusher` for the Pusher endpoint: once called (when
@@ -1987,7 +2022,8 @@ impl Node {
         // The application may list streams in a reply that is not a success (a
         // rejected subscription, a failed action): they are ignored, as in
         // AnyCable 1.6.22.
-        let streams: &[String] = if reply.status == Status::Success { &reply.streams } else { &[] };
+        let streams =
+            if reply.status == Status::Success { self.carried_streams(s, &reply.streams) } else { (&[][..]).into() };
 
         let closed = {
             let _reg = s.registration();
@@ -2010,7 +2046,7 @@ impl Node {
 
                 if !streams.is_empty() {
                     dirty = true;
-                    for stream in streams {
+                    for stream in streams.iter() {
                         self.start_channel_stream(s, broker.as_ref(), id, stream);
                     }
                 }
@@ -2020,7 +2056,7 @@ impl Node {
 
         // D-105: the transmissions (the confirmation) go once the streams' pub/sub subscriptions are active.
         if !closed {
-            super::activation::wait_for_streams(&self.activations, s, streams);
+            super::activation::wait_for_streams(&self.activations, s, &streams);
         }
 
         if !closed {

@@ -84,9 +84,11 @@ With Redis pub/sub, a subscription to a stream whose channel is the internal cha
 `redis` broadcast channel (whether or not that broadcaster is enabled) is rejected and logged at
 debug level, `subscription rejected`: every message there is a remote command, or a broadcast to
 any stream (deviation D-194). The application has run `subscribed` for such a subscription and
-gets no `unsubscribed` for it. A stream that an action starts later, and a restored session's
-cached streams, are not checked this way: such a stream is not subscribed to (`ERR failed to
-subscribe`), and the client stays subscribed to the channel.
+gets no `unsubscribed` for it. A stream that an action's reply starts is left out (`ERR failed to
+subscribe`), and the channel keeps its other streams. A cached session holding such a stream,
+written by an earlier server, is not restored: its client connects afresh and subscribes again.
+With the Redis broker on the same Redis, a broadcast to such a stream is stored, and its broadcast
+script publishes nothing.
 
 | Flag | Variable | `[redis_pubsub]` key | Default | Meaning |
 |---|---|---|---|---|

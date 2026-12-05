@@ -1678,6 +1678,9 @@ pub struct RedisBroker {
     publishing: bool,
     /// The prefix of the channels it publishes on ([`RedisBroker::channel_prefix`]).
     channels: ChannelPrefix,
+    /// The pub/sub whose refused streams the script does not publish
+    /// ([`RedisBroker::refused_by`]).
+    pubsub: Option<Arc<dyn cabby_core::pubsub::Subscriber>>,
     conf: Config,
     tracker: StreamsTracker,
     /// When the last rotation warning was logged (unix seconds, 0: never).
@@ -1744,6 +1747,7 @@ impl RedisBroker {
             broadcaster,
             publishing: false,
             channels: ChannelPrefix::default(),
+            pubsub: None,
             conf: config.clone(),
             tracker: StreamsTracker::new(),
             rotation_warned: AtomicU64::new(0),
@@ -1768,6 +1772,15 @@ impl RedisBroker {
     /// channel_prefix`; empty: the stream's name).
     pub fn channel_prefix(mut self, prefix: &str) -> Self {
         self.channels = ChannelPrefix::new(prefix);
+        self
+    }
+
+    /// Leaves the streams that `pubsub` refuses (D-178, D-194) to the
+    /// broadcaster, which refuses to publish them too, instead of publishing
+    /// them from the script: a stream named like one of pub/sub's own
+    /// channels gets nothing published there.
+    pub fn refused_by(mut self, pubsub: Arc<dyn cabby_core::pubsub::Subscriber>) -> Self {
+        self.pubsub = Some(pubsub);
         self
     }
 
@@ -1911,10 +1924,12 @@ impl Broker for RedisBroker {
         let keys = &self.inner.keys;
         let ttl = ttl_secs(self.conf.history_ttl);
         // The script publishes on the channel it is given. A stream whose
-        // channel name is empty (an empty stream without a channel prefix)
-        // goes to the broadcaster instead, as without publishing: an empty
-        // channel tells the script not to publish.
-        let channel = if self.publishing { self.channels.channel(&msg.stream) } else { "".into() };
+        // channel name is empty (an empty stream without a channel prefix),
+        // or that pub/sub refuses, goes to the broadcaster instead, as
+        // without publishing: an empty channel tells the script not to
+        // publish.
+        let refused = || self.pubsub.as_ref().is_some_and(|p| p.stream_refusal(&msg.stream).is_some());
+        let channel = if self.publishing && !refused() { self.channels.channel(&msg.stream) } else { "".into() };
         let publishing = !channel.is_empty();
         let head = if publishing { json_head(msg) } else { Vec::new() };
         let call = Call::Eval {

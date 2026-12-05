@@ -804,6 +804,25 @@ fn deviation_d084_a_refused_restore_falls_back_to_authentication() {
     assert!(again.session.subscriptions().channels().is_empty(), "nothing restored");
 }
 
+/// Pins D-194: an entry an earlier server wrote may hold a stream the pub/sub
+/// now refuses: it is not restored, and the client connects afresh (the
+/// application authenticates it) and subscribes again.
+#[test]
+fn deviation_d194_an_entry_holding_a_refused_stream_is_not_restored() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+    rig.drop_connection(&alice);
+    crate::pubsub::refuse_stream(&rig.node, "stream:chat");
+
+    let (again, first) = rig.connect("alice-2", Some("alice"), Some("alice-1"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-2"}"#, first);
+    assert_eq!(2, rig.app.authentications(), "the application authenticates the reconnection");
+    assert_eq!(ALICE, again.session.get_identifiers());
+    assert!(again.session.subscriptions().channels().is_empty(), "nothing restored");
+    assert_eq!(0, rig.broker.stream_refs("stream:chat"), "the refused stream is not subscribed to");
+    assert_eq!([0, 1], rig.restore_counters());
+}
+
 /// Deviation D-084: a session that was already offline when the remote
 /// disconnect arrived is not restored either.
 #[test]
