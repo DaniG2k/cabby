@@ -379,11 +379,14 @@ fn error_frame(message: &str, code: i64) -> SentFrame {
 }
 
 /// What a Pusher client gets for a subscription a per-connection limit
-/// refused (D-200): `pusher:subscription_error` on its channel, with status 429.
-pub(crate) fn refused_subscription_frame(identifier: &str, error: &str) -> SentFrame {
-    let channel = identifier_to_channel(identifier).unwrap_or_default();
+/// refused (D-200): `pusher:subscription_error` on its channel, with status
+/// 429. A subscription whose signature did not verify has no channel left
+/// ([`Executor`] clears it): none, it gets the rejection it gets with no
+/// limit (`pusher:error` 4009).
+pub(crate) fn refused_subscription_frame(identifier: &str, error: &str) -> Option<SentFrame> {
+    let channel = identifier_to_channel(identifier).ok().filter(|c| !c.is_empty())?;
     let data = PusherSubscriptionErrorData { kind: "LimitReached", error, status: SUBSCRIPTION_LIMIT_STATUS };
-    frame(SUBSCRIPTION_LIMIT_ERROR_TYPE, Some(gojson::to_string(&data)), &channel)
+    Some(frame(SUBSCRIPTION_LIMIT_ERROR_TYPE, Some(gojson::to_string(&data)), &channel))
 }
 
 /// What a Pusher client gets for a client event its rate limit refused
@@ -1085,9 +1088,6 @@ impl NodeExecutor for Executor {
     }
 
     fn handle_command(&self, session: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
-        // Sessions served by this executor may use `$pusher`, and get Pusher
-        // answers when a per-connection limit refuses a command.
-        session.mark_pusher();
         if msg.command == "subscribe" {
             let mut subscribe =
                 Message { command: msg.command.clone(), identifier: msg.identifier.clone(), ..Default::default() };
@@ -1182,6 +1182,9 @@ pub fn session_handler(
         node.authenticated(&session, &format!(r#"{{"sid":"{sid}"}}"#));
 
         session.mark_disconnectable(false);
+        // Pusher sessions may use `$pusher`, and get Pusher answers when a
+        // per-connection limit refuses a command.
+        session.mark_pusher();
 
         session.send(&Reply { kind: common::WELCOME_TYPE.to_owned(), sid, ..Default::default() });
 

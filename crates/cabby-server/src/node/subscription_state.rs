@@ -40,9 +40,11 @@ impl SubscriptionState {
         self.lock().remove(id);
     }
 
-    /// How many channels there are.
-    pub fn channel_count(&self) -> usize {
-        self.lock().len()
+    /// Whether a session of at most `max` channels may subscribe to `id`:
+    /// it has fewer, or has `id` already.
+    pub fn admits(&self, id: &str, max: usize) -> bool {
+        let channels = self.lock();
+        channels.len() < max || channels.contains_key(id)
     }
 
     /// Channel identifiers in unspecified order.

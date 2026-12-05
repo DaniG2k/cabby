@@ -1474,7 +1474,7 @@ fn limits_flags(c: &Config) -> Vec<Flag> {
             cabby_only(int_flag(
                 "client_command_rate",
                 a.client_command_rate,
-                "Commands a client connection may send per second: subscribe, unsubscribe, message, history, presence, join and leave (0 – without limit) (Cabby only)",
+                "Commands a client connection may send per second; unsubscribe and leave are never refused (0 – without limit) (Cabby only)",
                 |s, v| s.c.app.client_command_rate = v,
             )),
             cabby_only(int_flag(

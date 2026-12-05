@@ -44,14 +44,18 @@ Differences from the AnyCable Go server are listed by ID in
 
 - Per-connection limits, all off by default: `--max_subscriptions_per_session` caps the
   subscriptions a connection holds; `--client_command_rate` and `--client_command_burst` limit its
-  commands (subscribe, unsubscribe, perform, history, presence, join, leave), and `--whisper_rate`
-  and `--whisper_burst` its whispers and Pusher client events, with token buckets of one token per
-  operation. Each has a `CABBY_*` variable only and an `[app]` key. A refused subscription gets
-  `reject_subscription`, or `pusher:subscription_error` with status 429; an SSE request is answered
-  `429` only when all its subscriptions are refused, a Durable Streams read `429`. Other refused
-  commands get nothing and count in `failed_client_msg_total`; a refused Pusher client event gets
-  `pusher:error` 4301. `3 × burst` refusals within 10 s disconnect the client with `rate_limited`,
-  free to reconnect, counted in `disconnects_total{reason="rate_limited"}` (D-200,
+  commands (subscribe, perform, history, presence, join and unknown commands; unsubscribe and leave
+  take a token when there is one and are never refused), and `--whisper_rate` and
+  `--whisper_burst` its whispers and Pusher client events, with token buckets of one token per
+  operation. Each has a `CABBY_*` variable only and an `[app]` key. The limits apply to Action
+  Cable, Pusher and SSE connections, an SSE request being bounded on its own; Durable Streams reads
+  are not limited. A refused subscription gets `reject_subscription`, or
+  `pusher:subscription_error` with status 429; an SSE request goes on with its other
+  subscriptions. Other refused commands get nothing and count in `failed_client_msg_total`; a
+  refused Pusher client event gets `pusher:error` 4301. `3 × burst` refusals by one bucket within
+  10 s disconnect the client with `rate_limited`, free to reconnect, counted in
+  `disconnects_total{reason="rate_limited"}`. Settings that are no limit though they look set are
+  warned of at start-up (D-200,
   [`docs/configuration.md`](docs/configuration.md#per-connection-limits)).
 
 ### Changed

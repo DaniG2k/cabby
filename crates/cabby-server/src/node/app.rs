@@ -420,21 +420,6 @@ impl Refusal {
     }
 }
 
-impl From<Refusal> for NodeError {
-    fn from(why: Refusal) -> Self {
-        NodeError(why.text().to_owned())
-    }
-}
-
-/// What [`Node::try_subscribe`] came to.
-#[allow(clippy::large_enum_variant)] // returned once per subscribe and matched at once, as the result it wraps
-pub(crate) enum Subscribe {
-    /// The node ran the subscribe: what [`Node::subscribe`] returns.
-    Ran(Result<Option<CommandResult>, NodeError>),
-    /// A per-connection limit refused it, and the client was told.
-    Refused,
-}
-
 /// Who asks for a presence change on a subscription.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PresenceBy {
@@ -1825,20 +1810,20 @@ impl Node {
     /// per-connection limit refuses it: the client then gets a rejection, and
     /// the result is a failure.
     pub fn subscribe(&self, s: &Arc<Session>, msg: &Message) -> Result<Option<CommandResult>, NodeError> {
-        match self.try_subscribe(s, msg) {
-            Subscribe::Ran(res) => res,
-            Subscribe::Refused => {
-                Ok(Some(CommandResult { status: Status::Failure, disconnect_interest: -1, ..Default::default() }))
-            }
-        }
+        self.try_subscribe(s, msg).unwrap_or_else(|_| {
+            Ok(Some(CommandResult { status: Status::Failure, disconnect_interest: -1, ..Default::default() }))
+        })
     }
 
-    /// [`Node::subscribe`], telling a refusal of a per-connection limit apart.
-    pub(crate) fn try_subscribe(&self, s: &Arc<Session>, msg: &Message) -> Subscribe {
-        match self.admit_subscription(s, &msg.identifier) {
-            Ok(()) => Subscribe::Ran(self.run_subscribe(s, msg)),
-            Err(_) => Subscribe::Refused,
-        }
+    /// [`Node::subscribe`], telling a refusal of a per-connection limit (the
+    /// client was told) apart.
+    pub(crate) fn try_subscribe(
+        &self,
+        s: &Arc<Session>,
+        msg: &Message,
+    ) -> Result<Result<Option<CommandResult>, NodeError>, Refusal> {
+        self.admit_subscription(s, &msg.identifier)?;
+        Ok(self.subscribe_unlimited(s, msg))
     }
 
     /// Charges a subscribe its command token and holds it to the subscription
@@ -1847,18 +1832,15 @@ impl Node {
     /// `reject_subscription`, or `pusher:subscription_error` with status 429.
     fn admit_subscription(&self, s: &Arc<Session>, id: &str) -> Result<(), Refusal> {
         let admitted = self.charge(s, Bucket::Command).and_then(|()| match self.limits.max_subscriptions {
-            Some(max) if s.subscriptions().channel_count() >= max && !s.subscriptions().has_channel(id) => {
-                Err(Refusal::TooManySubscriptions)
-            }
+            Some(max) if !s.subscriptions().admits(id, max) => Err(Refusal::TooManySubscriptions),
             _ => Ok(()),
         });
         if let Err(why) = admitted {
             log_debug!(s.logger(), "subscription refused",
                 "identifier" => filtered_identifier(id).log_value(), "reason" => why.text());
-            if s.is_pusher() {
-                s.send_frame(crate::pusher::refused_subscription_frame(id, why.text()));
-            } else {
-                s.send_json_transmission(&rejection_message(id));
+            match s.is_pusher().then(|| crate::pusher::refused_subscription_frame(id, why.text())).flatten() {
+                Some(frame) => s.send_frame(frame),
+                None => s.send_json_transmission(&rejection_message(id)),
             }
         }
         admitted
@@ -1877,14 +1859,41 @@ impl Node {
             Charge::Refused => Err(Refusal::RateLimited),
             Charge::Overrun => {
                 log_debug!(s.logger(), "rate limits overrun, disconnecting");
-                s.note_disconnect_reason(DisconnectReason::RateLimited);
-                s.disconnect_with_message(&DisconnectMessage::new(RATE_LIMITED_REASON, true), RATE_LIMITED_REASON);
+                let reason = DisconnectReason::RateLimited.label();
+                s.disconnect_with_message(&DisconnectMessage::new(reason, true), reason);
                 Err(Refusal::RateLimited)
             }
         }
     }
 
-    fn run_subscribe(&self, s: &Arc<Session>, msg: &Message) -> Result<Option<CommandResult>, NodeError> {
+    /// Charges the session a token of `bucket` for `msg`: true, the command
+    /// dropped, when it is refused. A refusal is logged and counted in
+    /// `failed_client_msg_total`; the client gets nothing.
+    fn refuses(&self, s: &Arc<Session>, bucket: Bucket, msg: &Message) -> bool {
+        let Err(why) = self.charge(s, bucket) else {
+            return false;
+        };
+        log_debug!(s.logger(), "command refused", "command" => msg.command.as_str(),
+            "identifier" => filtered_identifier(&msg.identifier).log_value(), "reason" => why.text());
+        self.metrics.counter_increment(METRICS_FAILED_COMMAND_RECEIVED);
+        true
+    }
+
+    /// Takes a token of `bucket` from the session if it has one, refusing
+    /// nothing: for the commands that give something up.
+    fn take_token(&self, s: &Session, bucket: Bucket) {
+        if let Some(rate) = self.limits.rate(bucket) {
+            s.limits().take(bucket, rate, self.clock.now());
+        }
+    }
+
+    /// [`Node::subscribe`] with no per-connection limit: for Durable Streams
+    /// reads, one subscription a request.
+    pub(crate) fn subscribe_unlimited(
+        &self,
+        s: &Arc<Session>,
+        msg: &Message,
+    ) -> Result<Option<CommandResult>, NodeError> {
         let id = &msg.identifier;
         if s.subscriptions().has_channel(id) {
             return Err(NodeError(format!("already subscribed to {}", filtered(id))));
@@ -2042,7 +2051,7 @@ impl Node {
     }
 
     pub fn unsubscribe(&self, s: &Arc<Session>, msg: &Message) -> Result<Option<CommandResult>, NodeError> {
-        self.charge(s, Bucket::Command)?;
+        self.take_token(s, Bucket::Command);
         let id = &msg.identifier;
         if !s.subscriptions().has_channel(id) {
             return Err(NodeError(format!("unknown subscription: {}", filtered(id))));
@@ -2117,7 +2126,9 @@ impl Node {
     }
 
     pub fn perform(&self, s: &Arc<Session>, msg: &Message) -> Result<Option<CommandResult>, NodeError> {
-        self.charge(s, Bucket::Command)?;
+        if self.refuses(s, Bucket::Command, msg) {
+            return Ok(None);
+        }
         let id = &msg.identifier;
         check_subscribed(s, id)?;
 
@@ -2161,7 +2172,9 @@ impl Node {
     /// Sends the requested backlog followed by `confirm_history`, or
     /// `reject_history` on broker errors (upstream `History`).
     pub fn history(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
-        self.charge(s, Bucket::Command)?;
+        if self.refuses(s, Bucket::Command, msg) {
+            return Ok(());
+        }
         self.send_history(s, msg)
     }
 
@@ -2252,11 +2265,11 @@ impl Node {
     /// channel); with `whisper_compat_0_5`, it travels as the marked message,
     /// which Cabby 0.5 servers deliver to every subscriber of the stream.
     pub fn whisper(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
-        if let Err(why) = self.charge(s, Bucket::Whisper) {
+        if self.refuses(s, Bucket::Whisper, msg) {
             if s.is_pusher() {
-                s.send_frame(crate::pusher::refused_client_event_frame(why.text()));
+                s.send_frame(crate::pusher::refused_client_event_frame(Refusal::RateLimited.text()));
             }
-            return Err(why.into());
+            return Ok(());
         }
         check_subscribed(s, &msg.identifier)?;
         let stream = s.channel_state_field(&msg.identifier, WHISPER_STREAM_STATE);
@@ -2288,7 +2301,9 @@ impl Node {
     }
 
     pub fn presence(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
-        self.charge(s, Bucket::Command)?;
+        if self.refuses(s, Bucket::Command, msg) {
+            return Ok(());
+        }
         let id = &msg.identifier;
         check_subscribed(s, id)?;
 
@@ -2316,13 +2331,15 @@ impl Node {
     }
 
     pub fn presence_join(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
-        self.charge(s, Bucket::Command)?;
+        if self.refuses(s, Bucket::Command, msg) {
+            return Ok(());
+        }
         check_subscribed(s, &msg.identifier)?;
         self.handle_presence_reply(s, &msg.identifier, PRESENCE_JOIN_TYPE, msg.presence.as_ref(), PresenceBy::Client)
     }
 
     pub fn presence_leave(&self, s: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
-        self.charge(s, Bucket::Command)?;
+        self.take_token(s, Bucket::Command);
         check_subscribed(s, &msg.identifier)?;
         self.handle_presence_reply(s, &msg.identifier, PRESENCE_LEAVE_TYPE, msg.presence.as_ref(), PresenceBy::Client)
     }
@@ -2847,6 +2864,7 @@ impl Executor for Node {
             "join" => self.presence_join(session, msg),
             "leave" => self.presence_leave(session, msg),
             "whisper" => self.whisper(session, msg),
+            _ if self.refuses(session, Bucket::Command, msg) => Ok(()),
             other => Err(NodeError(format!("unknown command: {other}"))),
         };
 

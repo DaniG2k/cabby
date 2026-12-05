@@ -748,19 +748,23 @@ fn rig() -> Rig {
 
 /// A node on `broker`, which other nodes may share.
 fn rig_on(broker: Arc<RecordingBroker>) -> Rig {
+    rig_with(broker, Vec::new())
+}
+
+/// [`rig_on`], with more node options.
+fn rig_with(broker: Arc<RecordingBroker>, opts: Vec<NodeOption>) -> Rig {
     let clock = ManualClock::new();
     let app = Arc::new(App::default());
     // No pings: the clients' frames are the node's replies only.
     let config = Config { ping_interval: 0, ..Config::new() };
     let metrics = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
-    let node = Node::new(
-        config,
-        vec![
-            NodeOption::Controller(app.clone()),
-            NodeOption::Clock(clock.clone() as Arc<dyn Clock>),
-            NodeOption::Instrumenter(metrics.clone()),
-        ],
-    );
+    let mut node_opts = vec![
+        NodeOption::Controller(app.clone()),
+        NodeOption::Clock(clock.clone() as Arc<dyn Clock>),
+        NodeOption::Instrumenter(metrics.clone()),
+    ];
+    node_opts.extend(opts);
+    let node = Node::new(config, node_opts);
     node.set_broker(broker.clone());
     lock(&broker.nodes).push(Arc::downgrade(&node));
     node.set_sessions_ttl(SESSIONS_TTL);
@@ -967,6 +971,30 @@ fn alice_subscribed_over(rig: &Rig, sid: &str, answers_pings: bool) -> Client {
     alice.next();
     rig.subscribe(&alice, "chat");
     alice
+}
+
+/// Pins D-200: the subscriptions a restored session gets back cost no
+/// token, and count toward its subscription cap.
+#[test]
+fn deviation_d200_restored_subscriptions_are_not_charged() {
+    let limits = Limits {
+        max_subscriptions: Some(1),
+        commands: Some(Rate { interval: Duration::from_secs(3600), burst: 1 }),
+        whispers: None,
+    };
+    let rig = rig_with(RecordingBroker::new(), vec![NodeOption::Limits(limits)]);
+    let alice = alice_subscribed(&rig, "alice-1");
+    rig.drop_connection(&alice);
+
+    let (restored, first) = rig.connect("alice-2", None, Some("alice-1"));
+    assert!(is_restored(&first), "{first}");
+    assert!(!restored.session.has_limits(), "nothing charged");
+    // The token is there; the cap is not.
+    let msg = Message { command: "subscribe".into(), identifier: "news".into(), ..Default::default() };
+    let res = rig.node.subscribe(&restored.session, &msg).expect("subscribe").expect("a result");
+    assert_eq!(Status::Failure, res.status);
+    assert_eq!(r#"{"type":"reject_subscription","identifier":"news"}"#, restored.next());
+    assert_eq!(vec!["chat".to_owned()], restored.session.subscriptions().channels());
 }
 
 /// Pins D-145: a restored session counts as restored; a restore asked for

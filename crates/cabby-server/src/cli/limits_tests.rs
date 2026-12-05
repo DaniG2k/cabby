@@ -1,12 +1,12 @@
 //! D-200: per-connection limits on every client endpoint, mounted as the
 //! runner mounts them (Action Cable over WebSocket, Pusher, SSE, Durable
 //! Streams) on one node, server and memory broker. The tests read the
-//! charges made to each session's token buckets.
+//! tokens taken from each session's token buckets.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use cabby_core::broker::{self as core_broker, Broker};
 use cabby_core::common::{Status, StreamMessage};
@@ -20,8 +20,8 @@ use crate::config::Config;
 use crate::metrics::Metrics;
 use crate::node::test_support::{Auth, assert_counted, wait_until};
 use crate::node::{
-    self, Bucket, DisconnectReason, LegacySubscriber, Limits, METRICS_FAILED_COMMAND_RECEIVED, Node, NodeOption, Rate,
-    Session,
+    self, Bucket, Clock, DisconnectReason, LegacySubscriber, Limits, METRICS_FAILED_COMMAND_RECEIVED, Node, NodeOption,
+    Rate, Session, SystemClock, Ticker, Timer,
 };
 use crate::server::HttpServer;
 use crate::server::tests::support::{connect, start};
@@ -39,12 +39,38 @@ fn stream(name: &str) -> String {
     json!({"channel": "$pubsub", "stream_name": name}).to_string()
 }
 
+/// The system clock, its `now` moved on by [`SkewedClock::advance`]: time
+/// for the token buckets passes at once, timers keep real time.
+#[derive(Default)]
+struct SkewedClock {
+    skew: Mutex<Duration>,
+}
+
+impl SkewedClock {
+    fn advance(&self, by: Duration) {
+        *self.skew.lock().unwrap_or_else(PoisonError::into_inner) += by;
+    }
+}
+
+impl Clock for SkewedClock {
+    fn now(&self) -> Instant {
+        Instant::now() + *self.skew.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn after(&self, delay: Duration, f: Box<dyn FnOnce() + Send>) -> Box<dyn Timer> {
+        SystemClock.after(delay, f)
+    }
+    fn ticker(&self, period: Duration) -> Arc<dyn Ticker> {
+        SystemClock.ticker(period)
+    }
+}
+
 /// A node with `limits` behind every client endpoint: `/cable` (Action
 /// Cable), the Pusher path, `/events` (SSE) and `/ds/*` (Durable Streams).
 /// Connections are authenticated; public streams and Pusher channels can be
 /// subscribed to.
 struct Served {
     node: Arc<Node>,
+    limits: Limits,
     metrics: Arc<Metrics>,
     addr: SocketAddr,
     server: Arc<HttpServer>,
@@ -58,9 +84,15 @@ impl Drop for Served {
 
 impl Served {
     fn new(limits: Limits) -> Self {
+        Self::with_clock(limits, Arc::new(SystemClock))
+    }
+
+    fn with_clock(limits: Limits, clock: Arc<dyn Clock>) -> Self {
         let metrics = Arc::new(Metrics::new(Vec::new(), 0));
         let config = node::Config { disconnect_mode: node::DISCONNECT_MODE_NEVER.into(), ..node::Config::new() };
-        let node = Node::new(config, vec![NodeOption::Instrumenter(metrics.clone()), NodeOption::Limits(limits)]);
+        let opts =
+            vec![NodeOption::Instrumenter(metrics.clone()), NodeOption::Limits(limits), NodeOption::Clock(clock)];
+        let node = Node::new(config, opts);
         let memory = Arc::new(core_broker::Memory::new(
             Some(Arc::new(LegacySubscriber::new(node.clone()))),
             Some(node.clone()),
@@ -106,7 +138,7 @@ impl Served {
             ds::handler(node.clone(), broker, Some(streams), None, shutdown, None, &ds_conf).unwrap(),
         );
         let addr = start(&server);
-        Self { node, metrics, addr, server }
+        Self { node, limits, metrics, addr, server }
     }
 
     /// The one session connected, once it is.
@@ -123,11 +155,12 @@ impl Served {
     fn failed_commands(&self) -> u64 {
         self.metrics.counter(METRICS_FAILED_COMMAND_RECEIVED).map_or(0, |c| c.value())
     }
-}
 
-/// The charges made to a session's command and whisper buckets.
-fn charged(s: &Session) -> (u32, u32) {
-    (s.limits().charged(Bucket::Command), s.limits().charged(Bucket::Whisper))
+    /// The tokens taken from a session's command and whisper buckets.
+    fn taken(&self, s: &Session) -> (u32, u32) {
+        let taken = |bucket| self.limits.rate(bucket).map_or(0, |r| s.limits().taken(bucket, r, Instant::now()));
+        (taken(Bucket::Command), taken(Bucket::Whisper))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -269,10 +302,11 @@ fn subscribe(id: &str) -> Value {
 
 /// Pins D-200: every client operation costs its bucket exactly one token,
 /// on every transport: a subscribe (each one of an SSE batch, and with a
-/// history request in it), unsubscribe, perform, history, presence, join
-/// and leave a command token, a whisper or Pusher client event a whisper
-/// token. Pings and pongs (each exchange ends with a ping), `pusher:ping`
-/// and `pusher:signin` cost nothing.
+/// history request in it), unsubscribe, perform, history, presence, join,
+/// leave and an unknown command a command token, a whisper or Pusher client
+/// event a whisper token. Pings and pongs (each exchange ends with a ping),
+/// `pusher:ping` and `pusher:signin` cost nothing; Durable Streams reads
+/// are not limited.
 #[test]
 fn deviation_d200_each_operation_costs_one_token() {
     let limits = Limits { max_subscriptions: None, commands: burst(1000), whispers: burst(1000) };
@@ -292,6 +326,7 @@ fn deviation_d200_each_operation_costs_one_token() {
         ("leave", Some(json!({"command": "leave", "identifier": s})), (1, 0)),
         ("whisper", Some(json!({"command": "whisper", "identifier": s, "data": {"typing": true}})), (0, 1)),
         ("unsubscribe", Some(json!({"command": "unsubscribe", "identifier": s})), (1, 0)),
+        ("unknown", Some(json!({"command": "shout", "identifier": t})), (1, 0)),
         ("pong", Some(json!({"command": "pong"})), (0, 0)),
         ("ping", None, (0, 0)),
     ];
@@ -307,19 +342,19 @@ fn deviation_d200_each_operation_costs_one_token() {
         let mut client = Client::connect(&served, protocol);
         let session = served.session();
         for (name, op, tokens) in ops {
-            let before = charged(&session);
+            let before = served.taken(&session);
             client.exchange(op.as_ref());
-            let after = charged(&session);
+            let after = served.taken(&session);
             assert_eq!(tokens, (after.0 - before.0, after.1 - before.1), "{protocol:?} {name}");
         }
         if protocol == Protocol::Pusher {
             // An event the server does not take: the session reads no command
             // after it (D-074), so the client goes, and nothing was charged.
-            let before = charged(&session);
+            let before = served.taken(&session);
             client.send(&json!({"event": "pusher:signin", "data": {"auth": "a", "user_data": "{}"}}));
             drop(client);
             served.no_sessions();
-            assert_eq!(before, charged(&session), "pusher:signin");
+            assert_eq!(before, served.taken(&session), "pusher:signin");
         }
     }
 
@@ -332,12 +367,12 @@ fn deviation_d200_each_operation_costs_one_token() {
     ] {
         let (status, r) = open(served.addr, method, target, &body);
         assert_eq!(200, status, "SSE {name}");
-        assert_eq!((tokens, 0), charged(&served.session()), "SSE {name}");
+        assert_eq!((tokens, 0), served.taken(&served.session()), "SSE {name}");
         drop(r);
         served.no_sessions();
     }
 
-    // Durable Streams: a live read subscribes once.
+    // Durable Streams: a live read is not limited, and makes no bucket.
     let served = Served::new(limits);
     for target in DS_LIVE_READS {
         let mut r = send(served.addr, "GET", target, "");
@@ -345,7 +380,7 @@ fn deviation_d200_each_operation_costs_one_token() {
         status(&mut r);
         drop(r);
         served.no_sessions();
-        assert_eq!((1, 0), charged(&session), "{target}");
+        assert!(!session.has_limits(), "{target}");
     }
 }
 
@@ -369,9 +404,8 @@ fn deviation_d200_no_limits_no_buckets() {
 /// Pins D-200: a session holds at most `max_subscriptions_per_session`
 /// subscriptions, on every transport. One over the cap gets
 /// `reject_subscription` (Action Cable, SSE) or `pusher:subscription_error`
-/// with status 429; an SSE request goes on with its other subscriptions, and
-/// fails with 429 only when all are refused; a Durable Streams read over the
-/// cap is answered 429.
+/// with status 429; an SSE request goes on with its other subscriptions.
+/// Durable Streams reads are not limited.
 #[test]
 fn deviation_d200_the_subscription_cap_on_every_transport() {
     let cap = |max| Limits { max_subscriptions: Some(max), ..Limits::default() };
@@ -400,23 +434,15 @@ fn deviation_d200_the_subscription_cap_on_every_transport() {
     assert_eq!(200, status);
     read_until(&mut r, "event: confirm_subscription");
     read_until(&mut r, "event: reject_subscription");
-    assert_eq!(1, served.session().subscriptions().channel_count());
+    assert_eq!(1, served.session().subscriptions().channels().len());
     drop(r);
     served.no_sessions();
 
-    // A long-poll that gets nothing ends with 204.
-    for (target, ok) in DS_LIVE_READS.into_iter().zip([200, 204]) {
-        assert_eq!(ok, open(served.addr, "GET", target, "").0, "{target}: one subscription is within the cap");
-    }
-
+    // Not even a cap of none (which no setting makes) limits a Durable
+    // Streams read. A long-poll that gets nothing ends with 204.
     let served = Served::new(cap(0));
-    for (method, target, body) in [
-        ("GET", "/events?stream=s", String::new()),
-        ("POST", "/events", sse_batch(&[subscribe(&s), subscribe(&t)])),
-        ("GET", DS_LIVE_READS[0], String::new()),
-        ("GET", DS_LIVE_READS[1], String::new()),
-    ] {
-        assert_eq!(429, open(served.addr, method, target, &body).0, "{method} {target}");
+    for (target, ok) in DS_LIVE_READS.into_iter().zip([200, 204]) {
+        assert_eq!(ok, open(served.addr, "GET", target, "").0, "{target}");
     }
     assert_counted(&served.metrics, None);
 }
@@ -431,8 +457,8 @@ fn assert_subscription_error(frame: &Value, channel: &str, error: &str) {
 /// Pins D-200: an Action Cable client out of command tokens gets
 /// `reject_subscription` for a subscribe, and nothing for its other commands,
 /// which count as failed; one out of whisper tokens gets nothing either. Its
-/// `3 × burst`-th refusal within 10 s disconnects it with `rate_limited`, free
-/// to reconnect, counted once in `disconnects_total`.
+/// `3 × burst`-th refusal by one bucket within 10 s disconnects it with
+/// `rate_limited`, free to reconnect, counted once in `disconnects_total`.
 #[test]
 fn deviation_d200_an_action_cable_client_out_of_tokens() {
     let served = Served::new(Limits { max_subscriptions: None, commands: burst(2), whispers: burst(1) });
@@ -446,17 +472,14 @@ fn deviation_d200_an_action_cable_client_out_of_tokens() {
 
     // Out of tokens: refusals 1 and 2 of 6.
     assert_eq!(vec![json!({"type": "reject_subscription", "identifier": t})], client.exchange(Some(&subscribe(&t))));
-    for command in ["message", "whisper"] {
+    for command in ["message", "whisper", "history", "presence", "join"] {
         let failed = served.failed_commands();
         assert_eq!(Vec::<Value>::new(), client.exchange(Some(&on_s(command))), "{command}");
         assert_eq!(failed + 1, served.failed_commands(), "{command}");
     }
-    for command in ["history", "presence", "join"] {
-        assert_eq!(Vec::<Value>::new(), client.exchange(Some(&on_s(command))), "{command}");
-    }
     assert_counted(&served.metrics, None);
 
-    let disconnect = client.overrun(&on_s("leave"));
+    let disconnect = client.overrun(&on_s("message"));
     assert_eq!(json!({"type": "disconnect", "reason": "rate_limited", "reconnect": true}), disconnect);
     assert_counted(&served.metrics, Some(DisconnectReason::RateLimited));
     served.no_sessions();
@@ -465,8 +488,10 @@ fn deviation_d200_an_action_cable_client_out_of_tokens() {
 
 /// Pins D-200: a Pusher client out of command tokens gets
 /// `pusher:subscription_error` with status 429 for a subscription; one out of
-/// whisper tokens gets `pusher:error` with code 4301 for a client event. Its
-/// `3 × burst`-th refusal within 10 s disconnects it (`pusher:error` 4200,
+/// whisper tokens gets `pusher:error` with code 4301 for a client event,
+/// which counts as failed. A subscription with a signature that does not
+/// verify gets the rejection it gets with no limit. Its `3 × burst`-th
+/// refusal by one bucket within 10 s disconnects it (`pusher:error` 4200,
 /// `rate_limited`), counted once.
 #[test]
 fn deviation_d200_a_pusher_client_out_of_tokens() {
@@ -477,13 +502,22 @@ fn deviation_d200_a_pusher_client_out_of_tokens() {
 
     assert_eq!("pusher_internal:subscription_succeeded", client.exchange(Some(&pusher_subscribe("chat")))[0]["event"]);
     assert_eq!(Vec::<Value>::new(), client.exchange(Some(&typing)));
+    let failed = served.failed_commands();
     let got = client.exchange(Some(&typing));
     assert_eq!(vec![json!({"event": "pusher:error", "data": {"message": "rate limited", "code": 4301}})], got);
+    assert_eq!(failed + 1, served.failed_commands(), "a refused client event");
 
     let got = client.exchange(Some(&pusher_subscribe("news")));
     assert_eq!(1, got.len(), "{got:?}");
     assert_subscription_error(&got[0], "news", "rate limited");
-    client.exchange(Some(&json!({"event": "pusher:unsubscribe", "data": {"channel": "chat"}})));
+    assert_eq!(failed + 1, served.failed_commands(), "a refused subscription is answered, not counted");
+
+    let bad_signature = json!({"event": "pusher:subscribe", "data": {"channel": "private-x", "auth": "k:bad"}});
+    let unlimited = Served::new(Limits::default());
+    let mut free = Client::connect(&unlimited, Protocol::Pusher);
+    let rejected = free.exchange(Some(&bad_signature));
+    assert_eq!("pusher:error", rejected[0]["event"], "{rejected:?}");
+    assert_eq!(rejected, client.exchange(Some(&bad_signature)), "a signature that does not verify");
     assert_counted(&served.metrics, None);
 
     let disconnect = client.overrun(&pusher_subscribe("news"));
@@ -502,7 +536,97 @@ fn deviation_d200_sse_out_of_tokens() {
     assert_eq!(200, status);
     read_until(&mut r, "event: confirm_subscription");
     read_until(&mut r, "event: reject_subscription");
-    assert_eq!(1, served.session().subscriptions().channel_count());
+    assert_eq!(1, served.session().subscriptions().channels().len());
     drop(r);
     served.no_sessions();
+}
+
+/// Pins D-200: an SSE request whose refusals overrun its bucket mid-batch is
+/// disconnected with `rate_limited`, counted once.
+#[test]
+fn deviation_d200_an_sse_batch_that_overruns() {
+    let served = Served::new(Limits { max_subscriptions: None, commands: burst(1), whispers: None });
+    let batch: Vec<Value> = ["s", "t", "u", "v", "w"].map(|name| subscribe(&stream(name))).into();
+    let (status, mut r) = open(served.addr, "POST", "/events", &sse_batch(&batch));
+    assert_eq!(200, status);
+    read_until(&mut r, "event: confirm_subscription");
+    read_until(&mut r, "event: reject_subscription");
+    read_until(&mut r, "event: reject_subscription");
+    read_until(&mut r, r#""reason":"rate_limited","reconnect":true"#);
+    served.no_sessions();
+    assert_counted(&served.metrics, Some(DisconnectReason::RateLimited));
+}
+
+/// Pins D-200: unsubscribe and leave take a command token when there is
+/// one, and are never refused: a client out of tokens still gives its
+/// subscriptions up, and no number of them disconnects it.
+#[test]
+fn deviation_d200_unsubscribe_and_leave_are_never_refused() {
+    let served = Served::new(Limits { max_subscriptions: None, commands: burst(1), whispers: None });
+    let mut client = Client::connect(&served, Protocol::ActionCable);
+    let s = stream("s");
+    assert_eq!("confirm_subscription", client.exchange(Some(&subscribe(&s)))[0]["type"]);
+    let session = served.session();
+    // Out of tokens, five leaves: refused, they would have disconnected it.
+    for _ in 0..5 {
+        client.exchange(Some(&json!({"command": "leave", "identifier": s})));
+    }
+    client.exchange(Some(&json!({"command": "unsubscribe", "identifier": s})));
+    assert_eq!(Vec::<String>::new(), session.subscriptions().channels(), "unsubscribed");
+
+    // Out of tokens: refused for want of one, not as a subscription held.
+    assert_eq!(vec![json!({"type": "reject_subscription", "identifier": s})], client.exchange(Some(&subscribe(&s))));
+    for _ in 0..5 {
+        client.exchange(Some(&json!({"command": "unsubscribe", "identifier": s})));
+    }
+    assert_counted(&served.metrics, None);
+}
+
+/// Pins D-200: an Action Cable client's `3 × burst`-th refused whisper within
+/// 10 s disconnects it with `rate_limited`, counted once.
+#[test]
+fn deviation_d200_whispers_that_overrun() {
+    let served = Served::new(Limits { max_subscriptions: None, commands: None, whispers: burst(1) });
+    let mut client = Client::connect(&served, Protocol::ActionCable);
+    let s = stream("s");
+    let whisper = json!({"command": "whisper", "identifier": s, "data": {"typing": true}});
+    client.exchange(Some(&subscribe(&s)));
+    for _ in 0..3 {
+        assert_eq!(Vec::<Value>::new(), client.exchange(Some(&whisper)));
+    }
+    assert_eq!(2, served.failed_commands());
+    let disconnect = client.overrun(&whisper);
+    assert_eq!(json!({"type": "disconnect", "reason": "rate_limited", "reconnect": true}), disconnect);
+    served.no_sessions();
+    assert_counted(&served.metrics, Some(DisconnectReason::RateLimited));
+}
+
+/// Pins D-200 on the node's clock: a token comes back after its interval,
+/// and only `3 × burst` refusals within 10 s of the first disconnect.
+#[test]
+fn deviation_d200_refill_and_the_window_on_the_node_clock() {
+    const INTERVAL: Duration = Duration::from_secs(60);
+    let clock = Arc::new(SkewedClock::default());
+    let limits = Limits { commands: Some(Rate { interval: INTERVAL, burst: 1 }), ..Limits::default() };
+    let served = Served::with_clock(limits, clock.clone());
+    let mut client = Client::connect(&served, Protocol::ActionCable);
+    let s = stream("s");
+    let history = json!({"command": "history", "identifier": s, "history": {"since": 1}});
+    // Whether `history` was refused: it gets no answer.
+    let refused = |client: &mut Client| client.exchange(Some(&history)).is_empty();
+
+    client.exchange(Some(&subscribe(&s)));
+    assert!(refused(&mut client));
+    clock.advance(INTERVAL);
+    assert!(!refused(&mut client), "the token is back");
+    assert!(refused(&mut client), "a new window: 1");
+    assert!(refused(&mut client), "2");
+    // Past the window of the first refusal: a new window, no disconnect.
+    clock.advance(node::OVERRUN_WINDOW + Duration::from_millis(1));
+    assert!(refused(&mut client), "a new window: 1");
+    assert!(refused(&mut client), "2");
+    assert_counted(&served.metrics, None);
+    let disconnect = client.overrun(&history);
+    assert_eq!("rate_limited", disconnect["reason"]);
+    assert_counted(&served.metrics, Some(DisconnectReason::RateLimited));
 }

@@ -646,9 +646,10 @@ by it. It is a Cabby-only setting, with no `ANYCABLE_*` name.
 
 ### Per-connection limits
 
-Three Cabby-only limits apply to each client connection, on every transport (Action Cable over
-WebSocket, Pusher, SSE, Durable Streams). All are off by default (`0`); each reads only its
-`CABBY_*` variable, and takes a key under `[app]` in a configuration file (deviation D-200).
+Three Cabby-only limits apply to each client connection over Action Cable (WebSocket), Pusher and
+SSE; an SSE request has its own connection, so the limits bound each request. Durable Streams
+reads, one subscription a request, are not limited. All are off by default (`0`); each reads only
+its `CABBY_*` variable, and takes a key under `[app]` in a configuration file (deviation D-200).
 
 | Flag | Variable | Limits |
 |---|---|---|
@@ -657,12 +658,15 @@ WebSocket, Pusher, SSE, Durable Streams). All are off by default (`0`); each rea
 | `--whisper_rate`, `--whisper_burst` | `CABBY_WHISPER_RATE`, `CABBY_WHISPER_BURST` | the whispers and Pusher client events a connection sends: per second, and at once |
 
 The two rates are token buckets: a connection starts with `burst` tokens, gets `rate` tokens a
-second back, and keeps at most `burst`. A burst of `0` is the rate. Each operation costs one token:
+second back, and keeps at most `burst`. A burst of `0` is the rate. A reconnected client, restored
+or not, starts with full buckets; the subscriptions a restored session gets back cost nothing, and
+count toward its cap. Each operation costs one token:
 
 | Operation | Costs |
 |---|---|
-| `subscribe`: each one, also each command of an SSE batch and each Durable Streams live read; a history request in it costs nothing more | a command token |
-| `unsubscribe`, `message`, `history`, `presence`, `join`, `leave`; `pusher:subscribe`, `pusher:unsubscribe` | a command token |
+| `subscribe` (`pusher:subscribe`): each one, also each command of an SSE batch; a history request in it costs nothing more | a command token |
+| `message`, `history`, `presence`, `join`, and a command the server does not know | a command token |
+| `unsubscribe` (`pusher:unsubscribe`), `leave` | a command token when there is one: they are never refused |
 | `whisper`, a Pusher `client-*` event | a whisper token |
 | `ping`, `pong`, `pusher:ping`, `pusher:pong`, `pusher:signin` | nothing |
 
@@ -672,17 +676,19 @@ What a client gets when a limit refuses an operation:
   gets nothing and counts in `failed_client_msg_total`.
 - **Pusher:** a subscription gets `pusher:subscription_error` on its channel, with the data
   `{"type":"LimitReached","error":"too many subscriptions","status":429}` (`"rate limited"` when
-  out of tokens). A client event gets `pusher:error` with code 4301, and an unsubscribe nothing;
-  both count in `failed_client_msg_total`.
+  out of tokens); one whose signature does not verify gets `pusher:error` with code 4009, as with
+  no limit. A client event gets `pusher:error` with code 4301 and counts in
+  `failed_client_msg_total`.
 - **SSE:** a subscription gets `reject_subscription`, and the request goes on with its other
-  subscriptions. When every subscription of the request is refused, it is answered `429`.
-- **Durable Streams:** the read is answered `429`.
+  subscriptions.
 
 A connection refused `3 × burst` times by one bucket within 10 s of its first refusal there is
 disconnected: it gets the disconnect message with reason `rate_limited` and `reconnect: true`
 (over Pusher, `pusher:error` with code 4200), and counts once in
-`disconnects_total{reason="rate_limited"}` ([Disconnect metrics](#disconnect-metrics)). An SSE
-request or a Durable Streams read has its own connection, so its buckets start full.
+`disconnects_total{reason="rate_limited"}` ([Disconnect metrics](#disconnect-metrics)).
+
+At start-up, the server warns of a setting that is no limit though it looks set: a negative value,
+a rate over 1000000000 a second, or a burst without its rate.
 
 ## Cabby's names for request and response headers
 

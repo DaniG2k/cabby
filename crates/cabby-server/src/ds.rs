@@ -45,7 +45,7 @@ use tokio_util::sync::CancellationToken;
 use crate::metrics::Instrumenter;
 use crate::node::{
     CLOSE_ABNORMAL_CLOSURE, CLOSE_GOING_AWAY, CLOSE_INTERNAL_SERVER_ERR, CLOSE_NORMAL_CLOSURE, Connection,
-    ConnectionError, DisconnectReason, Node, Session, SessionOption, Subscribe,
+    ConnectionError, DisconnectReason, Node, Session, SessionOption,
 };
 use crate::server::{
     self, AllowedOrigins, HeadersExtractor, HttpRequest, RequestInfo, ResponseFuture, ResponseWriter,
@@ -1357,16 +1357,6 @@ impl Drop for StreamGuard {
     }
 }
 
-/// Why a request's subscription did not happen.
-enum SubscribeError {
-    /// A per-connection limit refused it: answered 429 (D-200).
-    Refused,
-    Failed(String),
-}
-
-/// The status of a read whose subscription a per-connection limit refused.
-const REFUSED_STATUS: i32 = 429;
-
 /// A live request waiting for data.
 enum Live {
     LongPoll(Arc<PollConnection>),
@@ -1495,13 +1485,12 @@ impl Handler {
     /// Subscribes the session to its stream through the streams channel. A
     /// subscription that is not confirmed (rejected, or the session closed
     /// meanwhile) fails as an error does: no message would reach the session.
-    fn subscribe(&self, session: &Arc<Session>, params: &StreamParams) -> Result<(), SubscribeError> {
-        match self.node.try_subscribe(session, &params.to_subscribe_command(self.config.streams_channel())) {
-            Subscribe::Ran(Ok(Some(res))) if res.status == Status::Success => Ok(()),
-            Subscribe::Ran(Ok(Some(_))) => Err(SubscribeError::Failed("subscription rejected".to_owned())),
-            Subscribe::Ran(Ok(None)) => Err(SubscribeError::Failed("no subscription result".to_owned())),
-            Subscribe::Ran(Err(e)) => Err(SubscribeError::Failed(e.to_string())),
-            Subscribe::Refused => Err(SubscribeError::Refused),
+    fn subscribe(&self, session: &Arc<Session>, params: &StreamParams) -> Result<(), String> {
+        match self.node.subscribe_unlimited(session, &params.to_subscribe_command(self.config.streams_channel())) {
+            Ok(Some(res)) if res.status == Status::Success => Ok(()),
+            Ok(Some(_)) => Err("subscription rejected".to_owned()),
+            Ok(None) => Err("no subscription result".to_owned()),
+            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -1663,15 +1652,9 @@ impl Handler {
         // other (D-089).
         poll.hold(self.config.max_pending_size);
         if let Err(e) = self.subscribe(&guard.session, &s.params) {
-            let status = match e {
-                SubscribeError::Refused => REFUSED_STATUS,
-                SubscribeError::Failed(e) => {
-                    log_error!(slog, "failed to subscribe", "err" => e);
-                    500
-                }
-            };
+            log_error!(slog, "failed to subscribe", "err" => e);
             self.count_history(&s.params, Some(0));
-            poll.close(status, "");
+            poll.close(500, "");
             return None;
         }
 
@@ -1820,12 +1803,7 @@ impl Handler {
         // live messages until the history is written (D-089).
         let subscribed = match self.subscribe(session, &s.params) {
             Ok(()) => true,
-            Err(SubscribeError::Refused) => {
-                self.count_history(&s.params, Some(0));
-                poll.close(REFUSED_STATUS, "");
-                return None;
-            }
-            Err(SubscribeError::Failed(e)) => {
+            Err(e) => {
                 log_error!(slog, "failed to subscribe", "err" => e);
                 false
             }

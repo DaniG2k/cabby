@@ -87,6 +87,7 @@ impl DisconnectReason {
             SERVER_RESTART_REASON => Some(Self::ServerRestart),
             REMOTE_DISCONNECT_REASON => Some(Self::Remote),
             SLOW_CLIENT_REASON => Some(Self::TooSlow),
+            _ if reason == Self::RateLimited.label() => Some(Self::RateLimited),
             _ => None,
         }
     }

@@ -41,7 +41,7 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::metrics::Instrumenter;
-use crate::node::{self, CLOSE_NORMAL_CLOSURE, ConnectionError, Node, Session, SessionOption, Subscribe};
+use crate::node::{self, CLOSE_NORMAL_CLOSURE, ConnectionError, Node, Session, SessionOption};
 use crate::server::{
     self, AllowedOrigins, ConnInfo, HeadersExtractor, HttpRequest, RequestInfo, ResponseFuture, ResponseWriter,
     SharedResponseWriter, StopWaits, WritableHandler, lock_writer, query_param, query_param_utf8, shared_writer,
@@ -1163,18 +1163,19 @@ impl Handler {
         let Started { session, conn, ids, mut guard, .. } = started;
         let status = |code: u16| lock_writer(w).write_header(code);
 
-        let mut refused = 0;
         for cmd in cmds {
             match self.node.try_subscribe(&session, cmd) {
-                // The request goes on with its other subscriptions (D-200).
-                Subscribe::Refused => refused += 1,
-                Subscribe::Ran(Ok(Some(res))) if res.status == Status::Success => {}
-                Subscribe::Ran(Ok(Some(_))) => {
+                // Refused by a per-connection limit: the client got
+                // `reject_subscription`, and the request goes on with its
+                // other subscriptions (D-200).
+                Err(_) => {}
+                Ok(Ok(Some(res))) if res.status == Status::Success => {}
+                Ok(Ok(Some(_))) => {
                     log(Level::Debug, "subscription rejected", &ids, &[]);
                     status(400);
                     return None;
                 }
-                Subscribe::Ran(Ok(None)) => {
+                Ok(Ok(None)) => {
                     log(
                         Level::Error,
                         "failed to subscribe",
@@ -1184,17 +1185,12 @@ impl Handler {
                     status(400);
                     return None;
                 }
-                Subscribe::Ran(Err(e)) => {
+                Ok(Err(e)) => {
                     log(Level::Error, "failed to subscribe", &ids, &[error_attr(e)]);
                     status(400);
                     return None;
                 }
             }
-        }
-        // Every subscription refused by a per-connection limit (D-200).
-        if refused > 0 && refused == cmds.len() {
-            status(429);
-            return None;
         }
 
         {

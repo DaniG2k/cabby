@@ -360,6 +360,9 @@ impl Runner {
         if let Some(warning) = self.config.streams.shared_key_warning() {
             crate::metrics::log(Level::Warn, &warning, &context());
         }
+        for warning in crate::node::Limits::warnings(&self.config.app) {
+            crate::metrics::log(Level::Warn, &warning, &context());
+        }
 
         if let Some((warning, config_context)) = access_warning(&self.config) {
             let attrs = if config_context { context().to_vec() } else { Vec::new() };
