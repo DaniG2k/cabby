@@ -1563,6 +1563,20 @@ fn deviation_d195_a_session_whose_connection_does_not_answer_is_restored() {
     rig.await_teardown(&alice);
 }
 
+/// Pins D-199 with D-195: a session disconnected because its connection did
+/// not answer the probe counts one `no_pong`.
+#[test]
+fn deviation_d199_no_pong_after_a_probe() {
+    let rig = rig();
+    let alice = alice_on_websocket(&rig, "alice-1");
+    let restoring = rig.connect_later("alice-2", None, Some("alice-1"));
+    test_support::wait_until("the probe's ping", || alice.pings() == 1);
+    rig.clock.advance(PROBE_TIMEOUT);
+    restoring.join().expect("restored");
+    test_support::assert_counted(&rig.metrics, Some(DisconnectReason::NoPong));
+    rig.await_teardown(&alice);
+}
+
 /// Pins D-195 with D-194: a restore that cannot succeed (the entry holds a
 /// stream the pub/sub now refuses) does not probe the session, still
 /// connected: the restoring connection gets a new session at once, and the

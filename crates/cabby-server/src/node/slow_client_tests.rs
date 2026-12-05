@@ -6,13 +6,13 @@
 //! Disconnect call, which may each wait on the network) runs on the command
 //! pool, where such waits give their seat up (D-036).
 
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use cabby_core::common::{DISCONNECT_TYPE, SLOW_CLIENT_REASON, StreamMessage};
 use cabby_core::encoders::SentFrame;
 
-use super::test_support::{Fixture, wait_until};
+use super::test_support::{Fixture, Gate, OpenOnDrop, Stalled, wait_until};
 use super::{Config, Connection, ConnectionError, Disconnector, NodeError, Session, SessionOption};
 use crate::rpc::Context;
 
@@ -20,64 +20,6 @@ const DEADLINE: Duration = Duration::from_secs(5);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// A gate that stays shut until opened (and is opened when dropped, so a
-/// failing test leaves no thread waiting on it).
-#[derive(Default)]
-struct Gate {
-    open: Mutex<bool>,
-    changed: Condvar,
-}
-
-impl Gate {
-    fn pass(&self) {
-        let mut open = lock(&self.open);
-        while !*open {
-            open = self.changed.wait(open).unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
-    fn open(&self) {
-        *lock(&self.open) = true;
-        self.changed.notify_all();
-    }
-}
-
-struct OpenOnDrop(Vec<Arc<Gate>>);
-
-impl Drop for OpenOnDrop {
-    fn drop(&mut self) {
-        self.0.iter().for_each(|g| g.open());
-    }
-}
-
-/// A client that takes nothing until its gate opens, then records what it
-/// gets: its session's queue fills up.
-struct Stalled {
-    gate: Arc<Gate>,
-    written: Mutex<Vec<serde_json::Value>>,
-    closed: Mutex<Option<i32>>,
-}
-
-impl Connection for Stalled {
-    fn write(&self, msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
-        self.gate.pass();
-        lock(&self.written).push(serde_json::from_slice(msg).unwrap_or_default());
-        Ok(())
-    }
-    fn write_binary(&self, _msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
-        Ok(())
-    }
-    fn write_ping(&self, _deadline: Instant) -> Result<(), ConnectionError> {
-        Ok(())
-    }
-    fn read(&self) -> Result<Vec<u8>, ConnectionError> {
-        Err(ConnectionError("websocket: close 1000 (normal)".into()))
-    }
-    fn close(&self, code: i32, _reason: &str) {
-        *lock(&self.closed) = Some(code);
-    }
 }
 
 /// A Disconnect call that takes until its gate opens: the inline disconnector
@@ -146,7 +88,7 @@ fn a_slow_clients_disconnect_holds_no_other_delivery() {
 
     f.pubsub.activate("a");
     f.pubsub.activate("b");
-    let client = Arc::new(Stalled { gate: client_gate.clone(), written: Mutex::default(), closed: Mutex::default() });
+    let client = Stalled::new(client_gate.clone());
     let slow = f.session_over("slow", client.clone(), vec![SessionOption::MaxPendingSize(64)]);
     slow.mark_disconnectable(true);
     f.spawn_subscribe(&slow, "a", None).join().unwrap();

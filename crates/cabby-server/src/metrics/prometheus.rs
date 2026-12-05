@@ -75,9 +75,9 @@ fn series_labels(tags: Option<&StringMap>, label: &str, value: &str) -> String {
     label_set(labels)
 }
 
-/// Upstream `Metrics.Prometheus`: counters, then labeled counters (one sample
-/// per series, in the order of their values), then gauges (each in name
-/// order), named `<namespace>_<name>`.
+/// The Prometheus text: counters, then labeled counters (one sample per
+/// series, in the order of their values), then gauges (each in name order),
+/// named `<namespace>_<name>`.
 pub(super) fn render(
     namespace: &str,
     counters: &HashMap<String, Arc<Counter>>,

@@ -638,7 +638,7 @@ reason the server had; one the client closes, or that is lost, does not count.
 | `reason` | The server refuses or closes the connection when |
 |---|---|
 | `origin` | the WebSocket handshake (Action Cable or Pusher) comes from an origin `--allowed_origins` does not allow; the client gets `403` |
-| `max_conn` | the server is at capacity (no source yet: `--max-conn` makes new connections wait for a free slot, it does not refuse them) |
+| `max_conn` | the server refuses a WebSocket connection because it is at capacity (the `Try again later` close). No source yet: the server never refuses for capacity, and `--max-conn` makes new connections wait for a free slot |
 | `auth_failed` | authentication does not succeed: the application refuses the connection or answers with an error, or the RPC call fails; or a Durable Streams request is not allowed its stream (`401`) |
 | `too_slow` | the client falls `--ws_max_pending_size` behind (it gets the `too_slow` disconnect message), or does not take a frame within the write timeout |
 | `no_pong` | the client stops answering pings (the extended Action Cable protocol's `--pong_timeout`) |
@@ -647,17 +647,21 @@ reason the server had; one the client closes, or that is lost, does not count.
 | `server_restart` | the server shuts down: WebSocket and SSE clients get the `server_restart` disconnect message, Durable Streams responses end (`410` for a long-poll) |
 | `remote` | a remote disconnect names the session's identifiers |
 
-Not counted: a disconnect the application asks for in a command's reply, and a Durable Streams
-response that ends on its schedule (the long-poll interval, `--ds_sse_ttl`).
+Not counted: a disconnect the application asks for in a command's reply, a session closed because
+its handshake did not finish in time (`Idle Timeout`), and a Durable Streams response that ends on
+its schedule (the long-poll interval, `--ds_sse_ttl`).
 
 `rejected_clients_total` counts the connections refused before a session started: the
 `origin` and `max_conn` disconnects.
 
-In Prometheus each reason is one sample, after the default tags:
+In Prometheus each reason is one sample with the default tags and `reason`, labels sorted by name
+(`reason` replaces a default tag of that name):
 `anycable_go_disconnects_total{reason="no_pong"} 3`. StatsD sends a reason's count for the
-interval, when it is not 0, with `reason` as a tag after the default tags, in the
-`--statsd_tags_format` (`disconnects_total:3|c|#reason:no_pong` with `datadog`); that format is now
-checked at startup with or without `--metrics_tags`. The metrics log line and a
+interval when it is not 0. With `--metrics_tags`, `reason` is a tag after the default tags (it
+replaces a default tag of that name), in the `--statsd_tags_format`
+(`disconnects_total:3|c|#env:prod,reason:no_pong` with `datadog`). Without `--metrics_tags`, no tag
+is sent: each reason is its own metric, `disconnects_total.<reason>` (`disconnects_total.no_pong:3|c`).
+The metrics log line and a
 `--metrics_log_formatter` script name each reason `disconnects_total.<reason>`
 (`disconnects_total.no_pong=3`); `--metrics_log_filter=disconnects_total` keeps all nine.
 

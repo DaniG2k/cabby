@@ -1147,3 +1147,17 @@ fn deviation_d198_the_signature_covers_channel_data_as_sent() {
     assert!(confirmed.contains(r#"\"ids\":[\"10\"]"#), "{confirmed}");
     app.wait_for_users("presence-room", &["10"]);
 }
+
+/// Pins D-199: a Pusher handshake from an origin that is not allowed counts
+/// one `origin` disconnect and one rejected client.
+#[test]
+fn deviation_d199_origin() {
+    let app = build_app(&ws::Config { allowed_origins: "allowed.test".into(), ..ws::Config::new() }, None, "");
+    let uri: tungstenite::http::Uri = format!("ws://{}{}", app.addr, app.conf.websocket_path()).parse().unwrap();
+    let req = ClientRequestBuilder::new(uri).with_header("Origin", "http://other.test");
+    match tungstenite::client(req, connect(app.addr)) {
+        Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp))) => assert_eq!(403, resp.status()),
+        other => panic!("refused with 403, got {:?}", other.map(|(_, resp)| resp.status())),
+    }
+    crate::node::test_support::assert_counted(&app.metrics, Some(DisconnectReason::Origin));
+}

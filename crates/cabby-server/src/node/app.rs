@@ -1166,6 +1166,10 @@ impl Node {
                 self.metrics.counter_increment(METRICS_FAILED_AUTHS);
             }
             disconnect_after = disconnect_on_failure;
+            if disconnect_after {
+                // Before the reply's transmissions, whose writes may fail too.
+                s.note_disconnect_reason(DisconnectReason::AuthFailed);
+            }
         }
 
         self.handle_call_reply(s, res.cstate.as_ref(), &res.broadcasts, &res.transmissions);
@@ -1175,7 +1179,7 @@ impl Node {
         self.commit_session(s);
 
         if disconnect_after {
-            s.disconnect_for(DisconnectReason::AuthFailed, "Auth Failed", CLOSE_NORMAL_CLOSURE);
+            s.disconnect("Auth Failed", CLOSE_NORMAL_CLOSURE);
         }
 
         Ok(Some(res))

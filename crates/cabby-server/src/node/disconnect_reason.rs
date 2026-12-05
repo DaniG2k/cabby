@@ -2,7 +2,7 @@
 //! `disconnects_total` (D-199). The list is fixed, so the counter has the same
 //! series from start-up on.
 
-use cabby_core::common::{NO_PONG_REASON, REMOTE_DISCONNECT_REASON, SERVER_RESTART_REASON, SLOW_CLIENT_REASON};
+use cabby_core::common::{REMOTE_DISCONNECT_REASON, SERVER_RESTART_REASON, SLOW_CLIENT_REASON};
 
 use super::{METRICS_DISCONNECTS, METRICS_REJECTED_CLIENTS};
 use crate::metrics::Instrumenter;
@@ -49,22 +49,30 @@ impl DisconnectReason {
         Self::Remote,
     ];
 
-    /// The label values, in the order of the variants.
-    pub const LABELS: &'static [&'static str] = &[
-        "origin",
-        "max_conn",
-        "auth_failed",
-        "too_slow",
-        "no_pong",
-        "invalid_frame",
-        "rate_limited",
-        "server_restart",
-        "remote",
-    ];
+    /// The label values, in the order of [`DisconnectReason::ALL`].
+    pub const LABELS: &'static [&'static str] = &{
+        let mut labels = [""; Self::ALL.len()];
+        let mut i = 0;
+        while i < labels.len() {
+            labels[i] = Self::ALL[i].label();
+            i += 1;
+        }
+        labels
+    };
 
     /// The label value.
     pub const fn label(self) -> &'static str {
-        Self::LABELS[self as usize]
+        match self {
+            Self::Origin => "origin",
+            Self::MaxConn => "max_conn",
+            Self::AuthFailed => "auth_failed",
+            Self::TooSlow => "too_slow",
+            Self::NoPong => "no_pong",
+            Self::InvalidFrame => "invalid_frame",
+            Self::RateLimited => "rate_limited",
+            Self::ServerRestart => "server_restart",
+            Self::Remote => "remote",
+        }
     }
 
     /// Whether the connection is refused before a session starts (counted in
@@ -79,7 +87,6 @@ impl DisconnectReason {
             SERVER_RESTART_REASON => Some(Self::ServerRestart),
             REMOTE_DISCONNECT_REASON => Some(Self::Remote),
             SLOW_CLIENT_REASON => Some(Self::TooSlow),
-            NO_PONG_REASON => Some(Self::NoPong),
             _ => None,
         }
     }
@@ -97,12 +104,14 @@ impl DisconnectReason {
 mod tests {
     use super::*;
 
+    /// Every variant once, in order, and every label distinct.
     #[test]
     fn labels_follow_the_variants() {
-        assert_eq!(DisconnectReason::ALL.len(), DisconnectReason::LABELS.len());
         for (i, reason) in DisconnectReason::ALL.into_iter().enumerate() {
             assert_eq!(i, reason as usize, "{reason:?}");
             assert_eq!(DisconnectReason::LABELS[i], reason.label());
         }
+        let distinct: std::collections::HashSet<_> = DisconnectReason::LABELS.iter().collect();
+        assert_eq!(DisconnectReason::LABELS.len(), distinct.len());
     }
 }

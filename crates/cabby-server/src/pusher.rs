@@ -27,7 +27,7 @@ use cabby_core::logger::{Attr, Level, LogValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::node::{Executor as NodeExecutor, Node, NodeError, Session, SessionOption};
+use crate::node::{DisconnectReason, Executor as NodeExecutor, Node, NodeError, Session, SessionOption};
 use crate::server::{self, HttpServer, ServerError};
 use crate::ws::{self, SharedHeadersExtractor, WebsocketHandler};
 
@@ -1134,6 +1134,7 @@ pub fn session_handler(
 
     Arc::new(move |conn: ws::WsConnection, info: server::RequestInfo, callback: ws::SessionCallback| {
         if !node.admit_new_client() {
+            DisconnectReason::MaxConn.count(node.instrumenter().as_ref());
             crate::node::Connection::close(&conn, ws::CLOSE_TRY_AGAIN_LATER, "Try again later");
             return Ok(());
         }

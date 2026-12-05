@@ -14,7 +14,10 @@ use cabby_core::common::{
 };
 use cabby_core::pubsub::{Activations, Handler};
 
-use super::{Config, Connection, ConnectionError, Node, NodeOption, Session, SessionOption};
+use super::{
+    Config, Connection, ConnectionError, DisconnectReason, METRICS_DISCONNECTS, METRICS_REJECTED_CLIENTS, Node,
+    NodeOption, Session, SessionOption,
+};
 use crate::metrics::Metrics;
 
 /// How long a test waits for something it requires.
@@ -25,7 +28,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Waits (yielding) until `cond` holds; panics after [`DEADLINE`].
-pub(super) fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+pub(crate) fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
     let deadline = Instant::now() + DEADLINE;
     while !cond() {
         assert!(Instant::now() < deadline, "timed out waiting: {what}");
@@ -299,12 +302,17 @@ impl Fixture {
     pub fn client(&self, sid: &str, opts: Vec<SessionOption>) -> Arc<Session> {
         let rec = Arc::new(Rec::default());
         lock(&self.conns).insert(sid.to_owned(), rec.clone());
-        Session::new(&self.node, Arc::new(RecConn(rec)), "/cable", None, sid, opts)
+        self.client_over(sid, Arc::new(RecConn(rec)), opts)
+    }
+
+    /// A session `sid` over `conn`, with `opts`, not authenticated yet.
+    pub fn client_over(&self, sid: &str, conn: Arc<dyn Connection>, opts: Vec<SessionOption>) -> Arc<Session> {
+        Session::new(&self.node, conn, "/cable", None, sid, opts)
     }
 
     /// An authenticated session `sid` over `conn`, with `opts`.
     pub fn session_over(&self, sid: &str, conn: Arc<dyn Connection>, opts: Vec<SessionOption>) -> Arc<Session> {
-        let s = Session::new(&self.node, conn, "/cable", None, sid, opts);
+        let s = self.client_over(sid, conn, opts);
         self.node.authenticated(&s, sid);
         s
     }
@@ -326,5 +334,146 @@ impl Fixture {
         std::thread::spawn(move || {
             node.subscribe(&s, &msg).expect("subscribe");
         })
+    }
+}
+
+/// A gate that stays shut until opened.
+#[derive(Default)]
+pub(crate) struct Gate {
+    open: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Gate {
+    pub fn pass(&self) {
+        let mut open = lock(&self.open);
+        while !*open {
+            open = self.changed.wait(open).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    pub fn open(&self) {
+        *lock(&self.open) = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Opens its gates when dropped, so a failing test leaves no thread waiting on them.
+pub(crate) struct OpenOnDrop(pub Vec<Arc<Gate>>);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|g| g.open());
+    }
+}
+
+/// A client that takes nothing until its gate opens, then records what it
+/// gets (its session's queue fills up meanwhile); or one whose writes fail.
+pub(crate) struct Stalled {
+    gate: Arc<Gate>,
+    error: Option<&'static str>,
+    pub written: Mutex<Vec<serde_json::Value>>,
+    pub closed: Mutex<Option<i32>>,
+}
+
+impl Stalled {
+    pub fn new(gate: Arc<Gate>) -> Arc<Self> {
+        Arc::new(Self { gate, error: None, written: Mutex::default(), closed: Mutex::default() })
+    }
+
+    /// One whose writes fail with `error` at once.
+    pub fn failing(error: &'static str) -> Arc<Self> {
+        Arc::new(Self { gate: Arc::default(), error: Some(error), written: Mutex::default(), closed: Mutex::default() })
+    }
+}
+
+impl Connection for Stalled {
+    fn write(&self, msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
+        if let Some(e) = self.error {
+            return Err(ConnectionError(e.to_owned()));
+        }
+        self.gate.pass();
+        lock(&self.written).push(serde_json::from_slice(msg).unwrap_or_default());
+        Ok(())
+    }
+    fn write_binary(&self, _msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
+        Ok(())
+    }
+    fn write_ping(&self, _deadline: Instant) -> Result<(), ConnectionError> {
+        Ok(())
+    }
+    fn read(&self) -> Result<Vec<u8>, ConnectionError> {
+        Err(ConnectionError("websocket: close 1000 (normal)".into()))
+    }
+    fn close(&self, code: i32, _reason: &str) {
+        *lock(&self.closed) = Some(code);
+    }
+}
+
+/// Every series of `disconnects_total`, then `rejected_clients_total` (D-199).
+pub(crate) fn counts(m: &Metrics) -> (Vec<(&'static str, u64)>, u64) {
+    let disconnects = m.labeled_counter(METRICS_DISCONNECTS).expect("disconnects_total is registered");
+    let series = disconnects.series().map(|(value, c)| (value, c.value())).collect();
+    (series, m.counter(METRICS_REJECTED_CLIENTS).expect("rejected_clients_total is registered").value())
+}
+
+/// One disconnect for `reason` and none for the others; one rejection when
+/// `reason` is one.
+pub(crate) fn want(reason: Option<DisconnectReason>) -> (Vec<(&'static str, u64)>, u64) {
+    let series = DisconnectReason::ALL.iter().map(|r| (r.label(), u64::from(Some(*r) == reason))).collect();
+    (series, u64::from(reason.is_some_and(DisconnectReason::is_rejection)))
+}
+
+/// Waits until the counts are `want(reason)`, then checks they stay so.
+pub(crate) fn assert_counted(m: &Metrics, reason: Option<DisconnectReason>) {
+    wait_until(&format!("a disconnect for {reason:?}"), || counts(m) == want(reason));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(want(reason), counts(m), "counted once, for {reason:?} only");
+}
+
+/// Authentication answers with `status` and `transmissions` (or fails with an
+/// RPC error when `status` is `None`).
+pub(crate) struct Auth {
+    status: Option<Status>,
+    transmissions: Vec<String>,
+}
+
+impl Auth {
+    pub fn new(status: Option<Status>) -> Arc<Self> {
+        Self::transmitting(status, Vec::new())
+    }
+
+    pub fn transmitting(status: Option<Status>, transmissions: Vec<String>) -> Arc<Self> {
+        Arc::new(Self { status, transmissions })
+    }
+}
+
+impl Controller for Auth {
+    fn start(&self) -> Result<(), ControllerError> {
+        Ok(())
+    }
+    fn shutdown(&self) -> Result<(), ControllerError> {
+        Ok(())
+    }
+    fn authenticate(&self, _sid: &str, _env: Option<&SessionEnv>) -> Outcome<ConnectResult> {
+        match self.status {
+            Some(status) => Outcome {
+                result: Some(ConnectResult { status, transmissions: self.transmissions.clone(), ..Default::default() }),
+                error: None,
+            },
+            None => Outcome { result: None, error: Some(ControllerError::new("connection refused")) },
+        }
+    }
+    fn subscribe(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str) -> Outcome<CommandResult> {
+        Outcome { result: None, error: Some(ControllerError::new("not used")) }
+    }
+    fn unsubscribe(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str) -> Outcome<CommandResult> {
+        Outcome { result: None, error: Some(ControllerError::new("not used")) }
+    }
+    fn perform(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str, _: &str) -> Outcome<CommandResult> {
+        Outcome { result: None, error: Some(ControllerError::new("not used")) }
+    }
+    fn disconnect(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &[String]) -> Result<(), ControllerError> {
+        Ok(())
     }
 }

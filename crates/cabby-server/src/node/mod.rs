@@ -31,7 +31,7 @@ mod clock;
 mod config;
 mod deps;
 #[cfg(test)]
-pub(crate) mod disconnect_metrics_tests;
+mod disconnect_metrics_tests;
 mod disconnect_queue;
 mod disconnect_reason;
 #[cfg(test)]
@@ -51,7 +51,7 @@ mod stream_refs_tests;
 mod subscription_state;
 mod tasks;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 mod touches;
 #[cfg(test)]
 mod whisper_tests;

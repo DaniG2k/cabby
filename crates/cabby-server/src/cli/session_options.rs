@@ -8,7 +8,7 @@ use std::time::Duration;
 use cabby_core::logger::{Attr, Level, LogValue};
 
 use crate::config::Config;
-use crate::node::{Connection, Node, Session, SessionOption, ping_interval_from_seconds};
+use crate::node::{Connection, DisconnectReason, Node, Session, SessionOption, ping_interval_from_seconds};
 use crate::server::{DefaultHeadersExtractor, RequestInfo};
 use crate::ws::{self, SessionCallback, SessionHandler, WsConnection};
 
@@ -135,6 +135,7 @@ pub(super) fn default_websocket_handler(node: Arc<Node>, c: &Config) -> ws::Webs
     let metrics = node.instrumenter();
     let handler: SessionHandler = Arc::new(move |conn: WsConnection, info: RequestInfo, callback: SessionCallback| {
         if !node.admit_new_client() {
+            DisconnectReason::MaxConn.count(node.instrumenter().as_ref());
             ws::close_without_waiting(&conn, ws::CLOSE_TRY_AGAIN_LATER, "Try again later");
             return Ok(());
         }
@@ -267,10 +268,10 @@ mod tests {
 
         use super::*;
         use crate::metrics::Metrics;
-        use crate::node::disconnect_metrics_tests::{Auth, assert_counted};
+        use crate::node::test_support::{Auth, assert_counted};
         use crate::node::{DisconnectReason, NodeOption};
         use crate::server::HttpServer;
-        use crate::server::tests::support::{connect, read_response, request, start};
+        use crate::server::tests::support::{connect, read_response, start};
 
         /// A node whose application answers authentication with `status`,
         /// behind the WebSocket endpoint at `/cable`, which allows the origin
@@ -279,7 +280,7 @@ mod tests {
             let metrics = Arc::new(Metrics::new(Vec::new(), 0));
             let node = Node::new(
                 crate::node::Config::new(),
-                vec![NodeOption::Controller(Arc::new(Auth(Some(status)))), NodeOption::Instrumenter(metrics.clone())],
+                vec![NodeOption::Controller(Auth::new(Some(status))), NodeOption::Instrumenter(metrics.clone())],
             );
             let broker: Arc<dyn Broker> =
                 Arc::new(Memory::new(None, Some(node.clone()), &BrokerConfig::new(), Arc::new(SystemClock)));
@@ -313,16 +314,7 @@ mod tests {
         #[test]
         fn deviation_d199_origin() {
             let (_node, metrics, server, addr) = served(Status::Success);
-            let refused = request(
-                addr,
-                &format!(
-                    "GET /cable HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
-                     Origin: http://other.test"
-                ),
-                b"",
-            );
-            assert_eq!(403, refused.status);
+            assert_eq!(403, upgrade(addr, "http://other.test").1);
             assert_counted(&metrics, Some(DisconnectReason::Origin));
             server.shutdown();
         }

@@ -1210,9 +1210,11 @@ impl PollConnection {
         true
     }
 
-    fn close_with(&self, st: &mut PollState, code: i32, reason: &str) {
+    /// Writes the status for `code` unless the response is decided already;
+    /// whether it wrote it.
+    fn close_with(&self, st: &mut PollState, code: i32, reason: &str) -> bool {
         if st.done {
-            return;
+            return false;
         }
         st.done = true;
         let _cancel = self.ctx.clone().drop_guard();
@@ -1226,6 +1228,7 @@ impl PollConnection {
             set_header(w.headers_mut(), "cache-control", "no-store");
         }
         w.write_header(status);
+        true
     }
 }
 
@@ -1886,7 +1889,7 @@ impl Handler {
 /// Waits for a long poll's response: the data the session writes, `204` once
 /// `interval` elapses, or `410` on server shutdown (the wait then goes on
 /// until the response is complete), unless the client goes away first.
-/// Whether the server shutdown closed it.
+/// Whether the response is the shutdown's `410`.
 async fn wait_long_poll(
     poll: &PollConnection,
     interval: Duration,
@@ -1897,13 +1900,13 @@ async fn wait_long_poll(
     let flushed = poll.context();
     let timeout = tokio::time::sleep(interval);
     tokio::pin!(timeout);
-    let (mut shutdown_received, mut elapsed) = (false, false);
+    let (mut shutdown_received, mut gone, mut elapsed) = (false, false, false);
     loop {
         tokio::select! {
             () = shutdown.cancelled(), if !shutdown_received => {
                 shutdown_received = true;
                 log_debug!(slog, "server shutdown");
-                poll.close(410, "Server shutdown");
+                gone = poll.close_with(&mut lock(&poll.state), 410, "Server shutdown");
             }
             () = &mut timeout, if !elapsed => {
                 elapsed = true;
@@ -1912,16 +1915,16 @@ async fn wait_long_poll(
                 // written (the close then has no effect), the response is
                 // complete; otherwise the wait goes on until it is.
                 if flushed.is_cancelled() {
-                    return shutdown_received;
+                    return gone;
                 }
             }
             () = request_done.cancelled() => {
                 log_debug!(slog, "polling request terminated");
-                return shutdown_received;
+                return gone;
             }
             () = flushed.cancelled() => {
                 log_debug!(slog, "polling request fulfilled");
-                return shutdown_received;
+                return gone;
             }
         }
     }
@@ -3426,7 +3429,7 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
     /// nothing.
     #[test]
     fn deviation_d199_server_restart() {
-        use crate::node::disconnect_metrics_tests::assert_counted;
+        use crate::node::test_support::assert_counted;
         for target in [sse("1::ep"), long_poll("1::ep")] {
             let (metrics, shutdown) = (Arc::new(crate::metrics::Metrics::new(Vec::new(), 0)), CancellationToken::new());
             let live = Live::with(metrics.clone(), shutdown.clone());
@@ -3441,6 +3444,21 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             shutdown.cancel();
             ended.response();
             assert_counted(&metrics, Some(crate::node::DisconnectReason::ServerRestart));
+        }
+    }
+
+    /// Pins D-199: a request not allowed its stream (a signed name that does
+    /// not verify) counts one `auth_failed`, in every read mode.
+    #[test]
+    fn deviation_d199_auth_failed_for_a_stream_not_allowed() {
+        use crate::node::test_support::assert_counted;
+        for target in
+            ["/ds/s?offset=-1&signed=x", "/ds/s?offset=-1&live=long-poll&signed=x", "/ds/s?offset=-1&live=sse&signed=x"]
+        {
+            let endpoint = Served::new(None);
+            let got = request(endpoint.addr, "GET", target);
+            assert!(got.starts_with("http/1.1 401"), "{target}: {got}");
+            assert_counted(&endpoint.metrics, Some(crate::node::DisconnectReason::AuthFailed));
         }
     }
 

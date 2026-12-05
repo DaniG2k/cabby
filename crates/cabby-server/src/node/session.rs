@@ -1275,8 +1275,10 @@ impl Session {
     /// Disconnects the session as one whose client stopped answering pings.
     fn disconnect_for_no_pong(self: &Arc<Self>) {
         self.logger().log(cabby_core::logger::Level::Warn, "disconnecting session due to no pongs", &[]);
+        // Before the disconnect message, whose write may fail too.
+        self.note_disconnect_reason(DisconnectReason::NoPong);
         self.send(&DisconnectMessage::new(NO_PONG_REASON, true));
-        self.disconnect_for(DisconnectReason::NoPong, "No Pong", CLOSE_NORMAL_CLOSURE);
+        self.disconnect("No Pong", CLOSE_NORMAL_CLOSURE);
     }
 
     /// Probes the connection (D-195): pings the client (a WebSocket ping
