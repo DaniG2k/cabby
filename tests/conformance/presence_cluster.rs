@@ -270,6 +270,12 @@ fn events_within(client: &mut CableClient, d: Duration) -> Vec<Value> {
     events
 }
 
+/// The members from replaying the `events` of the stream `id`.
+fn replay_of(events: &[Value], id: &str) -> Vec<String> {
+    let of: Vec<Value> = events.iter().filter(|e| e["identifier"] == id).cloned().collect();
+    replay(&of)
+}
+
 /// The members from replaying `events` (joins add, leaves remove).
 fn replay(events: &[Value]) -> Vec<String> {
     let mut members = std::collections::BTreeSet::new();
@@ -340,7 +346,9 @@ fn topology_server(redis: &[String], prefix: &str) -> Sut {
     Sut::try_start(&args, &[]).unwrap_or_else(|e| panic!("{e:#}"))
 }
 
-/// Waits (bounded) until both clients' servers list `expected` in the stream.
+/// Waits (bounded) until both clients' servers list `expected` in the stream
+/// and the announcements each client received there replay to it: a restart
+/// or a failover must not overtake an announcement on its way.
 fn wait_listed(
     clients: &mut [&mut CableClient],
     id: &str,
@@ -355,17 +363,18 @@ fn wait_listed(
             let (list, seen) = members(c, id);
             ev.extend(seen);
             all &= list.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>() == expected;
+            all &= replay_of(ev, id) == expected;
         }
         if all {
             return;
         }
-        assert!(Instant::now() < deadline, "not {expected:?} within {within:?}");
+        assert!(Instant::now() < deadline, "not {expected:?} within {within:?}; announcements: {events:?}");
         std::thread::sleep(Duration::from_millis(200));
     }
 }
 
 /// regression-for: broker/memory_test.go#TestMemory_Presence
-/// note: Deviation D-143: two servers on a Redis Sentinel group (a master, a replica, one Sentinel, in a container `cabby-presence-*`) keep one list; the master is stopped and the Sentinel promotes the replica: within 30 s both servers list both members again, a leave after the failover (once both servers listen to the stream on the new master) reaches the other server, and the announcements each client received, replayed, give the list.
+/// note: Deviation D-143: two servers on a Redis Sentinel group (a master, a replica, one Sentinel, in a container `cabby-presence-*`) keep one list (each client has received both joins); the master is stopped and the Sentinel promotes the replica: within 30 s both servers list both members again, a leave after the failover (once both servers listen to the stream on the new master) reaches the other server, and the announcements each client received, replayed, give the list.
 /// note: about 20 s with the container's start. not_observable on Go: AnyCable rejects --broker=redis.
 #[test]
 fn deviation_d143_presence_survives_a_sentinel_failover() {
@@ -413,7 +422,7 @@ fn deviation_d143_presence_survives_a_sentinel_failover() {
 }
 
 /// regression-for: broker/memory_test.go#TestMemory_Presence
-/// note: Deviation D-143: two servers on a Redis Cluster of three masters (a container `cabby-presence-*`), with two streams whose keys are on two different masters and the presence index on the third: both servers list both members in both streams; the master of the first stream is restarted without its data: within 30 s both servers list both members there again (the sessions' touches add them back), the other stream is unchanged, and the announcements each client received, replayed, give the lists.
+/// note: Deviation D-143: two servers on a Redis Cluster of three masters (a container `cabby-presence-*`), with two streams whose keys are on two different masters and the presence index on the third: both servers list both members in both streams, and each client has received both joins; the master of the first stream is restarted without its data: within 30 s both servers list both members there again (the sessions' touches add them back), the other stream is unchanged, and the announcements each client received, replayed, give the lists.
 /// note: about 20 s with the container's start. not_observable on Go: AnyCable rejects --broker=redis.
 #[test]
 fn deviation_d143_presence_on_a_three_master_cluster_with_a_restart() {
@@ -468,8 +477,7 @@ fn deviation_d143_presence_on_a_three_master_cluster_with_a_restart() {
     }
     for (ev, who) in events.iter().zip(["alice", "bob"]) {
         for id in &ids {
-            let of: Vec<Value> = ev.iter().filter(|e| e["identifier"] == id.as_str()).cloned().collect();
-            assert_eq!(vec!["alice", "bob"], replay(&of), "{who}'s view of {id}: {of:?}");
+            assert_eq!(vec!["alice", "bob"], replay_of(ev, id), "{who}'s view of {id}: {ev:?}");
         }
     }
 }
