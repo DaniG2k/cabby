@@ -857,6 +857,9 @@ struct SlotTimedOut {
     at: Instant,
     /// The last timeout of an operation that named only this slot.
     alone: Option<Instant>,
+    /// Whether the candidate under way checks it: it timed out before the
+    /// candidate started.
+    checked: bool,
 }
 
 /// The Redis Cluster slots `calls` name, with one key of each.
@@ -886,7 +889,7 @@ impl TimedOut {
                     t.at = now;
                     t.alone = alone.or(t.alone);
                 }
-                None => self.slots.push(SlotTimedOut { slot, key, at: now, alone }),
+                None => self.slots.push(SlotTimedOut { slot, key, at: now, alone, checked: false }),
             }
         }
         if self.slots.len() > MAX_TIMED_OUT {
@@ -895,9 +898,22 @@ impl TimedOut {
         }
     }
 
-    /// A key of each slot, for the check of a new connection.
-    fn keys(&self) -> Vec<String> {
-        self.slots.iter().map(|t| t.key.clone()).collect()
+    /// A key of each slot, for the check of a new candidate, which then
+    /// checks them all.
+    fn check(&mut self) -> Vec<String> {
+        self.slots
+            .iter_mut()
+            .map(|t| {
+                t.checked = true;
+                t.key.clone()
+            })
+            .collect()
+    }
+
+    /// Whether the candidate under way checked every slot: none timed out
+    /// for the first time while it was opened and checked.
+    fn all_checked(&self) -> bool {
+        self.slots.iter().all(|t| t.checked)
     }
 
     /// Whether an operation on the one slot `slot` gives ([`single_slot`])
@@ -1164,6 +1180,8 @@ impl Inner {
     /// ([`Inner::opened`]), also when the attempt ends unexpectedly.
     fn attempt(self: &Arc<Self>, generation: u64, probe: Vec<String>) -> BoxFuture<'static, Opened> {
         let (spec, timeout, inner) = (self.spec.clone(), self.timeout, Arc::downgrade(self));
+        #[cfg(test)]
+        let checking = inner.clone();
         let limit = spec.open_timeout() + timeout;
         let task = connect::runtime().spawn(async move {
             let open = async {
@@ -1184,6 +1202,10 @@ impl Inner {
                 .unwrap_or_else(|_| Err(format!("the connection did not open within {limit:?}")))?;
             if !probe.is_empty() {
                 serves(&c, &probe, timeout).await?;
+                #[cfg(test)]
+                if let Some(inner) = checking.upgrade() {
+                    inner.paused("checked");
+                }
             }
             Ok((c, instance))
         });
@@ -1224,8 +1246,8 @@ impl Inner {
     /// still expects it (a later attempt, a shutdown or a connection
     /// dropped since make it a stale one, ignored). An attempt operations
     /// wait for opens the connection or starts the back-off; a candidate
-    /// ([`Inner::timed_out`]) replaces it, or the connection it was to
-    /// replace stays.
+    /// ([`Inner::timed_out`]) replaces the connection when it checked every
+    /// slot that timed out on it, or the connection stays.
     fn opened(&self, generation: u64, opened: &Opened) {
         let mut slot = lock(&self.slot);
         self.paused("opened");
@@ -1245,6 +1267,15 @@ impl Inner {
             },
             Slot::Ready(ready) if ready.replacement.running == Some(generation) => {
                 let replacement = ready.replacement.ended();
+                // Slots that timed out first while it was checked are not
+                // known to be served: the next candidate checks them.
+                let unchecked: Opened;
+                let opened = if opened.is_ok() && !ready.timed_out.all_checked() {
+                    unchecked = Err("other slots timed out while it was checked".to_owned());
+                    &unchecked
+                } else {
+                    opened
+                };
                 match opened {
                     Ok((commands, instance)) => {
                         *slot = Slot::Ready(Ready::new(generation, commands.clone(), instance, replacement));
@@ -1343,7 +1374,7 @@ impl Inner {
                         let next = self.next_generation();
                         ready.replacement.running = Some(next);
                         // Detached: it records its outcome itself.
-                        drop(self.attempt(next, ready.timed_out.keys()));
+                        drop(self.attempt(next, ready.timed_out.check()));
                     }
                 }
             },
@@ -2383,10 +2414,12 @@ mod tests {
         let _ = cluster.broker.shutdown();
     }
 
-    /// With every master silent, each operation waits the operation
-    /// timeout: the connection is kept, so there is no back-off.
+    /// With every master silent, an operation on a slot that has not just
+    /// timed out waits the operation timeout: the connection is kept, so
+    /// there is no back-off. (A repeat on a slot that timed out less than
+    /// 1 s ago fails at once.)
     #[test]
-    fn with_every_cluster_master_silent_each_operation_waits_the_timeout() {
+    fn with_every_cluster_master_silent_there_is_no_back_off() {
         let cluster = FakeCluster::start(None);
         cluster.frozen.store(true, Ordering::SeqCst);
         cluster.healthy_frozen.store(true, Ordering::SeqCst);
@@ -2486,10 +2519,12 @@ mod tests {
         )
     }
 
-    /// Makes candidate `generation` the one under way.
+    /// Makes candidate `generation` the one under way, as a timeout starts
+    /// it: it checks the slots that timed out so far.
     fn expect_candidate(inner: &Inner, generation: u64) {
         if let super::Slot::Ready(ready) = &mut *lock(&inner.slot) {
             ready.replacement.running = Some(generation);
+            ready.timed_out.check();
         }
     }
 
@@ -2681,6 +2716,49 @@ mod tests {
         crate::node::session_cache_tests::eventually("the candidate checks the earlier slots", || {
             sids[..2].iter().all(|sid| cluster.checks(sid) == 1)
         });
+        answer.set();
+        let _ = cluster.broker.shutdown();
+    }
+
+    /// A slot times out for the first time while a candidate is checked (it
+    /// is paused after its check of the slots that timed out before it
+    /// started): the candidate did not check that slot, so it does not
+    /// replace the connection, and the slot stays for the next candidate to
+    /// check. The master answers checks, not writes; the write it holds
+    /// leaves later commands on that connection waiting.
+    #[test]
+    fn a_slot_that_times_out_while_a_candidate_is_checked_keeps_the_connection() {
+        let answer = Arc::new(connect::Signal::default());
+        let cluster = FakeCluster::start(Some(("DEL", answer.clone())));
+        let inner = cluster.broker.inner.clone();
+        let mut stalled = cluster.sids(true);
+        let (a, b) = (stalled.next().unwrap(), stalled.next().unwrap());
+        let (current, _, _) = cluster.ready();
+        cluster.no_candidate();
+        cluster.times_out(&a);
+
+        // The candidate starts as at a timeout on `a`, and checks it.
+        cluster.set_replacement(Replacement::default());
+        let checked = pause_at(&inner, "checked");
+        let op = Operation { calls: vec![cluster.broker.session_call("DEL", &a).into()], used: Used::default() };
+        op.used.set(Use::Holding(current));
+        inner.timed_out(&op);
+        checked.wait();
+        cluster.times_out(&b);
+        checked.wait();
+        crate::node::session_cache_tests::eventually("the candidate ends", || cluster.ready().2.running.is_none());
+
+        let (generation, _, replacement) = cluster.ready();
+        assert_eq!((current, 1), (generation, replacement.tried), "the connection stays");
+        assert_eq!(0, cluster.count(METRIC_RECONNECTS));
+        let slot_b = ClusterSlot::for_key(inner.keys.session(&b).as_bytes());
+        match &*lock(&inner.slot) {
+            super::Slot::Ready(ready) => assert!(
+                ready.timed_out.slots.iter().any(|t| t.slot == slot_b && !t.checked),
+                "`b` stays for the next candidate to check"
+            ),
+            _ => panic!("no open connection"),
+        }
         answer.set();
         let _ = cluster.broker.shutdown();
     }
