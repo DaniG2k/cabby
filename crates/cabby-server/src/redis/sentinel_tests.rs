@@ -292,6 +292,8 @@ pub(crate) struct Script {
     pub(crate) master: Option<SocketAddr>,
     /// Commands left without an answer.
     pub(crate) unanswered: &'static [&'static str],
+    /// Commands on which the connection is closed without an answer.
+    pub(crate) closing: &'static [&'static str],
     /// Replies (RESP) to commands, in place of the usual ones.
     pub(crate) replies: Vec<(&'static str, String)>,
     /// Commands whose reply waits until their signal is set.
@@ -409,6 +411,9 @@ fn serve(conn: TcpStream, id: usize, script: &Script, seen: &Seen) -> Option<()>
     loop {
         let args = read_command(&mut reader)?;
         seen.received.lock().unwrap().push((id, args.clone()));
+        if script.closing.iter().any(|name| names(name, &args)) {
+            return None;
+        }
         if script.unanswered.iter().any(|name| names(name, &args)) {
             seen.stalled.set();
             continue;

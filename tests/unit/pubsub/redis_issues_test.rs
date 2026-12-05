@@ -7,7 +7,8 @@
 //! leave its connection half-open, or hold its traffic.
 //!
 //! Also here: what the subscriber reports to the node while a subscription is
-//! being set up (D-105; not observable on Go).
+//! being set up (D-105; not observable on Go), and how soon it reconnects
+//! once Redis answers again (D-196).
 
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,7 @@ use cabby_testkit::fault_proxy::FaultProxy;
 use cabby_testkit::reference::pubsub::{Subscriber, TestHandler, new_redis_config};
 use cabby_testkit::reference::redis::Config as RedisClientConfig;
 use cabby_testkit::services::{self, RedisScope, Resp};
+use cabby_testkit::{Backend, backend};
 use serde_json::json;
 
 use super::subscriber_test::ShutdownGuard;
@@ -227,4 +229,49 @@ fn broadcasts_made_before_shutdown_reach_redis() {
         let message: serde_json::Value = serde_json::from_slice(&payload).expect("JSON payload");
         assert_eq!(data, message["data"], "{message}");
     }
+}
+
+/// regression-for: pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast
+/// note: Deviation D-196: Redis cannot be reached for 30 s: the fault proxy holds the open connections and closes new ones at once, so the subscriber loses its connection, each reconnect attempt fails at once, and it waits several seconds between attempts. Once the proxy forwards again, the subscriber starts a reconnect within about 2 s (its `SUBSCRIBE` reaches the proxy), and delivery resumes once Redis confirms the subscriptions. The 30 s are the scenario: nothing is expected to happen in them.
+/// note: not_observable on Go: D-196 is pinned for Cabby only.
+#[test]
+fn deviation_d196_a_reconnect_starts_within_2_s_of_redis_answering() {
+    if backend() == Backend::Go {
+        unimplemented!("not_observable: D-196 is pinned for Cabby only");
+    }
+    const UNREACHABLE: Duration = Duration::from_secs(30);
+    let s = setup("d196");
+    let stream = s.scope.name("orders");
+    s.subscriber.0.subscribe(&stream);
+    s.scope.wait_numsub(&stream, 1, WAIT).expect("stream subscribed");
+    assert!(delivered_within(&s, &stream, "before", WAIT), "baseline delivery failed");
+
+    s.proxy.freeze();
+    s.proxy.refuse_new(true);
+    std::thread::sleep(UNREACHABLE);
+    let thawed = Instant::now();
+    s.proxy.refuse_new(false);
+    s.proxy.thaw();
+
+    // Published every 50 ms; only those sent once the stream is subscribed
+    // again are delivered.
+    let payload = json!({"stream": stream, "data": "after"}).to_string();
+    let delivered = loop {
+        assert!(thawed.elapsed() < Duration::from_secs(60), "nothing delivered within 60 s after the thaw");
+        s.scope.publish(&stream, &payload).expect("PUBLISH");
+        if s.handler
+            .receive()
+            .within(Duration::from_millis(50))
+            .is_some_and(|m| m.stream == stream && m.data == "after")
+        {
+            break thawed.elapsed();
+        }
+    };
+    let reconnect = s.proxy.subscribed_since(thawed).into_iter().find(|c| c.confirmed.is_some()).expect("a reconnect");
+    let (started, confirmed) = (reconnect.at - thawed, reconnect.confirmed.expect("confirmed") - thawed);
+    eprintln!(
+        "D-196 after Redis answers again: reconnect {started:?}, confirmation {confirmed:?}, first delivery {delivered:?}"
+    );
+    assert!(started <= Duration::from_millis(2500), "the reconnect started {started:?} after Redis answered");
+    assert!(confirmed <= delivered, "delivered before the subscriptions were confirmed");
 }

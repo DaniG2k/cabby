@@ -34,8 +34,19 @@
 //! new one has every desired channel subscribed (a `PING` answered after the
 //! `SUBSCRIBE`s: Redis runs a connection's commands in order), so the
 //! messages missed in between can be delivered (D-146).
+//!
+//! While it waits more than [`PROBE_INTERVAL`] for a reconnect attempt, the
+//! engine checks whether Redis answers (a connection opened as the subscriber's
+//! is, then `PING`): at most one check per interval, one at a time, each within
+//! [`PROBE_BUDGET`]. The first `PONG` starts one early reconnect for that wait
+//! (D-196). It is not counted as an attempt if it ends before the scheduled
+//! one is due and before the primary channel is confirmed: the wait then goes
+//! on, without checks, to the scheduled attempt. Still running when the
+//! scheduled one is due, it is that attempt. Only the primary channel's
+//! confirmation resets the attempt count.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -47,7 +58,7 @@ use cabby_core::utils::go_duration;
 use redis::aio::MultiplexedConnection;
 use redis::{PushInfo, PushKind, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::time::{Interval, MissedTickBehavior};
+use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use super::ChannelPrefix;
@@ -62,6 +73,11 @@ pub(crate) const RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
 /// Delay before re-subscribing a channel Redis dropped on its own: avoids a
 /// tight loop if Redis keeps dropping it, and well within D-003's 15 s bound.
 pub(crate) const RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
+/// While the engine waits longer than this for a reconnect attempt, it checks
+/// at most this often whether Redis answers (D-196).
+const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+/// How long one such check may take, connection setup and `PING` included.
+const PROBE_BUDGET: Duration = Duration::from_secs(1);
 /// Upstream `batchSubscribeSize`.
 const BATCH_SIZE: usize = 256;
 
@@ -158,8 +174,15 @@ impl Subscriptions {
 
     /// Starts the engine (once); `on_fatal` gets the error that stops it.
     pub(crate) fn start(&self, spec: ConnectSpec, sink: Arc<dyn Sink>, on_fatal: Fatal) {
+        self.start_with(spec, sink, on_fatal, connect::next_retry);
+    }
+
+    /// [`Self::start`], with `retry` giving the delay before each reconnect
+    /// attempt (by step, from 0).
+    fn start_with(&self, spec: ConnectSpec, sink: Arc<dyn Sink>, on_fatal: Fatal, retry: fn(u32) -> Duration) {
         let Some(rx) = self.shared.rx.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-        let engine = Engine { shared: Arc::clone(&self.shared), spec, sink, on_fatal, rx, attempt: 0 };
+        let shared = Arc::clone(&self.shared);
+        let engine = Engine { shared, spec, sink, on_fatal, rx, attempt: 0, early: None, retry };
         connect::runtime().spawn(engine.run());
     }
 
@@ -240,12 +263,65 @@ struct Engine {
     on_fatal: Fatal,
     rx: UnboundedReceiver<String>,
     attempt: i64,
+    /// While the connection attempt in progress is an early reconnect (D-196),
+    /// until the primary channel is confirmed: when the scheduled attempt it
+    /// stands in for is due.
+    early: Option<Instant>,
+    /// The delay before each reconnect attempt, by step ([`connect::next_retry`]).
+    retry: fn(u32) -> Duration,
 }
 
 /// Why a connection was given up.
 enum End {
     Stop,
     Lost(String),
+}
+
+/// What ended the wait for a reconnect attempt.
+#[derive(Debug, PartialEq, Eq)]
+enum Wake {
+    /// The engine is stopping.
+    Stop,
+    /// The scheduled attempt is due.
+    Due,
+    /// Redis answered a check first.
+    Answered,
+}
+
+/// Waits until `deadline` (the scheduled reconnect attempt) or until `stop`.
+/// With `probing`, and more than [`PROBE_INTERVAL`] to wait, it also runs
+/// `probe` (whether Redis answers) at most once per interval, one at a time,
+/// each cut off after [`PROBE_BUDGET`], and ends at the first that answers.
+/// Stopping, then the deadline, win over a check in progress, which is dropped
+/// with its connection.
+async fn wait_for_retry<F: Future<Output = bool>>(
+    deadline: Instant,
+    stop: &CancellationToken,
+    probing: bool,
+    mut probe: impl FnMut() -> F,
+) -> Wake {
+    let probing = probing && deadline.saturating_duration_since(Instant::now()) > PROBE_INTERVAL;
+    let due = tokio::time::sleep_until(deadline);
+    tokio::pin!(due);
+    let mut ticks = interval(PROBE_INTERVAL);
+    loop {
+        let check = async {
+            if !probing {
+                return std::future::pending().await;
+            }
+            ticks.tick().await;
+            tokio::time::timeout(PROBE_BUDGET, probe()).await.unwrap_or(false)
+        };
+        let answered = tokio::select! {
+            biased;
+            () = stop.cancelled() => return Wake::Stop,
+            () = &mut due => return Wake::Due,
+            answered = check => answered,
+        };
+        if answered {
+            return Wake::Answered;
+        }
+    }
 }
 
 impl Engine {
@@ -284,7 +360,13 @@ impl Engine {
                     }
                 }
             }
-            if !self.backoff().await {
+            // An early reconnect that ended before the attempt it stands in
+            // for was due is not counted: the wait for that attempt goes on.
+            let go_on = match self.early.take() {
+                Some(due) if Instant::now() < due => self.wait(due, false).await,
+                _ => self.backoff().await,
+            };
+            if !go_on {
                 break;
             }
         }
@@ -298,11 +380,24 @@ impl Engine {
             return false;
         }
         self.attempt += 1;
-        let delay = connect::next_retry((self.attempt - 1) as u32);
+        let delay = (self.retry)((self.attempt - 1) as u32);
+        self.wait(Instant::now() + delay, true).await
+    }
+
+    /// Waits for the reconnect attempt due at `due`, checking whether Redis
+    /// answers when `probing` ([`wait_for_retry`]); a `PONG` makes the next
+    /// attempt an early reconnect. False when the engine must stop.
+    async fn wait(&mut self, due: Instant, probing: bool) -> bool {
+        let delay = due.saturating_duration_since(Instant::now());
         self.shared.log(Level::Info, &format!("next Redis reconnect attempt in {}", go_duration(delay)), None);
-        tokio::select! {
-            () = tokio::time::sleep(delay) => {}
-            () = self.shared.stop.cancelled() => return false,
+        let spec = &self.spec;
+        match wait_for_retry(due, &self.shared.stop, probing, || spec.answers_ping()).await {
+            Wake::Stop => return false,
+            Wake::Due => {}
+            Wake::Answered => {
+                self.shared.log(Level::Info, "Redis answers, reconnecting before the scheduled attempt", None);
+                self.early = Some(due);
+            }
         }
         self.shared.log(Level::Info, "reconnecting to Redis...", None);
         true
@@ -462,6 +557,7 @@ impl Session {
                     };
                     shared.log(Level::Info, msg, Some(&channel));
                     engine.attempt = 0;
+                    engine.early = None;
                 }
                 // Confirmations of the reconciliation's re-subscriptions (D-003)
                 // are not logged: upstream subscribes a channel once.
@@ -631,15 +727,23 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
 
     use super::*;
     use crate::redis::RedisConfig;
+    use crate::redis::sentinel_tests::{Fake, Script};
 
     struct Ignore;
 
     impl Sink for Ignore {
         fn message(&self, _channel: &str, _payload: &[u8]) {}
+    }
+
+    /// Engine settings with up to `max_reconnect_attempts` attempts in a row.
+    fn settings_with(max_reconnect_attempts: i64) -> Settings {
+        Settings { max_reconnect_attempts, ..settings() }
     }
 
     fn settings() -> Settings {
@@ -658,10 +762,247 @@ mod tests {
         }
     }
 
+    fn spec_for(addr: std::net::SocketAddr) -> ConnectSpec {
+        RedisConfig { url: format!("redis://{addr}"), ..RedisConfig::new() }.connect_spec().unwrap()
+    }
+
     /// Connections to a port nothing listens on: every attempt fails at once.
     fn unreachable() -> ConnectSpec {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        RedisConfig { url: format!("redis://{closed}"), ..RedisConfig::new() }.connect_spec().unwrap()
+        spec_for(std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap())
+    }
+
+    /// An engine started on `fake` with the `retry` delays, subscribed to
+    /// the primary channel; its `on_fatal` error (with when it came) goes to
+    /// the receiver, and the weak handle tells whether it let go of its sink.
+    fn engine_on(
+        fake: &Fake,
+        max_reconnect_attempts: i64,
+        retry: fn(u32) -> Duration,
+    ) -> (Subscriptions, mpsc::Receiver<(std::time::Instant, String)>, std::sync::Weak<dyn Sink>) {
+        let subscriptions = Subscriptions::new(settings_with(max_reconnect_attempts));
+        subscriptions.subscribe("primary");
+        let (tx, rx) = mpsc::channel();
+        let sink: Arc<dyn Sink> = Arc::new(Ignore);
+        let held = Arc::downgrade(&sink);
+        let fatal = Box::new(move |err| {
+            let _ = tx.send((std::time::Instant::now(), err));
+        });
+        subscriptions.start_with(spec_for(fake.addr), sink, fatal, retry);
+        (subscriptions, rx, held)
+    }
+
+    /// The engine has ended, let go of its sink, and every connection it
+    /// opened (probes included) is closed.
+    fn assert_nothing_left(subscriptions: &Subscriptions, fake: &Fake, held: &std::sync::Weak<dyn Sink>) {
+        assert!(subscriptions.shared.finished.wait(Duration::from_secs(1)), "the engine still runs");
+        for id in 0..fake.connections() {
+            assert!(fake.wait_closed(id, Duration::from_secs(1)), "connection {id} is still open");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while held.strong_count() > 0 {
+            assert!(std::time::Instant::now() < deadline, "the engine holds its sink");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Records the checks [`wait_for_retry`] starts.
+    #[derive(Clone, Default)]
+    struct Probes {
+        starts: Arc<Mutex<Vec<Instant>>>,
+        in_flight: Arc<AtomicUsize>,
+        most_in_flight: Arc<AtomicUsize>,
+    }
+
+    /// One check in progress; dropped when it ends or is cut off.
+    struct InFlight(Arc<AtomicUsize>);
+
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    type Check = Pin<Box<dyn Future<Output = bool> + Send>>;
+
+    impl Probes {
+        /// A check that answers after `answer_after` when `answers` says so
+        /// for its number (from 1), and else never ends.
+        fn probe(&self, answers: fn(usize) -> bool, answer_after: Duration) -> impl FnMut() -> Check {
+            let probes = self.clone();
+            move || {
+                let probes = probes.clone();
+                Box::pin(async move {
+                    let (n, _in_flight) = probes.begin();
+                    if !answers(n) {
+                        std::future::pending::<()>().await;
+                    }
+                    tokio::time::sleep(answer_after).await;
+                    true
+                })
+            }
+        }
+
+        fn begin(&self) -> (usize, InFlight) {
+            let mut starts = self.starts.lock().unwrap();
+            starts.push(Instant::now());
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_in_flight.fetch_max(now, Ordering::SeqCst);
+            (starts.len(), InFlight(Arc::clone(&self.in_flight)))
+        }
+
+        /// When each check started, from `start`.
+        fn offsets(&self, start: Instant) -> Vec<Duration> {
+            self.starts.lock().unwrap().iter().map(|t| *t - start).collect()
+        }
+    }
+
+    const NEVER: fn(usize) -> bool = |_| false;
+
+    /// Pins D-196: a wait of 1 s or less (the first retry, 250 ms) has no
+    /// check; it ends when the attempt is due.
+    #[tokio::test(start_paused = true)]
+    async fn deviation_d196_short_waits_are_not_probed() {
+        for wait in [Duration::from_millis(250), PROBE_INTERVAL] {
+            let probes = Probes::default();
+            let (start, stop) = (Instant::now(), CancellationToken::new());
+            let wake = wait_for_retry(start + wait, &stop, true, probes.probe(NEVER, Duration::ZERO));
+            assert_eq!(Wake::Due, wake.await);
+            assert_eq!(wait, start.elapsed());
+            assert!(probes.offsets(start).is_empty(), "checks in a wait of {wait:?}");
+        }
+    }
+
+    /// Pins D-196: checks start at most once a second, one at a time, each
+    /// cut off after 1 s; the attempt is due on time, and the check in
+    /// progress then is dropped.
+    #[tokio::test(start_paused = true)]
+    async fn deviation_d196_one_check_at_a_time_at_most_once_a_second() {
+        let probes = Probes::default();
+        let start = Instant::now();
+        let (due, stop) = (start + Duration::from_millis(5500), CancellationToken::new());
+        let wake = wait_for_retry(due, &stop, true, probes.probe(NEVER, Duration::ZERO));
+        assert_eq!(Wake::Due, wake.await);
+        assert_eq!(due, Instant::now());
+        let offsets = probes.offsets(start);
+        assert_eq!((1..=5).map(Duration::from_secs).collect::<Vec<_>>(), offsets);
+        assert_eq!(1, probes.most_in_flight.load(Ordering::SeqCst), "checks in progress at once");
+        assert_eq!(0, probes.in_flight.load(Ordering::SeqCst), "the last check was not dropped");
+    }
+
+    /// Pins D-196: the first check that answers ends the wait; without
+    /// `probing` (the rest of a wait whose early reconnect failed) none runs.
+    #[tokio::test(start_paused = true)]
+    async fn deviation_d196_a_pong_ends_the_wait_once_per_wait() {
+        let probes = Probes::default();
+        let start = Instant::now();
+        let due = start + Duration::from_secs(8);
+        let stop = CancellationToken::new();
+        let third = probes.probe(|n| n == 3, Duration::from_millis(300));
+        assert_eq!(Wake::Answered, wait_for_retry(due, &stop, true, third).await);
+        assert_eq!(Duration::from_millis(3300), start.elapsed());
+
+        let rest = wait_for_retry(due, &stop, false, probes.probe(|_| true, Duration::ZERO));
+        assert_eq!(Wake::Due, rest.await);
+        assert_eq!(due, Instant::now());
+        assert_eq!(3, probes.offsets(start).len(), "checks after the PONG");
+    }
+
+    /// Pins D-196: shutdown, then the scheduled attempt, win over a check
+    /// in progress, even one that would answer at that very moment.
+    #[tokio::test(start_paused = true)]
+    async fn deviation_d196_shutdown_and_the_scheduled_attempt_win_over_a_check() {
+        let probes = Probes::default();
+        let start = Instant::now();
+        // The first check would answer as the attempt is due.
+        let (late, stop) = (probes.probe(|_| true, PROBE_INTERVAL), CancellationToken::new());
+        let wake = wait_for_retry(start + 2 * PROBE_INTERVAL, &stop, true, late);
+        assert_eq!(Wake::Due, wake.await);
+        assert_eq!(2 * PROBE_INTERVAL, start.elapsed());
+
+        let stopping = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            stopping.cancel();
+        });
+        let start = Instant::now();
+        let wake = wait_for_retry(start + Duration::from_secs(10), &stop, true, probes.probe(NEVER, Duration::ZERO));
+        assert_eq!(Wake::Stop, wake.await);
+        assert_eq!(Duration::from_millis(1500), start.elapsed());
+        assert_eq!(1, probes.most_in_flight.load(Ordering::SeqCst));
+        assert_eq!(0, probes.in_flight.load(Ordering::SeqCst), "the check in progress was not dropped");
+    }
+
+    /// Pins D-196 against a server that answers `PING` and closes every
+    /// connection that sends `SUBSCRIBE` (before any confirmation): each wait
+    /// longer than 1 s gets one early reconnect, which fails, and the engine
+    /// makes its scheduled attempts as before. It gives up after the same
+    /// counted attempts, no earlier than the scheduled delays add up to.
+    #[test]
+    fn deviation_d196_a_pong_without_subscriptions_does_not_hasten_the_exit() {
+        const DELAYS: [Duration; 3] = [Duration::from_millis(250), Duration::from_secs(2), Duration::from_secs(2)];
+        let fake = Fake::scripted(Script { closing: &["SUBSCRIBE"], ..Script::default() });
+        let start = std::time::Instant::now();
+        let (_subscriptions, fatal, _) = engine_on(&fake, DELAYS.len() as i64, |step| DELAYS[step as usize]);
+        let (at, err) = fatal.recv_timeout(Duration::from_secs(10)).expect("the engine gives up");
+        assert_eq!("attempts exceeded", err);
+        let scheduled: Duration = DELAYS.iter().sum();
+        let elapsed = at - start;
+        assert!(elapsed >= scheduled, "gave up after {elapsed:?}, before the scheduled delays ({scheduled:?})");
+        assert!(elapsed < scheduled + Duration::from_secs(1), "gave up after {elapsed:?}");
+        // The first connection, one per counted attempt, and one early
+        // reconnect in each of the two waits longer than 1 s.
+        assert_eq!(1 + DELAYS.len() + 2, fake.count("SUBSCRIBE"), "connection attempts");
+        assert_eq!(2, fake.count("PING"), "checks");
+    }
+
+    /// Pins D-196: an early reconnect still in progress when the scheduled
+    /// attempt is due is that attempt. Here `SUBSCRIBE` gets no answer, so
+    /// each connection fails after the response timeout; with one attempt
+    /// allowed, the early reconnect is the last.
+    #[test]
+    fn deviation_d196_an_early_reconnect_in_progress_when_due_is_the_attempt() {
+        let fake = Fake::scripted(Script { unanswered: &["SUBSCRIBE"], ..Script::default() });
+        let start = std::time::Instant::now();
+        let (_subscriptions, fatal, _) = engine_on(&fake, 1, |_| Duration::from_secs(2));
+        let (at, err) = fatal.recv_timeout(Duration::from_secs(20)).expect("the engine gives up");
+        assert_eq!("attempts exceeded", err);
+        // First connection, check after 1 s, early reconnect.
+        let least = 2 * RESPONSE_TIMEOUT + PROBE_INTERVAL;
+        assert!(at - start >= least, "gave up after {:?}", at - start);
+        assert_eq!(2, fake.count("SUBSCRIBE"), "connection attempts");
+        assert_eq!(1, fake.count("PING"), "checks");
+    }
+
+    /// Pins D-196: a check that stalls when the scheduled attempt is due is
+    /// dropped, with its connection, and the attempt starts on time.
+    #[test]
+    fn deviation_d196_a_stalled_check_gives_way_to_the_scheduled_attempt() {
+        const DELAY: Duration = Duration::from_millis(2500);
+        let fake = Fake::scripted(Script { unanswered: &["PING"], closing: &["SUBSCRIBE"], ..Script::default() });
+        let start = std::time::Instant::now();
+        let (subscriptions, fatal, held) = engine_on(&fake, 1, |_| DELAY);
+        let (at, _) = fatal.recv_timeout(Duration::from_secs(10)).expect("the engine gives up");
+        // The second check started 2 s into the wait and would be cut off
+        // 1 s later.
+        let elapsed = at - start;
+        assert!(elapsed >= DELAY && elapsed < DELAY + Duration::from_millis(400), "attempt after {elapsed:?}");
+        assert_eq!(2, fake.count("SUBSCRIBE"), "connection attempts");
+        assert_eq!(2, fake.count("PING"), "checks");
+        assert_nothing_left(&subscriptions, &fake, &held);
+    }
+
+    /// Pins D-196: shutdown ends a stalled check at once, with its connection.
+    #[test]
+    fn deviation_d196_a_stalled_check_gives_way_to_shutdown() {
+        let fake = Fake::scripted(Script { unanswered: &["PING"], closing: &["SUBSCRIBE"], ..Script::default() });
+        let (subscriptions, fatal, held) = engine_on(&fake, i64::MAX, |_| Duration::from_secs(10));
+        assert!(fake.wait_stalled(Duration::from_secs(5)), "no check started");
+        let started = std::time::Instant::now();
+        subscriptions.shutdown(Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_millis(500), "shutdown took {:?}", started.elapsed());
+        assert_nothing_left(&subscriptions, &fake, &held);
+        assert_eq!(1, fake.count("PING"), "checks");
+        assert!(fatal.try_recv().is_err(), "the engine gave up");
     }
 
     /// An unsubscribe confirmation counts against our own `UNSUBSCRIBE`s of
@@ -689,9 +1030,9 @@ mod tests {
         let held = Arc::downgrade(&sink);
         subscriptions.start(unreachable(), sink, Box::new(|_| {}));
         drop(subscriptions);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while held.strong_count() > 0 {
-            assert!(Instant::now() < deadline, "the engine still runs");
+            assert!(std::time::Instant::now() < deadline, "the engine still runs");
             std::thread::sleep(Duration::from_millis(20));
         }
     }

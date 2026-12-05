@@ -210,9 +210,17 @@ missed messages once, as live messages, including ones published shortly before 
 A pub/sub connection that stalls without breaking delays messages instead of losing them: they
 arrive when it moves again. Redis pub/sub sends `PING` every 5 seconds and treats a connection
 that doesn't answer within 5 seconds as broken, then reconnects after 250 ms, then after about 2
-to 4, 4 to 8, ... seconds. PostgreSQL's `LISTEN` connection is checked every
-`--postgres_keepalive_interval`; a NATS connection notices a dead server through the client's
-pings, and reconnects as [`docs/nats.md`](nats.md) describes.
+to 4, 4 to 8, ... seconds. It starts a reconnect within about two seconds of Redis answering
+while the engine is in backoff (D-196): during a wait longer than 1 s it checks at most once a
+second whether Redis answers (connection setup, authentication and `PING` within 1 s, with the
+subscriber's connection settings), and the first `PONG` starts one early reconnect for that wait.
+The rate is per engine: a server running Redis pub/sub and the legacy Redis broadcaster
+(`--broadcast_adapter=redis`) has two. A regular connection attempt already in progress can still
+take its configured timeout, and delivery resumes only after resubscription. An early reconnect
+that fails before the subscription is confirmed doesn't count against `max_reconnect_attempts`:
+the scheduled attempts keep their times, so the server gives up no sooner. PostgreSQL's `LISTEN`
+connection is checked every `--postgres_keepalive_interval`; a NATS connection notices a dead
+server through the client's pings, and reconnects as [`docs/nats.md`](nats.md) describes.
 
 ## Presence across servers
 

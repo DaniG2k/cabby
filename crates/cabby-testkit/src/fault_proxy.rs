@@ -20,6 +20,9 @@
 //! to every request until [`FaultProxy::stop_dropping`]: Redis runs none of
 //! them.
 //!
+//! [`FaultProxy::subscribed_since`] tells when subscriber connections sent
+//! their first `SUBSCRIBE` and got the first reply after it.
+//!
 //! [`FaultProxy::close_where`] closes, on both sides, every connection whose
 //! first bytes from the server contain given bytes (a Redis `SUBSCRIBE`, a
 //! NATS `SUB` of a given subject, a Postgres `application_name`): the server sees the
@@ -31,7 +34,7 @@
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How many of the first bytes a connection's client sends are kept
@@ -45,9 +48,20 @@ struct Conn {
     /// The client's socket, for [`FaultProxy::close_where`].
     client: TcpStream,
     subscriber: AtomicBool,
+    /// When the client first sent a (P/S)SUBSCRIBE, and when the first reply
+    /// read after it reached the client.
+    subscribed_at: OnceLock<Instant>,
+    confirmed_at: OnceLock<Instant>,
     severed: AtomicBool,
     /// The first [`TRANSCRIPT_LIMIT`] bytes the client sent.
     transcript: Mutex<Vec<u8>>,
+}
+
+/// A subscriber connection's first `SUBSCRIBE` ([`FaultProxy::subscribed_since`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Subscribed {
+    pub at: Instant,
+    pub confirmed: Option<Instant>,
 }
 
 pub struct FaultProxy {
@@ -156,6 +170,8 @@ impl FaultProxy {
                     upstream: Mutex::new(Some(server.try_clone().expect("clone upstream"))),
                     client: client.try_clone().expect("clone client"),
                     subscriber: AtomicBool::new(false),
+                    subscribed_at: OnceLock::new(),
+                    confirmed_at: OnceLock::new(),
                     severed: AtomicBool::new(false),
                     transcript: Mutex::default(),
                 });
@@ -191,6 +207,7 @@ impl FaultProxy {
                         }
                         if is_subscribe(&buf[..n]) {
                             cn.subscriber.store(true, Ordering::SeqCst);
+                            let _ = cn.subscribed_at.set(Instant::now());
                         }
                         let mut up = cn.upstream.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(s) = up.as_mut()
@@ -212,8 +229,14 @@ impl FaultProxy {
                     let mut buf = [0u8; 16 * 1024];
                     while let Ok(n @ 1..) = from_server.read(&mut buf) {
                         hold(&f);
+                        // The client sends a SUBSCRIBE only after the replies
+                        // to the commands that open its connection.
+                        let reply_to_subscribe = cn.subscribed_at.get().is_some();
                         if cn.severed.load(Ordering::SeqCst) || to_client.write_all(&buf[..n]).is_err() {
                             break;
+                        }
+                        if reply_to_subscribe {
+                            let _ = cn.confirmed_at.set(Instant::now());
                         }
                     }
                     // A severed connection stays open towards the client, silently.
@@ -305,6 +328,22 @@ impl FaultProxy {
             std::thread::sleep(Duration::from_millis(20));
         }
         false
+    }
+
+    /// The connections whose client sent its first (P/S)SUBSCRIBE after
+    /// `since`, in that order: when it sent it, and when the first reply after
+    /// it reached the client (`None`: none yet).
+    pub fn subscribed_since(&self, since: Instant) -> Vec<Subscribed> {
+        let conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        let mut subscribed: Vec<Subscribed> = conns
+            .iter()
+            .filter_map(|c| {
+                let at = *c.subscribed_at.get()?;
+                (at >= since).then(|| Subscribed { at, confirmed: c.confirmed_at.get().copied() })
+            })
+            .collect();
+        subscribed.sort_by_key(|s| s.at);
+        subscribed
     }
 
     /// Sends a Redis command (RESP array) to Redis on every live subscriber

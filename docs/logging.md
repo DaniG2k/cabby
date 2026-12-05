@@ -74,6 +74,7 @@ client path adds one.
 | D-163 | without authorization, the broadcast endpoint and the API are announced at warn level, with what they accept |
 
 Lines Cabby logs that Go does not, all recorded: the D-003 Redis resubscription warnings,
+D-196's `Redis answers, reconnecting before the scheduled attempt` (info),
 D-044's `embedded NATS server exited unexpectedly`, D-052's publishing failures and
 `Redis publishing restored`,
 D-056's dropped deep messages, D-140's `no presence to remove` (debug, in place of an error line), D-117's `shutdown step panicked` (error, with `error=` the

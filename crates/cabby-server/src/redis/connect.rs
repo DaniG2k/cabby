@@ -969,6 +969,18 @@ impl ConnectSpec {
         self.first_connection(ProtocolVersion::RESP3, &config).await
     }
 
+    /// Whether Redis answers `PING` with `PONG` on a connection opened as
+    /// [`Self::subscriber`] opens one (same discovery, TLS and
+    /// authentication), closed right after. The caller bounds the time it
+    /// takes (D-196).
+    pub(crate) async fn answers_ping(&self) -> bool {
+        let pong = async {
+            let mut conn = self.first_connection(ProtocolVersion::RESP3, &self.connection_config(None)).await?;
+            redis::cmd("PING").query_async::<String>(&mut conn).await
+        };
+        pong.await.is_ok_and(|reply| reply == "PONG")
+    }
+
     /// A connection for regular commands. `response_timeout: None` waits for
     /// replies indefinitely.
     ///

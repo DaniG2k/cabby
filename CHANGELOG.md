@@ -78,6 +78,18 @@ Differences from the AnyCable Go server are listed by ID in
   whether they still wait, and disconnects only on an answer within 150 ms; a restore that
   answers waits 450 ms longer for it, so the servers' clocks need not agree. The restore takes at
   most about 1.75 s (D-195).
+- Redis pub/sub and the legacy Redis broadcaster start a reconnect within about two seconds of
+  Redis answering while the engine is in backoff: during a wait longer than 1 s for the next
+  attempt, each engine checks at most once a second whether Redis answers (connection setup,
+  authentication and `PING` within 1 s, with the subscriber's connection settings), and the first
+  `PONG` starts one early reconnect for that wait (`INF Redis answers, reconnecting before the
+  scheduled attempt`). The rate is per engine, and one process can run both. An early reconnect
+  that fails before its subscription is confirmed is not counted: the scheduled attempts, their
+  times and `max_reconnect_attempts` stay as they were, and only a confirmed subscription resets
+  the count. A regular connection attempt already in progress can still take its configured
+  timeout, and delivery resumes once the channels are subscribed again. After 30 s without Redis,
+  delivery used to resume up to 26 s after Redis answered again, and now within about 1 s (D-196,
+  [`docs/compatibility.md`](docs/compatibility.md#after-a-pubsub-outage)).
 
 ### Fixed
 
