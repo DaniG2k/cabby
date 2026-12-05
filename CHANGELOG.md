@@ -50,18 +50,23 @@ Differences from the AnyCable Go server are listed by ID in
 - A remote disconnect is now kept across restarts and across servers by every broker that keeps
   sessions (D-084): a server that restarts, or another server, refuses the restore of the
   identifiers' sessions authenticated before it, and the client is authenticated again. Before,
-  only the servers running when the command arrived refused them. A restore reads the broker once
+  only the servers running when the command arrived refused them. A restore reads the broker
   (only when the server's own record does not already refuse it), and a broker that cannot answer
   refuses the restore, counted by the new `failed_session_restores_revocation_store_total`. The
   HTTP broadcast endpoint and the API write a remote disconnect to the broker before answering
-  201, and answer **503** without delivering it when the write fails, so the caller can send it
-  again. Remote disconnects that arrive through the Redis, NATS or Postgres broadcast adapters are
+  201. When the write fails they still disconnect the sessions and answer **503**: disconnected
+  now, not kept across restarts. Remote disconnects that arrive through a broadcast adapter are
   written, best effort, by every server that handles them. The brokers keep them for
-  `--sessions_ttl` and 30 s: Redis in `<prefix>:rev:<identifiers>`, Postgres in the new table
-  `cabby_revocations` (created at start with `--postgres_auto_migrate`; create it yourself
-  otherwise, see [`docs/postgres.md`](docs/postgres.md)), SQLite in a new table of schema version
-  2, and NATS in the KV bucket `_cabby_revocations_`. **Breaking:** a SQLite file opened by 0.7.0
-  is refused by 0.6 (`newer than this Cabby supports`).
+  `--sessions_ttl` and 30 s under the SHA-256 of the identifiers: Redis in `<prefix>:rev:<sha256>`,
+  Postgres in the new table `cabby_revocations`, SQLite in a new table of the file (which keeps
+  schema version 1, so 0.6 still opens it), NATS in the KV bucket `_cabby_revocations_`. See
+  [`docs/configuration.md`](docs/configuration.md#remote-disconnects) for what each broker's 201
+  survives.
+- **Upgrade step (Postgres with `--postgres_auto_migrate=false`):** create `cabby_revocations` and
+  its index before upgrading (the statements are in
+  [`docs/postgres.md`](docs/postgres.md#creating-the-tables-yourself)), and grant the role Cabby
+  runs as `SELECT`, `INSERT`, `UPDATE` and `DELETE` on it. A start without the table stops with an
+  error naming it. With `--postgres_auto_migrate` (the default) the first start creates it.
 - A Pusher presence subscription whose `channel_data` has a number as `user_id` (as Laravel signs
   `$user->id`) now succeeds: the member's id is the number's text, so `10` and `"10"` are one
   member across sockets (D-198). Before, the subscription failed and the client got no answer.

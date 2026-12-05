@@ -328,38 +328,51 @@ shutdown, which releases their entries, before the clients come back.
 
 A remote disconnect (`{"command":"disconnect","payload":{"identifier":...}}`, broadcast to the
 HTTP endpoint, the API or a broadcast adapter) closes the identifiers' sessions and refuses the
-restore of every session of those identifiers authenticated before it, or within 1 s after it (for
-clocks a little apart). A refused restore is not a lockout: the client gets a new session through
-the application's `connect`. A session authenticated later restores as usual (D-084).
+restore of every session of those identifiers authenticated before it, or within 1 s after it. The
+servers' clocks must agree within that second: a server whose clock runs more than 1 s ahead of the
+one that recorded the disconnect may restore a session authenticated just before it. A refused
+restore is not a lockout: the client gets a new session through the application's `connect`. A
+session authenticated later restores as usual (D-084).
 
-The refusal lasts `--sessions_ttl` and 30 s, and is kept across restarts and across servers by a
-broker that keeps sessions (Redis, Postgres, SQLite, NATS; the memory broker's sessions go with the
-server):
+The refusal lasts `--sessions_ttl` and 30 s, and a broker that keeps sessions (Redis, Postgres,
+SQLite, NATS) keeps it across restarts and across servers. The memory broker keeps none: its
+sessions go with the server.
 
 - Each server keeps the remote disconnects it has seen. A restore that this record refuses is
-  refused without asking the broker. Otherwise the server asks the broker once before restoring
-  (one read per restore, nothing on other paths), and the later of the two times decides. A
-  restore that the broker refuses is decided before a still-connected session is probed.
+  refused without asking the broker. Otherwise the server reads the broker before restoring (and
+  again after waiting for a probe or for another server, D-195), and the later of the two times
+  decides. Only restores read it. A restore that the broker refuses is decided before a
+  still-connected session is probed.
 - When the broker cannot tell (it does not answer, or what it keeps is not a time), the restore is
   refused and the client authenticated again. `failed_session_restores_revocation_store_total`
   counts these refusals.
 - A remote disconnect sent to the HTTP broadcast endpoint or the API is written to the broker
-  before the endpoint answers 201. When the write fails, nothing is delivered and the endpoint
-  answers 503, so the caller can send it again.
-- A remote disconnect that arrives through the Redis, NATS or Postgres broadcast adapters is
-  written by every server that handles it, after it has disconnected the sessions: the write keeps
-  the later time, so the repeats are harmless. These writes are best effort: a write that fails is
-  logged at warn level (`failed to keep a remote disconnect`), and the servers that saw the
-  command still refuse the restores, until they restart.
+  before the endpoint answers 201. When the write fails, it is delivered all the same, and the
+  endpoint answers 503: the sessions are disconnected now, every server records the disconnect
+  and writes it again, but it is not kept across restarts. A server that restarts before one of
+  those writes succeeds restores the sessions again.
+- A remote disconnect that arrives through a broadcast adapter (Redis, Redis Streams, NATS,
+  Postgres) is written by every server that handles it: the server queues the write, then
+  disconnects the sessions. The write keeps the later time, so the repeats are harmless. These
+  writes are best effort: a write that fails is logged at warn level (`failed to keep a remote
+  disconnect`), and the servers that saw the command still refuse the restores until they restart.
 
-Where the brokers keep them: Redis, the key `<prefix>:rev:<identifiers>` (a script keeps the later
-time; [`docs/redis-broker.md`](redis-broker.md#what-it-stores)); Postgres, the table
-`<prefix>revocations` ([`docs/postgres.md`](postgres.md)); SQLite, the table `revocations` of the
-file (schema version 2), written before the call returns rather than through the write queue, and
-swept with expired sessions; NATS, the key-value bucket `_cabby_revocations_` (its TTL
-`--sessions_ttl` and 30 s), keyed by the SHA-256 of the identifiers, each write made at the
-revision it read. A SQLite file of schema version 2 is refused by Cabby 0.6 (`newer than this
-Cabby supports`).
+Every broker keeps a remote disconnect under the SHA-256 of the identifiers (hex), so identifiers
+of any length fit:
+
+- **Redis:** the key `<prefix>:rev:<sha256>`, written by a script that keeps the later time
+  ([`docs/redis-broker.md`](redis-broker.md#what-it-stores)). The master acknowledges the write.
+  A failover to a replica that had not received it, or a restart from an RDB snapshot taken
+  before it, loses it.
+- **Postgres:** the table `<prefix>revocations` ([`docs/postgres.md`](postgres.md)). Like the
+  sessions table it is `UNLOGGED` by default (`--postgres_unlogged`), so a crash of the database
+  server empties it together with the sessions it covers.
+- **SQLite:** the table `revocations` of the file, written and synced (`synchronous=FULL`, with
+  `fullfsync` on macOS) before the call returns, rather than through the write queue, and swept
+  with expired sessions. The file keeps schema version 1, so Cabby 0.6 still opens it.
+- **NATS:** the key-value bucket `_cabby_revocations_` (its TTL `--sessions_ttl` and 30 s), each
+  write made at the revision it read. The bucket has one replica and JetStream's default sync
+  interval, so a crash of the NATS server can lose the writes of its last interval.
 
 ## Public streams
 

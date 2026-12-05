@@ -179,7 +179,7 @@ a leave is recorded for every listed member and the sessions still touched join 
 | `<prefix>:{s:<stream>}:meta` | hash: the stream's last offset, its epoch, the Redis instance that wrote it | 10 x `history_ttl` after the last message |
 | `<prefix>:{s:<stream>}:hist` | stream, one entry per message (ID `<offset>-0`, with its epoch) | `history_ttl` after the last message |
 | `<prefix>:sess:<sid>` | string, a session's state | `sessions_ttl` after the last commit or touch |
-| `<prefix>:rev:<identifiers>` | string: the time (unix microseconds) of the latest remote disconnect of the identifiers; a script keeps the later of the time kept and the one written (D-084) | `sessions_ttl` + 30 s after the last write |
+| `<prefix>:rev:<sha256>` | string: the time (unix microseconds) of the latest remote disconnect of the identifiers whose SHA-256 (hex) the key names; a script keeps the later of the time kept and the one written (D-084) | `sessions_ttl` + 30 s after the last write |
 | `<prefix>:{s:<stream>}:pinfo` | hash: presence ID -> info (JSON) | 2 x `presence_ttl` + 60 s after the last join or touch; deleted when the last member leaves |
 | `<prefix>:{s:<stream>}:prefs` | hash: presence ID -> its number of sessions in the stream | as `pinfo` |
 | `<prefix>:{s:<stream>}:psids` | hash: session ID -> presence ID | as `pinfo` |
@@ -200,6 +200,11 @@ The offset and epoch outlive the history: a stream that is quiet for longer than
 loses its messages but keeps counting from where it was, so offsets never repeat for a client
 that is still around. Timestamps come from the Redis server's clock, so all nodes agree on what
 has expired.
+
+A remote disconnect the HTTP broadcast endpoint answers 201 for is in `<prefix>:rev:<sha256>`
+once the master has acknowledged the write: a failover to a replica that had not received it, or
+a restart from an RDB snapshot taken before it, loses it, as it loses the sessions written then
+([`docs/configuration.md`](configuration.md#remote-disconnects)).
 
 Redis may keep more than `history_limit` entries per stream (`MAXLEN ~` trims whole internal
 nodes). Reads return exactly the newest `history_limit` messages that are younger than
