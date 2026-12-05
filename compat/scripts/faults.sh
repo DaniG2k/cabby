@@ -132,9 +132,16 @@ read -r -a GUARD_LIMITS <<<"${LIMIT_GUARD}"
 
 mkdir -p "${OUT}"
 NAME="" PID="" LOCKED=0
-# The running scenario's docker client, then its container, and the lock on OUT.
+# The running scenario's docker client and its container, then the lock on OUT. A later signal
+# does not cut it short. The container goes before the wait (its guard may not handle the
+# client's signal yet), and again after it, in case the client created it meanwhile.
 cleanup() {
-  [[ -z "${PID}" ]] || { kill "${PID}" 2>/dev/null; wait "${PID}" 2>/dev/null; } || true
+  trap '' INT TERM HUP
+  if [[ -n "${PID}" ]]; then
+    kill "${PID}" 2>/dev/null || true
+    [[ -z "${NAME}" ]] || docker rm -f "${NAME}" >/dev/null 2>&1 || true
+    wait "${PID}" 2>/dev/null || true
+  fi
   [[ -z "${NAME}" ]] || docker rm -f "${NAME}" >/dev/null 2>&1 || true
   ((!LOCKED)) || rmdir "${OUT}/.lock" 2>/dev/null || true
 }
@@ -150,7 +157,8 @@ BIN="${ROOT}/target/stress-build/base/release"
 IMAGE="cabby-stress:$(shasum -a 256 "${ROOT}/compat/docker/Dockerfile.stress" | cut -c1-12)"
 SERVICES=(start)
 [[ " ${SCENARIOS[*]} " != *" sentinel-failover "* ]] || SERVICES+=(sentinel)
-eval "$("${ROOT}/compat/scripts/services.sh" "${SERVICES[@]}")"
+SERVICES_ENV=$("${ROOT}/compat/scripts/services.sh" "${SERVICES[@]}") || fail "services.sh ${SERVICES[*]} failed"
+eval "${SERVICES_ENV}"
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
 # The Postgres scenario has a database of its own; Redis a database number of its own.
 docker exec cabby-svc-postgres psql -q -U cabby -c 'CREATE DATABASE cabby_faults' >/dev/null 2>&1 || true
@@ -211,6 +219,13 @@ run() {
     verdict=$(grep -E '^fault_(result|summary)=' "${OUT}/${name}.txt" | tr '\n' ' ' || true)
     result=$(sed -n 's/^fault_result=//p' "${OUT}/${name}.txt" 2>/dev/null || true)
   fi
+  # A soak interrupted from inside the container did not complete (fault_result=interrupted),
+  # whatever it measured: the invocation stops as interrupted too.
+  if ((code == 130)); then
+    echo "${name}: INTERRUPTED ${verdict:-(no fault verdict: see ${OUT}/${name}.stderr)}"
+    echo "faults: ${name} was interrupted" >&2
+    exit 130
+  fi
   local why=""
   if ((code != 0)); then
     why="exit ${code}"
@@ -225,9 +240,6 @@ run() {
     STATUS=1
     echo "${name}: FAIL (${why}) ${verdict:-(no fault verdict: see ${OUT}/${name}.stderr)}"
   fi
-  # A soak interrupted from inside the container did not complete (fault_result=interrupted):
-  # the invocation stops as interrupted too.
-  ((code != 130)) || { echo "faults: ${name} was interrupted" >&2; exit 130; }
 }
 
 STATUS=0

@@ -302,15 +302,18 @@ when:
 (`INTERRUPTED ...`, exit code 130): a run stopped before it completed, also during the drain or
 the settle after the load, did not complete, whatever its windows measured. `faults.sh` stops
 with exit code 130 when it is interrupted (INT, TERM or HUP), or when a scenario's soak was: the
-scenario that was running prints no `PASS`, and no later one runs.
+scenario that was running prints `INTERRUPTED` (or nothing, when the script itself was
+signalled), and no later one runs.
 
 A run that completed passes when every window passes, every history subscription got all its
 broadcasts (`history_missing=0`), no client task was still running 30 s after the load stopped
 (`clients_unfinished=0`), nothing went missing for regular subscriptions outside the windows
 (`messages_missing=0`), the server printed no panic (`server_panics=0`), the server stayed up,
-its disconnect queue drained and it shut down cleanly after the residual sample, and after the clients left its threads, descriptors, sockets and tasks
-are back to their baseline (2 each of slack; connections a backend pool opened under load are left
-out up to those it held when the first fault started plus 2, as the windows check those).
+its disconnect queue drained, it shut down cleanly after the residual sample (exit status 0 after
+SIGTERM, within the grace period), and after the clients left its threads, descriptors, sockets
+and tasks are back to their baseline (2 each of slack; connections a backend pool opened under
+load are left out up to those it held when the first fault started plus 2, as the windows check
+those).
 
 Results depend on where a fault falls relative to the server's 5 s heartbeat on its Redis
 subscription connection (a `PING` every 5 s, answered within 5 s): a freeze is noticed at the next

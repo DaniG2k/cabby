@@ -120,7 +120,7 @@ use crate::resources::ProcessResources;
 use crate::rng::Rng;
 use crate::rpc_server::{RpcMethod, RpcServer, RpcServerConfig};
 use crate::runtime::{block_on, now_ns, rt};
-use crate::server::{Metrics, Server, ServerConfig, ServerLog, ServerTuning};
+use crate::server::{Metrics, Server, ServerConfig, ServerExit, ServerLog, ServerTuning};
 
 const NAME: &str = "soak";
 /// The server's stats refresh interval: gauges are at most this stale.
@@ -1773,16 +1773,12 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
     }
     let residual = sampler.take("residual");
     let backend_residual = targets.proxy.as_ref().map(FaultProxy::open);
-    // Also after the load window: gone during the drain or the settle.
-    let server_died = server_died || server.has_exited();
     // Before counting panics: the server's output is complete once it has stopped.
-    // A server already gone fails the run as such; the first line says why it
-    // did not stop otherwise.
-    let shutdown_error = server
-        .shutdown()
-        .err()
-        .filter(|_| !server_died)
-        .map(|e| e.to_string().lines().next().unwrap_or_default().to_owned());
+    // Judged by how it ended, not by the result.
+    let _ = server.shutdown();
+    let (gone, shutdown_error) = shutdown_outcome(server.exit());
+    // Also after the load window: gone during the drain or the settle.
+    let server_died = server_died || gone;
     let panics = server.panics()
         + cfg
             .server_log
@@ -1816,6 +1812,23 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
     rpc.close();
     drop(targets);
     summary.verdict.exit_code()
+}
+
+/// Whether the server was gone before the shutdown (also just before it), and
+/// otherwise why its shutdown was not clean: killed after the grace period, or
+/// ended after SIGTERM with a status other than 0 (cabby exits 0 when its
+/// shutdown completes, 1 when a shutdown step panicked).
+fn shutdown_outcome(exit: Option<ServerExit>) -> (bool, Option<String>) {
+    match exit {
+        Some(ServerExit::ExitedEarly(_)) => (true, None),
+        Some(ServerExit::Stopped(status)) if !status.success() => {
+            (false, Some(format!("it ended with {status} after SIGTERM")))
+        }
+        Some(ServerExit::Killed(_)) => {
+            (false, Some("it did not stop within the grace period after SIGTERM and was killed".into()))
+        }
+        Some(ServerExit::Stopped(_)) | None => (false, None),
+    }
 }
 
 struct Measured {
@@ -2304,6 +2317,20 @@ mod tests {
         w.late(s(120)); // after the window
         w.late(s(79)); // before the end
         assert_eq!(Duration::from_secs(20), report().recovery);
+    }
+
+    /// A server gone before the shutdown died; one killed, or that ended after
+    /// SIGTERM with a status other than 0, did not shut down cleanly.
+    #[test]
+    fn shutdown_outcomes() {
+        use std::os::unix::process::ExitStatusExt;
+        let status = std::process::ExitStatus::from_raw;
+        assert_eq!((false, None), shutdown_outcome(Some(ServerExit::Stopped(status(0)))));
+        assert_eq!((true, None), shutdown_outcome(Some(ServerExit::ExitedEarly(status(256)))));
+        let (gone, why) = shutdown_outcome(Some(ServerExit::Stopped(status(256))));
+        assert_eq!((false, "it ended with exit status: 1 after SIGTERM"), (gone, why.as_deref().unwrap_or_default()));
+        let (gone, why) = shutdown_outcome(Some(ServerExit::Killed(Some(status(9)))));
+        assert!(!gone && why.is_some_and(|w| w.contains("killed")));
     }
 
     /// Every error counter fails the run, and so does a run that broadcast but
