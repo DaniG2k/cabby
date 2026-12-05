@@ -49,12 +49,12 @@ mod queue;
 mod store;
 mod units;
 
-/// The broker's logger (`context=broker provider=sqlite`).
 /// Why a revocation call fails once the broker has stopped.
 fn shut_down() -> store::StoreError {
     store::StoreError::Other("the SQLite broker is shut down".to_owned())
 }
 
+/// The broker's logger (`context=broker provider=sqlite`).
 fn log() -> &'static Logger {
     static LOG: OnceLock<Logger> = OnceLock::new();
     LOG.get_or_init(|| Logger::default().with("context", "broker").with("provider", "sqlite"))
@@ -249,11 +249,12 @@ impl SqliteBroker {
     /// the persister's transaction, [`store::BUSY_TIMEOUT`]), then to
     /// [`SqliteBroker::kept_revocations`], still holding the connection.
     fn write_revocation(&self, key: String, at: i64) -> Result<(), store::StoreError> {
-        let now_ms = units::now_millis(self.clock.as_ref());
-        let expires_ms = now_ms.saturating_add(revocation_ttl_ms(&self.config));
         crate::utils::blocking::wait(|| {
             let conn = lock(&self.revocations);
             let conn = conn.as_ref().ok_or_else(shut_down)?;
+            // Read under the lock, so writes set expiries in the order they run.
+            let now_ms = units::now_millis(self.clock.as_ref());
+            let expires_ms = now_ms.saturating_add(revocation_ttl_ms(&self.config));
             let kept = store::record_revocation(conn, &key, at, expires_ms, now_ms)?;
             lock(&self.kept_revocations).as_mut().ok_or_else(shut_down)?.set(key, kept, expires_ms, now_ms);
             Ok(())
@@ -746,6 +747,18 @@ mod tests {
 
     /// A broker that has stopped answers revocation calls with an error
     /// (its file is closed): a restore is then refused.
+    /// Pins D-084: a write the file does not commit is an error, and
+    /// restores do not see it.
+    #[test]
+    fn deviation_d084_a_revocation_that_fails_to_commit_is_not_kept_in_memory() {
+        let dir = TempDir::new();
+        let broker = open(&dir, &TestClock::new());
+        let (side, _reader) = store::uncommittable_side(&dir.file("journal.db"));
+        *lock(&broker.revocations) = Some(side);
+        assert!(broker.record_revocation("x", AT).is_err());
+        assert_eq!(None, broker.revoked_at("x").unwrap());
+    }
+
     #[test]
     fn revocations_fail_once_the_broker_has_stopped() {
         let dir = TempDir::new();

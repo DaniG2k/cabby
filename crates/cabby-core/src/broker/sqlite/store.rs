@@ -153,7 +153,7 @@ pub(super) const LOAD_REVOCATIONS: &str =
 
 /// Writes a remote disconnect under `key` at `at` (unix microseconds),
 /// expiring at `expires_at_ms`; `now_ms` tells whether the stored one has
-/// expired. Returns the time kept.
+/// expired. Returns the time kept, once committed.
 pub(super) fn record_revocation(
     conn: &Connection,
     key: &str,
@@ -161,14 +161,42 @@ pub(super) fn record_revocation(
     expires_at_ms: i64,
     now_ms: i64,
 ) -> Result<i64, StoreError> {
-    Ok(conn.prepare_cached(UPSERT_REVOCATION)?.query_row(params![key, at, expires_at_ms, now_ms], |r| r.get(0))?)
+    let mut stmt = conn.prepare_cached(UPSERT_REVOCATION)?;
+    let mut rows = stmt.query(params![key, at, expires_at_ms, now_ms])?;
+    let kept = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?.get(0)?;
+    // The statement commits when it finishes, after its row: stepping it to
+    // the end returns a failed commit (dropping the rows would discard it).
+    rows.next()?;
+    Ok(kept)
 }
 
-/// The revocations not expired at `now_ms`: key, time and expiry.
+/// The revocations not expired at `now_ms`: key, time and expiry. A row
+/// that cannot be read is skipped with a warning.
 pub(super) fn load_revocations(conn: &Connection, now_ms: i64) -> Result<Vec<(String, i64, i64)>, StoreError> {
     let mut stmt = conn.prepare(LOAD_REVOCATIONS)?;
     let rows = stmt.query_map([now_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    Ok(rows
+        .filter_map(|row| {
+            row.inspect_err(|e| {
+                log_warn!(log(), "skipped a remote disconnect that cannot be read from SQLite", "error" => e.to_string());
+            })
+            .ok()
+        })
+        .collect())
+}
+
+/// A side connection whose commits fail, and the reader that makes them
+/// fail: on a rollback-journal file (no WAL) the reader's shared lock keeps
+/// a commit from taking the exclusive one, and the writer does not wait.
+#[cfg(test)]
+pub(super) fn uncommittable_side(path: &Path) -> (Connection, Connection) {
+    let writer = Connection::open(path).unwrap();
+    writer.execute_batch(ADDITIONS).unwrap();
+    writer.busy_timeout(Duration::ZERO).unwrap();
+    let reader = Connection::open(path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader.query_row("SELECT count(*) FROM revocations", [], |r| r.get(0)).unwrap();
+    (writer, reader)
 }
 
 /// The auto-vacuum conversion at open, logged before it starts (it blocks
@@ -542,6 +570,31 @@ mod tests {
         assert_eq!(vec![("k".to_owned(), 9, 100)], load_revocations(&side, 99).unwrap());
         assert!(load_revocations(&side, 100).unwrap().is_empty(), "expired");
         assert_eq!(5, record_revocation(&side, "k", 5, 300, 100).unwrap(), "an expired one is replaced");
+    }
+
+    /// A write the file does not commit is an error, and leaves nothing.
+    #[test]
+    fn a_revocation_that_fails_to_commit_is_an_error() {
+        let dir = TempDir::new();
+        let path = dir.file("cabby.db");
+        let (side, reader) = uncommittable_side(&path);
+        assert!(record_revocation(&side, "k", 9, 100, 0).is_err());
+        drop(reader);
+        assert!(load_revocations(&side, 0).unwrap().is_empty(), "nothing committed");
+        assert_eq!(9, record_revocation(&side, "k", 9, 100, 0).unwrap(), "the connection writes again");
+        assert_eq!(vec![("k".to_owned(), 9, 100)], load_revocations(&side, 0).unwrap());
+    }
+
+    /// A row that cannot be read is skipped; the others load.
+    #[test]
+    fn loading_revocations_skips_a_row_that_cannot_be_read() {
+        let dir = TempDir::new();
+        let path = dir.file("cabby.db");
+        drop(open(&path).unwrap());
+        let side = open_side(&path).unwrap();
+        record_revocation(&side, "k", 9, 100, 0).unwrap();
+        side.execute("INSERT INTO revocations VALUES ('bad', 'not a time', 100)", []).unwrap();
+        assert_eq!(vec![("k".to_owned(), 9, 100)], load_revocations(&side, 0).unwrap());
     }
 
     #[test]

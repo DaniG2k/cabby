@@ -197,7 +197,8 @@ pub trait BroadcastHandler: Send + Sync {
     fn handle_pubsub(&self, payload: &[u8]);
     /// A payload of the publish endpoint, which answers its caller: the
     /// node keeps a remote disconnect across restarts before it delivers
-    /// it, and delivers nothing when it cannot ([`Undelivered::NotKept`]).
+    /// it; when it cannot, it still delivers it and answers
+    /// [`Undelivered::NotKept`] (503).
     /// The default handles it as a broadcast.
     fn handle_acknowledged(&self, payload: &[u8]) -> Result<(), Undelivered> {
         self.handle_broadcast(payload).map_err(|e| Undelivered::Failed(e.message))

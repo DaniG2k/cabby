@@ -963,7 +963,8 @@ impl Node {
     /// delivered all the same (the sessions are disconnected now, and every
     /// server records it and writes it again), and the caller is told
     /// ([`Undelivered::NotKept`], answered 503): it is not kept across
-    /// restarts. The failure is logged here, once.
+    /// restarts. The failure is logged here, once, also when the delivery
+    /// fails (answered 501).
     pub fn handle_acknowledged_broadcast(&self, raw: &[u8]) -> Result<(), Undelivered> {
         let Some(msg) = self.parse_broadcast(raw) else { return Ok(()) };
         let not_kept = match &msg {
@@ -973,14 +974,13 @@ impl Node {
                 .and_then(|d| self.broker().record_revocation(&d.identifier, self.clock.unix_micros()).err()),
             _ => None,
         };
-        self.publish_broadcast(msg).map_err(|e| Undelivered::Failed(e.0))?;
-        match not_kept {
-            Some(e) => {
-                log_error!(self.log, "failed to keep a remote disconnect", "error" => e.message.as_str());
-                Err(Undelivered::NotKept(format!("failed to keep a remote disconnect, cause: {}", e.message)))
-            }
-            None => Ok(()),
+        if let Some(e) = &not_kept {
+            log_error!(self.log, "failed to keep a remote disconnect", "error" => e.message.as_str());
         }
+        self.publish_broadcast(msg).map_err(|e| Undelivered::Failed(e.0))?;
+        not_kept.map_or(Ok(()), |e| {
+            Err(Undelivered::NotKept(format!("failed to keep a remote disconnect, cause: {}", e.message)))
+        })
     }
 
     /// An application broadcast, parsed: `None` when it cannot be (counted
