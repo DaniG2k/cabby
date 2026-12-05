@@ -24,7 +24,8 @@ Differences from the AnyCable Go server are listed by ID in
   server counters, RSS, tasks and backend connections; RSS after the fault is judged against a
   run without the fault, with the same binary, load and seed, made in the same invocation
   (`RSS_CONTROL=0` skips it for quick runs). The exit code, `fault_result` and `fault_summary`
-  share one verdict for the whole run
+  share one verdict for the whole run: pass, fail, or interrupted (exit code 130) for a run
+  stopped before its duration ended
   ([`docs/stress-testing.md`](docs/stress-testing.md#fault-scenarios)).
   `compat/scripts/services.sh start sentinel` also starts the Redis Sentinel set they use.
   Development tooling; the server is unchanged.

@@ -293,15 +293,19 @@ when:
   `--p99-floor-ms`, a p99 that doubled fails only when it also grew by that many milliseconds.
 
 `fault_result`, `fault_summary` and the exit code carry one verdict for the whole run, and
-`fault_failures` lists every reason, the windows' and the run's. The run passes
-(`fault_result=pass`, `fault_summary=PASS ...`, exit code 0) when every
-window passes, every history subscription got all its broadcasts (`history_missing=0`), no client
-task was still running 30 s after the load stopped (`clients_unfinished=0`), nothing went missing
-for regular subscriptions outside the windows (`messages_missing=0`), the server printed no panic
-(`server_panics=0`), the server stayed up and its disconnect queue drained, and after the clients
-left its threads, descriptors, sockets and tasks are
-back to their baseline (2 each of slack; connections a backend pool opened under load are left out
-up to those it held when the first fault started plus 2, as the windows check those).
+`fault_failures` lists every reason, the windows' and the run's. The verdict is `pass`
+(`fault_summary=PASS ...`, exit code 0), `fail` (`FAIL ...`, exit code 1) or `interrupted`
+(`INTERRUPTED ...`, exit code 130): a run stopped before `--duration` ended did not complete,
+whatever its windows measured. `faults.sh` stops with exit code 130 when it is interrupted, or when
+a scenario's soak was: the scenario that was running prints no `PASS`, and no later one runs.
+
+A run that completed passes when every window passes, every history subscription got all its
+broadcasts (`history_missing=0`), no client task was still running 30 s after the load stopped
+(`clients_unfinished=0`), nothing went missing for regular subscriptions outside the windows
+(`messages_missing=0`), the server printed no panic (`server_panics=0`), the server stayed up and
+its disconnect queue drained, and after the clients left its threads, descriptors, sockets and tasks
+are back to their baseline (2 each of slack; connections a backend pool opened under load are left
+out up to those it held when the first fault started plus 2, as the windows check those).
 
 Results depend on where a fault falls relative to the server's 5 s heartbeat on its Redis
 subscription connection (a `PING` every 5 s, answered within 5 s): a freeze is noticed at the next

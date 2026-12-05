@@ -130,7 +130,9 @@ mkdir -p "${OUT}"
 NAME=""
 cleanup() { [[ -z "${NAME}" ]] || docker rm -f "${NAME}" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+# Interrupted: the running scenario's container goes (cleanup), no verdict is printed for it, and
+# no later scenario runs.
+trap 'echo "faults: interrupted" >&2; exit 130' INT TERM
 
 # Sets NET (docker network flags) and LOAD (soak flags) of the shape `$1`.
 load() {
@@ -180,6 +182,9 @@ run() {
   [[ -n "${verdict}" || "${name}" != control-* ]] || verdict="control run (no fault)"
   echo "${name}: exit ${CODE} ${verdict:-(no fault verdict: see ${OUT}/${name}.stderr)}"
   ((CODE == 0)) || STATUS=1
+  # A soak interrupted from inside the container did not complete (fault_result=interrupted):
+  # the invocation stops as interrupted too.
+  ((CODE != 130)) || { echo "faults: ${name} was interrupted" >&2; exit 130; }
 }
 
 STATUS=0

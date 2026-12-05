@@ -82,7 +82,9 @@
 //! after the load stopped (a history recovery), or a failed fault window (losses
 //! and client errors inside a fault window do not fail the run by themselves), 2
 //! flag error, 130 interrupted (the summary is still printed, with
-//! `interrupted=true`).
+//! `interrupted=true` and, with faults, `fault_result=interrupted` and
+//! `fault_summary=INTERRUPTED ...`: the run did not complete, whatever its windows
+//! measured).
 
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
@@ -1781,13 +1783,7 @@ pub fn run_with_config(interrupt: &CancelToken, cfg: RunConfig, stdout: &mut dyn
     let _ = server.shutdown();
     rpc.close();
     drop(targets);
-    if interrupted {
-        return super::EXIT_INTERRUPTED;
-    }
-    if summary.failed {
-        return 1;
-    }
-    0
+    summary.verdict.exit_code()
 }
 
 struct Measured {
@@ -1808,7 +1804,44 @@ struct Measured {
 /// The key=value summary and whether the run failed.
 struct Summary {
     text: String,
-    failed: bool,
+    verdict: Verdict,
+}
+
+/// The run's one result: its exit status and, with faults, `fault_result` and
+/// `fault_summary`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Pass,
+    Fail,
+    /// Stopped before `--duration` ended: not completed, whatever was measured.
+    Interrupted,
+}
+
+impl Verdict {
+    fn of(interrupted: bool, failures: &[String]) -> Self {
+        match (interrupted, failures.is_empty()) {
+            (true, _) => Verdict::Interrupted,
+            (false, true) => Verdict::Pass,
+            (false, false) => Verdict::Fail,
+        }
+    }
+
+    /// `fault_result`; `fault_summary` starts with it in capitals.
+    fn result(self) -> &'static str {
+        match self {
+            Verdict::Pass => "pass",
+            Verdict::Fail => "fail",
+            Verdict::Interrupted => "interrupted",
+        }
+    }
+
+    fn exit_code(self) -> i32 {
+        match self {
+            Verdict::Pass => 0,
+            Verdict::Fail => 1,
+            Verdict::Interrupted => super::EXIT_INTERRUPTED,
+        }
+    }
 }
 
 impl Summary {
@@ -1946,24 +1979,25 @@ impl Summary {
             (m.server_died, "the server died".to_owned()),
             (!m.drained, "the disconnect queue did not drain".to_owned()),
             (m.panics > 0, format!("{} server panics", m.panics)),
+            (m.interrupted, "the run was interrupted before --duration ended".to_owned()),
         ] {
             if failed {
                 run_failures.push(why);
             }
         }
-        let failed = if shared.windows.is_empty() {
-            !run_failures.is_empty()
+        let verdict = if shared.windows.is_empty() {
+            Verdict::of(m.interrupted, &run_failures)
         } else {
             write_faults(&mut out, shared, &m, run_failures)
         };
-        Summary { text: out, failed }
+        Summary { text: out, verdict }
     }
 }
 
 /// The `fault_<n>_*` lines of every window, then `fault_result` and
 /// `fault_summary`, which also count `run_failures` (what fails the run outside
-/// the windows); whether the run failed.
-fn write_faults(out: &mut String, shared: &Shared, m: &Measured, run_failures: Vec<String>) -> bool {
+/// the windows) and an interruption; the run's verdict.
+fn write_faults(out: &mut String, shared: &Shared, m: &Measured, run_failures: Vec<String>) -> Verdict {
     let cfg = &shared.cfg;
     let mut kv = |k: &str, v: String| out.push_str(&format!("{k}={v}\n"));
     let opt = |v: Option<f64>| v.map_or_else(|| "nan".to_owned(), |v| format!("{v:.2}"));
@@ -2081,13 +2115,13 @@ fn write_faults(out: &mut String, shared: &Shared, m: &Measured, run_failures: V
     {
         failures.push(format!("{a:.0} tasks after the clients left, baseline {b:.0}"));
     }
-    let failed = !failures.is_empty();
-    kv("fault_result", if failed { "fail" } else { "pass" }.to_owned());
-    if failed {
+    let verdict = Verdict::of(m.interrupted, &failures);
+    kv("fault_result", verdict.result().to_owned());
+    if verdict != Verdict::Pass {
         kv("fault_failures", failures.join("; "));
     }
-    kv("fault_summary", format!("{} {}", if failed { "FAIL" } else { "PASS" }, digest.join(" | ")));
-    failed
+    kv("fault_summary", format!("{} {}", verdict.result().to_uppercase(), digest.join(" | ")));
+    verdict
 }
 
 #[cfg(test)]
@@ -2285,7 +2319,8 @@ mod tests {
     }
 
     /// One verdict: a history loss or a server panic after a window that passed
-    /// fails `fault_result`, `fault_summary` and the exit status alike.
+    /// fails `fault_result`, `fault_summary` and the exit status alike, and an
+    /// interruption makes all three say the run did not complete.
     #[test]
     fn one_verdict_for_the_summary_and_the_exit_status() {
         /// Spoils a run that would pass.
@@ -2328,16 +2363,20 @@ mod tests {
             let field = |k: &str| {
                 s.text.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).map(|v| v.to_owned()).unwrap_or_default()
             };
-            (s.failed, field("fault_result"), field("fault_summary"))
+            (s.verdict.exit_code(), field("fault_result"), field("fault_summary"), field("fault_failures"))
         };
-        let (failed, result, digest) = summary(&|_, _| {});
-        assert_eq!((false, "pass"), (failed, result.as_str()), "{digest}");
+        let (exit, result, digest, _) = summary(&|_, _| {});
+        assert_eq!((0, "pass"), (exit, result.as_str()), "{digest}");
         assert!(digest.starts_with("PASS "), "{digest}");
+        let (exit, result, digest, why) = summary(&|_, m| m.interrupted = true);
+        assert_eq!((130, "interrupted"), (exit, result.as_str()), "{digest}");
+        assert!(digest.starts_with("INTERRUPTED rpc-down@1m0s+20s pass "), "{digest}");
+        assert_eq!("the run was interrupted before --duration ended", why);
         let spoiled: [(&str, Spoil); 2] =
             [("a history loss", &|s, _| inc(&s.stats.history_missing)), ("a server panic", &|_, m| m.panics = 1)];
         for (what, spoil) in spoiled {
-            let (failed, result, digest) = summary(spoil);
-            assert_eq!((true, "fail"), (failed, result.as_str()), "{what}: {digest}");
+            let (exit, result, digest, _) = summary(spoil);
+            assert_eq!((1, "fail"), (exit, result.as_str()), "{what}: {digest}");
             assert!(digest.starts_with("FAIL "), "{what}: {digest}");
         }
     }
