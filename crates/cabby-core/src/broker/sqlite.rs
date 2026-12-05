@@ -745,8 +745,6 @@ mod tests {
         assert_eq!((Some(1), Some(2)), (kept.get("live", 20), kept.get("late", 20)));
     }
 
-    /// A broker that has stopped answers revocation calls with an error
-    /// (its file is closed): a restore is then refused.
     /// Pins D-084: a write the file does not commit is an error, and
     /// restores do not see it.
     #[test]
@@ -759,6 +757,25 @@ mod tests {
         assert_eq!(None, broker.revoked_at("x").unwrap());
     }
 
+    /// Pins D-084: a remote disconnect whose time on disk is not one
+    /// refuses every restore of its identifiers after a restart.
+    #[test]
+    fn deviation_d084_a_revocation_that_is_not_a_time_refuses_the_restore() {
+        let dir = TempDir::new();
+        let clock = TestClock::new();
+        drop(open(&dir, &clock));
+        rusqlite::Connection::open(dir.db())
+            .unwrap()
+            .execute(
+                "INSERT INTO revocations VALUES (?1, 'not a time', ?2)",
+                rusqlite::params![revocation_key("x"), i64::MAX],
+            )
+            .unwrap();
+        assert_eq!(Some(i64::MAX), open(&dir, &clock).revoked_at("x").unwrap());
+    }
+
+    /// A broker that has stopped answers revocation calls with an error
+    /// (its file is closed): a restore is then refused.
     #[test]
     fn revocations_fail_once_the_broker_has_stopped() {
         let dir = TempDir::new();

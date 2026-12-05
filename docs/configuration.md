@@ -345,7 +345,9 @@ sessions go with the server.
   still-connected session is probed.
 - When the broker cannot tell (it does not answer, or what it keeps is not a time), the restore is
   refused and the client authenticated again. `failed_session_restores_revocation_store_total`
-  counts these refusals.
+  counts these refusals. The SQLite broker reads its remote disconnects from the file when it
+  starts: one kept with something other than a time refuses every restore of its identifiers, as a
+  remote disconnect (logged at start), and a file it cannot read stops the start.
 - A remote disconnect sent to the HTTP broadcast endpoint or the API is written to the broker
   before the endpoint answers 201. When the write fails, it is delivered all the same, and the
   endpoint answers 503: the sessions are disconnected now, every server records the disconnect
@@ -674,7 +676,7 @@ or `cabby_history_requests_total` with `--metrics_namespace=cabby`) and start at
 | `history_msg_total` | Messages sent from history | A history request is answered, by the number of messages it sends (none for a Durable Streams `304 Not Modified`, or a long-poll that finds none and waits) |
 | `restored_sessions_total` | Sessions restored from the session cache | A client that gives a previous session ID gets its session back (`welcome` with `"restored":true`) |
 | `failed_session_restores_total` | Restores asked for that did not happen | A client gives a previous session ID and is not restored: the session is not in the cache (expired, never cached, or restored already), is still connected, was disconnected remotely (D-084) or cannot be read, or the cache read fails. The client is then authenticated as a new one. A client that leaves during the restore is not counted |
-| `failed_session_restores_revocation_store_total` | Restores refused because the broker could not tell its remote disconnects | Of `failed_session_restores_total`: the broker did not answer the read of the session's remote disconnects, or what it keeps is not a time, so the client was authenticated again (D-084) |
+| `failed_session_restores_revocation_store_total` | Restores refused because the broker could not tell its remote disconnects | Of `failed_session_restores_total`: the broker did not answer the read of the session's remote disconnects, or what it keeps is not a time, so the client was authenticated again (D-084). On SQLite, a kept value that is not a time refuses as a remote disconnect instead |
 
 Each request counts once, on the node that serves it. Pusher clients have no stream history or
 session restore, so they move none of these counters.

@@ -170,19 +170,36 @@ pub(super) fn record_revocation(
     Ok(kept)
 }
 
-/// The revocations not expired at `now_ms`: key, time and expiry. A row
-/// that cannot be read is skipped with a warning.
+/// The revocations not expired at `now_ms`: key, time and expiry. A time
+/// or expiry that is not one is read as the latest possible, so that the
+/// key refuses every restore, and logged once; a failed read fails.
 pub(super) fn load_revocations(conn: &Connection, now_ms: i64) -> Result<Vec<(String, i64, i64)>, StoreError> {
     let mut stmt = conn.prepare(LOAD_REVOCATIONS)?;
-    let rows = stmt.query_map([now_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    Ok(rows
-        .filter_map(|row| {
-            row.inspect_err(|e| {
-                log_warn!(log(), "skipped a remote disconnect that cannot be read from SQLite", "error" => e.to_string());
-            })
-            .ok()
-        })
-        .collect())
+    let mut rows = stmt.query([now_ms])?;
+    let (mut kept, mut unreadable) = (Vec::new(), 0_usize);
+    while let Some(row) = rows.next()? {
+        let (at, expires_ms) = (time(row, 1)?, time(row, 2)?);
+        unreadable += usize::from(at.is_none() || expires_ms.is_none());
+        kept.push((row.get(0)?, at.unwrap_or(i64::MAX), expires_ms.unwrap_or(i64::MAX)));
+    }
+    if unreadable > 0 {
+        log_warn!(log(), "read remote disconnects whose time is not one from SQLite: they refuse every restore",
+            "count" => unreadable);
+    }
+    Ok(kept)
+}
+
+/// Column `i` of `row` as a time, `None` when what it holds is not one.
+fn time(row: &rusqlite::Row<'_>, i: usize) -> Result<Option<i64>, rusqlite::Error> {
+    match row.get(i) {
+        Ok(t) => Ok(Some(t)),
+        Err(
+            rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..),
+        ) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// A side connection whose commits fail, and the reader that makes them
@@ -585,16 +602,21 @@ mod tests {
         assert_eq!(vec![("k".to_owned(), 9, 100)], load_revocations(&side, 0).unwrap());
     }
 
-    /// A row that cannot be read is skipped; the others load.
+    /// A time or expiry that is not one loads as the latest possible; the
+    /// other rows load as they are.
     #[test]
-    fn loading_revocations_skips_a_row_that_cannot_be_read() {
+    fn loading_revocations_reads_what_is_not_a_time_as_the_latest() {
         let dir = TempDir::new();
         let path = dir.file("cabby.db");
         drop(open(&path).unwrap());
         let side = open_side(&path).unwrap();
         record_revocation(&side, "k", 9, 100, 0).unwrap();
-        side.execute("INSERT INTO revocations VALUES ('bad', 'not a time', 100)", []).unwrap();
-        assert_eq!(vec![("k".to_owned(), 9, 100)], load_revocations(&side, 0).unwrap());
+        side.execute("INSERT INTO revocations VALUES ('bad-at', 'not a time', 100)", []).unwrap();
+        side.execute("INSERT INTO revocations VALUES ('bad-expiry', 5, X'00')", []).unwrap();
+        let mut loaded = load_revocations(&side, 0).unwrap();
+        loaded.sort();
+        let expected = [("bad-at", i64::MAX, 100), ("bad-expiry", 5, i64::MAX), ("k", 9, 100)];
+        assert_eq!(expected.map(|(k, at, exp)| (k.to_owned(), at, exp)).to_vec(), loaded);
     }
 
     #[test]
