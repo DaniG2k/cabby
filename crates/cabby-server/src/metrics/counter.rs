@@ -64,3 +64,55 @@ impl Counter {
         self.last_interval_value.store(now, Ordering::Relaxed);
     }
 }
+
+/// A counter with one label whose values are fixed when it is registered:
+/// one series per value, all present from the start, and no other series is
+/// ever added.
+#[derive(Debug)]
+pub struct LabeledCounter {
+    name: String,
+    desc: String,
+    label: &'static str,
+    series: Box<[(&'static str, Counter)]>,
+}
+
+impl LabeledCounter {
+    pub fn new(name: &str, desc: &str, label: &'static str, values: &[&'static str]) -> Self {
+        Self {
+            name: name.to_owned(),
+            desc: desc.to_owned(),
+            label,
+            series: values.iter().map(|v| (*v, Counter::new(name, desc))).collect(),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn desc(&self) -> &str {
+        &self.desc
+    }
+
+    /// The label's name.
+    pub fn label(&self) -> &'static str {
+        self.label
+    }
+
+    /// The series, in the order of the values given at registration.
+    pub fn series(&self) -> impl Iterator<Item = (&'static str, &Counter)> {
+        self.series.iter().map(|(v, c)| (*v, c))
+    }
+
+    /// The series of the label value `value`.
+    pub fn get(&self, value: &str) -> Option<&Counter> {
+        self.series.iter().find(|(v, _)| *v == value).map(|(_, c)| c)
+    }
+
+    /// Closes the current interval of every series.
+    pub fn update_delta(&self) {
+        for (_, c) in self.series.iter() {
+            c.update_delta();
+        }
+    }
+}

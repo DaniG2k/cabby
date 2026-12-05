@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use cabby_core::common::StringMap;
 
-use super::{Counter, Gauge, sorted};
+use super::{Counter, Gauge, LabeledCounter, sorted};
 
 /// Escapes a Prometheus label value per the text exposition format (`\`, `"`, `\n`).
 fn escape_label_value(v: &str) -> String {
@@ -37,47 +37,73 @@ fn label_name(key: &str) -> String {
     out
 }
 
-fn prom_tags(tags: Option<&StringMap>) -> String {
-    let Some(tags) = tags else {
-        return String::new();
-    };
+/// The default tags as label names and values, sorted by key. Of keys that
+/// give the same label name, the first is kept: a sample with a label twice
+/// is invalid.
+fn tag_labels(tags: &StringMap) -> Vec<(String, &str)> {
     // Upstream iterates a Go map (random order); sorted here.
     let mut sorted: Vec<_> = tags.iter().collect();
     sorted.sort();
-    // Of keys that give the same label name, the first is kept: a sample
-    // with a label twice is invalid.
     let mut names = std::collections::HashSet::new();
-    let parts: Vec<String> = sorted
+    sorted
         .into_iter()
-        .map(|(k, v)| (label_name(k), v))
+        .map(|(k, v)| (label_name(k), v.as_str()))
         .filter(|(name, _)| names.insert(name.clone()))
-        .map(|(name, v)| format!("{name}=\"{}\"", escape_label_value(v)))
-        .collect();
+        .collect()
+}
+
+/// `{name="value", ...}`.
+fn label_set<'a>(labels: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let parts: Vec<String> =
+        labels.into_iter().map(|(name, v)| format!("{name}=\"{}\"", escape_label_value(v))).collect();
     format!("{{{}}}", parts.join(", "))
 }
 
-/// Upstream `Metrics.Prometheus`: counters, then gauges (each in name order),
-/// named `<namespace>_<name>`.
+fn prom_tags(tags: Option<&StringMap>) -> String {
+    tags.map(|tags| label_set(tag_labels(tags).iter().map(|(name, v)| (name.as_str(), *v)))).unwrap_or_default()
+}
+
+/// The label set of one series of a labeled counter: the default tags and
+/// the counter's label, sorted by name; the counter's label replaces a tag
+/// of the same name.
+fn series_labels(tags: Option<&StringMap>, label: &str, value: &str) -> String {
+    let tags = tags.map(tag_labels).unwrap_or_default();
+    let mut labels: Vec<(&str, &str)> =
+        tags.iter().map(|(name, v)| (name.as_str(), *v)).filter(|(name, _)| *name != label).collect();
+    labels.push((label, value));
+    labels.sort_unstable();
+    label_set(labels)
+}
+
+/// Upstream `Metrics.Prometheus`: counters, then labeled counters (one sample
+/// per series, in the order of their values), then gauges (each in name
+/// order), named `<namespace>_<name>`.
 pub(super) fn render(
     namespace: &str,
     counters: &HashMap<String, Arc<Counter>>,
+    labeled: &HashMap<String, Arc<LabeledCounter>>,
     gauges: &HashMap<String, Arc<Gauge>>,
     tags: Option<&StringMap>,
 ) -> String {
-    let tags = prom_tags(tags);
-    let mut buf = String::with_capacity(128 * (counters.len() + gauges.len()));
-    let mut metric = |name: &str, desc: &str, kind: &str, value: u64| {
-        let _ = write!(
-            buf,
-            "\n# HELP {namespace}_{name} {desc}\n# TYPE {namespace}_{name} {kind}\n\
-             {namespace}_{name}{tags} {value}\n"
-        );
+    let plain_tags = prom_tags(tags);
+    let series: usize = labeled.values().map(|c| c.series().count()).sum();
+    let mut buf = String::with_capacity(128 * (counters.len() + gauges.len()) + 48 * series);
+    let header = |buf: &mut String, name: &str, desc: &str, kind: &str| {
+        let _ = write!(buf, "\n# HELP {namespace}_{name} {desc}\n# TYPE {namespace}_{name} {kind}\n");
     };
     for c in sorted(counters) {
-        metric(c.name(), c.desc(), "counter", c.value());
+        header(&mut buf, c.name(), c.desc(), "counter");
+        let _ = writeln!(buf, "{namespace}_{}{plain_tags} {}", c.name(), c.value());
+    }
+    for c in sorted(labeled) {
+        header(&mut buf, c.name(), c.desc(), "counter");
+        for (value, s) in c.series() {
+            let _ = writeln!(buf, "{namespace}_{}{} {}", c.name(), series_labels(tags, c.label(), value), s.value());
+        }
     }
     for g in sorted(gauges) {
-        metric(g.name(), g.desc(), "gauge", g.value());
+        header(&mut buf, g.name(), g.desc(), "gauge");
+        let _ = writeln!(buf, "{namespace}_{}{plain_tags} {}", g.name(), g.value());
     }
     buf
 }

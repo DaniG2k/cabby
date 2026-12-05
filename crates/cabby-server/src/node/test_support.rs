@@ -250,12 +250,19 @@ impl Fixture {
         Self::build(config, false)
     }
 
+    /// [`Fixture::new`] with `controller`.
+    pub fn with_controller(controller: Arc<dyn Controller>) -> Self {
+        Self::build_with(Config::new(), false, controller)
+    }
+
     fn build(config: Config, history: bool) -> Self {
+        Self::build_with(config, history, Arc::new(StreamController))
+    }
+
+    fn build_with(config: Config, history: bool, controller: Arc<dyn Controller>) -> Self {
         let metrics = Arc::new(Metrics::new(Vec::new(), 0));
-        let node = Node::new(
-            config,
-            vec![NodeOption::Controller(Arc::new(StreamController)), NodeOption::Instrumenter(metrics.clone())],
-        );
+        let node =
+            Node::new(config, vec![NodeOption::Controller(controller), NodeOption::Instrumenter(metrics.clone())]);
         let pubsub = Arc::new(PubSub {
             node: Arc::downgrade(&node),
             activations: Handler::activations(node.as_ref()),

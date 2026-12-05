@@ -628,6 +628,39 @@ or `cabby_history_requests_total` with `--metrics_namespace=cabby`) and start at
 Each request counts once, on the node that serves it. Pusher clients have no stream history or
 session restore, so they move none of these counters.
 
+## Disconnect metrics
+
+`disconnects_total` counts the client connections the server refuses or closes, with a `reason`
+label (deviation D-199). The nine reasons below are exposed from start-up, at 0, and no other value
+ever appears, so the counter always has nine series. A connection counts once, for the first
+reason the server had; one the client closes, or that is lost, does not count.
+
+| `reason` | The server refuses or closes the connection when |
+|---|---|
+| `origin` | the WebSocket handshake (Action Cable or Pusher) comes from an origin `--allowed_origins` does not allow; the client gets `403` |
+| `max_conn` | the server is at capacity (no source yet: `--max-conn` makes new connections wait for a free slot, it does not refuse them) |
+| `auth_failed` | authentication does not succeed: the application refuses the connection or answers with an error, or the RPC call fails; or a Durable Streams request is not allowed its stream (`401`) |
+| `too_slow` | the client falls `--ws_max_pending_size` behind (it gets the `too_slow` disconnect message), or does not take a frame within the write timeout |
+| `no_pong` | the client stops answering pings (the extended Action Cable protocol's `--pong_timeout`) |
+| `invalid_frame` | the client sends a frame the WebSocket protocol does not allow: a protocol error, a message over `--max_message_size`, text that is not UTF-8 |
+| `rate_limited` | the client goes over its rate limit (no source yet) |
+| `server_restart` | the server shuts down: WebSocket and SSE clients get the `server_restart` disconnect message, Durable Streams responses end (`410` for a long-poll) |
+| `remote` | a remote disconnect names the session's identifiers |
+
+Not counted: a disconnect the application asks for in a command's reply, and a Durable Streams
+response that ends on its schedule (the long-poll interval, `--ds_sse_ttl`).
+
+`rejected_clients_total` counts the connections refused before a session started: the
+`origin` and `max_conn` disconnects.
+
+In Prometheus each reason is one sample, after the default tags:
+`anycable_go_disconnects_total{reason="no_pong"} 3`. StatsD sends a reason's count for the
+interval, when it is not 0, with `reason` as a tag after the default tags, in the
+`--statsd_tags_format` (`disconnects_total:3|c|#reason:no_pong` with `datadog`); that format is now
+checked at startup with or without `--metrics_tags`. The metrics log line and a
+`--metrics_log_formatter` script name each reason `disconnects_total.<reason>`
+(`disconnects_total.no_pong=3`); `--metrics_log_filter=disconnects_total` keeps all nine.
+
 ## Reserved names
 
 `CABBY_NATS_SERVER_BIN` (or its older spelling `CABBY_NATS_SERVER`) names the `nats-server`

@@ -36,7 +36,10 @@ fn ws_server_with(config: &Config, ssl: Option<&SslConfig>) -> (Arc<HttpServer>,
     });
     let protocols = vec!["actioncable-v1-json".to_owned(), "actioncable-v1-ext-json".to_owned()];
     let server = HttpServer::new("127.0.0.1", "0", ssl, 0).unwrap();
-    server.setup_handler("/cable", websocket_handler(protocols, None, config, handler));
+    server.setup_handler(
+        "/cable",
+        websocket_handler(protocols, None, config, Arc::new(crate::metrics::NoopMetrics), handler),
+    );
     let addr = start(&server);
     (server, addr, rx)
 }
@@ -152,7 +155,16 @@ fn deviation_d130_cabby_token_subprotocol_upgrades_as_anycable_token() {
     let protocols = vec!["actioncable-v1-json".to_owned(), "actioncable-v1-ext-json".to_owned()];
     let extractor = crate::server::DefaultHeadersExtractor { auth_header: "x-jid".into(), ..Default::default() };
     let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
-    server.setup_handler("/cable", websocket_handler(protocols, Some(Arc::new(extractor)), &Config::new(), handler));
+    server.setup_handler(
+        "/cable",
+        websocket_handler(
+            protocols,
+            Some(Arc::new(extractor)),
+            &Config::new(),
+            Arc::new(crate::metrics::NoopMetrics),
+            handler,
+        ),
+    );
     let addr = start(&server);
 
     let upgrade = |offered: &str| {
@@ -196,7 +208,16 @@ fn subprotocols_on_several_header_lines_are_one_list() {
     let protocols = vec!["actioncable-v1-json".to_owned()];
     let extractor = crate::server::DefaultHeadersExtractor { auth_header: "x-jid".into(), ..Default::default() };
     let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
-    server.setup_handler("/cable", websocket_handler(protocols, Some(Arc::new(extractor)), &Config::new(), handler));
+    server.setup_handler(
+        "/cable",
+        websocket_handler(
+            protocols,
+            Some(Arc::new(extractor)),
+            &Config::new(),
+            Arc::new(crate::metrics::NoopMetrics),
+            handler,
+        ),
+    );
     let addr = start(&server);
 
     let mut stream = connect(addr);

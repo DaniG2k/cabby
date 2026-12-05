@@ -45,7 +45,7 @@ use tokio_util::sync::CancellationToken;
 use crate::metrics::Instrumenter;
 use crate::node::{
     CLOSE_ABNORMAL_CLOSURE, CLOSE_GOING_AWAY, CLOSE_INTERNAL_SERVER_ERR, CLOSE_NORMAL_CLOSURE, Connection,
-    ConnectionError, Node, Session, SessionOption,
+    ConnectionError, DisconnectReason, Node, Session, SessionOption,
 };
 use crate::server::{
     self, AllowedOrigins, HeadersExtractor, HttpRequest, RequestInfo, ResponseFuture, ResponseWriter,
@@ -1558,7 +1558,7 @@ impl Handler {
             log_debug!(slog, "unauthorized", "err" => e);
             poll.close(401, "unauthorized");
             // Make sure it is removed from the node.
-            session.disconnect("unauthorized", 401);
+            session.disconnect_for(DisconnectReason::AuthFailed, "unauthorized", 401);
             return None;
         }
 
@@ -1852,7 +1852,9 @@ impl Handler {
         match &active.live {
             Live::LongPoll(poll) => {
                 let interval = Duration::from_secs(self.config.poll_interval.max(0) as u64);
-                wait_long_poll(poll, interval, &self.shutdown, request_done, slog).await;
+                if wait_long_poll(poll, interval, &self.shutdown, request_done, slog).await {
+                    active.guard.session.note_disconnect_reason(DisconnectReason::ServerRestart);
+                }
             }
             Live::Sse(conn) => {
                 let closed = conn.context();
@@ -1860,6 +1862,7 @@ impl Handler {
                 tokio::select! {
                     () = self.shutdown.cancelled() => {
                         log_debug!(slog, "server shutdown");
+                        active.guard.session.note_disconnect_reason(DisconnectReason::ServerRestart);
                         conn.close(CLOSE_GOING_AWAY, "Server shutdown");
                     }
                     () = request_done.cancelled() => {
@@ -1883,13 +1886,14 @@ impl Handler {
 /// Waits for a long poll's response: the data the session writes, `204` once
 /// `interval` elapses, or `410` on server shutdown (the wait then goes on
 /// until the response is complete), unless the client goes away first.
+/// Whether the server shutdown closed it.
 async fn wait_long_poll(
     poll: &PollConnection,
     interval: Duration,
     shutdown: &CancellationToken,
     request_done: &CancellationToken,
     slog: &Logger,
-) {
+) -> bool {
     let flushed = poll.context();
     let timeout = tokio::time::sleep(interval);
     tokio::pin!(timeout);
@@ -1908,16 +1912,16 @@ async fn wait_long_poll(
                 // written (the close then has no effect), the response is
                 // complete; otherwise the wait goes on until it is.
                 if flushed.is_cancelled() {
-                    return;
+                    return shutdown_received;
                 }
             }
             () = request_done.cancelled() => {
                 log_debug!(slog, "polling request terminated");
-                return;
+                return shutdown_received;
             }
             () = flushed.cancelled() => {
                 log_debug!(slog, "polling request fulfilled");
-                return;
+                return shutdown_received;
             }
         }
     }
@@ -2846,6 +2850,11 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
 
     impl Live {
         fn new() -> Self {
+            Self::with(Arc::new(crate::metrics::NoopMetrics), CancellationToken::new())
+        }
+
+        /// A handler whose node counts in `metrics` and whose server shuts down with `shutdown`.
+        fn with(metrics: Arc<dyn Instrumenter>, shutdown: CancellationToken) -> Self {
             let mut nconf = node::Config::new();
             nconf.disconnect_mode = node::DISCONNECT_MODE_NEVER.into();
             let mut sconf = cabby_core::streams::Config::new();
@@ -2854,7 +2863,10 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             let mut conf = Config::new();
             conf.skip_auth = true;
             conf.poll_interval = 3;
-            let node = Node::new(nconf, vec![node::NodeOption::Controller(streams.clone())]);
+            let node = Node::new(
+                nconf,
+                vec![node::NodeOption::Controller(streams.clone()), node::NodeOption::Instrumenter(metrics)],
+            );
             let subscriber = Arc::new(node::LegacySubscriber::new(node.clone()));
             let memory = Arc::new(Memory::new(
                 Some(subscriber as Arc<dyn Broadcaster>),
@@ -2874,8 +2886,7 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             memory.start().unwrap();
             node.start().unwrap();
             publish(&memory, 1);
-            let handler =
-                ds_handler(node.clone(), broker.clone(), Some(streams), None, CancellationToken::new(), None, &conf);
+            let handler = ds_handler(node.clone(), broker.clone(), Some(streams), None, shutdown, None, &conf);
             Self { node, memory, broker, handler: Arc::new(handler.unwrap()) }
         }
 
@@ -3408,6 +3419,29 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         assert_poll(&st, &[2], "2::ep");
         assert_eq!("no-store", st.header("cache-control"));
         assert_eq!("", st.header("etag"));
+    }
+
+    /// Pins D-199: a live response that the server shutdown ends (SSE or
+    /// long-poll) counts one `server_restart`; one the client ends counts
+    /// nothing.
+    #[test]
+    fn deviation_d199_server_restart() {
+        use crate::node::disconnect_metrics_tests::assert_counted;
+        for target in [sse("1::ep"), long_poll("1::ep")] {
+            let (metrics, shutdown) = (Arc::new(crate::metrics::Metrics::new(Vec::new(), 0)), CancellationToken::new());
+            let live = Live::with(metrics.clone(), shutdown.clone());
+            let gone = live.get(&target);
+            live.wait_subscribed();
+            gone.close();
+            wait_for("the stream left", || live.node.hub().streams_size() == 0);
+            assert_counted(&metrics, None);
+
+            let ended = live.get(&target);
+            live.wait_subscribed();
+            shutdown.cancel();
+            ended.response();
+            assert_counted(&metrics, Some(crate::node::DisconnectReason::ServerRestart));
+        }
     }
 
     /// D-089: when the epoch changes between the subscription and the history

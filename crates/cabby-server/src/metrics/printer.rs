@@ -20,13 +20,17 @@ impl BasePrinter {
         Self { filter: filter.map(|f| f.into_iter().collect()) }
     }
 
-    /// The attributes of one printed snapshot: sorted by name, filtered.
+    /// The attributes of one printed snapshot: sorted by name, filtered. The
+    /// series `<name>.<value>` of a labeled counter pass a filter that names
+    /// the counter or the series.
     pub fn snapshot_attrs(&self, metrics: &Metrics) -> Vec<Attr> {
         let mut snapshot: Vec<(String, u64)> = metrics.interval_snapshot().into_iter().collect();
         snapshot.sort();
+        let kept =
+            |f: &HashSet<String>, k: &str| f.contains(k) || k.split_once('.').is_some_and(|(name, _)| f.contains(name));
         snapshot
             .into_iter()
-            .filter(|(k, _)| self.filter.as_ref().is_none_or(|f| f.contains(k)))
+            .filter(|(k, _)| self.filter.as_ref().is_none_or(|f| kept(f, k)))
             .map(|(k, v)| Attr::new(&k, LogValue::Uint(v)))
             .collect()
     }

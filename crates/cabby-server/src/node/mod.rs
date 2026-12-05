@@ -30,7 +30,10 @@ pub mod call_context;
 mod clock;
 mod config;
 mod deps;
+#[cfg(test)]
+pub(crate) mod disconnect_metrics_tests;
 mod disconnect_queue;
+mod disconnect_reason;
 #[cfg(test)]
 mod history_metrics_tests;
 mod live_hold;
@@ -62,6 +65,7 @@ pub use config::{
 };
 pub use deps::{Hub, LegacySubscriber};
 pub use disconnect_queue::{DisconnectQueue, Disconnector, InlineDisconnector, NoopDisconnectQueue};
+pub use disconnect_reason::DisconnectReason;
 pub use session::{
     Connection, ConnectionError, Executor, MAX_PING_INTERVAL, ReadPermit, Session, SessionOption, SessionReader,
     ping_interval_from_seconds,
@@ -117,6 +121,10 @@ pub const METRICS_HISTORY_MSG: &str = "history_msg_total";
 pub const METRICS_RESTORED_SESSIONS: &str = "restored_sessions_total";
 /// Restores asked for (a previous session ID) that did not happen.
 pub const METRICS_FAILED_RESTORES: &str = "failed_session_restores_total";
+
+/// Client connections the server refused or closed, by [`DisconnectReason`]
+/// (D-199).
+pub const METRICS_DISCONNECTS: &str = "disconnects_total";
 
 // WebSocket close codes the node uses (upstream `ws.Close*`).
 pub const CLOSE_NORMAL_CLOSURE: i32 = 1000;

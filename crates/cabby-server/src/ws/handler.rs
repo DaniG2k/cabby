@@ -13,6 +13,8 @@ use cabby_core::{log_debug, log_error};
 
 use super::connection::{self, CLOSE_ABNORMAL_CLOSURE, WsConnection};
 use super::{Config, OriginCheck, check_origin};
+use crate::metrics::Instrumenter;
+use crate::node::DisconnectReason;
 use crate::server::{
     self, ConnInfo, Handler, HeadersExtractor, HttpRequest, Request, RequestInfo, Response, ResponseFuture,
     SocketReads, logged_protocols,
@@ -39,6 +41,8 @@ struct Inner {
     ws_config: WebSocketConfig,
     /// A valid `X-Request-ID` is the session id (D-137).
     request_id_as_session_id: bool,
+    /// Counts the handshakes refused for their origin (D-199).
+    metrics: Arc<dyn Instrumenter>,
     session_handler: SessionHandler,
 }
 
@@ -50,11 +54,13 @@ pub struct WebsocketHandler {
 }
 
 /// Upstream `WebsocketHandler(subprotocols, headersExtractor, config, l,
-/// sessionHandler)`. An empty `subprotocols` negotiates none.
+/// sessionHandler)`. An empty `subprotocols` negotiates none. A handshake
+/// refused for its origin is counted in `metrics` (D-199).
 pub fn websocket_handler(
     subprotocols: Vec<String>,
     extractor: Option<SharedHeadersExtractor>,
     config: &Config,
+    metrics: Arc<dyn Instrumenter>,
     session_handler: SessionHandler,
 ) -> WebsocketHandler {
     if config.enable_compression {
@@ -69,6 +75,7 @@ pub fn websocket_handler(
             origins: check_origin(&config.allowed_origins),
             ws_config: websocket_config(config),
             request_id_as_session_id: config.request_id_as_session_id,
+            metrics,
             session_handler,
         }),
     }
@@ -177,6 +184,7 @@ impl Inner {
         // Header values are compared as the bytes that arrived, as Go does.
         let origin = headers.get(ORIGIN).map(|o| String::from_utf8_lossy(o.as_bytes()));
         if !self.origins.allows(origin.as_deref()) {
+            DisconnectReason::Origin.count(self.metrics.as_ref());
             return Err((403, "websocket: request origin not allowed by Upgrader.CheckOrigin"));
         }
         let key = headers.get(SEC_WEBSOCKET_KEY).and_then(|k| k.to_str().ok()).unwrap_or("");

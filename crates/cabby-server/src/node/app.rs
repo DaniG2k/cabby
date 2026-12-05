@@ -716,7 +716,13 @@ impl Node {
         m.register_counter(METRICS_FAILED_AUTHS, "The total number of failed authentication attempts");
         m.register_counter(
             METRICS_REJECTED_CLIENTS,
-            "The total number of client connections rejected because the server was overloaded",
+            "The total number of client connections refused before a session started",
+        );
+        m.register_labeled_counter(
+            METRICS_DISCONNECTS,
+            "The total number of client connections the server refused or closed, by reason",
+            "reason",
+            DisconnectReason::LABELS,
         );
         m.register_counter(METRICS_RECEIVED_MSG, "The total number of received messages from clients");
         m.register_counter(METRICS_DISCONNECTED_SLOW_CLIENTS, "The total number of disconnected slow clients");
@@ -1146,7 +1152,7 @@ impl Node {
             "response" => result_value(result.as_ref()), "err" => error_value(error.as_ref()));
 
         if let Some(err) = error {
-            s.disconnect("Auth Error", CLOSE_INTERNAL_SERVER_ERR);
+            s.disconnect_for(DisconnectReason::AuthFailed, "Auth Error", CLOSE_INTERNAL_SERVER_ERR);
             return Err(decorate(&err, "failed to authenticate".into()));
         }
         let Some(res) = result else { return Ok(None) };
@@ -1169,7 +1175,7 @@ impl Node {
         self.commit_session(s);
 
         if disconnect_after {
-            s.disconnect("Auth Failed", CLOSE_NORMAL_CLOSURE);
+            s.disconnect_for(DisconnectReason::AuthFailed, "Auth Failed", CLOSE_NORMAL_CLOSURE);
         }
 
         Ok(Some(res))

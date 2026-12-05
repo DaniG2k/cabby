@@ -26,7 +26,7 @@ mod prometheus;
 mod statsd;
 
 pub use config::{Config, StatsdConfig};
-pub use counter::Counter;
+pub use counter::{Counter, LabeledCounter};
 pub use custom_printer::RubyPrinter;
 pub use gauge::Gauge;
 pub use printer::BasePrinter;
@@ -133,6 +133,12 @@ pub trait Instrumenter: Send + Sync {
     fn gauge_set(&self, name: &str, value: u64);
     fn register_counter(&self, name: &str, desc: &str);
     fn register_gauge(&self, name: &str, desc: &str);
+    /// Registers a counter with the label `label` and one series for each of
+    /// `values`, all at 0; no other series is ever added.
+    fn register_labeled_counter(&self, name: &str, desc: &str, label: &'static str, values: &'static [&'static str]);
+    /// Adds one to the series `value` of the labeled counter `name`; a value
+    /// that was not registered is ignored.
+    fn labeled_counter_increment(&self, name: &str, value: &str);
     /// Direct handle to a registered counter for lookup-free hot-path updates.
     fn counter_handle(&self, _name: &str) -> Option<Arc<Counter>> {
         None
@@ -151,6 +157,8 @@ impl Instrumenter for NoopMetrics {
     fn gauge_set(&self, _name: &str, _value: u64) {}
     fn register_counter(&self, _name: &str, _desc: &str) {}
     fn register_gauge(&self, _name: &str, _desc: &str) {}
+    fn register_labeled_counter(&self, _: &str, _: &str, _: &'static str, _: &'static [&'static str]) {}
+    fn labeled_counter_increment(&self, _name: &str, _value: &str) {}
 }
 
 /// Upstream `NewCustomPrinter`: the mruby log formatter.
@@ -176,6 +184,7 @@ type Registry<T> = ArcSwap<HashMap<String, Arc<T>>>;
 /// What the Prometheus endpoint reads (shared with the dedicated server task).
 pub(crate) struct Shared {
     pub(crate) counters: Registry<Counter>,
+    pub(crate) labeled: Registry<LabeledCounter>,
     pub(crate) gauges: Registry<Gauge>,
     pub(crate) tags: RwLock<Option<StringMap>>,
     /// The prefix of the Prometheus names (D-133).
@@ -185,7 +194,13 @@ pub(crate) struct Shared {
 impl Shared {
     pub(crate) fn prometheus(&self) -> String {
         let tags = self.tags.read().unwrap_or_else(|e| e.into_inner());
-        prometheus::render(self.namespace, &self.counters.load(), &self.gauges.load(), tags.as_ref())
+        prometheus::render(
+            self.namespace,
+            &self.counters.load(),
+            &self.labeled.load(),
+            &self.gauges.load(),
+            tags.as_ref(),
+        )
     }
 }
 
@@ -239,6 +254,7 @@ impl Metrics {
         Self {
             shared: Arc::new(Shared {
                 counters: ArcSwap::from_pointee(HashMap::new()),
+                labeled: ArcSwap::from_pointee(HashMap::new()),
                 gauges: ArcSwap::from_pointee(HashMap::new()),
                 tags: RwLock::new(None),
                 namespace,
@@ -440,6 +456,10 @@ impl Metrics {
         self.shared.counters.load().get(name).cloned()
     }
 
+    pub fn labeled_counter(&self, name: &str) -> Option<Arc<LabeledCounter>> {
+        self.shared.labeled.load().get(name).cloned()
+    }
+
     pub fn gauge(&self, name: &str) -> Option<Arc<Gauge>> {
         self.shared.gauges.load().get(name).cloned()
     }
@@ -452,6 +472,14 @@ impl Metrics {
         }
     }
 
+    /// Visits the labeled counters in name order.
+    pub fn each_labeled_counter(&self, f: &mut dyn FnMut(&LabeledCounter)) {
+        let labeled = self.shared.labeled.load();
+        for c in sorted(&labeled) {
+            f(c);
+        }
+    }
+
     /// Visits the gauges in name order.
     pub fn each_gauge(&self, f: &mut dyn FnMut(&Gauge)) {
         let gauges = self.shared.gauges.load();
@@ -460,13 +488,21 @@ impl Metrics {
         }
     }
 
-    /// Counter interval values and gauge values by name.
+    /// Counter interval values and gauge values by name; the series of a
+    /// labeled counter are named `<name>.<value>`.
     pub fn interval_snapshot(&self) -> HashMap<String, u64> {
         let counters = self.shared.counters.load();
+        let labeled = self.shared.labeled.load();
         let gauges = self.shared.gauges.load();
-        let mut snapshot = HashMap::with_capacity(counters.len() + gauges.len());
+        let series: usize = labeled.values().map(|c| c.series().count()).sum();
+        let mut snapshot = HashMap::with_capacity(counters.len() + series + gauges.len());
         for (name, c) in counters.iter() {
             snapshot.insert(name.clone(), c.interval_value());
+        }
+        for (name, c) in labeled.iter() {
+            for (value, s) in c.series() {
+                snapshot.insert(format!("{name}.{value}"), s.interval_value());
+            }
         }
         for (name, g) in gauges.iter() {
             snapshot.insert(name.clone(), g.value());
@@ -479,6 +515,9 @@ impl Metrics {
         // Rotation and registration are serialized, as upstream (one lock).
         let _guard = self.registering.lock().unwrap_or_else(|e| e.into_inner());
         for c in self.shared.counters.load().values() {
+            c.update_delta();
+        }
+        for c in self.shared.labeled.load().values() {
             c.update_delta();
         }
     }
@@ -538,6 +577,14 @@ impl Instrumenter for Metrics {
     }
     fn register_gauge(&self, name: &str, desc: &str) {
         self.register(&self.shared.gauges, name, Gauge::new(name, desc));
+    }
+    fn register_labeled_counter(&self, name: &str, desc: &str, label: &'static str, values: &'static [&'static str]) {
+        self.register(&self.shared.labeled, name, LabeledCounter::new(name, desc, label, values));
+    }
+    fn labeled_counter_increment(&self, name: &str, value: &str) {
+        if let Some(c) = self.shared.labeled.load().get(name).and_then(|c| c.get(value)) {
+            c.inc();
+        }
     }
     fn counter_handle(&self, name: &str) -> Option<Arc<Counter>> {
         self.counter(name)
@@ -722,5 +769,79 @@ mod dedicated_server_tests {
         let server = metrics.dedicated_server("127.0.0.1", 0, "/metrics", &defaults).unwrap();
 
         assert_eq!("https://127.0.0.1:0", server.address());
+    }
+}
+
+#[cfg(test)]
+mod labeled_counter_tests {
+    use super::*;
+
+    const VALUES: &[&str] = &["origin", "no_pong"];
+
+    fn metrics() -> Metrics {
+        let m = Metrics::new(Vec::new(), 0);
+        m.register_labeled_counter("disconnects_total", "Disconnects", "reason", VALUES);
+        m
+    }
+
+    /// Pins D-199: a labeled counter has one sample per registered value,
+    /// all from the start; a value that was not registered adds no series.
+    #[test]
+    fn deviation_d199_every_series_is_exposed_from_the_start() {
+        let m = metrics();
+        let empty = "\n# HELP anycable_go_disconnects_total Disconnects\n# TYPE anycable_go_disconnects_total counter\n\
+                     anycable_go_disconnects_total{reason=\"origin\"} 0\n\
+                     anycable_go_disconnects_total{reason=\"no_pong\"} 0\n";
+        assert_eq!(empty, m.prometheus());
+        m.labeled_counter_increment("disconnects_total", "other");
+        m.labeled_counter_increment("missing_total", "origin");
+        assert_eq!(empty, m.prometheus());
+        m.labeled_counter_increment("disconnects_total", "no_pong");
+        assert!(m.prometheus().ends_with("anycable_go_disconnects_total{reason=\"no_pong\"} 1\n"));
+    }
+
+    /// The default tags come with the counter's label, sorted by name; the
+    /// counter's label replaces a tag of the same name. Labeled counters
+    /// follow the other counters and precede the gauges.
+    #[test]
+    fn labeled_series_carry_the_default_tags() {
+        let m = metrics();
+        m.register_counter("a_total", "A");
+        m.register_gauge("b_num", "B");
+        m.default_tags(StringMap::from([("zone".into(), "z".into()), ("reason".into(), "tag".into())]));
+        let body = m.prometheus();
+        let lines: Vec<&str> = body.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+        assert_eq!(
+            vec![
+                r#"anycable_go_a_total{reason="tag", zone="z"} 0"#,
+                r#"anycable_go_disconnects_total{reason="origin", zone="z"} 0"#,
+                r#"anycable_go_disconnects_total{reason="no_pong", zone="z"} 0"#,
+                r#"anycable_go_b_num{reason="tag", zone="z"} 0"#,
+            ],
+            lines
+        );
+    }
+
+    /// The log printer names a series `<name>.<value>` with its interval
+    /// value; a filter naming the counter keeps all its series, one naming a
+    /// series keeps that one.
+    #[test]
+    fn printed_series_are_named_by_value() {
+        let m = metrics();
+        m.labeled_counter_increment("disconnects_total", "origin");
+        m.rotate();
+        m.labeled_counter_increment("disconnects_total", "origin");
+        m.labeled_counter_increment("disconnects_total", "origin");
+        m.rotate();
+        let printed = |filter: Option<Vec<String>>| -> Vec<String> {
+            BasePrinter::new(filter).snapshot_attrs(&m).iter().map(|a| format!("{}={}", a.key, a.value)).collect()
+        };
+        assert_eq!(vec!["disconnects_total.no_pong=0", "disconnects_total.origin=2"], printed(None));
+        assert_eq!(
+            vec!["disconnects_total.no_pong=0", "disconnects_total.origin=2"],
+            printed(Some(vec!["disconnects_total".into()]))
+        );
+        assert_eq!(vec!["disconnects_total.origin=2"], printed(Some(vec!["disconnects_total.origin".into()])));
+        assert_eq!(Vec::<String>::new(), printed(Some(vec!["other".into()])));
     }
 }

@@ -132,6 +132,7 @@ pub(super) fn headers_extractor(c: &Config) -> DefaultHeadersExtractor {
 /// own (the connection pushes messages to the session's reader).
 pub(super) fn default_websocket_handler(node: Arc<Node>, c: &Config) -> ws::WebsocketHandler {
     let settings = SessionSettings::new(c);
+    let metrics = node.instrumenter();
     let handler: SessionHandler = Arc::new(move |conn: WsConnection, info: RequestInfo, callback: SessionCallback| {
         if !node.admit_new_client() {
             ws::close_without_waiting(&conn, ws::CLOSE_TRY_AGAIN_LATER, "Try again later");
@@ -167,7 +168,7 @@ pub(super) fn default_websocket_handler(node: Arc<Node>, c: &Config) -> ws::Webs
         conn.set_inbound_handler(Arc::new(session.reader(callback)));
         Ok(())
     });
-    ws::websocket_handler(action_cable_protocols(), Some(Arc::new(headers_extractor(c))), &c.ws, handler)
+    ws::websocket_handler(action_cable_protocols(), Some(Arc::new(headers_extractor(c))), &c.ws, metrics, handler)
 }
 
 #[cfg(test)]
@@ -254,5 +255,112 @@ mod tests {
         let opts = SessionSettings::new(&c).protocol_options(ACTION_CABLE_V1_EXT_JSON);
         assert_eq!(2, opts.len());
         assert!(SessionSettings::new(&c).protocol_options(ACTION_CABLE_V1_JSON).is_empty());
+    }
+
+    /// D-199 over real sockets: the disconnects the WebSocket transport decides.
+    mod disconnect_metrics {
+        use std::io::{Read, Write};
+        use std::net::SocketAddr;
+
+        use cabby_core::broker::{Broker, Config as BrokerConfig, Memory, SystemClock};
+        use cabby_core::common::Status;
+
+        use super::*;
+        use crate::metrics::Metrics;
+        use crate::node::disconnect_metrics_tests::{Auth, assert_counted};
+        use crate::node::{DisconnectReason, NodeOption};
+        use crate::server::HttpServer;
+        use crate::server::tests::support::{connect, read_response, request, start};
+
+        /// A node whose application answers authentication with `status`,
+        /// behind the WebSocket endpoint at `/cable`, which allows the origin
+        /// `allowed.test` only.
+        fn served(status: Status) -> (Arc<Node>, Arc<Metrics>, Arc<HttpServer>, SocketAddr) {
+            let metrics = Arc::new(Metrics::new(Vec::new(), 0));
+            let node = Node::new(
+                crate::node::Config::new(),
+                vec![NodeOption::Controller(Arc::new(Auth(Some(status)))), NodeOption::Instrumenter(metrics.clone())],
+            );
+            let broker: Arc<dyn Broker> =
+                Arc::new(Memory::new(None, Some(node.clone()), &BrokerConfig::new(), Arc::new(SystemClock)));
+            broker.start().expect("broker");
+            node.set_broker(broker);
+            node.start().expect("node");
+            let mut c = Config::new();
+            c.ws.allowed_origins = "allowed.test".into();
+            let server = HttpServer::new("127.0.0.1", "0", None, 0).expect("server");
+            server.setup_handler("/cable", default_websocket_handler(node.clone(), &c));
+            let addr = start(&server);
+            (node, metrics, server, addr)
+        }
+
+        /// A connection upgraded with `origin`, and the handshake's status.
+        fn upgrade(addr: SocketAddr, origin: &str) -> (std::net::TcpStream, u16) {
+            let mut stream = connect(addr);
+            write!(
+                stream,
+                "GET /cable HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Protocol: actioncable-v1-json\r\nOrigin: {origin}\r\n\r\n"
+            )
+            .unwrap();
+            let status = read_response(&mut stream).status;
+            (stream, status)
+        }
+
+        /// Pins D-199: a handshake from an origin that is not allowed counts
+        /// one `origin` disconnect and one rejected client.
+        #[test]
+        fn deviation_d199_origin() {
+            let (_node, metrics, server, addr) = served(Status::Success);
+            let refused = request(
+                addr,
+                &format!(
+                    "GET /cable HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+                     Origin: http://other.test"
+                ),
+                b"",
+            );
+            assert_eq!(403, refused.status);
+            assert_counted(&metrics, Some(DisconnectReason::Origin));
+            server.shutdown();
+        }
+
+        /// Pins D-199: a frame the WebSocket protocol does not allow (RSV1
+        /// set) counts one `invalid_frame`; a client that closes counts
+        /// nothing.
+        #[test]
+        fn deviation_d199_invalid_frame() {
+            let (_node, metrics, server, addr) = served(Status::Success);
+            let (stream, status) = upgrade(addr, "http://allowed.test");
+            assert_eq!(101, status);
+            let mut ws = tungstenite::WebSocket::from_raw_socket(stream, tungstenite::protocol::Role::Client, None);
+            ws.close(None).expect("a close frame");
+            while ws.read().is_ok() {}
+            assert_counted(&metrics, None);
+
+            let (mut stream, status) = upgrade(addr, "http://allowed.test");
+            assert_eq!(101, status);
+            // A masked, empty text frame with RSV1 set.
+            stream.write_all(&[0xC1, 0x80, 0, 0, 0, 0]).unwrap();
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+            assert_counted(&metrics, Some(DisconnectReason::InvalidFrame));
+            server.shutdown();
+        }
+
+        /// Pins D-199: a connection the application refuses counts one
+        /// `auth_failed`.
+        #[test]
+        fn deviation_d199_auth_failed_over_a_websocket() {
+            let (_node, metrics, server, addr) = served(Status::Failure);
+            let (mut stream, status) = upgrade(addr, "http://allowed.test");
+            assert_eq!(101, status);
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+            assert_counted(&metrics, Some(DisconnectReason::AuthFailed));
+            server.shutdown();
+        }
     }
 }

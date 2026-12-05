@@ -1178,7 +1178,14 @@ pub fn websocket_handler(
     extractor: Option<SharedHeadersExtractor>,
     presence_ttl: i64,
 ) -> WebsocketHandler {
-    ws::websocket_handler(Vec::new(), extractor, ws_config, session_handler(node, conf, ws_config, presence_ttl))
+    let metrics = node.instrumenter();
+    ws::websocket_handler(
+        Vec::new(),
+        extractor,
+        ws_config,
+        metrics,
+        session_handler(node, conf, ws_config, presence_ttl),
+    )
 }
 
 // --- REST API (http.go) ---
