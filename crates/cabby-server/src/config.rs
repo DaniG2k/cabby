@@ -835,7 +835,7 @@ mod tests {
         /// `[redis]` `sentinel_tls` setting (D-115), the `[metrics]`
         /// `namespace` setting (D-133), the `[server]`
         /// `request_id_as_session_id` (D-137) and `idle_timeout` settings, the
-        /// `[app]` `whisper_compat_0_5` setting and per-connection limits
+        /// `[app]` `whisper_compat_0_5` and `shutdown_drain_window` settings and per-connection limits
         /// (D-200), the `[redis_pubsub]` `channel_prefix` setting and the
         /// `[pusher]` `public_channel_prefix` setting (commented out), under
         /// Cabby's header
@@ -850,7 +850,7 @@ mod tests {
         /// Cabby 0.4.1 printed, plus the `[redis]` `sentinel_tls` setting
         /// (D-115), the `[metrics]` `namespace` setting (D-133), the
         /// `[server]` `request_id_as_session_id` (D-137) and `idle_timeout`
-        /// settings, the `[app]` `whisper_compat_0_5` setting and
+        /// settings, the `[app]` `whisper_compat_0_5` and `shutdown_drain_window` settings and
         /// per-connection limits (D-200), the `[redis_pubsub]`
         /// `channel_prefix` setting and the `[pusher]`
         /// `public_channel_prefix` setting (commented out), under
@@ -918,6 +918,24 @@ mod tests {
                 back.load_from_str(&printed).unwrap();
                 assert!(back.unknown_config_keys.is_empty(), "{:?}", back.unknown_config_keys);
                 assert_eq!(c.server, back.server);
+            }
+        }
+
+        /// `[app]` `shutdown_drain_window` prints commented out at its
+        /// default (0) and as set otherwise, and loads back over a default
+        /// configuration.
+        #[test]
+        fn shutdown_drain_window_loads_back() {
+            let comment = "\n# After shutdown_delay, close the connections over this many seconds, each at a random time (Cabby only)\n";
+            for (value, line) in [(0, "# shutdown_drain_window = 0\n"), (20, "shutdown_drain_window = 20\n")] {
+                let mut c = Config::new();
+                c.app.shutdown_drain_window = value;
+                let printed = c.to_toml();
+                assert!(printed.contains(&format!("{comment}{line}")), "{printed}");
+                let mut back = Config::new();
+                back.load_from_str(&printed).unwrap();
+                assert!(back.unknown_config_keys.is_empty(), "{:?}", back.unknown_config_keys);
+                assert_eq!(c.app, back.app);
             }
         }
 

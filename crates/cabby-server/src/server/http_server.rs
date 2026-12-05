@@ -47,7 +47,9 @@
 //!   (so a TLS handshake in progress is waited for). Upgraded connections are not tracked
 //!   (as Go's hijacked connections are not): the node closes its sessions.
 //!   [`HttpServer::shutdown_token`] is upstream `ShutdownCtx`, for long-running
-//!   responses (SSE, long polling).
+//!   responses (SSE, long polling). [`HttpServer::stop_accepting`] does the
+//!   first part alone: the listener closes and idle connections close, while
+//!   long-running responses go on until the shutdown token is cancelled.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -446,6 +448,9 @@ impl Drop for ActiveGuard {
 struct Inner {
     routes: ArcSwap<Vec<Route>>,
     shutdown: CancellationToken,
+    /// Cancelled when the server stops accepting connections: with
+    /// `shutdown` (its parent), or before it ([`HttpServer::stop_accepting`]).
+    accepting: CancellationToken,
     active: Arc<Active>,
 }
 
@@ -502,10 +507,14 @@ impl HttpServer {
             addr: join_host_port(host, port),
             tls,
             max_conn,
-            inner: Arc::new(Inner {
-                routes: ArcSwap::from_pointee(Vec::new()),
-                shutdown: CancellationToken::new(),
-                active: Arc::default(),
+            inner: Arc::new({
+                let shutdown = CancellationToken::new();
+                Inner {
+                    routes: ArcSwap::from_pointee(Vec::new()),
+                    accepting: shutdown.child_token(),
+                    shutdown,
+                    active: Arc::default(),
+                }
             }),
             state: Mutex::default(),
             register: Mutex::new(()),
@@ -629,6 +638,14 @@ impl HttpServer {
     /// handlers must finish their responses then.
     pub fn shutdown_token(&self) -> CancellationToken {
         self.inner.shutdown.clone()
+    }
+
+    /// Stops accepting connections and closes HTTP connections once their
+    /// current request completes; long-running responses go on until
+    /// [`HttpServer::shutdown`] (or until they end). Upgraded connections are
+    /// not affected.
+    pub fn stop_accepting(&self) {
+        self.inner.accepting.cancel();
     }
 
     /// Stops accepting connections and closes HTTP connections once their
@@ -876,12 +893,12 @@ async fn accept_loop(
         let permit = match &limit {
             None => None,
             Some(sem) => tokio::select! {
-                () = inner.shutdown.cancelled() => return,
+                () = inner.accepting.cancelled() => return,
                 p = Arc::clone(sem).acquire_owned() => p.ok(),
             },
         };
         let accepted = tokio::select! {
-            () = inner.shutdown.cancelled() => return,
+            () = inner.accepting.cancelled() => return,
             a = listener.accept() => a,
         };
         let (stream, peer) = match accepted {
@@ -899,7 +916,7 @@ async fn accept_loop(
                 backoff = (backoff * 2).clamp(Duration::from_millis(5), Duration::from_secs(1));
                 log(Level::Debug, "accept failed", &[Attr::new("error", LogValue::String(e.to_string()))]);
                 tokio::select! {
-                    () = inner.shutdown.cancelled() => return,
+                    () = inner.accepting.cancelled() => return,
                     () = tokio::time::sleep(backoff) => continue,
                 }
             }
@@ -958,7 +975,7 @@ async fn serve_conn<I>(
 ) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let shutdown = inner.shutdown.clone();
+    let accepting = inner.accepting.clone();
     let abort = state.abort.clone();
     let io = HeaderTimeout::new(io, Arc::clone(&state), idle_timeout);
     let service = service_fn(move |mut req: Request| {
@@ -1033,7 +1050,7 @@ async fn serve_conn<I>(
     tokio::select! {
         _ = conn.as_mut() => return,
         () = abort.cancelled() => return,
-        () = shutdown.cancelled() => conn.as_mut().graceful_shutdown(),
+        () = accepting.cancelled() => conn.as_mut().graceful_shutdown(),
     }
     tokio::select! {
         _ = conn => {}

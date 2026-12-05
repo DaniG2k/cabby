@@ -1,0 +1,152 @@
+//! [`Node::drain`](super::Node::drain) on a paused clock: each session gets
+//! a `server_restart` disconnect at a uniformly random time within the
+//! window, once.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use super::test_support::{Fixture, counts};
+use super::{Connection, ConnectionError, Session};
+use crate::node::DisconnectReason;
+use crate::rpc::Context;
+
+const WINDOW: Duration = Duration::from_secs(2);
+/// How often the test looks at the sessions (on the paused clock).
+const TICK: Duration = Duration::from_millis(1);
+
+/// `n` connected sessions.
+fn sessions(f: &Fixture, n: usize) -> Vec<Arc<Session>> {
+    (0..n).map(|i| f.session(&format!("s{i}"))).collect()
+}
+
+/// A connection keeping the text of what the session writes.
+#[derive(Default)]
+struct Written(Mutex<Vec<String>>);
+
+impl Connection for Written {
+    fn write(&self, msg: &[u8], _: std::time::Instant) -> Result<(), ConnectionError> {
+        self.0.lock().unwrap().push(String::from_utf8_lossy(msg).into_owned());
+        Ok(())
+    }
+    fn write_binary(&self, _: &[u8], _: std::time::Instant) -> Result<(), ConnectionError> {
+        Ok(())
+    }
+    fn write_ping(&self, _: std::time::Instant) -> Result<(), ConnectionError> {
+        Ok(())
+    }
+    fn read(&self) -> Result<Vec<u8>, ConnectionError> {
+        Err(ConnectionError("websocket: close 1000 (normal)".into()))
+    }
+    fn close(&self, _: i32, _: &str) {}
+}
+
+/// When each session was seen closed, from `start`, looking every [`TICK`]
+/// until `done` resolves; `None` for one still open then.
+async fn close_times(
+    sessions: &[Arc<Session>],
+    start: Instant,
+    done: impl std::future::Future<Output = ()>,
+) -> Vec<Option<Duration>> {
+    let mut seen = vec![None; sessions.len()];
+    tokio::pin!(done);
+    let mut finished = false;
+    loop {
+        for (s, at) in sessions.iter().zip(seen.iter_mut()) {
+            if at.is_none() && s.is_closed() {
+                *at = Some(start.elapsed());
+            }
+        }
+        if finished {
+            return seen;
+        }
+        tokio::select! {
+            () = &mut done => finished = true,
+            () = tokio::time::sleep(TICK) => {}
+        }
+    }
+}
+
+/// The number of `server_restart` disconnects counted, and of all others.
+fn restarts(f: &Fixture) -> (u64, u64) {
+    let (series, _) = counts(&f.metrics);
+    let restart = DisconnectReason::ServerRestart.label();
+    series.iter().fold((0, 0), |(r, o), (label, n)| if *label == restart { (r + n, o) } else { (r, o + n) })
+}
+
+/// Pins D-201: every session closes within the window, at times spread over it, in an
+/// order other than the one they connected in; each gets the
+/// `server_restart` disconnect with `reconnect: true` and counts one
+/// `server_restart`. The drain returns within the window.
+#[tokio::test(start_paused = true)]
+async fn sessions_close_at_random_times_within_the_window() {
+    const N: usize = 100;
+    let f = Fixture::new();
+    let written = Arc::new(Written::default());
+    let mut sessions = sessions(&f, N - 1);
+    sessions.push(f.session_over("written", written.clone(), Vec::new()));
+    let start = Instant::now();
+
+    let times = close_times(&sessions, start, f.node.drain(WINDOW, &Context::default())).await;
+
+    assert!(start.elapsed() <= WINDOW, "the drain took {:?}", start.elapsed());
+    let times: Vec<Duration> = times.into_iter().map(|t| t.expect("every session is closed")).collect();
+    assert!(times.iter().all(|t| *t <= WINDOW), "{times:?}");
+    let first_half = times.iter().filter(|t| **t < WINDOW / 2).count();
+    assert!((1..N).contains(&first_half), "spread over the window: {first_half} of {N} in its first half");
+    assert!(times.windows(2).any(|w| w[0] > w[1]), "in random order: {times:?}");
+
+    assert_eq!((N as u64, 0), restarts(&f));
+    let last = written.0.lock().unwrap().last().cloned().unwrap_or_default();
+    assert_eq!(r#"{"type":"disconnect","reason":"server_restart","reconnect":true}"#, last);
+}
+
+/// A session that closed before its time counts nothing more.
+#[tokio::test(start_paused = true)]
+async fn a_session_closed_before_its_time_counts_nothing_more() {
+    let f = Fixture::new();
+    let sessions = sessions(&f, 2);
+    sessions[0].disconnect("bye", super::CLOSE_NORMAL_CLOSURE);
+
+    f.node.drain(WINDOW, &Context::default()).await;
+
+    assert!(sessions[1].is_closed());
+    assert_eq!((1, 0), restarts(&f));
+}
+
+/// The drain stops when its context ends (the shutdown timeout, or a second
+/// signal): the sessions due later stay connected, for the node's shutdown,
+/// and the drain returns then.
+#[tokio::test(start_paused = true)]
+async fn the_drain_stops_when_its_context_ends() {
+    const N: usize = 100;
+    let f = Fixture::new();
+    let sessions = sessions(&f, N);
+    let start = Instant::now();
+    let ctx = Context::default().with_timeout(WINDOW / 2);
+
+    let times = close_times(&sessions, start, f.node.drain(WINDOW, &ctx)).await;
+
+    assert_eq!(WINDOW / 2, start.elapsed());
+    let closed = times.iter().flatten().count();
+    assert!((1..N).contains(&closed), "{closed} of {N} closed in the first half of the window");
+    assert!(times.iter().flatten().all(|t| *t <= WINDOW / 2), "{times:?}");
+    assert_eq!(closed as u64, restarts(&f).0);
+
+    let cancelled = Context::default();
+    cancelled.cancel.cancel();
+    let open = sessions.iter().filter(|s| !s.is_closed()).count();
+    f.node.drain(WINDOW, &cancelled).await;
+    assert_eq!(open, sessions.iter().filter(|s| !s.is_closed()).count(), "a cancelled drain closes nothing");
+    assert_eq!(start + WINDOW / 2, Instant::now(), "and returns at once");
+}
+
+/// Without sessions the drain returns at once.
+#[tokio::test(start_paused = true)]
+async fn a_drain_without_sessions_returns_at_once() {
+    let f = Fixture::new();
+    let start = Instant::now();
+    f.node.drain(WINDOW, &Context::default()).await;
+    assert_eq!(start, Instant::now());
+}

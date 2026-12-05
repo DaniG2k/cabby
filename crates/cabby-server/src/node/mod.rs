@@ -35,6 +35,8 @@ mod disconnect_metrics_tests;
 mod disconnect_queue;
 mod disconnect_reason;
 #[cfg(test)]
+mod drain_tests;
+#[cfg(test)]
 mod history_metrics_tests;
 mod limits;
 mod live_hold;
@@ -65,6 +67,7 @@ pub use config::{
     DisconnectQueueConfig, MAX_DISCONNECT_RATE,
 };
 pub use deps::{Hub, LegacySubscriber};
+pub(crate) use disconnect_queue::until_done;
 pub use disconnect_queue::{DisconnectQueue, Disconnector, InlineDisconnector, NoopDisconnectQueue};
 pub use disconnect_reason::DisconnectReason;
 pub(crate) use limits::{Bucket, Charge, SessionLimits};

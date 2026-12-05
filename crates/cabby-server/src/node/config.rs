@@ -37,6 +37,10 @@ pub struct Config {
     pub shutdown_timeout: i64,
     /// `shutdown_delay` (seconds).
     pub shutdown_delay: i64,
+    /// `shutdown_drain_window` (seconds, Cabby only; 0 or less: none): after
+    /// `shutdown_delay`, the sessions close over this window, each at a
+    /// uniformly random time within it.
+    pub shutdown_drain_window: i64,
     /// `whisper_compat_0_5` (Cabby only, for upgrading from Cabby 0.5): this
     /// node publishes a whisper in the form Cabby 0.5 servers deliver (a
     /// broadcast to its stream, which they hand to every subscriber but the
@@ -73,6 +77,7 @@ cabby_core::toml_section!(Config, "node.Config" {
     "enable_native_ping" => enable_native_ping,
     "shutdown_timeout" => shutdown_timeout,
     "shutdown_delay" => shutdown_delay,
+    "shutdown_drain_window" => shutdown_drain_window,
     "whisper_compat_0_5" => whisper_compat_0_5,
     "max_subscriptions_per_session" => max_subscriptions_per_session,
     "client_command_rate" => client_command_rate,
@@ -121,6 +126,14 @@ impl Config {
         out.push_str(&format!("disconnect_mode = {}\n", toml_quote(&self.disconnect_mode)));
         out.push_str("# Graceful shutdown period (seconds)\n");
         out.push_str(&format!("shutdown_timeout = {}\n", self.shutdown_timeout));
+        out.push_str(
+            "# After shutdown_delay, close the connections over this many seconds, each at a random time (Cabby only)\n",
+        );
+        if self.shutdown_drain_window == 0 {
+            out.push_str("# shutdown_drain_window = 0\n");
+        } else {
+            out.push_str(&format!("shutdown_drain_window = {}\n", self.shutdown_drain_window));
+        }
         out.push_str("# How often to refresh system-wide metrics (seconds)\n");
         out.push_str(&format!("stats_refresh_interval = {}\n", self.stats_refresh_interval));
         out.push_str("# The number of Go routines to use for broadcasting (server-to-client fan-out)\n");

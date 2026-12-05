@@ -348,6 +348,8 @@ ping_timestamp_precision = "ms"
 disconnect_mode = "always"
 # Graceful shutdown period (seconds)
 shutdown_timeout = 30
+# After shutdown_delay, close the connections over this many seconds, each at a random time (Cabby only)
+# shutdown_drain_window = 0
 # How often to refresh system-wide metrics (seconds)
 stats_refresh_interval = 5
 # The number of Go routines to use for broadcasting (server-to-client fan-out)

@@ -102,7 +102,9 @@ see [Sentinel and TLS](redis-broker.md#sentinel-and-tls)), and for `--metrics_na
 [Metrics names](#metrics-names)), and for `--request_id_as_session_id`
 (`CABBY_REQUEST_ID_AS_SESSION_ID`, `request_id_as_session_id` in `[server]`, deviation D-137; see
 [Session ids](#session-ids)), for `--idle_timeout` (`CABBY_IDLE_TIMEOUT`, `idle_timeout` in
-`[server]`; see [Idle keep-alive connections](#idle-keep-alive-connections)), and for
+`[server]`; see [Idle keep-alive connections](#idle-keep-alive-connections)), for
+`--shutdown_drain_window` (`CABBY_SHUTDOWN_DRAIN_WINDOW`, `shutdown_drain_window` in `[app]`; see
+[Shutdown](#shutdown)), and for
 `--whisper_compat_0_5` (`CABBY_WHISPER_COMPAT_0_5`, `whisper_compat_0_5`
 in `[app]`; see [Whispers](#whispers)), for the per-connection limits (`--max_subscriptions_per_session`,
 `--client_command_rate` and the others, keys in `[app]`; see
@@ -691,6 +693,35 @@ disconnected: it gets the disconnect message with reason `rate_limited` and `rec
 
 At start-up, the server warns of a setting that is no limit though it looks set: a negative value,
 a rate over 1000000000 a second, or a burst without its rate.
+
+## Shutdown
+
+On `SIGTERM` or `SIGINT` the server shuts down within `--shutdown_timeout` seconds (30 by
+default); a second signal stops it at once. The steps, from the signal:
+
+| From | Until | What happens |
+|---|---|---|
+| the signal | `--shutdown_delay` | New connections are still accepted. The health endpoint answers `503 Service Unavailable` (`Shutting down`) from the signal until the server stops, so a load balancer stops sending clients |
+| `--shutdown_delay` | `+ --shutdown_drain_window` | The listener closes: no new WebSocket, SSE or Durable Streams connection. Each open session closes at a uniformly random time within the window: WebSocket and SSE clients get the `server_restart` disconnect message with `reconnect: true`, Durable Streams responses end (`410` for a long poll). Each counts one `server_restart` in [`disconnects_total`](#disconnect-metrics) |
+| the end of the window | `--shutdown_timeout` | Long-running responses still open end, sessions still open are closed, and the Disconnect calls run: the queued ones and the ones already in progress. They get the time left, `shutdown_timeout - shutdown_delay - shutdown_drain_window` |
+
+`--shutdown_drain_window` (`CABBY_SHUTDOWN_DRAIN_WINDOW`, `shutdown_drain_window` under `[app]`)
+is a Cabby-only setting, in seconds, and 0 by default: every session closes at once when the delay
+ends, and the listener closes then too. With a window, the clients of a server being replaced
+reconnect to the other servers spread over it, and so do the authentication calls those servers
+make to the application: about N / W connections per second for N clients and a window of W
+seconds, instead of N at once.
+
+The delay and the window together must leave at least 20 % of `--shutdown_timeout`, and at least
+5 s, for the last step: with `--shutdown_timeout=40` they may take 32 s. A longer total stops the
+server at startup with an error naming the three values. Without a window, the delay is not
+checked.
+
+Behind a load balancer, set the delay to at least the time the load balancer takes to take a
+server out (its health check interval times its unhealthy threshold), then the window to spread
+reconnects: `--shutdown_delay=10 --shutdown_drain_window=20 --shutdown_timeout=40`. Give the
+container at least `--shutdown_timeout` to stop (`stop_grace_period` in Compose,
+`terminationGracePeriodSeconds` on Kubernetes).
 
 ## Cabby's names for request and response headers
 

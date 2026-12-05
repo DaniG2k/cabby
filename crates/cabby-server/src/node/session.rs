@@ -2480,7 +2480,7 @@ fn encoded_log_value(msg: &dyn EncodedMessageJson) -> LogValue {
 }
 
 /// A uniformly distributed duration in `[0, span)` (`ZERO` for an empty span).
-fn random_below(span: Duration) -> Duration {
+pub(super) fn random_below(span: Duration) -> Duration {
     let nanos = span.as_nanos() as u64;
     if nanos == 0 {
         return Duration::ZERO;

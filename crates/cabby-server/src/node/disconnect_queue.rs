@@ -2,7 +2,7 @@
 //! `node/disconnector.go`).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use cabby_core::logger::Logger;
@@ -79,6 +79,51 @@ pub(super) fn context_done(ctx: &Context) -> bool {
     ctx.cancel.is_cancelled() || ctx.deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
 }
 
+/// `fut`'s output, or `None` when `ctx` ends first.
+pub(crate) async fn until_done<F: Future>(ctx: &Context, fut: F) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        _ = ctx.done() => None,
+        out = fut => Some(out),
+    }
+}
+
+/// Calls in progress, which a shutdown waits for: each [`InFlight::enter`]
+/// counts one until its guard drops (also when the call panics).
+#[derive(Clone, Default)]
+pub(super) struct InFlight(Arc<(Mutex<usize>, Condvar)>);
+
+/// One call counted by [`InFlight`].
+pub(super) struct Entered(InFlight);
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        let (count, idle) = &*(self.0).0;
+        *count.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        idle.notify_all();
+    }
+}
+
+impl InFlight {
+    pub(super) fn enter(&self) -> Entered {
+        *self.0.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Entered(self.clone())
+    }
+
+    /// Waits until no call is in progress or `ctx` ends; whether none is.
+    /// The context has no blocking notification, so the wait re-checks it at
+    /// a short interval (only while calls are in progress).
+    pub(super) fn wait(&self, ctx: &Context) -> bool {
+        const CONTEXT_CHECK: Duration = Duration::from_millis(20);
+        let (count, idle) = &*self.0;
+        let mut left = count.lock().unwrap_or_else(PoisonError::into_inner);
+        while *left > 0 && !context_done(ctx) {
+            left = idle.wait_timeout(left, CONTEXT_CHECK).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        *left == 0
+    }
+}
+
 /// A rate-limited, bounded queue of Disconnect calls run by a fixed number of
 /// workers that share one throttle ticker (upstream `node.DisconnectQueue`).
 ///
@@ -94,6 +139,10 @@ pub struct DisconnectQueue {
     rate: Duration,
     workers: usize,
     queue: Queue<Arc<Session>>,
+    /// The workers' calls in progress, counted before a worker takes its
+    /// session from the queue: once the shutdown has emptied the queue, a
+    /// session taken by a worker is one this count includes.
+    in_flight: InFlight,
     limit: usize,
     stopped: Mutex<bool>,
     /// Upstream `l.With("context", "disconnector")`.
@@ -126,6 +175,7 @@ impl DisconnectQueue {
             rate,
             workers,
             queue: Queue::lazy(capacity),
+            in_flight: InFlight::default(),
             limit: config.max_backlog.max(0) as usize,
             stopped: Mutex::new(false),
             log,
@@ -150,37 +200,10 @@ impl DisconnectQueue {
     pub fn remove(&self) -> Option<Arc<Session>> {
         self.queue.remove().map(|item| item.data)
     }
-}
 
-impl Disconnector for DisconnectQueue {
-    /// Starts the workers; they share the throttle ticker, so the total rate of
-    /// calls stays within the limit.
-    fn run(&self) -> Result<(), NodeError> {
-        let throttle = self.clock.ticker(self.rate);
-
-        std::thread::scope(|scope| {
-            for _ in 0..self.workers {
-                let throttle = throttle.clone();
-                scope.spawn(move || {
-                    loop {
-                        if !self.queue.wait() {
-                            return;
-                        }
-                        // Another worker took the item, or the queue closed (`wait` reports it next).
-                        let Some(item) = self.queue.remove() else { continue };
-                        throttle.recv();
-                        self.disconnect_now(&item.data);
-                    }
-                });
-            }
-        });
-
-        throttle.stop();
-        Ok(())
-    }
-
-    /// Stops throttling and makes the remaining calls one by one.
-    fn shutdown(&self, ctx: &Context) -> Result<(), NodeError> {
+    /// Stops accepting sessions and makes the queued calls one by one, until
+    /// `ctx` ends.
+    fn call_remaining(&self, ctx: &Context) -> Result<(), NodeError> {
         let sessions = {
             let mut stopped = self.stopped();
             if *stopped {
@@ -222,6 +245,45 @@ impl Disconnector for DisconnectQueue {
         };
 
         log_info!(self.log, "disconnected sessions", "num" => actual);
+        res
+    }
+}
+
+impl Disconnector for DisconnectQueue {
+    /// Starts the workers; they share the throttle ticker, so the total rate of
+    /// calls stays within the limit.
+    fn run(&self) -> Result<(), NodeError> {
+        let throttle = self.clock.ticker(self.rate);
+
+        std::thread::scope(|scope| {
+            for _ in 0..self.workers {
+                let throttle = throttle.clone();
+                scope.spawn(move || {
+                    loop {
+                        if !self.queue.wait() {
+                            return;
+                        }
+                        let _call = self.in_flight.enter();
+                        // Another worker took the item, or the queue closed (`wait` reports it next).
+                        let Some(item) = self.queue.remove() else { continue };
+                        throttle.recv();
+                        self.disconnect_now(&item.data);
+                    }
+                });
+            }
+        });
+
+        throttle.stop();
+        Ok(())
+    }
+
+    /// Stops throttling and makes the remaining calls one by one, then waits
+    /// for the workers' calls in progress, until `ctx` ends.
+    fn shutdown(&self, ctx: &Context) -> Result<(), NodeError> {
+        let res = self.call_remaining(ctx);
+        if !self.in_flight.wait(ctx) && res.is_ok() {
+            return Err(NodeError("had no time to finish Disconnect calls in progress".into()));
+        }
         res
     }
 
@@ -507,5 +569,94 @@ mod tests {
         let (queue, rx) = queue_with_a_faulty_session();
         queue.shutdown(&Context::default()).expect("shut down");
         assert_eq!(Ok("next".to_owned()), rx.try_recv());
+    }
+
+    /// Its Disconnect tells the test it started, then waits until the test
+    /// lets it finish.
+    struct Held {
+        started: Mutex<mpsc::Sender<()>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl Controller for Held {
+        fn start(&self) -> Result<(), ControllerError> {
+            Ok(())
+        }
+        fn shutdown(&self) -> Result<(), ControllerError> {
+            Ok(())
+        }
+        fn authenticate(&self, _: &str, _: Option<&SessionEnv>) -> Outcome<ConnectResult> {
+            Outcome { result: None, error: Some(ControllerError::new("not used")) }
+        }
+        fn subscribe(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str) -> Outcome<CommandResult> {
+            Outcome { result: None, error: Some(ControllerError::new("not used")) }
+        }
+        fn unsubscribe(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str) -> Outcome<CommandResult> {
+            Outcome { result: None, error: Some(ControllerError::new("not used")) }
+        }
+        fn perform(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str, _: &str) -> Outcome<CommandResult> {
+            Outcome { result: None, error: Some(ControllerError::new("not used")) }
+        }
+        fn disconnect(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &[String]) -> Result<(), ControllerError> {
+            let _ = self.started.lock().unwrap().send(());
+            let _ = self.release.lock().unwrap().recv();
+            Ok(())
+        }
+    }
+
+    /// A running queue of one worker whose Disconnect call for its one
+    /// session has started and is held ([`Held`]); the sender that lets the
+    /// call finish, and the workers' thread.
+    fn queue_with_a_call_in_progress()
+    -> (Arc<DisconnectQueue>, mpsc::Sender<()>, std::thread::JoinHandle<Result<(), NodeError>>) {
+        let ((started_tx, started), (release, release_rx)) = (mpsc::channel(), mpsc::channel());
+        let held = Held { started: Mutex::new(started_tx), release: Mutex::new(release_rx) };
+        let node = Node::new(Config::new(), vec![NodeOption::Controller(Arc::new(held))]);
+        let mut config = DisconnectQueueConfig::new();
+        config.workers_num = 1;
+        config.rate = 1000;
+        let queue = Arc::new(DisconnectQueue::new(node.clone(), &config));
+        let run = {
+            let queue = queue.clone();
+            std::thread::spawn(move || queue.run())
+        };
+        queue.enqueue(Session::new(&node, Arc::new(Idle), "/cable", None, "s", Vec::new())).expect("queued");
+        started.recv_timeout(Duration::from_secs(5)).expect("the worker's call started");
+        assert_eq!(0, queue.size(), "the worker took the session");
+        (queue, release, run)
+    }
+
+    /// Pins D-201: the shutdown waits for a Disconnect call a worker is making, not only
+    /// for the queued ones. Before, it returned while the call went on.
+    #[test]
+    fn the_shutdown_waits_for_a_call_in_progress() {
+        let (queue, release, run) = queue_with_a_call_in_progress();
+        let (done_tx, done) = mpsc::channel();
+        let shutdown = {
+            let queue = queue.clone();
+            std::thread::spawn(move || {
+                let _ = done_tx.send(queue.shutdown(&Context::default().with_timeout(Duration::from_secs(10))));
+            })
+        };
+        assert!(done.recv_timeout(Duration::from_millis(200)).is_err(), "the shutdown waits for the call");
+
+        release.send(()).expect("the call is held");
+        assert_eq!(Ok(Ok(())), done.recv_timeout(Duration::from_secs(5)), "the shutdown ends with the call");
+        shutdown.join().unwrap();
+        assert!(matches!(run.join(), Ok(Ok(()))));
+    }
+
+    /// A call still in progress when the shutdown's time is up fails the
+    /// shutdown, which returns then.
+    #[test]
+    fn the_shutdown_stops_waiting_for_a_call_in_progress_at_its_deadline() {
+        let (queue, release, run) = queue_with_a_call_in_progress();
+        let started = std::time::Instant::now();
+        let res = queue.shutdown(&Context::default().with_timeout(Duration::from_millis(100)));
+        assert_eq!(Err(NodeError("had no time to finish Disconnect calls in progress".into())), res);
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+
+        release.send(()).expect("the call is held");
+        assert!(matches!(run.join(), Ok(Ok(()))));
     }
 }

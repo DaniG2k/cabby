@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cabby_core::broker as core_broker;
 use cabby_core::common::Controller;
@@ -23,11 +23,13 @@ use cabby_core::router::RouterController;
 use cabby_core::streams::StreamsController;
 use cabby_core::utils::all_pools;
 use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
 
 use super::adapters::{
     CoreBroadcaster, CoreBroker, CoreSubscriber, DeferredController, Events, NodeBroker, NodeHandler, RpcController,
-    ShutdownContext, ShutdownFn, SubscriberBroadcaster, block_on, forward_errors_verbatim, remaining, shut_down_server,
+    ShutdownContext, ShutdownFn, SubscriberBroadcaster, block_on, forward_errors_verbatim, shut_down_server,
 };
+use super::drain::{self, Timeline};
 use super::session_options::default_websocket_handler;
 use super::{
     BroadcastHandler, Broadcaster, BroadcastersFactory, Broker, BrokerFactory, CliError, ControllerFactory, LogSink,
@@ -314,6 +316,8 @@ impl Runner {
     fn serve(&mut self) -> Result<(), CliError> {
         // Before anything starts (D-066).
         check_pusher_secret(&self.config)?;
+        let app = &self.config.app;
+        drain::validate(app.shutdown_delay, app.shutdown_drain_window, app.shutdown_timeout)?;
         let _guard = self.runtime.enter();
         let procs = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         self.announce_debug_mode();
@@ -394,7 +398,8 @@ impl Runner {
             self.mount_pusher(&node, &ws_server)?;
         }
 
-        ws_server.setup_handler(&c.server.health_path, server::health_endpoint());
+        let stopping = CancellationToken::new();
+        ws_server.setup_handler(&c.server.health_path, server::health_endpoint_until(stopping.clone()));
         log_info(&format!("Handle health requests at {}{}", ws_server.address(), c.server.health_path));
 
         if c.sse.enabled {
@@ -438,25 +443,20 @@ impl Runner {
             .map_err(|e| CliError(format!("WebSocket server at {} stopped: {e}", ws_server.address())))?;
 
         // We MUST first stop the server (stop accepting new connections), then
-        // gracefully disconnect active clients.
+        // gracefully disconnect active clients. Before that: health answers
+        // 503, the delay, the drain.
         let step = self.server_shutdown(ws_server.clone());
         self.shutdownables.insert(0, step);
-
-        if c.app.shutdown_delay > 0 {
-            let delay = Duration::from_secs(u64::try_from(c.app.shutdown_delay).unwrap_or(0));
-            let ctx = self.shutdown_ctx.clone();
-            self.shutdownables.insert(
-                0,
-                Arc::new(ShutdownFn(move || {
-                    let ctx = ctx.get();
-                    let until = Instant::now() + delay.min(remaining(&ctx));
-                    while Instant::now() < until && !ctx.cancel.is_cancelled() {
-                        std::thread::sleep(until.saturating_duration_since(Instant::now()).min(SLEEPER_TICK));
-                    }
-                    Ok(())
-                })),
-            );
-        }
+        let timeline = Timeline::new(c.app.shutdown_delay, c.app.shutdown_drain_window);
+        let target = drain::Server { stopping, http: ws_server.clone(), node: node.clone() };
+        let (runtime, ctx) = (self.runtime.clone(), self.shutdown_ctx.clone());
+        self.shutdownables.insert(
+            0,
+            Arc::new(ShutdownFn(move || {
+                block_on(&runtime, timeline.run(&target, &ctx.get()));
+                Ok(())
+            })),
+        );
 
         super::signals::listen(
             self.shutdownables.clone(),
@@ -1007,9 +1007,6 @@ impl Runner {
     }
 }
 
-/// Polling step of the shutdown delay (so a second signal interrupts it).
-const SLEEPER_TICK: Duration = Duration::from_millis(50);
-
 /// The default controller (upstream `WithDefaultRPCController`): the RPC
 /// controller, or a null one with `rpc.implementation = "none"`.
 fn default_rpc_controller() -> ControllerFactory {
@@ -1365,6 +1362,7 @@ fn refusing<S: core_pubsub::Subscriber + 'static>(node: &Node, subscriber: S) ->
 #[cfg(test)]
 mod tests {
     use std::io::{Read as _, Write as _};
+    use std::time::Instant;
 
     use cabby_core::common::{CommandResult, ConnectResult, ControllerError, Outcome, SessionEnv, Status};
 
@@ -1533,6 +1531,26 @@ mod tests {
 
         assert_eq!(
             "failed to initialize disconnector, cause: disconnect rate must be between 1 and 1000000000, got 0",
+            err.0
+        );
+    }
+
+    /// A delay and a drain window that leave the shutdown steps after them
+    /// less than 20 % of the shutdown timeout (or 5 s) stop the server at
+    /// startup.
+    #[test]
+    fn a_drain_window_too_long_for_the_shutdown_timeout_stops_the_server() {
+        let c = cli_config(&["cabby", "--shutdown_delay=5", "--shutdown_drain_window=20", "--shutdown_timeout=30"]);
+        let mut runner = Runner::new(c, super::super::default_runner_options()).expect("a runner");
+
+        let err = runner.run().expect_err("the server must not start");
+
+        assert!(
+            err.0.starts_with(
+                "--shutdown_delay (5s) plus --shutdown_drain_window (20s) is 25s, more than the 24s that \
+                 --shutdown_timeout (30s) allows"
+            ),
+            "{}",
             err.0
         );
     }

@@ -63,13 +63,30 @@ pub(crate) fn endpoint_record(
 /// The handler sets no content type; Go's server sniffs the body, which gives
 /// `text/plain; charset=utf-8`.
 pub fn health_endpoint() -> impl Handler {
-    |_req: Request| async {
-        let mut resp = ::http::Response::new(full(HEALTH_MESSAGE));
-        resp.headers_mut().insert(
-            ::http::header::CONTENT_TYPE,
-            ::http::HeaderValue::from_static(response_writer::sniff_content_type(HEALTH_MESSAGE)),
-        );
-        resp
+    health_endpoint_until(tokio_util::sync::CancellationToken::new())
+}
+
+/// The body of the health endpoint's `503` once the server is stopping.
+pub const STOPPING_MESSAGE: &str = "Shutting down";
+
+/// [`health_endpoint`] until `stopping` is cancelled, then `503 Service
+/// Unavailable` with [`STOPPING_MESSAGE`]: the runner cancels it when a
+/// shutdown starts, so load balancers stop sending clients while the server
+/// still serves the ones it has.
+pub fn health_endpoint_until(stopping: tokio_util::sync::CancellationToken) -> impl Handler {
+    move |_req: Request| {
+        let stopping = stopping.is_cancelled();
+        async move {
+            if stopping {
+                return error_response(503, STOPPING_MESSAGE);
+            }
+            let mut resp = ::http::Response::new(full(HEALTH_MESSAGE));
+            resp.headers_mut().insert(
+                ::http::header::CONTENT_TYPE,
+                ::http::HeaderValue::from_static(response_writer::sniff_content_type(HEALTH_MESSAGE)),
+            );
+            resp
+        }
     }
 }
 

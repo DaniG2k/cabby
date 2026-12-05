@@ -41,6 +41,16 @@ Differences from the AnyCable Go server are listed by ID in
   as a tag after the default tags, or, without `--metrics_tags`, as the metric
   `disconnects_total.<reason>`; the metrics log line names each series the same way (D-199,
   [`docs/configuration.md`](docs/configuration.md#disconnect-metrics)).
+- `--shutdown_drain_window` (`CABBY_SHUTDOWN_DRAIN_WINDOW`, `shutdown_drain_window` under
+  `[app]`, in seconds; Cabby-only, no `ANYCABLE_*` name) spreads the end of a shutdown: after
+  `--shutdown_delay` the listener closes and each open session closes at a uniformly random time
+  within the window (WebSocket and SSE clients get `server_restart` with `reconnect: true`,
+  Durable Streams responses end), so clients reconnect to the other servers, and those servers
+  authenticate them, spread over the window instead of all at once. Disconnect calls then get
+  the time left of `--shutdown_timeout`. The default, 0, closes every session at once, as before.
+  With a window, the delay and the window must leave at least 20 % of `--shutdown_timeout` (and
+  at least 5 s); a longer total stops the server at startup, naming the three values (D-201,
+  [`docs/configuration.md`](docs/configuration.md#shutdown)).
 
 - Per-connection limits, all off by default: `--max_subscriptions_per_session` caps the
   subscriptions a connection holds; `--client_command_rate` and `--client_command_burst` limit its
@@ -59,6 +69,14 @@ Differences from the AnyCable Go server are listed by ID in
   [`docs/configuration.md`](docs/configuration.md#per-connection-limits)).
 
 ### Changed
+
+- The health endpoint answers `503 Service Unavailable` with the body `Shutting down` from the
+  shutdown signal until the server stops, through `--shutdown_delay`; before, it answered `200`
+  until the listener closed. A load balancer that checks health now stops sending clients as soon
+  as the shutdown starts (D-201).
+- At shutdown, the Disconnect calls already in progress on the disconnect queue's workers are
+  waited for (within `--shutdown_timeout`), as the queued ones were; before, the server could stop
+  while one was in progress (D-201).
 
 - `rejected_clients_total` now counts the connections refused before a session started (a
   WebSocket handshake from an origin that is not allowed), and its description reads `The total

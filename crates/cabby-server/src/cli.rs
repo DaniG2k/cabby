@@ -7,6 +7,7 @@ use cabby_core::common::{Controller, RemoteCommandMessage, StreamMessage};
 use crate::config::Config;
 
 mod adapters;
+mod drain;
 mod flags;
 #[cfg(test)]
 mod limits_tests;

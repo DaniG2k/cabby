@@ -67,7 +67,7 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 
 /// The last line of `--help` (D-061). Cabby-only settings (D-065) have no
 /// `ANYCABLE_*` name; a test checks that each one is named here.
-const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX and CABBY_POSTGRES_*.";
+const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX and CABBY_POSTGRES_*.";
 
 const SERVER: &str = "SERVER:";
 const SSL: &str = "SSL:";
@@ -818,6 +818,12 @@ fn server_flags(c: &Config) -> Vec<Flag> {
             int_flag("shutdown_delay", c.app.shutdown_delay, "Sleep time before shutting down (in seconds)", |s, v| {
                 s.c.app.shutdown_delay = v
             }),
+            cabby_only(int_flag(
+                "shutdown_drain_window",
+                c.app.shutdown_drain_window,
+                "After the shutdown delay, close the connections over this many seconds, each at a random time (0 – all at once) (Cabby only)",
+                |s, v| s.c.app.shutdown_drain_window = v,
+            )),
             hidden(Flag::new(
                 "node_id",
                 Val::Str(c.id.clone()),
@@ -2609,6 +2615,26 @@ mod tests {
         );
     }
 
+    /// `--shutdown_drain_window` is Cabby-only (`CABBY_SHUTDOWN_DRAIN_WINDOW`,
+    /// no `ANYCABLE_*` alias, `[app]` `shutdown_drain_window` in a
+    /// configuration file), 0 seconds by default.
+    #[test]
+    fn shutdown_drain_window_flag_and_cabby_env() {
+        let window = |res: Result<(Config, bool), CliError>| res.unwrap().0.app.shutdown_drain_window;
+        assert_eq!(0, window(run(&[], &[]).0));
+        assert_eq!(20, window(run(&["--shutdown_drain_window=20"], &[]).0));
+        assert_eq!(15, window(run(&[], &[("CABBY_SHUTDOWN_DRAIN_WINDOW", "15")]).0));
+        assert_eq!(0, window(run(&[], &[("ANYCABLE_SHUTDOWN_DRAIN_WINDOW", "15")]).0), "no ANYCABLE_* name");
+        assert_eq!(
+            20,
+            window(run(&["--shutdown_drain_window=20"], &[("CABBY_SHUTDOWN_DRAIN_WINDOW", "15")]).0),
+            "the command line wins"
+        );
+        let file = config_file("drain-window", "[app]\nshutdown_drain_window = 12\n");
+        assert_eq!(12, window(run_file(&file, &[], &[])));
+        assert_eq!(9, window(run_file(&file, &["--shutdown_drain_window=9"], &[])));
+    }
+
     /// `--whisper_compat_0_5` is Cabby-only
     /// (`CABBY_WHISPER_COMPAT_0_5`, no `ANYCABLE_*` alias, `[app]`
     /// `whisper_compat_0_5` in a configuration file) and off by default.
@@ -2737,9 +2763,9 @@ mod tests {
     #[test]
     fn deviation_d061_help_lists_cabby_names() {
         let (_, out) = run(&["--help"], &[]);
-        // The SERVER column fits `--request_id_as_session_id` (D-137).
+        // The SERVER column fits `--shutdown_drain_window value`.
         assert!(
-            out.contains("   --port value                Server port (default: 8080) [$CABBY_PORT, $PORT]\n"),
+            out.contains("   --port value                   Server port (default: 8080) [$CABBY_PORT, $PORT]\n"),
             "{out}"
         );
         assert!(!out.contains("$ANYCABLE_"), "{out}");
@@ -2773,6 +2799,7 @@ mod tests {
         let expected: Vec<&str> = [
             "CABBY_REQUEST_ID_AS_SESSION_ID",
             "CABBY_IDLE_TIMEOUT",
+            "CABBY_SHUTDOWN_DRAIN_WINDOW",
             "CABBY_SQLITE_PATH",
             "CABBY_REDIS_BROKER_KEY_PREFIX",
             "CABBY_REDIS_BROKER_TIMEOUT",

@@ -27,19 +27,27 @@ use cabby_core::utils::GoPool;
 use cabby_core::{log_debug, log_error, log_info, log_warn};
 
 use super::call_context::with_close_context;
-use super::disconnect_queue::context_done;
+use super::disconnect_queue::{InFlight, context_done, until_done};
 use super::probe::{
     Awaiting, PROBE_ACK_TIMEOUT, PROBE_CHECK_COMMAND, PROBE_CHECK_WINDOW, PROBE_COMMAND, PROBE_HOLDOFF_FLOOR,
     PROBE_MARGIN, PROBE_POLL, PROBE_REPLY_COMMAND, PROBE_TIMEOUT, PROBE_WAITING_COMMAND, Probe, ProbeAnswer,
     ProbeChecks, ProbeReply, ProbeRequest, ProbeState, SERVER_COMMANDS, decode,
 };
 use super::revocations::{self, Revocations};
-use super::session::{CacheEntryIn, EntryState, NOT_RECOVERABLE, decode_cache_entry, go_value_text};
+use super::session::{CacheEntryIn, EntryState, NOT_RECOVERABLE, decode_cache_entry, go_value_text, random_below};
 use super::touches::Touches;
 use super::*;
 use crate::cli::SubscriberHandler;
 use crate::metrics::{Instrumenter, NoopMetrics};
 use crate::rpc::Context;
+
+/// Sends `s` a `server_restart` disconnect (`reconnect: true`), unless it
+/// is closed already.
+fn restart(s: &Arc<Session>) {
+    if s.is_connected() {
+        s.disconnect_with_message(&DisconnectMessage::new(SERVER_RESTART_REASON, true), SERVER_RESTART_REASON);
+    }
+}
 
 // --- Time -------------------------------------------------------------------
 
@@ -842,55 +850,60 @@ impl Node {
     /// on a pool of `shutdown_disconnect_pool_size` workers, until all are done or
     /// `ctx` ends (upstream unexported `disconnectAll`).
     fn disconnect_all(&self, ctx: &Context) {
-        /// Counts a session done when dropped, also when its disconnect panics
-        /// (the pool catches the panic): the wait below must not last until
-        /// the deadline for it.
-        struct Done(Arc<(Mutex<usize>, Condvar)>);
-        impl Drop for Done {
-            fn drop(&mut self) {
-                let (count, done) = &*self.0;
-                *lock(count) -= 1;
-                done.notify_all();
-            }
-        }
-
-        let sessions = self.hub.sessions();
-        let pending = Arc::new((Mutex::new(sessions.len()), Condvar::new()));
-        let pool = Arc::new(GoPool::new("disconnect", self.config.shutdown_disconnect_pool_size.max(1) as usize));
+        let closing = InFlight::default();
+        // Counted before any is scheduled, so the wait below covers them all.
+        let sessions: Vec<_> = self.hub.sessions().into_iter().map(|s| (s, closing.enter())).collect();
+        let pool = GoPool::new("disconnect", self.config.shutdown_disconnect_pool_size.max(1) as usize);
 
         // Scheduled from a separate thread so a saturated pool never blocks the wait.
         {
-            let (pool, pending, ctx) = (pool.clone(), pending.clone(), ctx.clone());
+            let ctx = ctx.clone();
             std::thread::spawn(move || {
-                for s in sessions {
-                    let (pending, ctx) = (pending.clone(), ctx.clone());
+                for (s, entered) in sessions {
+                    let ctx = ctx.clone();
                     pool.schedule(Box::new(move || {
-                        let _done = Done(pending);
-                        if !context_done(&ctx) && s.is_connected() {
-                            s.disconnect_with_message(
-                                &DisconnectMessage::new(SERVER_RESTART_REASON, true),
-                                SERVER_RESTART_REASON,
-                            );
+                        let _entered = entered;
+                        if !context_done(&ctx) {
+                            restart(&s);
                         }
                     }));
                 }
             });
         }
 
-        // The context has no blocking notification, so the wait re-checks it at
-        // a short interval (only while sessions are still being disconnected).
-        const CONTEXT_CHECK: Duration = Duration::from_millis(20);
-        let (count, done) = &*pending;
-        let mut left = lock(count);
-        while *left > 0 && !context_done(ctx) {
-            left = done.wait_timeout(left, CONTEXT_CHECK).unwrap_or_else(PoisonError::into_inner).0;
-        }
-        let finished = *left == 0;
-        drop(left);
-        if finished {
+        if closing.wait(ctx) {
             log_info!(self.log, "all active connections closed");
         } else {
             log_warn!(self.log, "terminated while disconnecting active sessions", "num" => self.hub.size());
+        }
+    }
+
+    /// Sends every connected session a `server_restart` disconnect, each at
+    /// a uniformly random time within `window` from now (so in random order),
+    /// then waits for the disconnects in progress; stops when `ctx` ends.
+    /// Sessions that connect meanwhile, and the ones left when `ctx` ends, are
+    /// for [`Node::shutdown`].
+    pub async fn drain(&self, window: Duration, ctx: &Context) {
+        let start = tokio::time::Instant::now();
+        let mut schedule: Vec<_> = self.hub.sessions().into_iter().map(|s| (random_below(window), s)).collect();
+        if schedule.is_empty() {
+            return;
+        }
+        schedule.sort_unstable_by_key(|(at, _)| *at);
+        log_info!(self.log, "draining active connections",
+            "num" => schedule.len(), "window" => cabby_core::utils::go_duration(window));
+
+        let mut closing = tokio::task::JoinSet::new();
+        for (at, s) in schedule {
+            if until_done(ctx, tokio::time::sleep_until(start + at)).await.is_none() {
+                break;
+            }
+            closing.spawn_blocking(move || restart(&s));
+        }
+        // A disconnect that panicked is done too (the panic hook reports it).
+        let finished = async { while closing.join_next().await.is_some() {} };
+        if until_done(ctx, finished).await.is_none() {
+            log_warn!(self.log, "terminated while draining active sessions", "num" => self.hub.size());
         }
     }
 
