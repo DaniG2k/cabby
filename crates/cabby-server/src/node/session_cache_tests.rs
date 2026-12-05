@@ -24,8 +24,9 @@ use cabby_core::encoders::SentFrame;
 use serde_json::Value;
 
 use super::probe::{
-    PROBE_ACK_TIMEOUT, PROBE_CHECK_COMMAND, PROBE_CHECK_WINDOW, PROBE_COMMAND, PROBE_MARGIN, PROBE_REPLY_COMMAND,
-    PROBE_TIMEOUT, PROBE_WAITING_COMMAND, ProbeAnswer, ProbeRequest, ProbeState, decode,
+    Awaiting, PROBE_ACK_TIMEOUT, PROBE_CHECK_COMMAND, PROBE_CHECK_WINDOW, PROBE_COMMAND, PROBE_MARGIN,
+    PROBE_REPLY_COMMAND, PROBE_TIMEOUT, PROBE_WAITING_COMMAND, Probe, ProbeAnswer, ProbeChecks, ProbeRequest,
+    ProbeState, decode,
 };
 use super::*;
 
@@ -1725,7 +1726,7 @@ fn deviation_d195_a_verdict_after_the_restore_gave_up_does_not_disconnect() {
 
     let restoring = rig.connect_later("mallory-1", Some("mallory"), Some("alice-1"));
     test_support::wait_until("the probe's ping", || alice.pings() == 1);
-    let probe = alice.session.probe(PROBE_TIMEOUT, Duration::from_secs(60)).expect("the pending probe");
+    let probe = alice.session.probe(PROBE_TIMEOUT, Duration::from_secs(60), None).expect("the pending probe");
     rig.clock.advance(PROBE_TIMEOUT);
     rig.clock.advance(PROBE_MARGIN);
     assert!(!is_restored(&restoring.join().expect("authenticated").1), "the restore gave up");
@@ -1735,7 +1736,7 @@ fn deviation_d195_a_verdict_after_the_restore_gave_up_does_not_disconnect() {
     alice.socket.release_verdicts();
     decision.wait_made();
     assert!(!alice.session.is_closed());
-    let again = alice.session.probe(PROBE_TIMEOUT, Duration::from_secs(60)).expect("a new probe");
+    let again = alice.session.probe(PROBE_TIMEOUT, Duration::from_secs(60), None).expect("a new probe");
     assert!(!Arc::ptr_eq(&probe, &again), "not held off");
     assert_eq!(2, alice.pings());
 }
@@ -1757,7 +1758,7 @@ fn deviation_d195_at_the_restores_deadline_the_first_to_settle_decides() {
 
         let restoring = rig.connect_later("alice-2", None, Some("alice-1"));
         test_support::wait_until("the probe's ping", || alice.pings() == 1);
-        let probe = alice.session.probe(PROBE_TIMEOUT, Duration::from_secs(60)).expect("the pending probe");
+        let probe = alice.session.probe(PROBE_TIMEOUT, Duration::from_secs(60), None).expect("the pending probe");
         // Written at the margin (not late): its time is up at the restore's deadline.
         rig.clock.advance(PROBE_MARGIN);
         alice.socket.release_writes();
@@ -1861,7 +1862,7 @@ fn deviation_d195_a_probe_request_after_its_restore_gave_up_does_not_disconnect(
 
     broker.release_commands();
     assert_eq!(1, alice.pings(), "probed when the request came");
-    let probe = alice.session.probe(PROBE_TIMEOUT, Duration::from_secs(60)).expect("the pending probe");
+    let probe = alice.session.probe(PROBE_TIMEOUT, Duration::from_secs(60), None).expect("the pending probe");
     one.clock.advance(PROBE_TIMEOUT);
     test_support::wait_until("the question", || broker.published(PROBE_CHECK_COMMAND));
     one.clock.advance(PROBE_CHECK_WINDOW);
@@ -1869,7 +1870,7 @@ fn deviation_d195_a_probe_request_after_its_restore_gave_up_does_not_disconnect(
     assert_eq!(ProbeState::Stays, probe.state());
     assert!(!broker.published(PROBE_WAITING_COMMAND), "the restore that gave up does not answer");
     assert!(!alice.session.is_closed());
-    let again = alice.session.probe(PROBE_TIMEOUT, Duration::from_secs(60)).expect("a new probe");
+    let again = alice.session.probe(PROBE_TIMEOUT, Duration::from_secs(60), None).expect("a new probe");
     assert!(!Arc::ptr_eq(&probe, &again), "not held off");
 }
 
@@ -1905,12 +1906,20 @@ fn deviation_d195_a_restore_that_says_it_waits_waits_for_the_disconnect() {
     assert!(alice.session.is_closed());
 }
 
-/// Pins D-195: a restore that said it waits keeps its word when its next
-/// try finds no entry (here the entry is gone for a moment; a broker that
-/// fails to read it is the same): it tries again until the time it promised,
-/// rather than give a new session, and takes the entry the disconnect writes.
-#[test]
-fn deviation_d195_a_restore_that_said_it_waits_keeps_trying_without_the_entry() {
+/// A restore on the server `two` of a half-open session on the server `one`
+/// that has said it waits for the disconnect; its answer is held back from
+/// `one`, and the entry is gone: it keeps trying without it.
+struct Promised {
+    broker: Arc<RecordingBroker>,
+    two: Rig,
+    alice: Client,
+    restoring: JoinHandle<(Client, String)>,
+    // Kept alive: the session's server and its decision hook.
+    _one: Rig,
+    _decision: Decision,
+}
+
+fn promised_restore() -> Promised {
     let broker = RecordingBroker::with_sharing(true);
     let (one, two) = (rig_on(broker.clone()), rig_on(broker.clone()));
     let alice = alice_on_websocket(&one, "alice-1");
@@ -1924,14 +1933,81 @@ fn deviation_d195_a_restore_that_said_it_waits_keeps_trying_without_the_entry() 
     broker.hold_commands(PROBE_WAITING_COMMAND);
     decision.release();
     test_support::wait_until("the restore's answer", || broker.published(PROBE_WAITING_COMMAND));
-
     assert!(broker.memory.take_session("alice-1", &mut |_| true).expect("taken").is_some(), "the entry goes");
+    // The second try from now began without the entry.
     let tries = lock(&broker.takes).len();
     test_support::wait_until("tries without the entry", || lock(&broker.takes).len() > tries + 1);
     assert!(!restoring.is_finished(), "the restore waits as it said");
+    Promised { broker, two, alice, restoring, _one: one, _decision: decision }
+}
+
+/// Pins D-195: a restore that said it waits keeps its word when its next
+/// try finds no entry (here the entry is gone for a moment; a broker that
+/// fails to read it is the same): it tries again until the time it promised,
+/// rather than give a new session, and takes the entry the disconnect writes.
+#[test]
+fn deviation_d195_a_restore_that_said_it_waits_keeps_trying_without_the_entry() {
+    let Promised { broker, alice, restoring, .. } = promised_restore();
     broker.release_commands();
     assert_eq!(RESTORED_ALICE, restoring.join().expect("restored").1);
     assert!(alice.session.is_closed());
+}
+
+/// Pins D-195: a restore that said it waits stops at once on an outcome
+/// that trying again cannot change (here an entry that cannot be decoded):
+/// the promise covers entries not there yet, not final ones.
+#[test]
+fn deviation_d195_a_final_outcome_ends_a_restore_that_said_it_waits() {
+    let Promised { broker, restoring, .. } = promised_restore();
+    broker.memory.commit_session("alice-1", &b"not an entry".to_vec()).expect("written");
+    test_support::wait_until("the restore ends", || restoring.is_finished());
+    assert!(!is_restored(&restoring.join().expect("authenticated").1));
+}
+
+/// Pins D-195: a restore that said it waits stops at once when the session
+/// stays after all (its server answers `alive`).
+#[test]
+fn deviation_d195_a_session_that_stays_ends_a_restore_that_said_it_waits() {
+    let Promised { broker, two, restoring, .. } = promised_restore();
+    let request = lock(&broker.commands)
+        .iter()
+        .find(|cmd| cmd.command == PROBE_COMMAND)
+        .map(|cmd| decode::<ProbeRequest>(cmd).expect("a request"))
+        .expect("the request");
+    two.node.execute_remote_command(&request.reply(ProbeAnswer::Alive));
+    test_support::wait_until("the restore ends", || restoring.is_finished());
+    assert!(!is_restored(&restoring.join().expect("authenticated").1));
+}
+
+/// Pins D-195: before a disconnect, all the restores on other servers that
+/// asked for the probe are asked at once: both questions are out before
+/// any answer, and one answer is enough.
+#[test]
+fn deviation_d195_all_restores_on_other_servers_are_asked_at_once() {
+    let broker = RecordingBroker::with_sharing(true);
+    let checks = Arc::new(ProbeChecks::new(ManualClock::new()));
+    let probe = Arc::new(Probe::new(ProbeState::Pending));
+    let requests: Vec<ProbeRequest> = (1..=2)
+        .map(|attempt| ProbeRequest {
+            sid: "alice-1".into(),
+            identifiers: ALICE.into(),
+            run: "r1".into(),
+            from: format!("r{}", attempt + 1),
+            attempt,
+        })
+        .collect();
+    let asking: Arc<dyn Broker> = broker.clone();
+    for request in &requests {
+        probe.awaited_by(Awaiting::Remote(request.clone(), checks.clone(), asking.clone()));
+    }
+    let confirming = {
+        let probe = probe.clone();
+        std::thread::spawn(move || probe.confirmed())
+    };
+    let questions = || lock(&broker.commands).iter().filter(|cmd| cmd.command == PROBE_CHECK_COMMAND).count();
+    test_support::wait_until("both questions", || questions() == 2);
+    checks.answered(&requests[1].attempt_key());
+    assert!(confirming.join().expect("confirmed"), "the second restore waits");
 }
 
 /// Pins D-195: the disconnect a timely verdict asks for is decided when it
@@ -1946,7 +2022,7 @@ fn deviation_d195_a_disconnect_held_past_the_restores_deadline_does_not_close() 
 
     let restoring = rig.connect_later("mallory-1", Some("mallory"), Some("alice-1"));
     test_support::wait_until("the probe's ping", || alice.pings() == 1);
-    let probe = alice.session.probe(PROBE_TIMEOUT, Duration::from_secs(60)).expect("the pending probe");
+    let probe = alice.session.probe(PROBE_TIMEOUT, Duration::from_secs(60), None).expect("the pending probe");
     rig.clock.advance(PROBE_TIMEOUT);
     decision.wait_held();
     rig.clock.advance(PROBE_MARGIN);
@@ -1971,7 +2047,7 @@ fn deviation_d195_a_restore_whose_client_left_does_not_disconnect() {
         let _ = node.authenticate(&restoring, &[]);
     });
     test_support::wait_until("the probe's ping", || alice.pings() == 1);
-    let probe = alice.session.probe(PROBE_TIMEOUT, Duration::from_secs(60)).expect("the pending probe");
+    let probe = alice.session.probe(PROBE_TIMEOUT, Duration::from_secs(60), None).expect("the pending probe");
     client.session.close();
     authenticating.join().expect("the restore ends");
     assert_eq!(ProbeState::Stays, probe.state());

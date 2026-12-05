@@ -314,8 +314,8 @@ that reconnects with its previous session id gets that session back without the 
   when the session stays; the restoring server waits up to 1.3 s for the session to go. Before
   disconnecting the old session, the server it is connected to asks the restoring servers whether
   they still wait, and disconnects only on an answer within 150 ms (a restore that answers waits
-  450 ms longer), so the servers' clocks need not agree; the client gets its welcome at most
-  about 1.75 s after it connected (about 1.4 s on the session's own server). A server
+  450 ms longer), so the servers' clocks need not agree; the restore takes at most about 1.75 s
+  (about 1.4 s on the session's own server). A server
   that stops without disconnecting its sessions (killed, or crashed) leaves their entries naming it
   until they expire (`--sessions_ttl`): those clients get new sessions once no answer has come
   within 150 ms, and their history requests still bring back the messages they missed. With the memory and SQLite brokers, an

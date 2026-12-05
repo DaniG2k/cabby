@@ -159,6 +159,15 @@ impl ProbeState {
 
 type Observer = Box<dyn FnOnce(ProbeState) + Send>;
 
+/// Who awaits a probe ([`Probe::awaited_by`]).
+pub(super) enum Awaiting {
+    /// A restore on this server.
+    Here,
+    /// The restore on another server that sent the request: asked through
+    /// these checks and this broker before the session is disconnected.
+    Remote(ProbeRequest, Arc<ProbeChecks>, Arc<dyn Broker>),
+}
+
 /// A probe's state, for whoever awaits it (a restore) or wants to hear of
 /// its outcome (the answer to another server).
 pub(super) struct Probe {
@@ -228,6 +237,7 @@ impl Probe {
             }
             st.state = outcome;
             st.askers.clear();
+            st.ask = None;
             self.changed.notify_all();
             std::mem::take(&mut st.observers)
         };
@@ -260,20 +270,18 @@ impl Probe {
         self.lock().held_until
     }
 
-    /// Adds the restore on another server that sent `request`, to ask
-    /// through `checks` and `broker` before the session is disconnected for
-    /// this probe.
-    pub(super) fn add_asker(&self, request: ProbeRequest, checks: &Arc<ProbeChecks>, broker: &Arc<dyn Broker>) {
+    /// Records who awaits the probe (before its ping goes out, for a new one).
+    pub(super) fn awaited_by(&self, awaiting: Awaiting) {
         let mut st = self.lock();
-        if !st.state.is_settled() {
-            st.askers.push(request);
-            st.ask.get_or_insert_with(|| (checks.clone(), broker.clone()));
+        match awaiting {
+            Awaiting::Here => st.awaited_here = true,
+            Awaiting::Remote(request, checks, broker) => {
+                if !st.state.is_settled() {
+                    st.askers.push(request);
+                    st.ask.get_or_insert((checks, broker));
+                }
+            }
         }
-    }
-
-    /// A restore on this server awaits the probe.
-    pub(super) fn await_here(&self) {
-        self.lock().awaited_here = true;
     }
 
     /// Whether the session may be disconnected for this probe: a restore on
@@ -314,9 +322,9 @@ impl Probe {
 /// Where a [`PROBE_CHECK_COMMAND`] stands.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CheckState {
-    /// Asked at this time, by this server's clock.
-    Asked(Instant),
-    /// The restore answered that it waits, within [`PROBE_CHECK_WINDOW`].
+    Asked,
+    /// The restore answered that it waits (whether within
+    /// [`PROBE_CHECK_WINDOW`] is decided by the clock read then).
     Waiting,
     /// [`PROBE_CHECK_WINDOW`] passed without its answer.
     Expired,
@@ -341,21 +349,13 @@ impl ProbeChecks {
         self.checks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether `at` (when a check was asked) is within [`PROBE_CHECK_WINDOW`]
-    /// of now.
-    fn in_window(&self, at: Instant) -> bool {
-        self.clock.now().saturating_duration_since(at) <= PROBE_CHECK_WINDOW
-    }
-
-    /// The checks of `keys` still asked: answered (`waiting`, if in time),
-    /// or expired.
-    fn update(&self, keys: &[CheckKey], waiting: bool) {
+    /// The checks of `keys` still asked move on `to` `Waiting` (answered) or
+    /// `Expired`.
+    fn update(&self, keys: &[CheckKey], to: CheckState) {
         let mut checks = self.lock();
         for key in keys {
-            if let Some(state) = checks.get_mut(key)
-                && let CheckState::Asked(at) = *state
-            {
-                *state = if waiting && self.in_window(at) { CheckState::Waiting } else { CheckState::Expired };
+            if let Some(state) = checks.get_mut(key).filter(|state| **state == CheckState::Asked) {
+                *state = to;
             }
         }
         self.changed.notify_all();
@@ -363,25 +363,26 @@ impl ProbeChecks {
 
     /// Asks the restores that sent `requests`, all at once, whether they
     /// still wait: whether an answer comes, and this server decides, within
-    /// [`PROBE_CHECK_WINDOW`] of the questions. Gives the command pool seat
-    /// up while it waits (D-036).
+    /// [`PROBE_CHECK_WINDOW`] of the questions. The window's timer ends the
+    /// wait; whether the decision came in time is read from the clock then,
+    /// so a late timer does not stretch the window. Gives the command pool
+    /// seat up while it waits (D-036).
     fn ask(self: &Arc<Self>, requests: &[ProbeRequest], broker: &dyn Broker) -> bool {
         let keys: Vec<CheckKey> = requests.iter().map(ProbeRequest::attempt_key).collect();
         let asked = self.clock.now();
-        self.lock().extend(keys.iter().map(|key| (key.clone(), CheckState::Asked(asked))));
+        self.lock().extend(keys.iter().map(|key| (key.clone(), CheckState::Asked)));
         let (me, expiring) = (self.clone(), keys.clone());
-        let timer = self.clock.after(PROBE_CHECK_WINDOW, Box::new(move || me.update(&expiring, false)));
+        let timer = self.clock.after(PROBE_CHECK_WINDOW, Box::new(move || me.update(&expiring, CheckState::Expired)));
         for (request, key) in requests.iter().zip(&keys) {
             if broker.handle_command(&request.check()).is_err() {
-                self.update(std::slice::from_ref(key), false);
+                self.update(std::slice::from_ref(key), CheckState::Expired);
             }
         }
         let waiting = |checks: &HashMap<CheckKey, CheckState>| {
             keys.iter().any(|key| checks.get(key) == Some(&CheckState::Waiting))
         };
-        let asking = |checks: &HashMap<CheckKey, CheckState>| {
-            keys.iter().any(|key| matches!(checks.get(key), Some(CheckState::Asked(_))))
-        };
+        let asking =
+            |checks: &HashMap<CheckKey, CheckState>| keys.iter().any(|key| checks.get(key) == Some(&CheckState::Asked));
         let answered = cabby_core::utils::blocking::wait(|| {
             let checks = self.lock();
             let checks = self
@@ -395,12 +396,12 @@ impl ProbeChecks {
         keys.iter().for_each(|key| {
             checks.remove(key);
         });
-        answered && self.in_window(asked)
+        answered && self.clock.now().saturating_duration_since(asked) <= PROBE_CHECK_WINDOW
     }
 
     /// The restore of `key` answered that it waits.
     pub(super) fn answered(&self, key: &CheckKey) {
-        self.update(std::slice::from_ref(key), true);
+        self.update(std::slice::from_ref(key), CheckState::Waiting);
     }
 }
 
@@ -487,9 +488,9 @@ mod tests {
         }
     }
 
-    /// The window of a check is kept by the clock read when the answer comes,
-    /// not only by its timer: an answer later than the window does not count,
-    /// though the timer has not fired.
+    /// The window of a check is kept by the clock read when the decision is
+    /// made, not only by its timer: an answer later than the window does not
+    /// count, though the timer has not fired.
     #[test]
     fn an_answer_after_the_window_does_not_count_though_its_timer_is_late() {
         use cabby_core::broker::{Config as BrokerConfig, Memory, SystemClock as BrokerClock};
@@ -523,44 +524,13 @@ mod tests {
         }
     }
 
-    /// Several restores on other servers are asked at once, in one window:
-    /// the answer of any of them is enough.
-    #[test]
-    fn restores_on_other_servers_are_asked_at_once() {
-        use cabby_core::broker::{Config as BrokerConfig, Memory, SystemClock as BrokerClock};
-
-        let checks = Arc::new(ProbeChecks::new(Arc::new(LateClock(Mutex::new(Instant::now())))));
-        let broker: Arc<dyn Broker> = Arc::new(Memory::new(None, None, &BrokerConfig::new(), Arc::new(BrokerClock)));
-        let requests: Vec<ProbeRequest> = (1..=2)
-            .map(|attempt| ProbeRequest {
-                sid: "s1".into(),
-                identifiers: "{}".into(),
-                run: "r1".into(),
-                from: format!("r{}", attempt + 1),
-                attempt,
-            })
-            .collect();
-        let keys: Vec<_> = requests.iter().map(ProbeRequest::attempt_key).collect();
-        let asking = {
-            let checks = checks.clone();
-            std::thread::spawn(move || checks.ask(&requests, broker.as_ref()))
-        };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !keys.iter().all(|key| checks.lock().contains_key(key)) {
-            assert!(Instant::now() < deadline, "both questions out before any answer");
-            std::thread::yield_now();
-        }
-        checks.answered(&keys[1]);
-        assert!(asking.join().unwrap(), "the second one waits");
-    }
-
     /// Before a disconnect, a restore here confirms it; with no restore
     /// known to wait, nothing does.
     #[test]
     fn a_disconnect_needs_a_restore_that_waits() {
         let probe = Probe::new(ProbeState::Pending);
         assert!(!probe.confirmed(), "nobody waits");
-        probe.await_here();
+        probe.awaited_by(Awaiting::Here);
         assert!(probe.confirmed(), "a restore here waits");
     }
 

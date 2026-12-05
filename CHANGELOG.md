@@ -76,8 +76,8 @@ Differences from the AnyCable Go server are listed by ID in
   answers whether the session stays; a restore whose request no server answers within 150 ms gets
   a new session. Before that server disconnects the old session, it asks the restoring servers
   whether they still wait, and disconnects only on an answer within 150 ms; a restore that
-  answers waits 450 ms longer for it, so the servers' clocks need not agree. The new connection
-  gets its welcome at most about 1.75 s after it connected (D-195).
+  answers waits 450 ms longer for it, so the servers' clocks need not agree. The restore takes at
+  most about 1.75 s (D-195).
 
 ### Fixed
 

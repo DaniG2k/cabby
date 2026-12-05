@@ -63,7 +63,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::live_hold::{HoldGuard, Keep, LiveHolds};
-use super::probe::{PROBE_MARGIN, Probe, ProbeState};
+use super::probe::{Awaiting, PROBE_MARGIN, Probe, ProbeState};
 use super::{
     CLOSE_ABNORMAL_CLOSURE, CLOSE_GOING_AWAY, CLOSE_NORMAL_CLOSURE, Clock, METRICS_DATA_RECEIVED, METRICS_DATA_SENT,
     METRICS_DISCONNECTED_SLOW_CLIENTS, METRICS_FAILED_COMMAND_RECEIVED, METRICS_FAILED_SENT, METRICS_RECEIVED_MSG,
@@ -1274,7 +1274,12 @@ impl Session {
     /// or within `holdoff` of one the session stayed through, is that one.
     /// `None` when the transport does not answer pings or the session is not
     /// connected.
-    pub(super) fn probe(self: &Arc<Self>, timeout: Duration, holdoff: Duration) -> Option<Arc<Probe>> {
+    pub(super) fn probe(
+        self: &Arc<Self>,
+        timeout: Duration,
+        holdoff: Duration,
+        awaiting: Option<Awaiting>,
+    ) -> Option<Arc<Probe>> {
         if !self.conn.answers_pings() || !self.is_connected() {
             return None;
         }
@@ -1293,12 +1298,20 @@ impl Session {
             if let Some(slot) = t.probe.as_deref()
                 && (!slot.probe.state().is_settled() || slot.holdoff_until.is_some_and(|until| now < until))
             {
+                if let Some(awaiting) = awaiting {
+                    slot.probe.awaited_by(awaiting);
+                }
                 return Some(slot.probe.clone());
             }
             if let Some(timer) = t.probe.take().and_then(|slot| slot.timer) {
                 timer.stop();
             }
             let probe = Arc::new(Probe::new(ProbeState::Pending));
+            // Known before the ping goes out: its verdict needs a restore
+            // that waits.
+            if let Some(awaiting) = awaiting {
+                probe.awaited_by(awaiting);
+            }
             t.probe = Some(Box::new(ProbeSlot {
                 probe: probe.clone(),
                 timeout,
@@ -3429,7 +3442,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
 
-        let probe = s.probe(Duration::from_secs(1), Duration::from_secs(60)).expect("a probe");
+        let probe = s.probe(Duration::from_secs(1), Duration::from_secs(60), None).expect("a probe");
         s.handle_native_pong();
         assert_eq!(ProbeState::Stays, probe.state());
         clock.advance(Duration::from_secs(2));

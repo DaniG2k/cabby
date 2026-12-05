@@ -28,9 +28,9 @@ use cabby_core::{log_debug, log_error, log_info, log_warn};
 use super::call_context::with_close_context;
 use super::disconnect_queue::context_done;
 use super::probe::{
-    PROBE_ACK_TIMEOUT, PROBE_CHECK_COMMAND, PROBE_CHECK_WINDOW, PROBE_COMMAND, PROBE_HOLDOFF_FLOOR, PROBE_MARGIN,
-    PROBE_POLL, PROBE_REPLY_COMMAND, PROBE_TIMEOUT, PROBE_WAITING_COMMAND, Probe, ProbeAnswer, ProbeChecks, ProbeReply,
-    ProbeRequest, ProbeState, SERVER_COMMANDS, decode,
+    Awaiting, PROBE_ACK_TIMEOUT, PROBE_CHECK_COMMAND, PROBE_CHECK_WINDOW, PROBE_COMMAND, PROBE_HOLDOFF_FLOOR,
+    PROBE_MARGIN, PROBE_POLL, PROBE_REPLY_COMMAND, PROBE_TIMEOUT, PROBE_WAITING_COMMAND, Probe, ProbeAnswer,
+    ProbeChecks, ProbeReply, ProbeRequest, ProbeState, SERVER_COMMANDS, decode,
 };
 use super::revocations::Revocations;
 use super::session::{CacheEntryIn, EntryState, NOT_RECOVERABLE, decode_cache_entry, go_value_text};
@@ -1412,17 +1412,19 @@ impl Node {
 
     /// Waits before a restore that promised another server to wait for the
     /// disconnect of a session it probed ([`Probe::hold`]) tries again;
-    /// `false` once the promise has run out (or there is none).
+    /// `false` once the promise has run out (or there is none), or the
+    /// session stays.
     fn await_promise(&self, release: &ReleaseWait<'_>) -> bool {
         let Some(Probing::Probe { probe, .. }) = &release.probing else { return false };
-        let Some(left) = probe.held_until().map(|until| until.saturating_duration_since(self.clock.now())) else {
-            return false;
-        };
-        if left.is_zero() {
-            return false;
+        let state = probe.state();
+        let left = probe.held_until().map(|until| until.saturating_duration_since(self.clock.now()));
+        match left.filter(|left| !left.is_zero()) {
+            Some(left) if state != ProbeState::Stays => {
+                cabby_core::utils::blocking::wait(|| probe.wait_change(state, left.min(PROBE_POLL)))
+                    != ProbeState::Stays
+            }
+            _ => false,
         }
-        cabby_core::utils::blocking::wait(|| std::thread::sleep(left.min(PROBE_POLL)));
-        true
     }
 
     /// Probes the session `sid`, found connected to the server run `run`
@@ -1441,11 +1443,12 @@ impl Node {
         });
         let probe = match &remote {
             Some(remote) => remote.probe.clone(),
-            None => match self.hub.find_session(ids, sid).and_then(|s| s.probe(PROBE_TIMEOUT, self.probe_holdoff())) {
-                Some(probe) => {
-                    probe.await_here();
-                    probe
-                }
+            None => match self
+                .hub
+                .find_session(ids, sid)
+                .and_then(|s| s.probe(PROBE_TIMEOUT, self.probe_holdoff(), Some(Awaiting::Here)))
+            {
+                Some(probe) => probe,
                 None => return Some(Probing::Not),
             },
         };
@@ -1482,11 +1485,11 @@ impl Node {
         };
         let broker = self.broker();
         let session = self.hub.find_session(&request.identifiers, &request.sid);
-        let answer = match session.map(|s| (s.probe(PROBE_TIMEOUT, self.probe_holdoff()), s)) {
+        // Asked before the session is disconnected for it.
+        let awaiting = Awaiting::Remote(request.clone(), self.probe_checks.clone(), broker.clone());
+        let answer = match session.map(|s| (s.probe(PROBE_TIMEOUT, self.probe_holdoff(), Some(awaiting)), s)) {
             Some((Some(probe), s)) => {
                 log_debug!(s.logger(), "probing the session for a restore on another server");
-                // Asked before the session is disconnected for it.
-                probe.add_asker(request.clone(), &self.probe_checks, &broker);
                 let (broker, alive) = (broker.clone(), request.reply(ProbeAnswer::Alive));
                 probe.on_settled(Box::new(move |outcome| {
                     if outcome == ProbeState::Stays {
@@ -1587,8 +1590,11 @@ impl Node {
                     self.await_release(&mut release, broker.as_ref(), &prev_sid, run, ids)
                 }
                 // It promised another server to wait (D-195): it keeps trying
-                // until then.
-                _ => self.await_promise(&release),
+                // until then, unless the outcome is final.
+                Unrestored::NotFound | Unrestored::FetchFailed(_) | Unrestored::KeptChanging => {
+                    self.await_promise(&release)
+                }
+                _ => false,
             };
             if !again {
                 why.log(s, &prev_sid);
