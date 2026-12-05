@@ -91,8 +91,9 @@ Differences from the AnyCable Go server are listed by ID in
   A regular connection attempt already in progress can still take its configured timeout, and
   delivery resumes once the channels are subscribed again. Through a fault proxy that froze Redis
   for 36 s, the first delivery came 4.3 to 12.3 s after Redis answered again, and now within
-  about 0.3 s; with Redis unreachable for 30 s (new connections closed), up to 30 s, and now about
-  0.3 s (D-196, [`docs/compatibility.md`](docs/compatibility.md#after-a-pubsub-outage)).
+  about 0.3 s; with Redis unreachable for 36 s (new connections closed), 5.2 to 28.3 s, and now
+  about 0.3 s. In general a check starts up to 1 s after Redis answers (D-196,
+  [`docs/compatibility.md`](docs/compatibility.md#after-a-pubsub-outage)).
 
 ### Fixed
 

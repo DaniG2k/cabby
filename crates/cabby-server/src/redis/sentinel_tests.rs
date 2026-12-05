@@ -2,6 +2,7 @@
 //! master name is read (D-116), on the resolved configuration and against a
 //! fake Sentinel and a fake master behind TLS terminators.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -276,6 +277,9 @@ struct Seen {
     answered: AtomicUsize,
     /// Connections accepted.
     connections: AtomicUsize,
+    /// A copy of each open connection, by its number, for
+    /// [`Fake::close_all`]; dropped when the connection's thread ends.
+    sockets: std::sync::Mutex<HashMap<usize, TcpStream>>,
     /// Set when a command left without an answer, or held, arrives.
     stalled: connect::Signal,
     /// Every command received, with the connection it came on (numbered
@@ -332,9 +336,13 @@ impl Fake {
         std::thread::spawn(move || {
             for conn in listener.incoming().flatten() {
                 let id = shared.connections.fetch_add(1, Ordering::SeqCst);
+                if let Ok(socket) = conn.try_clone() {
+                    shared.sockets.lock().unwrap().insert(id, socket);
+                }
                 let (seen, script) = (shared.clone(), script.clone());
                 std::thread::spawn(move || {
                     serve(conn, id, &script, &seen);
+                    seen.sockets.lock().unwrap().remove(&id);
                     seen.closed.lock().unwrap().push(id);
                 });
             }
@@ -344,6 +352,13 @@ impl Fake {
 
     fn commands(&self) -> usize {
         self.seen.answered.load(Ordering::SeqCst)
+    }
+
+    /// Closes every open connection, as a server that goes away.
+    pub(crate) fn close_all(&self) {
+        for (_, socket) in self.seen.sockets.lock().unwrap().drain() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
     }
 
     /// The connections accepted so far.

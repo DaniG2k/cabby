@@ -291,9 +291,9 @@ fn deviation_d196_a_reconnect_starts_within_2_s_after_a_freeze() {
 }
 
 /// regression-for: pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast
-/// note: Deviation D-196: Redis cannot be reached for 30 s (the fault proxy holds the open connections and closes new ones at once): the subscriber loses its connection, each reconnect attempt fails at once, and it waits several seconds between attempts. Once the proxy forwards again, the subscriber starts a reconnect within 2 s, and delivery resumes once Redis confirms the subscriptions. The 30 s are the scenario: nothing is expected to happen in them.
+/// note: Deviation D-196: Redis cannot be reached for 36 s (the fault proxy holds the open connections and closes new ones at once): the subscriber loses its connection, each reconnect attempt fails at once, and it waits several seconds between attempts. Once the proxy forwards again, the subscriber starts a reconnect within 2 s, and delivery resumes once Redis confirms the subscriptions. The 36 s are the scenario: nothing is expected to happen in them.
 /// note: not_observable on Go: D-196 is pinned for Cabby only.
 #[test]
 fn deviation_d196_a_reconnect_starts_within_2_s_after_refused_connections() {
-    reconnect_after_outage("d196refused", Duration::from_secs(30), true);
+    reconnect_after_outage("d196refused", Duration::from_secs(36), true);
 }

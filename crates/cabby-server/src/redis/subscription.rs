@@ -764,12 +764,21 @@ mod tests {
 
     use super::*;
     use crate::redis::RedisConfig;
-    use crate::redis::sentinel_tests::{Fake, Script};
+    use crate::redis::sentinel_tests::{Fake, Script, bulk};
 
     struct Ignore;
 
     impl Sink for Ignore {
         fn message(&self, _channel: &str, _payload: &[u8]) {}
+    }
+
+    /// Passes each message's payload on.
+    struct Reporting(mpsc::Sender<String>);
+
+    impl Sink for Reporting {
+        fn message(&self, _channel: &str, payload: &[u8]) {
+            let _ = self.0.send(String::from_utf8_lossy(payload).into_owned());
+        }
     }
 
     /// Engine settings with up to `max_reconnect_attempts` attempts in a row.
@@ -810,10 +819,19 @@ mod tests {
         max_reconnect_attempts: i64,
         retry: fn(u32) -> Duration,
     ) -> (Subscriptions, mpsc::Receiver<(std::time::Instant, String)>, std::sync::Weak<dyn Sink>) {
+        engine_with(fake, max_reconnect_attempts, retry, Arc::new(Ignore))
+    }
+
+    /// [`engine_on`], delivering messages to `sink`.
+    fn engine_with(
+        fake: &Fake,
+        max_reconnect_attempts: i64,
+        retry: fn(u32) -> Duration,
+        sink: Arc<dyn Sink>,
+    ) -> (Subscriptions, mpsc::Receiver<(std::time::Instant, String)>, std::sync::Weak<dyn Sink>) {
         let subscriptions = Subscriptions::new(settings_with(max_reconnect_attempts));
         subscriptions.subscribe("primary");
         let (tx, rx) = mpsc::channel();
-        let sink: Arc<dyn Sink> = Arc::new(Ignore);
         let held = Arc::downgrade(&sink);
         let fatal = Box::new(move |err| {
             let _ = tx.send((std::time::Instant::now(), err));
@@ -975,16 +993,52 @@ mod tests {
         assert_eq!(Duration::ZERO, head_start(Duration::ZERO));
     }
 
+    /// How late on the schedule an engine test may give up: well above the
+    /// few milliseconds connections take, well below the 2 s a wait that ends
+    /// late or a head start counted twice would add with these delays.
+    const LATE: Duration = Duration::from_millis(1500);
+
+    /// Pins D-196: an early reconnect whose subscription Redis confirms is a
+    /// connection like any other. When it drops, the attempts start again
+    /// from the first step, whose wait (6 s) has a check after 1 s; neither
+    /// the rest of the earlier wait nor the second step's (500 ms) has one.
+    #[test]
+    fn deviation_d196_a_confirmed_early_reconnect_starts_the_schedule_again() {
+        const FIRST: Duration = Duration::from_secs(6);
+        // Each SUBSCRIBE is confirmed, and a message follows the confirmation.
+        let confirmed = format!(
+            ">3\r\n{}{}:1\r\n>3\r\n{}{}{}",
+            bulk("subscribe"),
+            bulk("primary"),
+            bulk("message"),
+            bulk("primary"),
+            bulk("hello")
+        );
+        let fake = Fake::scripted(Script { replies: vec![("SUBSCRIBE", confirmed)], ..Script::default() });
+        let (tx, messages) = mpsc::channel();
+        let retry = |step| if step == 0 { FIRST } else { Duration::from_millis(500) };
+        let (_subscriptions, _, _) = engine_with(&fake, i64::MAX, retry, Arc::new(Reporting(tx)));
+        messages.recv_timeout(Duration::from_secs(5)).expect("the first connection is confirmed");
+        fake.close_all();
+        messages.recv_timeout(FIRST).expect("the early reconnect is confirmed");
+        assert_eq!(1, fake.count("PING"), "checks");
+        fake.close_all();
+        // About 1 s: the check, then the early reconnect.
+        messages.recv_timeout(Duration::from_secs(3)).expect("an early reconnect in the first step's wait");
+        assert_eq!(2, fake.count("PING"), "checks");
+    }
+
     /// Pins D-196 against a server that answers `PING` and closes every
     /// connection that sends `SUBSCRIBE` (before any confirmation): each wait
     /// longer than 1 s gets one early reconnect, which fails, and the engine
     /// makes its scheduled attempts as before. It gives up after the same
-    /// counted attempts, no earlier than the scheduled delays add up to. That
-    /// the scheduled attempts keep their times is pinned, on a paused clock,
-    /// by the tests of [`wait_for_retry`].
+    /// counted attempts, no earlier than the scheduled delays add up to, and
+    /// not much later: the rest of a wait after a failed early reconnect ends
+    /// when the attempt is due, and has no check (in the 4 s wait, a second
+    /// check would start before the attempt).
     #[test]
     fn deviation_d196_a_pong_without_subscriptions_does_not_hasten_the_exit() {
-        const DELAYS: [Duration; 3] = [Duration::from_millis(250), Duration::from_secs(2), Duration::from_secs(2)];
+        const DELAYS: [Duration; 3] = [Duration::from_millis(250), Duration::from_secs(4), Duration::from_secs(3)];
         let fake = Fake::scripted(Script { closing: &["SUBSCRIBE"], ..Script::default() });
         let start = std::time::Instant::now();
         let (_subscriptions, fatal, _) = engine_on(&fake, DELAYS.len() as i64, |step| DELAYS[step as usize]);
@@ -993,6 +1047,7 @@ mod tests {
         let scheduled: Duration = DELAYS.iter().sum();
         let elapsed = at - start;
         assert!(elapsed >= scheduled, "gave up after {elapsed:?}, before the scheduled delays ({scheduled:?})");
+        assert!(elapsed < scheduled + LATE, "gave up after {elapsed:?}, late on the scheduled delays ({scheduled:?})");
         // The first connection, one per counted attempt, and one early
         // reconnect in each of the two waits longer than 1 s.
         assert_eq!(1 + DELAYS.len() + 2, fake.count("SUBSCRIBE"), "connection attempts");
@@ -1004,10 +1059,10 @@ mod tests {
     /// each connection fails after the response timeout; with one attempt
     /// allowed, the early reconnect is the last, and the engine gives up when
     /// the scheduled attempt would have failed: after the first connection's
-    /// timeout, the delay and the attempt's timeout.
+    /// timeout, the delay and the attempt's timeout, and not much later.
     #[test]
     fn deviation_d196_an_early_reconnect_in_progress_when_due_is_the_attempt() {
-        const DELAY: Duration = Duration::from_secs(2);
+        const DELAY: Duration = Duration::from_secs(3);
         let fake = Fake::scripted(Script { unanswered: &["SUBSCRIBE"], ..Script::default() });
         let start = std::time::Instant::now();
         let (_subscriptions, fatal, _) = engine_on(&fake, 1, |_| DELAY);
@@ -1015,6 +1070,7 @@ mod tests {
         assert_eq!("attempts exceeded", err);
         let scheduled = 2 * RESPONSE_TIMEOUT + DELAY;
         assert!(at - start >= scheduled, "gave up after {:?}, before {scheduled:?}", at - start);
+        assert!(at - start < scheduled + LATE, "gave up after {:?}, late on {scheduled:?}", at - start);
         assert_eq!(2, fake.count("SUBSCRIBE"), "connection attempts");
         assert_eq!(1, fake.count("PING"), "checks");
     }
@@ -1024,10 +1080,11 @@ mod tests {
     /// past the time of the attempt it stands in for, so it is that attempt.
     /// The next wait is longer by as much as it started early, and so is the
     /// wait before giving up: the engine gives up after the same attempts, no
-    /// sooner than on the schedule (three timeouts and two delays).
+    /// sooner than on the schedule (three timeouts and two delays), and not
+    /// much later.
     #[test]
     fn deviation_d196_stalled_early_reconnects_do_not_hasten_the_exit() {
-        const DELAYS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(2)];
+        const DELAYS: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(3)];
         let fake = Fake::scripted(Script { unanswered: &["SUBSCRIBE"], ..Script::default() });
         let start = std::time::Instant::now();
         let (_subscriptions, fatal, _) = engine_on(&fake, DELAYS.len() as i64, |step| DELAYS[step as usize]);
@@ -1035,6 +1092,7 @@ mod tests {
         assert_eq!("attempts exceeded", err);
         let scheduled = 3 * RESPONSE_TIMEOUT + DELAYS.iter().sum::<Duration>();
         assert!(at - start >= scheduled, "gave up after {:?}, before {scheduled:?}", at - start);
+        assert!(at - start < scheduled + LATE, "gave up after {:?}, late on {scheduled:?}", at - start);
         // The first connection and two early reconnects, each the attempt.
         assert_eq!(1 + DELAYS.len(), fake.count("SUBSCRIBE"), "connection attempts");
         assert_eq!(DELAYS.len(), fake.count("PING"), "checks");

@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 423
+      "cases": 425
     },
     "translation": {
       "reviewed": 919,
@@ -31035,6 +31035,24 @@
     },
     {
       "rust_case": "pubsub::redis_issues_test::deviation_d105_a_stream_subscribed_again_at_once_is_not_left_pending",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "pubsub::redis_issues_test::deviation_d196_a_reconnect_starts_within_2_s_after_a_freeze",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "pubsub::redis_issues_test::deviation_d196_a_reconnect_starts_within_2_s_after_refused_connections",
       "relation": "regression",
       "links": [
         "ef995afb:pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast"
