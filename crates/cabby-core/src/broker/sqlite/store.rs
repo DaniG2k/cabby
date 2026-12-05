@@ -17,7 +17,7 @@ pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Schema migrations: entry `i` takes a file from version `i` to `i + 1`, so
 /// the current version is `MIGRATIONS.len()`. Append new versions; never edit
 /// a released one.
-pub(super) const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2];
+pub(super) const MIGRATIONS: &[&str] = &[SCHEMA_V1];
 
 /// `meta` holds `schema_version`, `epoch` and `clean_shutdown`. It exists in
 /// every version, so the version can be read before migrating.
@@ -56,15 +56,18 @@ CREATE TABLE sessions (
 CREATE INDEX sessions_expires ON sessions (expires_at_ms);
 ";
 
-/// Version 2 (Cabby 0.7): the latest remote disconnect of each identifiers
-/// (D-084), swept like `sessions`.
-const SCHEMA_V2: &str = "
-CREATE TABLE revocations (
-  identifiers   TEXT    PRIMARY KEY,
-  revoked_at    INTEGER NOT NULL,  -- unix microseconds
-  expires_at_ms INTEGER NOT NULL   -- unix milliseconds
+/// Tables added within a schema version, created at every open when
+/// missing: a file keeps its version, so an earlier Cabby of that version
+/// still opens it (and leaves them alone). Cabby 0.7: the latest remote
+/// disconnect of each identifiers (D-084), keyed by `revocation_key`, swept
+/// like `sessions`.
+const ADDITIONS: &str = "
+CREATE TABLE IF NOT EXISTS revocations (
+  identifiers_sha256 TEXT    PRIMARY KEY,
+  revoked_at         INTEGER NOT NULL,  -- unix microseconds
+  expires_at_ms      INTEGER NOT NULL   -- unix milliseconds
 ) WITHOUT ROWID;
-CREATE INDEX revocations_expires ON revocations (expires_at_ms);
+CREATE INDEX IF NOT EXISTS revocations_expires ON revocations (expires_at_ms);
 ";
 
 /// A database failure, classified by what startup does with the file.
@@ -97,8 +100,9 @@ impl From<rusqlite::Error> for StoreError {
 
 /// Opens (creating if needed) the database: incremental auto-vacuum for fresh
 /// files, WAL, `synchronous=NORMAL`, a busy timeout, `quick_check`,
-/// migrations up to the current version, then the one-time auto-vacuum
-/// conversion of an older file (only once the file passed every check).
+/// migrations up to the current version and the [`ADDITIONS`], then the
+/// one-time auto-vacuum conversion of an older file (only once the file
+/// passed every check).
 pub(super) fn open(path: &Path) -> Result<Connection, StoreError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
@@ -114,49 +118,57 @@ pub(super) fn open(path: &Path) -> Result<Connection, StoreError> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     quick_check(&conn)?;
     migrate(&conn, MIGRATIONS)?;
+    conn.execute_batch(ADDITIONS)?;
     convert_at_open(&conn, path);
     Ok(conn)
 }
 
 /// A second connection to the database `open` prepared, for the writes that
 /// must be on disk before the broker answers (revocations), next to the
-/// persister's: WAL lets it read while the persister writes, and its writes
-/// wait for the persister's transaction ([`BUSY_TIMEOUT`]).
+/// persister's: its writes wait for the persister's transaction
+/// ([`BUSY_TIMEOUT`]). `synchronous=FULL` syncs the WAL at each commit
+/// (the persister's `NORMAL` does not), and `fullfsync` makes that sync
+/// reach the disk on macOS (elsewhere SQLite ignores it).
 pub(super) fn open_side(path: &Path) -> Result<Connection, StoreError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.pragma_update(None, "fullfsync", "ON")?;
     Ok(conn)
 }
 
 /// Keeps the later time of a live revocation; an expired one is replaced.
 /// Every write sets the expiry.
-const UPSERT_REVOCATION: &str = "INSERT INTO revocations (identifiers, revoked_at, expires_at_ms) VALUES (?1, ?2, ?3)
-  ON CONFLICT (identifiers) DO UPDATE SET
+const UPSERT_REVOCATION: &str =
+    "INSERT INTO revocations (identifiers_sha256, revoked_at, expires_at_ms) VALUES (?1, ?2, ?3)
+  ON CONFLICT (identifiers_sha256) DO UPDATE SET
     revoked_at = CASE WHEN revocations.expires_at_ms > ?4 THEN max(revocations.revoked_at, excluded.revoked_at)
                       ELSE excluded.revoked_at END,
-    expires_at_ms = excluded.expires_at_ms";
-/// A revocation not yet expired.
-const SELECT_REVOCATION: &str = "SELECT revoked_at FROM revocations WHERE identifiers = ?1 AND expires_at_ms > ?2";
+    expires_at_ms = excluded.expires_at_ms
+  RETURNING revoked_at";
+/// The revocations not yet expired (index `revocations_expires`).
+pub(super) const LOAD_REVOCATIONS: &str =
+    "SELECT identifiers_sha256, revoked_at, expires_at_ms FROM revocations WHERE expires_at_ms > ?1";
 
-/// Writes a remote disconnect of `identifiers` at `at` (unix microseconds),
+/// Writes a remote disconnect under `key` at `at` (unix microseconds),
 /// expiring at `expires_at_ms`; `now_ms` tells whether the stored one has
-/// expired.
+/// expired. Returns the time kept.
 pub(super) fn record_revocation(
     conn: &Connection,
-    identifiers: &str,
+    key: &str,
     at: i64,
     expires_at_ms: i64,
     now_ms: i64,
-) -> Result<(), StoreError> {
-    conn.prepare_cached(UPSERT_REVOCATION)?.execute(params![identifiers, at, expires_at_ms, now_ms])?;
-    Ok(())
+) -> Result<i64, StoreError> {
+    Ok(conn.prepare_cached(UPSERT_REVOCATION)?.query_row(params![key, at, expires_at_ms, now_ms], |r| r.get(0))?)
 }
 
-/// The time of the revocation of `identifiers` not expired at `now_ms`.
-pub(super) fn revoked_at(conn: &Connection, identifiers: &str, now_ms: i64) -> Result<Option<i64>, StoreError> {
-    Ok(conn.prepare_cached(SELECT_REVOCATION)?.query_row(params![identifiers, now_ms], |r| r.get(0)).optional()?)
+/// The revocations not expired at `now_ms`: key, time and expiry.
+pub(super) fn load_revocations(conn: &Connection, now_ms: i64) -> Result<Vec<(String, i64, i64)>, StoreError> {
+    let mut stmt = conn.prepare(LOAD_REVOCATIONS)?;
+    let rows = stmt.query_map([now_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// The auto-vacuum conversion at open, logged before it starts (it blocks
@@ -452,7 +464,7 @@ mod tests {
         let dir = TempDir::new();
         let conn = open(&dir.file("cabby.db")).unwrap();
 
-        assert_eq!(2, schema_version(&conn).unwrap());
+        assert_eq!(1, schema_version(&conn).unwrap());
         assert_eq!(
             vec![
                 "history",
@@ -484,22 +496,64 @@ mod tests {
 
         let conn = open(&path).unwrap();
         assert_eq!(Some("abcd".to_owned()), meta_get(&conn, "epoch").unwrap());
-        assert_eq!(2, schema_version(&conn).unwrap());
+        assert_eq!(1, schema_version(&conn).unwrap());
+    }
+
+    /// A file this Cabby opened (with the [`ADDITIONS`]) keeps schema
+    /// version 1: an earlier Cabby, whose migrations end at version 1,
+    /// opens it, and this one opens it again.
+    #[test]
+    fn a_file_with_the_additions_opens_with_the_version_1_migrations() {
+        let dir = TempDir::new();
+        let path = dir.file("cabby.db");
+        drop(open(&path).unwrap());
+
+        let conn = Connection::open(&path).unwrap();
+        migrate(&conn, &[SCHEMA_V1]).unwrap();
+        assert_eq!(1, schema_version(&conn).unwrap());
+        assert!(schema_objects(&conn).contains(&"revocations".to_owned()));
+        drop(conn);
+        assert_eq!(1, schema_version(&open(&path).unwrap()).unwrap());
+    }
+
+    /// The side connection syncs every commit to the disk.
+    #[test]
+    fn the_side_connection_syncs_every_commit() {
+        let dir = TempDir::new();
+        let path = dir.file("cabby.db");
+        drop(open(&path).unwrap());
+        let side = open_side(&path).unwrap();
+        let synchronous: i64 = side.pragma_query_value(None, "synchronous", |r| r.get(0)).unwrap();
+        assert_eq!(2, synchronous, "FULL");
+        let fullfsync: i64 = side.pragma_query_value(None, "fullfsync", |r| r.get(0)).unwrap();
+        assert_eq!(1, fullfsync);
+    }
+
+    /// A revocation keeps the later time while it lives, and an expired one
+    /// is replaced; loading reads the live ones.
+    #[test]
+    fn a_revocation_keeps_the_later_time_until_it_expires() {
+        let dir = TempDir::new();
+        let path = dir.file("cabby.db");
+        drop(open(&path).unwrap());
+        let side = open_side(&path).unwrap();
+        assert_eq!(9, record_revocation(&side, "k", 9, 100, 0).unwrap());
+        assert_eq!(9, record_revocation(&side, "k", 5, 100, 50).unwrap(), "the later time stays");
+        assert_eq!(vec![("k".to_owned(), 9, 100)], load_revocations(&side, 99).unwrap());
+        assert!(load_revocations(&side, 100).unwrap().is_empty(), "expired");
+        assert_eq!(5, record_revocation(&side, "k", 5, 300, 100).unwrap(), "an expired one is replaced");
     }
 
     #[test]
     fn migrations_run_forward_from_the_stored_version() {
         let dir = TempDir::new();
-        // A file of version 1 (Cabby 0.6).
-        let conn = Connection::open(dir.file("cabby.db")).unwrap();
-        migrate(&conn, &[SCHEMA_V1]).unwrap();
+        let conn = open(&dir.file("cabby.db")).unwrap();
         conn.execute("INSERT INTO streams (stream, max_seq, deadline) VALUES ('s', 3, 10)", []).unwrap();
 
-        migrate(&conn, &[SCHEMA_V1, SCHEMA_V2, "CREATE TABLE extra (x INTEGER)"]).unwrap();
+        migrate(&conn, &[SCHEMA_V1, "CREATE TABLE extra (x INTEGER)"]).unwrap();
 
-        assert_eq!(3, schema_version(&conn).unwrap());
-        let objects = schema_objects(&conn);
-        assert!(["revocations", "extra"].iter().all(|t| objects.contains(&(*t).to_owned())), "{objects:?}");
+        assert_eq!(2, schema_version(&conn).unwrap());
+        assert!(schema_objects(&conn).contains(&"extra".to_owned()));
         let max_seq: i64 = conn.query_row("SELECT max_seq FROM streams WHERE stream = 's'", [], |r| r.get(0)).unwrap();
         assert_eq!(3, max_seq, "rows survive a migration");
     }
@@ -511,7 +565,7 @@ mod tests {
         meta_set(&open(&path).unwrap(), "schema_version", "99").unwrap();
 
         match open(&path) {
-            Err(StoreError::NewerSchema { found: 99, supported: 2 }) => {}
+            Err(StoreError::NewerSchema { found: 99, supported: 1 }) => {}
             other => panic!("expected NewerSchema, got {other:?}"),
         }
     }
@@ -709,11 +763,12 @@ mod tests {
     fn prune_and_load_statements_use_indexes() {
         let dir = TempDir::new();
         let conn = open(&dir.file("cabby.db")).unwrap();
-        let single: [(&str, &str); 6] = [
+        let single: [(&str, &str); 7] = [
             (PRUNE_BY_TTL, "history_ts"),
             (PRUNE_STREAMS, "streams_deadline"),
             (PRUNE_SESSIONS, "sessions_expires"),
             (PRUNE_REVOCATIONS, "revocations_expires"),
+            (LOAD_REVOCATIONS, "revocations_expires"),
             (LOAD_STREAMS, "streams_deadline"),
             (LOAD_SESSIONS, "sessions_expires"),
         ];

@@ -11,12 +11,15 @@
 //!
 //! Remote disconnects (D-084) do not go through the queue: they are written
 //! to the file before `record_revocation` returns, on a connection of their
-//! own (`revocations`), and read from it, so a server killed right after
-//! keeps them.
+//! own that syncs every commit (`revocations`), so a server killed right
+//! after keeps them. The file is this process's alone, so restores read
+//! them from a copy in memory (`kept_revocations`), loaded at open and
+//! updated with each write.
 //!
 //! Units: history timestamps and stream deadlines are unix seconds, session
 //! expiries unix milliseconds (`units`).
 
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -26,7 +29,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::{Broadcaster, Broker, BrokerError, Cacheable, Clock, Config, Memory, PresenceInfoOptions, Presenter, lock};
+use super::{
+    Broadcaster, Broker, BrokerError, Cacheable, Clock, Config, Memory, PresenceInfoOptions, Presenter, lock,
+    revocation_key, revocation_ttl_ms,
+};
 use crate::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use crate::logger::Logger;
 use crate::{log_error, log_warn};
@@ -44,6 +50,11 @@ mod store;
 mod units;
 
 /// The broker's logger (`context=broker provider=sqlite`).
+/// Why a revocation call fails once the broker has stopped.
+fn shut_down() -> store::StoreError {
+    store::StoreError::Other("the SQLite broker is shut down".to_owned())
+}
+
 fn log() -> &'static Logger {
     static LOG: OnceLock<Logger> = OnceLock::new();
     LOG.get_or_init(|| Logger::default().with("context", "broker").with("provider", "sqlite"))
@@ -121,10 +132,46 @@ pub struct SqliteBroker {
     /// Held while a session change is made in memory and queued, so the file
     /// gets session changes in the order memory had them.
     session_writes: Mutex<()>,
-    /// The connection revocations are written and read on; `None` once the
-    /// broker stops (the persister closes the file last).
+    /// The connection revocations are written on; `None` once the broker
+    /// stops (the persister closes the file last).
     revocations: Mutex<Option<rusqlite::Connection>>,
+    /// The live revocations of the file, which restores read; updated while
+    /// `revocations` is held, so it follows the file's order. `None` once
+    /// the broker stops.
+    kept_revocations: Mutex<Option<KeptRevocations>>,
     clock: Arc<dyn Clock>,
+}
+
+/// Revocations by key ([`revocation_key`]): the time kept and the expiry
+/// (unix milliseconds).
+struct KeptRevocations {
+    by_key: HashMap<String, (i64, i64)>,
+    /// How many there were after the last sweep of expired ones.
+    swept_len: usize,
+}
+
+impl KeptRevocations {
+    /// At least this many are kept before expired ones are swept.
+    const SWEEP_FLOOR: usize = 512;
+
+    fn new(rows: Vec<(String, i64, i64)>) -> Self {
+        let by_key: HashMap<_, _> = rows.into_iter().map(|(key, at, expires_ms)| (key, (at, expires_ms))).collect();
+        Self { swept_len: by_key.len(), by_key }
+    }
+
+    fn get(&self, key: &str, now_ms: i64) -> Option<i64> {
+        self.by_key.get(key).filter(|(_, expires_ms)| *expires_ms > now_ms).map(|(at, _)| *at)
+    }
+
+    /// Sets what the file keeps under `key`, and sweeps expired ones once
+    /// their number has doubled since the last sweep.
+    fn set(&mut self, key: String, at: i64, expires_ms: i64, now_ms: i64) {
+        self.by_key.insert(key, (at, expires_ms));
+        if self.by_key.len() > 2 * self.swept_len.max(Self::SWEEP_FLOOR) {
+            self.by_key.retain(|_, (_, expires_ms)| *expires_ms > now_ms);
+            self.swept_len = self.by_key.len();
+        }
+    }
 }
 
 enum Writer {
@@ -169,7 +216,11 @@ impl SqliteBroker {
     ) -> Result<Self, BrokerError> {
         let memory = Memory::new(broadcaster, presenter, config, clock.clone());
         let loaded = loader::load(&memory, config, options, clock.as_ref())?;
-        let revocations = store::open_side(&options.path).map_err(|e| BrokerError {
+        let opened = store::open_side(&options.path).and_then(|conn| {
+            let kept = store::load_revocations(&conn, units::now_millis(clock.as_ref()))?;
+            Ok((conn, KeptRevocations::new(kept)))
+        });
+        let (revocations, kept_revocations) = opened.map_err(|e| BrokerError {
             message: format!("failed to open the SQLite database {}: {e}", options.path.display()),
         })?;
         let queue = Arc::new(WriteQueue::with_max_bytes(
@@ -189,22 +240,23 @@ impl SqliteBroker {
             writer: Mutex::new(Writer::Ready(Box::new(persister))),
             session_writes: Mutex::new(()),
             revocations: Mutex::new(Some(revocations)),
+            kept_revocations: Mutex::new(Some(kept_revocations)),
             clock,
         })
     }
 
-    /// `f` on the revocations connection, off the runtime (it may wait for
-    /// the persister's transaction, [`store::BUSY_TIMEOUT`]); `what` names
-    /// the operation in errors.
-    fn with_revocations<T>(
-        &self,
-        what: &str,
-        f: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, store::StoreError>,
-    ) -> Result<T, BrokerError> {
+    /// Writes a revocation to the file, off the runtime (it may wait for
+    /// the persister's transaction, [`store::BUSY_TIMEOUT`]), then to
+    /// [`SqliteBroker::kept_revocations`], still holding the connection.
+    fn write_revocation(&self, key: String, at: i64) -> Result<(), store::StoreError> {
         let now_ms = units::now_millis(self.clock.as_ref());
-        crate::utils::blocking::wait(|| match lock(&self.revocations).as_ref() {
-            Some(conn) => f(conn, now_ms).map_err(|e| BrokerError { message: format!("{what}, cause: {e}") }),
-            None => Err(BrokerError { message: format!("{what}, cause: the SQLite broker is shut down") }),
+        let expires_ms = now_ms.saturating_add(revocation_ttl_ms(&self.config));
+        crate::utils::blocking::wait(|| {
+            let conn = lock(&self.revocations);
+            let conn = conn.as_ref().ok_or_else(shut_down)?;
+            let kept = store::record_revocation(conn, &key, at, expires_ms, now_ms)?;
+            lock(&self.kept_revocations).as_mut().ok_or_else(shut_down)?.set(key, kept, expires_ms, now_ms);
+            Ok(())
         })
     }
 
@@ -230,6 +282,7 @@ impl SqliteBroker {
         let _ = Broker::shutdown(&self.memory);
         // Closed before the persister's last close, which removes the WAL.
         lock(&self.revocations).take();
+        lock(&self.kept_revocations).take();
         let deadline = Instant::now() + budget;
         self.queue.close(deadline);
         let path = self.path.display().to_string();
@@ -392,18 +445,24 @@ impl Broker for SqliteBroker {
         Ok(())
     }
 
-    /// Written to the file before it returns ([`store::record_revocation`]).
+    /// Written to the file, and synced, before it returns
+    /// ([`store::record_revocation`]).
     fn record_revocation(&self, identifiers: &str, at: i64) -> Result<(), BrokerError> {
-        let ttl_ms = i64::try_from(super::revocation_ttl(&self.config).as_millis()).unwrap_or(i64::MAX);
-        self.with_revocations("failed to keep a remote disconnect in SQLite", |conn, now_ms| {
-            store::record_revocation(conn, identifiers, at, now_ms.saturating_add(ttl_ms), now_ms)
-        })
+        self.write_revocation(revocation_key(identifiers), at)
+            .map_err(|e| BrokerError { message: format!("failed to keep a remote disconnect in SQLite, cause: {e}") })
     }
 
+    /// Read from memory ([`SqliteBroker::kept_revocations`]), under its
+    /// lock, which writes hold only to update it.
     fn revoked_at(&self, identifiers: &str) -> Result<Option<i64>, BrokerError> {
-        self.with_revocations("failed to read remote disconnects from SQLite", |conn, now_ms| {
-            store::revoked_at(conn, identifiers, now_ms)
-        })
+        match lock(&self.kept_revocations).as_ref() {
+            // Without any, the identifiers need no hashing.
+            Some(kept) if kept.by_key.is_empty() => Ok(None),
+            Some(kept) => Ok(kept.get(&revocation_key(identifiers), units::now_millis(self.clock.as_ref()))),
+            None => Err(BrokerError {
+                message: format!("failed to read remote disconnects from SQLite, cause: {}", shut_down()),
+            }),
+        }
     }
 
     /// Presence lives in memory only: every connection drops on restart.
@@ -621,16 +680,24 @@ mod tests {
         assert_eq!(None, broker.revoked_at("y").unwrap(), "other identifiers");
     }
 
+    /// The revocation rows of the file at `dir`, read on a connection of
+    /// their own: key, time and expiry.
+    fn revocation_rows(dir: &TempDir) -> Vec<(String, i64, i64)> {
+        store::load_revocations(&rusqlite::Connection::open(dir.db()).unwrap(), 0).unwrap()
+    }
+
     /// Pins D-084: a revocation is on disk once written, without the write
-    /// queue: a server that stops without a shutdown (a crash) keeps it, and
-    /// the next start reads it.
+    /// queue (the persister is not even running): another connection reads
+    /// it before the broker goes, and a server that stops without a shutdown
+    /// (a crash) keeps it for the next start.
     #[test]
-    fn deviation_d084_a_revocation_survives_a_crash() {
+    fn deviation_d084_a_revocation_is_on_disk_when_the_write_returns() {
         let dir = TempDir::new();
         let clock = TestClock::new();
         let broker = open(&dir, &clock);
-        broker.start().unwrap();
         broker.record_revocation("x", AT).unwrap();
+        let expires_ms = units::now_millis(clock.as_ref()) + super::super::revocation_ttl_ms(&Config::new());
+        assert_eq!(vec![(revocation_key("x"), AT, expires_ms)], revocation_rows(&dir));
         drop(broker);
 
         assert_eq!(Some(AT), open(&dir, &clock).revoked_at("x").unwrap());
@@ -656,14 +723,25 @@ mod tests {
         assert_eq!(Some(AT), broker.revoked_at("x").unwrap(), "an expired one is replaced");
 
         clock.advance(ttl + Duration::from_millis(1));
-        let now_ms = units::now_millis(clock.as_ref());
-        let rows: i64 = broker
-            .with_revocations("prune", |conn, _| {
-                conn.execute(store::PRUNE_REVOCATIONS, [now_ms])?;
-                Ok(conn.query_row("SELECT count(*) FROM revocations", [], |r| r.get(0))?)
-            })
-            .unwrap();
-        assert_eq!(0, rows, "swept");
+        let conn = rusqlite::Connection::open(dir.db()).unwrap();
+        conn.execute(store::PRUNE_REVOCATIONS, [units::now_millis(clock.as_ref())]).unwrap();
+        assert!(revocation_rows(&dir).is_empty(), "swept");
+    }
+
+    /// The copy restores read sweeps expired revocations once their number
+    /// has doubled since its last sweep, and keeps the live ones.
+    #[test]
+    fn kept_revocations_sweep_expired_ones_as_they_grow() {
+        let mut kept = KeptRevocations::new(vec![("live".to_owned(), 1, 1_000)]);
+        let floor = KeptRevocations::SWEEP_FLOOR;
+        for i in 1..2 * floor {
+            kept.set(format!("old-{i}"), 1, 10, 5);
+        }
+        assert_eq!(2 * floor, kept.by_key.len(), "not swept yet");
+        assert_eq!(None, kept.get("old-1", 10), "expired");
+        kept.set("late".to_owned(), 2, 1_000, 20);
+        assert_eq!(2, kept.by_key.len(), "swept: {:?}", kept.by_key.keys().collect::<Vec<_>>());
+        assert_eq!((Some(1), Some(2)), (kept.get("live", 20), kept.get("late", 20)));
     }
 
     /// A broker that has stopped answers revocation calls with an error
