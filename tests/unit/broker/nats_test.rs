@@ -471,7 +471,7 @@ fn test_nats_broker_epoch_local_broker() {
 }
 
 /// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
-/// note: Deviation D-084: the NATS broker keeps the latest remote disconnect of each identifiers in a KV bucket (`_cabby_revocations_`, TTL the sessions TTL and 30 s), keyed by the identifiers' SHA-256: two brokers on one NATS server read what either writes, an earlier time written later leaves the later one, and of 8 writes at the same moment the latest stays (each write at the revision it read). not_observable on Go: Cabby only (`Broker::record_revocation`).
+/// note: Deviation D-084: the NATS broker keeps the latest remote disconnect of each identifiers in a KV bucket (`_cabby_revocations_`, TTL the sessions TTL and 30 s), keyed by the identifiers' SHA-256: two brokers on one NATS server read what either writes, an earlier time written later leaves the later one, identifiers of 16 KiB are kept too, and of 8 writes at the same moment the latest stays (each write at the revision it read). not_observable on Go: Cabby only (`Broker::record_revocation`).
 #[test]
 fn deviation_d084_nats_keeps_the_later_remote_disconnect() {
     if cabby_testkit::backend() == cabby_testkit::Backend::Go {

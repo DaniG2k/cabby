@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use cabby_core::broker::{Broadcaster, Broker, Config};
+use cabby_core::broker::{Broadcaster, Broker, Config, revocation_key};
 use cabby_core::common::{RemoteCommandMessage, StreamMessage, StreamMessageMetadata};
 use cabby_core::logger::Logger;
 use cabby_core::pubsub::{CatchUp, Handler};
@@ -1401,20 +1401,21 @@ fn deviation_d071_postgres_emptying_the_stream_tables_after_a_restore_repeats_no
 }
 
 /// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
-/// note: Deviation D-084: the Postgres broker keeps the latest remote disconnect of each identifiers in `cabby_revocations`: two nodes on one database read what either writes, an earlier time written later leaves the later one, and of 8 writes at the same moment the latest stays. A row expires the sessions TTL and 30 s after its latest write (database clock); an expired row is no longer read, and the next write replaces it whatever its time. Cabby only.
+/// note: Deviation D-084: the Postgres broker keeps the latest remote disconnect of each identifiers in `cabby_revocations`, keyed by the identifiers' SHA-256: two nodes on one database read what either writes, an earlier time written later leaves the later one, identifiers of 16 KiB are kept too (the key fits the primary key's index), and of 8 writes at the same moment the latest stays. A row expires the sessions TTL and 30 s after its latest write (database clock); an expired row is no longer read, and the next write replaces it whatever its time. Cabby only.
 #[test]
-fn postgres_keeps_the_later_remote_disconnect() {
+fn deviation_d084_postgres_keeps_the_later_remote_disconnect() {
     let scope = scope();
     let config = new_config();
     let (a, b) = (broker(&scope, &config, None), broker(&scope, &config, None));
     revocations::keeps_the_later_time(&a, &b, "pg");
     revocations::keeps_the_later_time_at_the_same_moment(&a, &b, "pg", 8);
 
-    let x = revocations::identifiers("pg", "x").replace('\'', "''");
+    let x = revocations::identifiers("pg", "x");
+    let key = revocation_key(&x);
     let table = scope.table("revocations");
     let left_ms: i64 = scope
         .scalar(&format!(
-            "SELECT expires_at_ms - (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint FROM {table} WHERE identifiers = '{x}'"
+            "SELECT expires_at_ms - (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint FROM {table} WHERE identifiers_sha256 = '{key}'"
         ))
         .expect("a row")
         .parse()
@@ -1422,8 +1423,7 @@ fn postgres_keeps_the_later_remote_disconnect() {
     let ttl_ms = (config.sessions_ttl + 30) * 1000;
     assert!((ttl_ms - 10_000..=ttl_ms).contains(&left_ms), "the sessions TTL and 30 s, {left_ms} ms left");
 
-    scope.execute(&format!("UPDATE {table} SET expires_at_ms = 0 WHERE identifiers = '{x}'"));
-    let x = revocations::identifiers("pg", "x");
+    scope.execute(&format!("UPDATE {table} SET expires_at_ms = 0 WHERE identifiers_sha256 = '{key}'"));
     assert_eq!(None, a.revoked_at(&x).expect("read"), "expired");
     a.record_revocation(&x, revocations::AT).expect("write");
     assert_eq!(Some(revocations::AT), b.revoked_at(&x).expect("read"), "the expired row is replaced");

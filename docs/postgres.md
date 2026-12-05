@@ -329,8 +329,9 @@ node resumes its session and catches up on what it missed.
   written by Cabby 0.5 use the epoch the first node to start stored in `cabby_meta` (4
   characters), on every node.
 - **Pruning.** Every 30 seconds one node (holding an advisory lock) deletes expired history,
-  streams and sessions and trims history beyond `--history_limit`, 10000 rows per transaction,
-  so a large backlog is cleared over a few passes. The four steps share 20 seconds per pass.
+  streams, sessions and revocations and trims history beyond `--history_limit`, 10000 rows per
+  transaction, so a large backlog is cleared over a few passes. The five steps share 20 seconds
+  per pass.
   A step that fails, or waits more than 2 seconds for a lock another session holds, is logged
   (`failed to prune expired history and sessions`, naming the step and its table) and the next
   step runs; the next pass tries it again.
@@ -474,9 +475,9 @@ CREATE UNLOGGED TABLE IF NOT EXISTS "public"."cabby_sessions" (
 CREATE INDEX IF NOT EXISTS "cabby_sessions_expires_at_ms" ON "public"."cabby_sessions" (expires_at_ms);
 
 CREATE UNLOGGED TABLE IF NOT EXISTS "public"."cabby_revocations" (
-  identifiers   TEXT PRIMARY KEY,
-  revoked_at    BIGINT NOT NULL,
-  expires_at_ms BIGINT NOT NULL
+  identifiers_sha256 TEXT PRIMARY KEY,
+  revoked_at         BIGINT NOT NULL,
+  expires_at_ms      BIGINT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS "cabby_revocations_expires_at_ms" ON "public"."cabby_revocations" (expires_at_ms);

@@ -33,7 +33,8 @@
 //!   gone (an `UNLOGGED` table emptied by a database crash), a new one is
 //!   created and clients resynchronize.
 //! - **Revocations.** The latest remote disconnect of each identifiers
-//!   (D-084) is a row of `<prefix>revocations`, upserted with the later of
+//!   (D-084) is a row of `<prefix>revocations` keyed by their SHA-256
+//!   (hex, so any length fits the primary key), upserted with the later of
 //!   the two times and an expiry of the sessions TTL and 30 s from the
 //!   write; reads skip expired rows.
 //! - **Pruning.** Every 30 s, one node (the one holding a transaction-level
@@ -41,7 +42,8 @@
 //!   revocations and trims
 //!   history beyond `history_limit`, 10000 rows per transaction (each with a
 //!   server-side statement timeout and a 2 s lock timeout) for at most 20 s
-//!   per pass, shared by the four steps; a step that fails is reported and
+//!   per pass, shared by the five steps (expired history, history beyond
+//!   the limit, streams, sessions, revocations); a step that fails is reported and
 //!   the next one runs. Reads filter by the same rules, so pruning only
 //!   reclaims space.
 //! - **Errors.** Database failures are returned as broker errors (and counted
@@ -56,7 +58,7 @@ use std::time::{Duration, Instant};
 
 use cabby_core::broker::{
     Broadcaster, Broker, BrokerError, Cacheable, Config as BrokerConfig, DeliveryOrder, PresenceInfoOptions,
-    StreamPosition, StreamsTracker, TouchFailures, revocation_ttl, take_by_compare,
+    StreamPosition, StreamsTracker, TouchFailures, revocation_key, revocation_ttl_ms, take_by_compare,
 };
 use cabby_core::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use cabby_core::logger::Logger;
@@ -136,10 +138,10 @@ struct Sql {
     /// that has not expired.
     touch: String,
     delete: String,
-    /// `$1`: the identifiers, `$2`: the time (unix microseconds), `$3`: the
-    /// TTL in ms. Keeps the later time.
+    /// `$1`: the identifiers' [`revocation_key`], `$2`: the time (unix
+    /// microseconds), `$3`: the TTL in ms. Keeps the later time.
     revoke: String,
-    /// `$1`: the identifiers. Their time, unless expired.
+    /// `$1`: the identifiers' [`revocation_key`]. Their time, unless expired.
     revoked_at: String,
     prune: Vec<Prune>,
 }
@@ -252,14 +254,14 @@ impl Sql {
             delete: format!("DELETE FROM {sessions} WHERE sid = $1"),
             // An expired row is replaced, whatever its time.
             revoke: format!(
-                "INSERT INTO {revocations} AS r (identifiers, revoked_at, expires_at_ms) VALUES ($1, $2, {NOW_MS} + $3) \
-                 ON CONFLICT (identifiers) DO UPDATE SET \
+                "INSERT INTO {revocations} AS r (identifiers_sha256, revoked_at, expires_at_ms) VALUES ($1, $2, {NOW_MS} + $3) \
+                 ON CONFLICT (identifiers_sha256) DO UPDATE SET \
                    revoked_at = CASE WHEN r.expires_at_ms > {NOW_MS} THEN GREATEST(r.revoked_at, EXCLUDED.revoked_at) \
                                      ELSE EXCLUDED.revoked_at END, \
                    expires_at_ms = EXCLUDED.expires_at_ms"
             ),
             revoked_at: format!(
-                "SELECT revoked_at FROM {revocations} WHERE identifiers = $1 AND expires_at_ms > {NOW_MS}"
+                "SELECT revoked_at FROM {revocations} WHERE identifiers_sha256 = $1 AND expires_at_ms > {NOW_MS}"
             ),
             prune: vec![
                 Prune::Limit(format!(
@@ -867,14 +869,14 @@ impl Broker for PostgresBroker {
     }
 
     fn record_revocation(&self, identifiers: &str, at: i64) -> Result<(), BrokerError> {
-        let ttl_ms = i64::try_from(revocation_ttl(&self.inner.conf).as_millis()).unwrap_or(i64::MAX);
-        let params: Params = vec![Box::new(identifiers.to_owned()), Box::new(at), Box::new(ttl_ms)];
+        let ttl_ms = revocation_ttl_ms(&self.inner.conf);
+        let params: Params = vec![Box::new(revocation_key(identifiers)), Box::new(at), Box::new(ttl_ms)];
         run(&self.inner, |inner| async move { inner.pool.query(&inner.sql.revoke, &params).await.map(drop) })
             .map_err(|e| decorate("failed to keep a remote disconnect in Postgres", &e))
     }
 
     fn revoked_at(&self, identifiers: &str) -> Result<Option<i64>, BrokerError> {
-        let params: Params = vec![Box::new(identifiers.to_owned())];
+        let params: Params = vec![Box::new(revocation_key(identifiers))];
         run(&self.inner, |inner| async move {
             let rows = inner.pool.query(&inner.sql.revoked_at, &params).await?;
             Ok(rows.first().map(|r| r.try_get::<_, i64>(0)).transpose()?)

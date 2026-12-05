@@ -14,7 +14,7 @@
 //!   `<prefix>streams.epoch` is the stream's own epoch (NULL in rows written
 //!   by Cabby 0.5, which uses the shared one).
 //! - `<prefix>revocations`: the latest remote disconnect of each identifiers
-//!   (D-084), added to schema version 1 in Cabby 0.7: a start with
+//!   (D-084), keyed by their SHA-256 (hex), added to schema version 1 in Cabby 0.7: a start with
 //!   `auto_migrate` creates it; without, a missing table fails the start.
 //!
 //! With `unlogged`, every table but the outbox is `UNLOGGED`: PostgreSQL
@@ -120,7 +120,7 @@ pub(crate) fn ddl(n: &Names) -> Vec<String> {
             n.table(SESSIONS)
         ),
         format!(
-            "CREATE {unlogged}TABLE IF NOT EXISTS {} (\n  identifiers   TEXT PRIMARY KEY,\n  revoked_at    BIGINT NOT NULL,\n  expires_at_ms BIGINT NOT NULL\n)",
+            "CREATE {unlogged}TABLE IF NOT EXISTS {} (\n  identifiers_sha256 TEXT PRIMARY KEY,\n  revoked_at         BIGINT NOT NULL,\n  expires_at_ms      BIGINT NOT NULL\n)",
             n.table(REVOCATIONS)
         ),
         format!(

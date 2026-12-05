@@ -10,9 +10,9 @@
 //!   the explicit IDs `<offset>-0`; every entry records the epoch it was
 //!   written in.
 //! * `<prefix>:sess:<sid>`: a session's cached state.
-//! * `<prefix>:rev:<identifiers>`: the latest remote disconnect of the
-//!   identifiers (unix microseconds), kept for the sessions TTL and 30 s
-//!   (D-084).
+//! * `<prefix>:rev:<sha256>`: the latest remote disconnect of the
+//!   identifiers whose SHA-256 (hex) it names (unix microseconds), kept for
+//!   the sessions TTL and 30 s (D-084).
 //!
 //! The hash tag keeps a stream's keys in one Redis Cluster slot, so one Lua
 //! script assigns the offset, appends and sets the expiries atomically.
@@ -53,7 +53,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cabby_core::broker::{
     Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, PresenceInfoOptions, Presenter, StreamPosition,
-    StreamsTracker, TouchFailures, revocation_ttl, take_by_compare,
+    StreamsTracker, TouchFailures, revocation_key, revocation_ttl, take_by_compare,
 };
 use cabby_core::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use cabby_core::logger::Logger;
@@ -157,9 +157,10 @@ impl Keys {
         format!("{}:sess:{sid}", self.prefix)
     }
 
-    /// The latest remote disconnect of `identifiers` (D-084).
+    /// The latest remote disconnect of `identifiers` (D-084), under their
+    /// [`revocation_key`].
     pub(crate) fn revocation(&self, identifiers: &str) -> String {
-        format!("{}:rev:{identifiers}", self.prefix)
+        format!("{}:rev:{}", self.prefix, revocation_key(identifiers))
     }
 
     /// The stream's state: last offset, epoch and Redis instance.
@@ -2136,8 +2137,6 @@ impl Broker for RedisBroker {
         true
     }
 
-    /// One `HMGET` of each stream's meta hash, pipelined (on a Redis Cluster,
-    /// sent at once to the nodes that hold them). Reads no message.
     /// [`REVOKE_LUA`] on the identifiers' key (one Redis Cluster slot).
     fn record_revocation(&self, identifiers: &str, at: i64) -> Result<(), BrokerError> {
         let ttl = revocation_ttl(&self.conf).as_secs();
@@ -2162,6 +2161,8 @@ impl Broker for RedisBroker {
         )
     }
 
+    /// One `HMGET` of each stream's meta hash, pipelined (on a Redis Cluster,
+    /// sent at once to the nodes that hold them). Reads no message.
     fn stream_positions(&self, streams: &[&str]) -> Result<Vec<StreamPosition>, BrokerError> {
         if streams.is_empty() {
             return Ok(Vec::new());

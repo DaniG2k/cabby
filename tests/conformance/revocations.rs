@@ -13,7 +13,7 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use cabby_core::broker::{Broker, Config, Nats, NatsConfig};
+use cabby_core::broker::{Broker, Config, Nats, NatsConfig, revocation_key};
 use cabby_testkit::cable_client::CableClient;
 use cabby_testkit::fake_rpc::{FakeRpc, Method, Reply};
 use cabby_testkit::nats::NatsServer;
@@ -133,27 +133,24 @@ impl Store {
     /// into the store, over what is there (another server's write, or one
     /// that is not a time).
     fn keep(&self, identifiers: &str, value: &str) {
+        let key = revocation_key(identifiers);
         match self {
             Store::Redis(scope) => {
-                scope.command(&["SET", &format!("{}:rev:{identifiers}", scope.prefix), value, "EX", "330"]).expect("SET");
+                scope.command(&["SET", &format!("{}:rev:{key}", scope.prefix), value, "EX", "330"]).expect("SET");
             }
             Store::Cluster { prefix } => {
-                let key = format!("{prefix}:rev:{identifiers}");
+                let key = format!("{prefix}:rev:{key}");
                 services::redis_cluster().keyed_command(&["SET", &key, value, "EX", "330"]).expect("SET");
             }
             Store::Postgres(scope) => scope.execute(&format!(
-                "INSERT INTO {} VALUES ('{}', {value}, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint + 330000) \
-                 ON CONFLICT (identifiers) DO UPDATE SET revoked_at = EXCLUDED.revoked_at",
+                "INSERT INTO {} VALUES ('{key}', {value}, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint + 330000) \
+                 ON CONFLICT (identifiers_sha256) DO UPDATE SET revoked_at = EXCLUDED.revoked_at",
                 scope.table("revocations"),
-                identifiers.replace('\'', "''"),
             )),
             Store::Sqlite(dir) => {
                 let value = value.parse::<i64>().map_or_else(|_| format!("'{value}'"), |at| at.to_string());
-                let sql = format!(
-                    "INSERT OR REPLACE INTO revocations VALUES ('{}', {value}, {})",
-                    identifiers.replace('\'', "''"),
-                    ext::unix_now_ms() + 330_000
-                );
+                let sql =
+                    format!("INSERT OR REPLACE INTO revocations VALUES ('{key}', {value}, {})", ext::unix_now_ms() + 330_000);
                 ext::open_db(&dir.db()).execute_batch(&sql).expect("a revocation written");
             }
             Store::Nats { server, .. } => {

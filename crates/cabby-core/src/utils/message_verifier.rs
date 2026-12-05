@@ -6,8 +6,6 @@
 //! characters escaped as `\u003c`, `\u003e` and `\u0026`, Go float formatting), so
 //! tokens match the ones Go and Rails produce byte for byte. Error texts are upstream's.
 
-use std::fmt::Write as _;
-
 use base64::Engine as _;
 use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
 use hmac::{Hmac, KeyInit, Mac};
@@ -77,12 +75,7 @@ impl MessageVerifier {
     pub fn sign(&self, payload: &[u8]) -> String {
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("HMAC accepts any key length");
         mac.update(payload);
-        let digest = mac.finalize().into_bytes();
-        let mut hex = String::with_capacity(digest.len() * 2);
-        for b in digest.iter() {
-            let _ = write!(hex, "{b:02x}");
-        }
-        hex
+        super::hex(&mac.finalize().into_bytes())
     }
 
     /// Constant-time comparison of `digest` with the expected hex digest (upstream

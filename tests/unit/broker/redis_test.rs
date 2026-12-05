@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cabby_core::broker::{Broker, Config};
+use cabby_core::broker::{Broker, Config, revocation_key};
 use cabby_core::common::{StreamMessage, StreamMessageMetadata};
 use cabby_testkit::clock::ManualClock;
 use cabby_testkit::jwt::unix_from_now;
@@ -2393,7 +2393,7 @@ mod presence_moves {
 }
 
 /// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
-/// note: Deviation D-084: the Redis broker keeps the latest remote disconnect of each identifiers: two brokers on one Redis read what either writes, an earlier time written later leaves the later one, and of 8 writes at the same moment the latest stays; the key lasts the sessions TTL and 30 s. not_observable on Go: AnyCable rejects --broker=redis.
+/// note: Deviation D-084: the Redis broker keeps the latest remote disconnect of each identifiers under `<prefix>:rev:<SHA-256 of the identifiers>`: two brokers on one Redis read what either writes, an earlier time written later leaves the later one, identifiers of 16 KiB are kept too, and of 8 writes at the same moment the latest stays; the key lasts the sessions TTL and 30 s. not_observable on Go: AnyCable rejects --broker=redis.
 #[test]
 fn deviation_d084_redis_keeps_the_later_remote_disconnect() {
     rb::rust_only();
@@ -2403,7 +2403,7 @@ fn deviation_d084_redis_keeps_the_later_remote_disconnect() {
     revocations::keeps_the_later_time(&a, &b, "redis");
     revocations::keeps_the_later_time_at_the_same_moment(&a, &b, "redis", 8);
 
-    let key = format!("{}:rev:{}", scope.prefix, revocations::identifiers("redis", "x"));
+    let key = format!("{}:rev:{}", scope.prefix, revocation_key(&revocations::identifiers("redis", "x")));
     let ttl = scope.command(&["TTL", &key]).expect("TTL").as_int().expect("a TTL");
     assert!((320..=330).contains(&ttl), "the sessions TTL (300 s) and 30 s, got {ttl}");
 }

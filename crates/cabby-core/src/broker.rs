@@ -331,11 +331,24 @@ pub trait Broker: Send + Sync {
 /// age check runs).
 pub const REVOCATION_TTL_MARGIN: Duration = Duration::from_secs(30);
 
+/// The key every broker keeps the remote disconnects of `identifiers` under:
+/// their SHA-256 in lowercase hex, 64 characters whatever the identifiers'
+/// length and characters.
+pub fn revocation_key(identifiers: &str) -> String {
+    use sha2::{Digest, Sha256};
+    crate::utils::hex(&Sha256::digest(identifiers.as_bytes()))
+}
+
 /// How long a broker with the settings `config` keeps a revocation
 /// ([`Broker::record_revocation`]): the sessions TTL and
 /// [`REVOCATION_TTL_MARGIN`].
 pub fn revocation_ttl(config: &Config) -> Duration {
     Duration::from_secs(u64::try_from(config.sessions_ttl).unwrap_or(0)).saturating_add(REVOCATION_TTL_MARGIN)
+}
+
+/// [`revocation_ttl`] in milliseconds, for stores that keep an expiry time.
+pub fn revocation_ttl_ms(config: &Config) -> i64 {
+    i64::try_from(revocation_ttl(config).as_millis()).unwrap_or(i64::MAX)
 }
 
 /// How many times [`take_by_compare`] reads an entry written again between its

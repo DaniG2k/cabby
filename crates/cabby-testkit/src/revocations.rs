@@ -5,7 +5,7 @@
 
 use std::sync::Barrier;
 
-use cabby_core::broker::Broker;
+use cabby_core::broker::{Broker, revocation_key};
 
 /// A wall-clock time (unix microseconds) the cases write around.
 pub const AT: i64 = 1_800_000_000_000_000;
@@ -20,14 +20,13 @@ pub fn identifiers(tag: &str, user: &str) -> String {
 /// publishes on: the bucket `_cabby_revocations_`, keyed by the SHA-256 (hex)
 /// of the identifiers.
 pub fn nats_subject(identifiers: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let key: String = Sha256::digest(identifiers.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-    format!("$KV._cabby_revocations_.{key}")
+    format!("$KV._cabby_revocations_.{}", revocation_key(identifiers))
 }
 
 /// What `a` writes `b` reads; a write of an earlier time (a server that got
 /// the command later, with a slower clock) leaves the later one; a later
-/// time replaces it. Other identifiers have none.
+/// time replaces it. Other identifiers have none; identifiers of 16 KiB are
+/// kept as well.
 pub fn keeps_the_later_time(a: &dyn Broker, b: &dyn Broker, tag: &str) {
     let (x, y) = (identifiers(tag, "x"), identifiers(tag, "y"));
     assert_eq!(None, b.revoked_at(&x).expect("read"), "nothing kept yet");
@@ -40,6 +39,11 @@ pub fn keeps_the_later_time(a: &dyn Broker, b: &dyn Broker, tag: &str) {
     a.record_revocation(&x, AT + 9).expect("the same write again");
     assert_eq!(Some(AT + 9), b.revoked_at(&x).expect("read"));
     assert_eq!(None, a.revoked_at(&y).expect("read"), "other identifiers");
+
+    // Identifiers of any length (a large signed token, say) are kept too.
+    let long = identifiers(tag, &"t".repeat(16 * 1024));
+    a.record_revocation(&long, AT).expect("write");
+    assert_eq!(Some(AT), b.revoked_at(&long).expect("read"), "long identifiers");
 }
 
 /// `threads` writes of one identifiers at the same moment, each a different

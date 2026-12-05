@@ -37,7 +37,8 @@ use tokio_stream::StreamExt;
 
 use super::{
     Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, Memory, NatsConfig, PresenceInfoOptions,
-    StreamPosition, StreamsTracker, SystemClock, TouchFailures, lock, read, revocation_ttl, take_by_compare, write,
+    StreamPosition, StreamsTracker, SystemClock, TouchFailures, lock, read, revocation_key, revocation_ttl,
+    take_by_compare, write,
 };
 use crate::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use crate::logger::{Level, Logger};
@@ -1593,13 +1594,6 @@ async fn delete_at_revision(kv: &kv::Store, key: &str, revision: u64) -> Result<
         Err(e) if e.kind() == kv::DeleteErrorKind::WrongLastRevision => Ok(false),
         Err(e) => Err(decorate("failed to take session from NATS", write_error(&e))),
     }
-}
-
-/// The key of the revocation of `identifiers`: the SHA-256 of the
-/// identifiers in hex (a key may hold only some characters).
-fn revocation_key(identifiers: &str) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(identifiers.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Writes the later of `at` and the time kept under `key` (unix

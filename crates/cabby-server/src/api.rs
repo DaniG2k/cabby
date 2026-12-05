@@ -83,7 +83,7 @@ impl Config {
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(self.secret_base.as_bytes())
             .map_err(|e| ApiError { message: format!("failed to auto-generate authentication key for API: {e}") })?;
         mac.update(API_KEY_PHRASE.as_bytes());
-        self.secret = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        self.secret = cabby_core::utils::hex(&mac.finalize().into_bytes());
         Ok(())
     }
 
