@@ -289,7 +289,7 @@ impl<I: AsyncWrite + SendBuffer + Unpin> WatchedSocket<I> {
         cx: &mut Context<'_>,
         write: impl FnOnce(Pin<&mut I>, &mut Context<'_>) -> Poll<io::Result<usize>>,
     ) -> Poll<io::Result<usize>> {
-        if !self.capped && self.state.watch().live_stream() {
+        if !self.capped && self.state.watch().caps_send_buffer() {
             self.io.cap_send_buffer(STREAM_SEND_BUFFER_REQUEST);
             self.capped = true;
         }
@@ -346,16 +346,18 @@ impl<I: AsyncWrite + SendBuffer + Unpin> AsyncWrite for WatchedSocket<I> {
 /// The write stall watch of the request a connection serves, in one word, so
 /// that a change made for one request never applies to the next: the
 /// request's generation (the high 32 bits), the write timeout in milliseconds
-/// (0: not watched), whether the response winds down, and whether it is a
-/// live stream (see [`WriteStall`]).
+/// (0: not watched), whether the response winds down, whether it is a live
+/// stream, and whether its socket's send buffer is capped, which a live
+/// stream that finishes keeps (see [`WriteStall`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Watch(u64);
 
 impl Watch {
     const LIVE_STREAM: u64 = 1;
-    const WINDING_DOWN: u64 = 1 << 1;
-    const TIMEOUT_SHIFT: u32 = 2;
-    const TIMEOUT_MAX_MILLIS: u64 = (1 << 30) - 1;
+    const CAP_SEND_BUFFER: u64 = 1 << 1;
+    const WINDING_DOWN: u64 = 1 << 2;
+    const TIMEOUT_SHIFT: u32 = 3;
+    const TIMEOUT_MAX_MILLIS: u64 = (1 << 29) - 1;
     const GENERATION_SHIFT: u32 = 32;
 
     fn generation(self) -> u64 {
@@ -385,6 +387,10 @@ impl Watch {
 
     fn live_stream(self) -> bool {
         self.0 & Self::LIVE_STREAM != 0
+    }
+
+    fn caps_send_buffer(self) -> bool {
+        self.0 & Self::CAP_SEND_BUFFER != 0
     }
 
     fn with(self, flag: u64) -> Self {
@@ -443,12 +449,14 @@ impl WriteStall {
     /// included; on Linux, setting the send buffer also ends its automatic
     /// sizing.
     pub(crate) fn live_stream(&self) {
-        self.update(|watch| watch.with(Watch::LIVE_STREAM));
+        self.update(|watch| watch.with(Watch::LIVE_STREAM | Watch::CAP_SEND_BUFFER));
     }
 
     /// The handler finished the response (the end of a long poll): what is
     /// left of it has the stall limit of a finished response, live stream or
-    /// not. A send buffer already capped stays so.
+    /// not. The send buffer of a live stream stays capped, even if the handler
+    /// finishes before the first write, so what a client does not take waits
+    /// in the response's queue, where the stall limit sees it.
     pub(crate) fn finished(&self) {
         self.update(|watch| watch.without(Watch::LIVE_STREAM));
     }
@@ -2629,7 +2637,8 @@ mod tests {
     }
 
     /// D-202: the send buffer of a socket serving a live stream response is
-    /// [`STREAM_SEND_BUFFER`] from the next write on; other sockets, those of
+    /// [`STREAM_SEND_BUFFER`] from the next write on, also when the handler
+    /// finished the response before that write; other sockets, those of
     /// stream responses that are not live included, keep theirs.
     #[tokio::test]
     async fn a_live_stream_caps_the_socket_send_buffer() {
@@ -2637,7 +2646,7 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let size = |s: &tokio::net::TcpStream| socket2::SockRef::from(s).send_buffer_size().unwrap();
-        for live in [false, true] {
+        for (live, finished) in [(false, false), (true, false), (true, true)] {
             let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
             let (tcp, _) = listener.accept().await.unwrap();
             let before = size(&tcp);
@@ -2646,6 +2655,9 @@ mod tests {
             stall.start(WRITE_TIMEOUT);
             if live {
                 stall.live_stream();
+            }
+            if finished {
+                stall.finished();
             }
             let mut socket = WatchedSocket::new(tcp, state);
             socket.write_all(b"x").await.unwrap();

@@ -1104,21 +1104,24 @@ mod tests {
 
     /// D-141 with D-202's definition: a finished response whose client takes
     /// nothing of what is left for the stall limit of a finished response
-    /// (a live stream until the handler finished) ends the connection, so
+    /// (a live stream until the handler finished, here before the first
+    /// write: its send buffer is capped all the same) ends the connection, so
     /// a stalled client keeps neither its connection nor a graceful shutdown
-    /// waiting. The client reads what was sent, then the end of the
-    /// connection without the rest.
+    /// waiting. The client reads nothing until the response failed, then what
+    /// was sent and the end of the connection without the rest. (The stall
+    /// limit's timing is pinned with a paused clock in `http_server`.)
     #[test]
     fn deviation_d141_a_finished_response_the_client_does_not_take_is_aborted() {
         const TOTAL: usize = 768 * 1024;
+        let (tx, rx) = std::sync::mpsc::channel();
         let (_server, addr) = stream_server(None, move |mut w| {
             write_below_the_bound(&mut w, TOTAL, 4096);
             w.finish();
+            let _ = tx.send(wait_for_the_stall(&w, Duration::from_secs(20)));
         });
         let mut client = stopped_client(addr);
-        // The stall limit, and a write timeout more: the data waits from a
-        // little after the request.
-        std::thread::sleep(STALL_TEST_WRITE_TIMEOUT * (STALL_WRITE_TIMEOUTS + 1));
+        let stalled = rx.recv_timeout(Duration::from_secs(25)).expect("the handler waits for the stall");
+        stalled.expect("the response fails within 20 s");
         let (_, received) =
             closed_within(&mut client, Duration::from_secs(10)).expect("the server ends the connection");
         assert!(received.len() < TOTAL, "{} bytes came", received.len());
