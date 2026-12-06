@@ -75,6 +75,13 @@ Differences from the AnyCable Go server are listed by ID in
   `disconnects_total{reason="rate_limited"}`. Settings that are no limit though they look set are
   warned of at start-up (D-200,
   [`docs/configuration.md`](docs/configuration.md#per-connection-limits)).
+- `--stream_stall_timeout=<seconds>` (`CABBY_STREAM_STALL_TIMEOUT`, `stream_stall_timeout` under
+  `[server]`; Cabby only, no `ANYCABLE_*` name) closes an SSE or Durable Streams live stream whose
+  client takes no bytes for that long while data waits, as a slow client (D-202). `0`, the
+  default, is no limit; a value below 5 is warned about at start-up. A limit also cuts steady
+  readers slower than about one receive-window step per limit: with 15 s, Linux clients reading
+  12 KiB/s and macOS clients reading 32 KiB/s were kept, slower ones were not. See "Clients that
+  read slowly or stop reading" in [`docs/configuration.md`](docs/configuration.md).
 
 ### Changed
 
@@ -172,18 +179,20 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Fixed
 
-- SSE and Durable Streams: a client that stops reading is disconnected once data has waited 15 s
-  (three write timeouts) with its connection taking nothing, also with less than the 1 MiB queue
-  waiting, and counts a write timeout and a `too_slow` disconnect (D-202). Before, such a client
-  kept its connection until 1 MiB waited. The socket of a live stream gets a 64 KiB send buffer,
-  so a stopped client is found after at most that much plus its own receive buffer: 16 s at 64
-  KiB/s of events. A client is kept while its connection takes bytes within each 15 s, which
-  clients do in steps: with the default buffers, Linux clients reading 12 KiB/s and macOS
-  clients reading 32 KiB/s while data waited for them were kept, slower ones may not be. A
-  finished response (a catch-up read) keeps the 15 s to its end; once the session closes, the
-  rest has 5 s. The timer runs only while a write waits, so idle streams cost nothing for it.
+- SSE and Durable Streams: a live stream (an SSE read, a Durable Streams SSE read or long poll)
+  has no time limit for a client that takes no bytes, so a client that reads steadily, however
+  slowly, keeps its stream, also with its 1 MiB queue full (D-202). Before, a client was
+  disconnected when its queue stayed full for 5 s with the HTTP stack taking nothing. A client
+  that stops reading is disconnected as too slow once what waits for it passes
+  `--max_pending_size`: about 35 minutes for a stream carrying 1 KiB/s of events, about 39 s for
+  64 KiB/s, as the socket of a live stream now has a 64 KiB send buffer. A finished response (a
+  catch-up read, the end of a long poll) is closed when its connection takes no bytes for 15 s
+  while data waits, also below the queue's bound, and a client that reads it in steps keeps it.
+  Once the session closes (a disconnect, `sse_ttl`, shutdown), the rest of a response has 5 s.
   Durable Streams messages held during a history read are shared, not copied. See "Clients that
   read slowly or stop reading" in [`docs/configuration.md`](docs/configuration.md).
+- Durable Streams no longer logs `failed to encode message` for each stream's disconnect during a
+  shutdown: a message a stream has no frame for is skipped without a warning.
 - A duplicate subscription to a Pusher presence channel now preserves the `channel_data` from the
   original subscription. Previously, a validly signed duplicate could overwrite that data even
   though the subscription was refused.

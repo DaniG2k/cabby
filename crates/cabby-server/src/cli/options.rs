@@ -67,7 +67,7 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 
 /// The last line of `--help` (D-061). Cabby-only settings (D-065) have no
 /// `ANYCABLE_*` name; a test checks that each one is named here.
-const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX and CABBY_POSTGRES_*.";
+const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX and CABBY_POSTGRES_*.";
 
 const SERVER: &str = "SERVER:";
 const SSL: &str = "SSL:";
@@ -792,6 +792,12 @@ fn server_flags(c: &Config) -> Vec<Flag> {
                 c.server.idle_timeout,
                 "Close an HTTP keep-alive connection that waits longer than this for its next request, in seconds (0 – without limit) (Cabby only)",
                 |s, v| s.c.server.idle_timeout = v,
+            )),
+            cabby_only(int_flag(
+                "stream_stall_timeout",
+                c.server.stream_stall_timeout,
+                "Close an SSE or Durable Streams stream whose client takes no bytes for this long while data waits, in seconds (0 – without limit) (Cabby only)",
+                |s, v| s.c.server.stream_stall_timeout = v,
             )),
             str_flag(
                 "path",
@@ -2615,6 +2621,45 @@ mod tests {
         );
     }
 
+    /// `--stream_stall_timeout` is Cabby-only (`CABBY_STREAM_STALL_TIMEOUT`,
+    /// no `ANYCABLE_*` alias, `[server]` `stream_stall_timeout` in a
+    /// configuration file), 0 (no limit) by default, and reaches the settings
+    /// of every server made by the CLI (D-202).
+    #[test]
+    fn deviation_d202_stream_stall_timeout_flag_and_cabby_env() {
+        let stall = |res: Result<(Config, bool), CliError>| res.unwrap().0.server.stream_stall_timeout;
+        assert_eq!(0, stall(run(&[], &[]).0));
+        assert_eq!(30, stall(run(&["--stream_stall_timeout=30"], &[]).0));
+        assert_eq!(60, stall(run(&[], &[("CABBY_STREAM_STALL_TIMEOUT", "60")]).0));
+        assert_eq!(
+            30,
+            stall(run(&["--stream_stall_timeout=30"], &[("CABBY_STREAM_STALL_TIMEOUT", "60")]).0),
+            "the command line wins"
+        );
+        assert_eq!(0, stall(run(&[], &[("ANYCABLE_STREAM_STALL_TIMEOUT", "60")]).0), "no ANYCABLE_* alias");
+
+        let file = config_file("stream-stall-timeout", "[server]\nstream_stall_timeout = 45\n");
+        assert_eq!(45, stall(run_file(&file, &[], &[])));
+        assert_eq!(0, stall(run_file(&file, &["--stream_stall_timeout=0"], &[])));
+        std::fs::remove_file(&file).unwrap();
+
+        let defaults = |args: &[&str]| crate::server::ServerDefaults::from(&run(args, &[]).0.unwrap().0.server);
+        assert_eq!(None, defaults(&[]).stream_stall_timeout);
+        assert_eq!(
+            Some(std::time::Duration::from_secs(30)),
+            defaults(&["--stream_stall_timeout=30"]).stream_stall_timeout
+        );
+
+        let (_, out) = run(&["--help"], &[]);
+        assert!(
+            out.lines().any(|l| l.trim_start().starts_with("--stream_stall_timeout value ")
+                && l.ends_with(
+                    "Close an SSE or Durable Streams stream whose client takes no bytes for this long while data waits, in seconds (0 – without limit) (Cabby only) (default: 0) [$CABBY_STREAM_STALL_TIMEOUT]"
+                )),
+            "{out}"
+        );
+    }
+
     /// `--shutdown_drain_window` is Cabby-only (`CABBY_SHUTDOWN_DRAIN_WINDOW`,
     /// no `ANYCABLE_*` alias, `[app]` `shutdown_drain_window` in a
     /// configuration file), 0 seconds by default.
@@ -2799,6 +2844,7 @@ mod tests {
         let expected: Vec<&str> = [
             "CABBY_REQUEST_ID_AS_SESSION_ID",
             "CABBY_IDLE_TIMEOUT",
+            "CABBY_STREAM_STALL_TIMEOUT",
             "CABBY_SHUTDOWN_DRAIN_WINDOW",
             "CABBY_SQLITE_PATH",
             "CABBY_REDIS_BROKER_KEY_PREFIX",

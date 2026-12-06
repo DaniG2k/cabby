@@ -74,6 +74,7 @@ means `false`.
 | `--metrics_namespace` | `CABBY_METRICS_NAMESPACE` only |
 | `--request_id_as_session_id` | `CABBY_REQUEST_ID_AS_SESSION_ID` only |
 | `--idle_timeout` | `CABBY_IDLE_TIMEOUT` only |
+| `--stream_stall_timeout` | `CABBY_STREAM_STALL_TIMEOUT` only |
 | `--max_subscriptions_per_session`, `--client_command_*`, `--whisper_rate`, `--whisper_burst` | `CABBY_MAX_SUBSCRIPTIONS_PER_SESSION`, `CABBY_CLIENT_COMMAND_*`, `CABBY_WHISPER_RATE`, `CABBY_WHISPER_BURST` only |
 | `--pusher_public_channel_prefix` | `CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX` only |
 | `--postgres_url`, `--postgres_*` | `CABBY_POSTGRES_URL`, `CABBY_POSTGRES_*` only |
@@ -103,6 +104,9 @@ see [Sentinel and TLS](redis-broker.md#sentinel-and-tls)), and for `--metrics_na
 (`CABBY_REQUEST_ID_AS_SESSION_ID`, `request_id_as_session_id` in `[server]`, deviation D-137; see
 [Session ids](#session-ids)), for `--idle_timeout` (`CABBY_IDLE_TIMEOUT`, `idle_timeout` in
 `[server]`; see [Idle keep-alive connections](#idle-keep-alive-connections)), for
+`--stream_stall_timeout` (`CABBY_STREAM_STALL_TIMEOUT`, `stream_stall_timeout` in `[server]`,
+deviation D-202; see
+[Clients that read slowly or stop reading](#clients-that-read-slowly-or-stop-reading-sse-durable-streams)), for
 `--shutdown_drain_window` (`CABBY_SHUTDOWN_DRAIN_WINDOW`, `shutdown_drain_window` in `[app]`; see
 [Shutdown](#shutdown)), and for
 `--whisper_compat_0_5` (`CABBY_WHISPER_COMPAT_0_5`, `whisper_compat_0_5`
@@ -696,30 +700,41 @@ a rate over 1000000000 a second, or a burst without its rate.
 
 ### Clients that read slowly or stop reading (SSE, Durable Streams)
 
-Each SSE or Durable Streams response queues up to 1 MiB for its client. When data waits in the
-server and the connection takes none of it for 15 s (three write timeouts), the session
-disconnects, counts `timeout_server_msg_total`, `failed_server_msg_total` and a `too_slow`
-disconnect, and the connection is closed (deviation D-202). A finished response (a catch-up read,
-the end of a long poll) keeps the 15 s to its end. Once the session closes (a disconnect,
-`sse_ttl`, shutdown, more refused events than `--max_pending_size`), what is left of the response
-has 5 s from then.
+Each SSE or Durable Streams response queues up to 1 MiB for its client, and its session keeps up
+to `--max_pending_size` (1 MiB) more. By default a live stream (an SSE read, a Durable Streams SSE
+read or long poll) has no time limit for a client that takes no bytes (deviation D-202):
 
-The socket of a live stream (an SSE read, a long poll) has a 64 KiB send buffer for the rest of
-the connection, so a client that stops reading is found once that buffer and the client's
-receive buffer are full, plus the 15 s:
+- **A client that reads steadily is never cut**, however slowly it reads.
+- **A client that stops reading is disconnected as too slow** once what waits for it passes the
+  session's 1 MiB. Its stream's socket has a 64 KiB send buffer, so that takes about 35 minutes
+  for a stream carrying 1 KiB/s of events, about 39 s for 64 KiB/s.
 
-| Client stops reading, 4 KiB receive buffer | Disconnected after |
-|---|---:|
-| 1 KiB/s of events | 64-70 s |
-| 64 KiB/s of events | 16 s |
+A finished response (a catch-up read, the end of a long poll) is closed when the connection takes
+no bytes of it for 15 s (three write timeouts) while data waits. Once the session closes (a
+disconnect, `sse_ttl`, shutdown, more refused events than `--max_pending_size`), what is left of
+any response has 5 s from then. The session counts `timeout_server_msg_total`,
+`failed_server_msg_total` and a `too_slow` disconnect, and the connection is closed.
 
-- **Readers are seen in steps.** A client's system opens its receive window again only after the
-  application has read a step of its buffer, so a client is kept while data waits for it only if
-  it reads about one step per 15 s. With the default buffers, steps are up to about 240 KB on
-  Linux and about 500 KiB on macOS: Linux clients reading 12 KiB/s and macOS clients reading
-  32 KiB/s were kept, Linux clients reading 8 KiB/s and macOS clients reading 24 KiB/s were not.
-- **Behind a proxy**, the bytes the proxy accepts count as taken: the time runs from when the
-  proxy's buffer is full.
+`--stream_stall_timeout=<seconds>` (`CABBY_STREAM_STALL_TIMEOUT`, `stream_stall_timeout` under
+`[server]`) closes a live stream that takes no bytes for that long while data waits, as a slow
+client. `0`, the default, is no limit. A value below 5 is warned about at start-up. A client's
+system opens its receive window again only after the application has read a step of its buffer
+(up to about 240 KB on Linux and about 500 KiB on macOS with the default buffers), so a limit
+also cuts steady readers slower than about one step per limit. Measured with 300 s readers, and a
+client that stops reading with a 4 KiB receive buffer (Linux):
+
+| `--stream_stall_timeout` | Slowest steady reader kept, Linux | macOS | Stopped reader, 1 KiB/s of events | 64 KiB/s of events |
+|---|---:|---:|---:|---:|
+| `15` | 12 KiB/s | 32 KiB/s | 64-70 s | 16 s |
+| `30` | 6-8 KiB/s | 20 KiB/s | 79-85 s | 31 s |
+| `60` | 3 KiB/s | 10 KiB/s | 109-115 s | 39 s |
+| `0` (default) | every rate | every rate | about 35 min | 39 s |
+
+At 64 KiB/s the session's 1 MiB fills within 39 s whatever the limit.
+
+- **Behind a proxy**, the bytes the proxy accepts count as taken, and Cabby cannot see them: the
+  time runs from when the proxy's buffer is full, and what the proxy holds does not count toward
+  the session's limit.
 - **A stream of pings only** fills a stopped client's receive buffer slowly (Linux grows it to
   several MiB as data arrives), so such a client can stay connected for hours, until the server
   has data waiting for it.

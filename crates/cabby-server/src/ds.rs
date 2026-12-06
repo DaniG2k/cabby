@@ -2122,14 +2122,16 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             controller: Option<Arc<dyn cabby_core::common::Controller>>,
             configure: impl FnOnce(&mut Config),
         ) -> Self {
-            Self::with_write_timeout(controller, configure, server::WRITE_TIMEOUT)
+            Self::with_timeouts(controller, configure, server::WRITE_TIMEOUT, None)
         }
 
-        /// [`Served::with_config`] with the responses' write timeout.
-        fn with_write_timeout(
+        /// [`Served::with_config`] with the responses' write timeout, on a
+        /// server with `stream_stall_timeout`.
+        fn with_timeouts(
             controller: Option<Arc<dyn cabby_core::common::Controller>>,
             configure: impl FnOnce(&mut Config),
             write_timeout: Duration,
+            stream_stall_timeout: Option<Duration>,
         ) -> Self {
             let mut nconf = node::Config::new();
             nconf.disconnect_mode = node::DISCONNECT_MODE_NEVER.into();
@@ -2160,6 +2162,9 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             memory.handle_broadcast(&message(r#"{"n":1}"#)).unwrap();
 
             let srv = server::HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+            if let Some(timeout) = stream_stall_timeout {
+                srv.set_stream_stall_timeout(timeout);
+            }
             let mut ep =
                 ds_handler(node.clone(), memory.clone(), Some(streams), None, srv.shutdown_token(), None, &conf)
                     .unwrap();
@@ -2353,10 +2358,15 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         drop(client);
     }
 
-    /// The endpoint with the D-202 tests' write timeout, run by `test` as a
+    /// The endpoint with the D-202 tests' write timeout, on a server with
+    /// `stream_stall_timeout`, run by `test` as a
     /// [`StreamEndpoint`](server::tests::support::StreamEndpoint) of SSE reads.
-    fn with_stall_test_endpoint(test: impl FnOnce(&server::tests::support::StreamEndpoint)) {
-        let served = Served::with_write_timeout(None, |_| {}, server::tests::support::STALL_TEST_WRITE_TIMEOUT);
+    fn with_stall_test_endpoint(
+        stream_stall_timeout: Option<Duration>,
+        test: impl FnOnce(&server::tests::support::StreamEndpoint),
+    ) {
+        let served =
+            Served::with_timeouts(None, |_| {}, server::tests::support::STALL_TEST_WRITE_TIMEOUT, stream_stall_timeout);
         test(&server::tests::support::StreamEndpoint {
             addr: served.addr,
             target: "/ds/s?offset=now&live=sse",
@@ -2368,14 +2378,24 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
 
     /// Pins D-202 on Durable Streams SSE reads.
     #[test]
-    fn deviation_d202_a_stopped_sse_reader_is_disconnected_and_counted() {
-        with_stall_test_endpoint(|endpoint| endpoint.assert_a_stopped_reader_is_disconnected());
+    fn deviation_d202_a_stopped_sse_reader_is_disconnected_at_the_pending_limit() {
+        with_stall_test_endpoint(None, |endpoint| {
+            endpoint.assert_a_stopped_reader_is_disconnected_at_the_pending_limit()
+        });
+    }
+
+    /// Pins D-202 on Durable Streams SSE reads.
+    #[test]
+    fn deviation_d202_a_stopped_sse_reader_is_disconnected_at_the_stream_stall_timeout() {
+        with_stall_test_endpoint(Some(server::tests::support::STALL_TEST_STREAM_STALL_TIMEOUT), |endpoint| {
+            endpoint.assert_a_stopped_reader_is_disconnected_at_the_stream_stall_timeout()
+        });
     }
 
     /// Pins D-202 on Durable Streams SSE reads.
     #[test]
     fn deviation_d202_a_slow_sse_reader_is_kept() {
-        with_stall_test_endpoint(|endpoint| endpoint.assert_a_slow_reader_is_kept());
+        with_stall_test_endpoint(None, |endpoint| endpoint.assert_a_slow_reader_is_kept());
     }
 
     /// The endpoint with streams routed through `routed` only (other channels

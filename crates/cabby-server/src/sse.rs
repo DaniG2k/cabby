@@ -2125,11 +2125,17 @@ mod tests {
     }
 
     /// The endpoint with the D-202 tests' write timeout over a node with
-    /// metrics, run by `test` as a
+    /// metrics, on a server with `stream_stall_timeout`, run by `test` as a
     /// [`StreamEndpoint`](server::tests::support::StreamEndpoint) for stream `s1`.
-    fn with_stall_test_endpoint(test: impl FnOnce(&server::tests::support::StreamEndpoint)) {
+    fn with_stall_test_endpoint(
+        stream_stall_timeout: Option<Duration>,
+        test: impl FnOnce(&server::tests::support::StreamEndpoint),
+    ) {
         let (node, metrics) = node_with_metrics();
         let srv = server::HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+        if let Some(timeout) = stream_stall_timeout {
+            srv.set_stream_stall_timeout(timeout);
+        }
         let mut h = sse_handler(node.clone(), None, srv.shutdown_token(), None, &Config::new());
         h.write_timeout = server::tests::support::STALL_TEST_WRITE_TIMEOUT;
         srv.setup_handler("/events", Endpoint(Arc::new(h)));
@@ -2151,14 +2157,24 @@ mod tests {
 
     /// Pins D-202 on SSE.
     #[test]
-    fn deviation_d202_a_stopped_reader_is_disconnected_and_counted() {
-        with_stall_test_endpoint(|endpoint| endpoint.assert_a_stopped_reader_is_disconnected());
+    fn deviation_d202_a_stopped_reader_is_disconnected_at_the_pending_limit() {
+        with_stall_test_endpoint(None, |endpoint| {
+            endpoint.assert_a_stopped_reader_is_disconnected_at_the_pending_limit()
+        });
+    }
+
+    /// Pins D-202 on SSE.
+    #[test]
+    fn deviation_d202_a_stopped_reader_is_disconnected_at_the_stream_stall_timeout() {
+        with_stall_test_endpoint(Some(server::tests::support::STALL_TEST_STREAM_STALL_TIMEOUT), |endpoint| {
+            endpoint.assert_a_stopped_reader_is_disconnected_at_the_stream_stall_timeout()
+        });
     }
 
     /// Pins D-202 on SSE.
     #[test]
     fn deviation_d202_a_slow_reader_is_kept() {
-        with_stall_test_endpoint(|endpoint| endpoint.assert_a_slow_reader_is_kept());
+        with_stall_test_endpoint(None, |endpoint| endpoint.assert_a_slow_reader_is_kept());
     }
 
     /// Before the response starts (the subscriptions of the request are still

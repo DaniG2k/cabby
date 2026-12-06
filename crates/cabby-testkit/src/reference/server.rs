@@ -80,6 +80,8 @@ impl From<GoServerConfig> for Config {
             max_conn: g.max_conn,
             // Cabby only: Go's config has no such field.
             idle_timeout: 0,
+            // Cabby only (D-202): Go has no such setting.
+            stream_stall_timeout: 0,
             health_path: g.health_path,
             ssl: g.ssl.into(),
             // Cabby only (D-137): Go has no such setting.

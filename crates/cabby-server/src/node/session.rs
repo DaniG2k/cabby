@@ -1851,10 +1851,13 @@ impl Session {
     /// [`Session::send`]; whether the message was taken: written, or queued
     /// to be. A closed queue refuses it, and so do a queue at the pending
     /// size limit (the session is then disconnected as too slow) and a
-    /// transport that has failed (the writer then handles the failure).
+    /// transport that has failed (the writer then handles the failure). A
+    /// message the encoder has no frame for (a Durable Streams stream skips
+    /// disconnects) is not sent, and not logged.
     pub(super) fn send_taken(&self, msg: &dyn EncodedMessageJson) -> bool {
-        match self.encoder().encode(msg) {
-            Ok(frame) => self.push_frame(Arc::new(frame)),
+        match self.encoder().encode_optional(msg) {
+            Ok(Some(frame)) => self.push_frame(Arc::new(frame)),
+            Ok(None) => false,
             Err(e) => {
                 log_warn!(self.logger(), "failed to encode message",
                     "data" => encoded_log_value(msg), "type" => msg.get_type(), "error" => e.0);
@@ -1865,10 +1868,11 @@ impl Session {
 
     /// Queues a raw transmission from an RPC result (upstream `SendJSONTransmission`).
     pub fn send_json_transmission(&self, msg: &str) {
-        match self.encoder().encode_transmission(msg) {
-            Ok(frame) => {
+        match self.encoder().encode_transmission_optional(msg) {
+            Ok(Some(frame)) => {
                 self.push_frame(Arc::new(frame));
             }
+            Ok(None) => {}
             Err(e) => {
                 log_warn!(self.logger(), "failed to encode transmission",
                     "data" => compact_value(msg).log_value(), "error" => e.0);

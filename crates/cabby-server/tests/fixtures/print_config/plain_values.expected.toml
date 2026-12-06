@@ -39,6 +39,8 @@ allowed_origins = "*.example.com,example.org"
 # max_conn = 1000
 # Close an HTTP keep-alive connection idle this long between requests, in seconds; 0: never (Cabby only)
 # idle_timeout = 620
+# Close an SSE or Durable Streams stream whose client takes no bytes this long while data waits, in seconds; 0: never (Cabby only)
+# stream_stall_timeout = 0
 # Health check endpoint path
 health_path = "/up"
 # Use a valid X-Request-ID header as the session id (Cabby only)

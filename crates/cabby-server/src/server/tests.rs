@@ -314,11 +314,18 @@ pub(crate) mod support {
         pub metrics: &'a crate::metrics::Metrics,
     }
 
-    /// The write timeout of the D-202 tests over a server: a write stall is
+    /// The write timeout of the D-202 tests over a server: the stall limit of
+    /// a finished response is
     /// [`STALL_WRITE_TIMEOUTS`](crate::server::STALL_WRITE_TIMEOUTS)
     /// of them. A reader is seen taking bytes only when its kernel opens its
     /// receive window again, in steps of up to about half its receive buffer.
     pub(crate) const STALL_TEST_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// The `stream_stall_timeout` of the D-202 tests that set one: two write
+    /// timeouts, so a failure at it is not one at the stall limit of a
+    /// finished response.
+    pub(crate) const STALL_TEST_STREAM_STALL_TIMEOUT: Duration =
+        Duration::from_secs(2 * STALL_TEST_WRITE_TIMEOUT.as_secs());
 
     /// The end of every message of [`StreamEndpoint::publish`] in these tests.
     const MESSAGE_END: &str = "@@";
@@ -347,25 +354,65 @@ pub(crate) mod support {
             }
         }
 
-        /// Pins D-202: a client that stops reading is disconnected once data
-        /// has waited in the server for the stall limit (three write timeouts)
-        /// with the connection taking nothing, and its session counts a write
-        /// timeout and one `too_slow` disconnect. 800 KiB
-        /// are published, below the response queue's bound: nothing is
-        /// refused, and more than the client's receive buffer and the socket's
-        /// send buffer hold.
-        pub(crate) fn assert_a_stopped_reader_is_disconnected(&self) {
+        /// Publishes 800 KiB to a client that reads nothing, below the
+        /// response queue's bound (nothing is refused) and more than the
+        /// client's receive buffer and the socket's send buffer hold; returns
+        /// the client and when publishing ended.
+        fn publish_to_a_stopped_reader(&self) -> (std::net::TcpStream, std::time::Instant) {
             let client = stream_request(self.addr, self.target, Some(4096));
             self.wait_for_sessions(1, IO_DEADLINE);
             Self::publish_8_kib(self.publish, 100, Duration::ZERO);
+            (client, std::time::Instant::now())
+        }
+
+        /// Pins D-202 with a server's `stream_stall_timeout` of
+        /// [`STALL_TEST_STREAM_STALL_TIMEOUT`]: a client that stops reading is
+        /// disconnected once data has waited in the server that long with the
+        /// connection taking nothing, and its session counts a write timeout
+        /// and one `too_slow` disconnect.
+        pub(crate) fn assert_a_stopped_reader_is_disconnected_at_the_stream_stall_timeout(&self) {
+            let (client, published) = self.publish_to_a_stopped_reader();
             self.wait_for_sessions(0, Duration::from_secs(10));
+            let gone = published.elapsed();
+            // From a little after the socket stopped taking bytes.
+            let limit = STALL_TEST_STREAM_STALL_TIMEOUT;
+            assert!(
+                limit - STALL_TEST_WRITE_TIMEOUT / 2 <= gone && gone < limit + STALL_TEST_WRITE_TIMEOUT,
+                "disconnected after {gone:?}"
+            );
             assert_eq!(1, self.write_timeouts());
             crate::node::test_support::assert_counted(self.metrics, Some(crate::node::DisconnectReason::TooSlow));
             drop(client);
         }
 
+        /// Pins D-202 with no `stream_stall_timeout` (the default): a client
+        /// that stops reading is kept while data waits, past the stall limit
+        /// of a finished response, and disconnected as too slow when what
+        /// waits passes the session's pending limit (2.4 MiB more fill the
+        /// response queue and the session's 1 MiB). What is left of its
+        /// response then has one write timeout, which it waits out (counted).
+        pub(crate) fn assert_a_stopped_reader_is_disconnected_at_the_pending_limit(&self) {
+            let (client, _) = self.publish_to_a_stopped_reader();
+            std::thread::sleep(STALL_TEST_WRITE_TIMEOUT * (crate::server::STALL_WRITE_TIMEOUTS + 1));
+            assert_eq!(1, (self.sessions)(), "no stall limit");
+            Self::publish_8_kib(self.publish, 300, Duration::ZERO);
+            self.wait_for_sessions(0, Duration::from_secs(10));
+            assert_eq!(0, self.write_timeouts(), "disconnected before any write timeout");
+            crate::node::test_support::assert_counted(self.metrics, Some(crate::node::DisconnectReason::TooSlow));
+            // What is left of the response has one write timeout from then
+            // (its timing is pinned with a paused clock in `http_server`).
+            let wound_down = std::time::Instant::now();
+            while self.write_timeouts() == 0 {
+                assert!(wound_down.elapsed() < Duration::from_secs(10), "no write timeout after the wind-down");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(1, self.write_timeouts());
+            drop(client);
+        }
+
         /// Pins D-202: a client that keeps reading is kept while data waits
-        /// in the server for longer than the stall limit. It reads 256 KiB/s
+        /// in the server for longer than the stall limit of a finished
+        /// response (a live stream has none by default). It reads 256 KiB/s
         /// while a 1.5 MiB burst waits for it (the queue holds 1 MiB, the
         /// session the rest): its receive window opens again well within
         /// each stall limit, and the last message waits about 6 s, more than

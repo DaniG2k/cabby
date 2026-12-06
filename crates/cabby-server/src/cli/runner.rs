@@ -361,6 +361,9 @@ impl Runner {
         if let Some(warning) = redis_channel_prefix_warning(&self.config) {
             crate::metrics::log(Level::Warn, warning, &context());
         }
+        if let Some(warning) = stream_stall_timeout_warning(&self.config) {
+            crate::metrics::log(Level::Warn, &warning, &context());
+        }
         if let Some(warning) = self.config.streams.shared_key_warning() {
             crate::metrics::log(Level::Warn, &warning, &context());
         }
@@ -1139,6 +1142,22 @@ fn redis_channel_prefix_warning(c: &Config) -> Option<&'static str> {
     shared_channels.then_some(
         "the Redis broker's key prefix separates this application's keys, not its Redis pub/sub channels; to share one Redis with another application, set --redis_pubsub_channel_prefix on every server of this application",
     )
+}
+
+/// A warning when `stream_stall_timeout` is set below one write timeout
+/// (5 s): live streams whose client pauses that long, as one that reads
+/// steadily but slowly does while its receive window is closed, are closed
+/// as slow clients (D-202).
+fn stream_stall_timeout_warning(c: &Config) -> Option<String> {
+    let seconds = c.server.stream_stall_timeout;
+    let short =
+        u64::try_from(seconds).is_ok_and(|s| s > 0 && std::time::Duration::from_secs(s) < server::WRITE_TIMEOUT);
+    short.then(|| {
+        format!(
+            "stream_stall_timeout is {seconds}s: SSE and Durable Streams clients that take no bytes for {seconds}s, as clients that read slowly do between reads, are closed as slow clients; use {} seconds or more",
+            server::WRITE_TIMEOUT.as_secs()
+        )
+    })
 }
 
 /// Whether the broadcast adapters differ from the default list (checked
@@ -2080,6 +2099,27 @@ authorization"
         assert_eq!(redis_channel_prefix_warning(&config("redis", "redis", "staging", "staging")), None);
         assert_eq!(redis_channel_prefix_warning(&config("redis", "nats", "staging", "")), None, "NATS pub/sub");
         assert_eq!(redis_channel_prefix_warning(&config("memory", "redis", "staging", "")), None, "another broker");
+    }
+
+    /// Pins D-202: a `stream_stall_timeout` from 1 to 4 seconds is warned
+    /// about at start-up; 0 (no limit) and 5 or more are not.
+    #[test]
+    fn deviation_d202_a_short_stream_stall_timeout_is_warned_about() {
+        let warning = |seconds: i64| {
+            let mut c = Config::new();
+            c.server.stream_stall_timeout = seconds;
+            stream_stall_timeout_warning(&c)
+        };
+        assert_eq!(
+            warning(2).as_deref(),
+            Some(
+                "stream_stall_timeout is 2s: SSE and Durable Streams clients that take no bytes for 2s, as clients that read slowly do between reads, are closed as slow clients; use 5 seconds or more"
+            )
+        );
+        assert!(warning(4).is_some());
+        for quiet in [0, -1, 5, 60] {
+            assert_eq!(None, warning(quiet), "{quiet}");
+        }
     }
 
     /// Pins D-069: with a broker that keeps history, broadcasts through the

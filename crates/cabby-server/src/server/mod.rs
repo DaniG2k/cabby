@@ -137,6 +137,10 @@ pub struct Config {
     /// in seconds, on every listener but the dedicated metrics server; 0: no
     /// limit (Cabby only).
     pub idle_timeout: i64,
+    /// How long the socket of a live SSE or Durable Streams stream may take
+    /// no bytes while data waits before the stream is closed as a slow
+    /// client, in seconds; 0 (the default): no limit (Cabby only, D-202).
+    pub stream_stall_timeout: i64,
     pub health_path: String,
     pub ssl: SslConfig,
     /// Use a valid `X-Request-ID` as the session id (Cabby only, D-137). Off
@@ -150,6 +154,7 @@ cabby_core::toml_section!(Config, "server.Config" {
     "allowed_origins" => allowed_origins,
     "max_conn" => max_conn,
     "idle_timeout" => idle_timeout,
+    "stream_stall_timeout" => stream_stall_timeout,
     "health_path" => health_path,
     "ssl" => ssl,
     "request_id_as_session_id" => request_id_as_session_id,
@@ -163,6 +168,7 @@ impl Default for Config {
             allowed_origins: String::new(),
             max_conn: 0,
             idle_timeout: DEFAULT_IDLE_TIMEOUT_SECS,
+            stream_stall_timeout: 0,
             health_path: String::new(),
             ssl: SslConfig::default(),
             request_id_as_session_id: false,
@@ -205,6 +211,15 @@ impl Config {
             out.push_str(&format!("# idle_timeout = {DEFAULT_IDLE_TIMEOUT_SECS}\n"));
         } else {
             out.push_str(&format!("idle_timeout = {}\n", self.idle_timeout));
+        }
+        // Cabby only (D-202): commented out at its default.
+        out.push_str(
+            "# Close an SSE or Durable Streams stream whose client takes no bytes this long while data waits, in seconds; 0: never (Cabby only)\n",
+        );
+        if self.stream_stall_timeout == 0 {
+            out.push_str("# stream_stall_timeout = 0\n");
+        } else {
+            out.push_str(&format!("stream_stall_timeout = {}\n", self.stream_stall_timeout));
         }
         out.push_str("# Health check endpoint path\n");
         out.push_str(&format!("health_path = {}\n", toml_quote(&self.health_path)));

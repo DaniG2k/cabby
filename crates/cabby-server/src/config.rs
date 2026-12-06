@@ -834,8 +834,9 @@ mod tests {
         /// The default configuration prints what Cabby 0.4.1 printed, plus the
         /// `[redis]` `sentinel_tls` setting (D-115), the `[metrics]`
         /// `namespace` setting (D-133), the `[server]`
-        /// `request_id_as_session_id` (D-137) and `idle_timeout` settings, the
-        /// `[app]` `whisper_compat_0_5` and `shutdown_drain_window` settings and per-connection limits
+        /// `request_id_as_session_id` (D-137), `idle_timeout` and
+        /// `stream_stall_timeout` (D-202) settings, the `[app]`
+        /// `whisper_compat_0_5` and `shutdown_drain_window` settings and per-connection limits
         /// (D-200), the `[redis_pubsub]` `channel_prefix` setting and the
         /// `[pusher]` `public_channel_prefix` setting (commented out), under
         /// Cabby's header
@@ -849,8 +850,9 @@ mod tests {
         /// A configuration with plain values in every string setting prints what
         /// Cabby 0.4.1 printed, plus the `[redis]` `sentinel_tls` setting
         /// (D-115), the `[metrics]` `namespace` setting (D-133), the
-        /// `[server]` `request_id_as_session_id` (D-137) and `idle_timeout`
-        /// settings, the `[app]` `whisper_compat_0_5` and `shutdown_drain_window` settings and
+        /// `[server]` `request_id_as_session_id` (D-137), `idle_timeout` and
+        /// `stream_stall_timeout` (D-202) settings, the `[app]` `whisper_compat_0_5` and
+        /// `shutdown_drain_window` settings and
         /// per-connection limits (D-200), the `[redis_pubsub]`
         /// `channel_prefix` setting and the `[pusher]`
         /// `public_channel_prefix` setting (commented out), under
@@ -899,6 +901,24 @@ mod tests {
             c.load_from_str("[server]\nrequest_id_as_session_id = true\n").unwrap();
             assert!(c.unknown_config_keys.is_empty(), "{:?}", c.unknown_config_keys);
             assert!(c.server.request_id_as_session_id);
+        }
+
+        /// Pins D-202: `[server]` `stream_stall_timeout` prints commented out
+        /// at its default (0, no limit) and as set otherwise, and loads back
+        /// over a default configuration.
+        #[test]
+        fn deviation_d202_stream_stall_timeout_loads_back() {
+            let comment = "\n# Close an SSE or Durable Streams stream whose client takes no bytes this long while data waits, in seconds; 0: never (Cabby only)\n";
+            for (value, line) in [(0, "# stream_stall_timeout = 0\n"), (30, "stream_stall_timeout = 30\n")] {
+                let mut c = Config::new();
+                c.server.stream_stall_timeout = value;
+                let printed = c.to_toml();
+                assert!(printed.contains(&format!("{comment}{line}")), "{printed}");
+                let mut back = Config::new();
+                back.load_from_str(&printed).unwrap();
+                assert!(back.unknown_config_keys.is_empty(), "{:?}", back.unknown_config_keys);
+                assert_eq!(c.server, back.server);
+            }
         }
 
         /// `[server]` `idle_timeout` prints commented out at its default (620)
