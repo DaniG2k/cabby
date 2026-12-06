@@ -24298,7 +24298,9 @@
       "direct_assertions": 3,
       "upstream_result": "pass",
       "description": "",
-      "notes": [],
+      "notes": [
+        "[src] the 2s for the first ping count from the status line, which the handler writes once the session has started, instead of from the request (its context gets 4s for both waits): upstream's count leaves authentication and the subscription 0.5s before the latest first ping."
+      ],
       "rust_cases": [
         "sse::handler_test::test_sse_handler::get_request_with_raw_t_sends_comment_pings"
       ],
@@ -24352,7 +24354,9 @@
       "direct_assertions": 7,
       "upstream_result": "pass",
       "description": "",
-      "notes": [],
+      "notes": [
+        "[src] the 2s for the protocol events and the first ping count from the status line, which the handler writes once the session has started, instead of from the request (its context gets 4s for both waits): upstream's count leaves authentication and the subscription 0.5s before the latest first ping."
+      ],
       "rust_cases": [
         "sse::handler_test::test_sse_handler::get_request_with_comment_pings"
       ],
