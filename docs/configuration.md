@@ -713,7 +713,9 @@ Streams SSE read) has no time limit for a client that takes no bytes (deviation 
   64 KiB/s. The cap also means a live stream sends at most 64 KiB per network round trip (about
   640 KiB/s at 100 ms). The next request on the connection gets the socket's size back if it was
   larger; on Linux, where setting a send buffer ends its automatic sizing, it keeps the size it had
-  when capped (at most twice `net.core.wmem_max`).
+  when capped (at most twice `net.core.wmem_max`). A Linux connection usually starts below 64 KiB,
+  so later requests on a connection that served a live stream, such as a catch-up read, usually
+  keep the 64 KiB send buffer and its limit per round trip.
 - **With `--ws_max_pending_size=0`** (no pending limit) and no `--stream_stall_timeout`, a live
   stream is closed like a finished response, after 15 s with no bytes taken while data waits, so
   what waits for a client that stops reading stays bounded. The server warns of this at start-up.
