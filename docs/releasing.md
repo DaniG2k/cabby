@@ -99,9 +99,9 @@ mruby (D-062), and no artifact contains `nats-server`.
    compat/scripts/release.sh --promote
    ```
 
-   It refuses unless the draft and the `:<version>` image under both names exist, publishes the
-   release, and points each name's `:latest` at its `:<version>` digest
-   (`docker buildx imagetools create`).
+   It refuses unless the draft and the `:<version>` image under both names exist, points each
+   name's `:latest` at its `:<version>` digest (`docker buildx imagetools create`), then
+   publishes the release.
 
 6. **Tag the source** at the commit you released:
 
@@ -138,10 +138,15 @@ marked as a pre-release, and `--promote` leaves `latest` where it is.
 ## When something goes wrong
 
 - A failed dry run publishes nothing: fix the cause and run it again.
-- `--publish` creates the draft before it pushes the image. If the push fails, delete the draft
+- `--publish` creates the draft before it pushes the image. If the push fails with no
+  `:<version>` under either name, delete the draft
   (`gh release delete "v$version" --repo cabbyhq/cabby-releases --yes`) and run `--publish`
-  again once the cause is fixed (a push that failed partway may have left `:<version>` under
-  one name: delete that tag too). If the push succeeded but something after it failed, the
+  again once the cause is fixed. If it left `:<version>` under one name only, keep the draft,
+  copy the image to the other name
+  (`docker buildx imagetools create -t <missing>:<version> <pushed>:<version>`, which keeps the
+  digests identical), then promote. If the push succeeded but something after it failed, the
   existing `:<version>` images make `--publish` refuse: promote the draft, or delete the draft
   and both image tags before trying again.
+- `--promote` moves both `:latest` tags before it publishes the draft, so a run that fails
+  part-way can simply be run again.
 - A published release is never changed. Fix forward with a new version.

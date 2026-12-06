@@ -85,8 +85,8 @@ if [ "$mode" = promote ]; then
     fail "v$version in $RELEASES_REPO is already published"
   for img in "${IMAGES[@]}"; do image_exists "$img" || fail "$img:$version doesn't exist: run --publish first"; done
   prerelease="$(compat/scripts/release-meta.sh check "v$version" | sed -n 's/^prerelease=//p')"
-  gh release edit "v$version" --repo "$RELEASES_REPO" --draft=false
-  echo "published https://github.com/$RELEASES_REPO/releases/tag/v$version"
+  # :latest moves before the draft is published: moving a tag is idempotent, so a run
+  # that fails part-way can be re-run until the release is out.
   if [ "$prerelease" = true ]; then
     echo "a pre-release: :latest stays where it is"
   else
@@ -95,6 +95,8 @@ if [ "$mode" = promote ]; then
       echo "$img:latest now points at $img:$version"
     done
   fi
+  gh release edit "v$version" --repo "$RELEASES_REPO" --draft=false
+  echo "published https://github.com/$RELEASES_REPO/releases/tag/v$version"
   exit 0
 fi
 
