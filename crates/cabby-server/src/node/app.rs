@@ -40,8 +40,9 @@ use crate::cli::SubscriberHandler;
 use crate::metrics::{Instrumenter, NoopMetrics};
 use crate::rpc::Context;
 
-/// Sends `s` a `server_restart` disconnect (`reconnect: true`) and
-/// detaches it from the node, unless it is closed already.
+/// Sends `s` a `server_restart` disconnect (`reconnect: true`), unless it
+/// is closed already, and detaches it from the node, unless another thread
+/// has taken that.
 fn restart(s: &Arc<Session>) {
     if s.close_for_restart() {
         s.detach_from_node();
@@ -835,7 +836,8 @@ impl Node {
         }
         self.lifecycle_changed.notify_all();
 
-        let active = self.hub.size() + lock(&self.drain_left).len();
+        // The drain's sessions left to detach are still in the hub.
+        let active = self.hub.size();
         if active > 0 {
             log_info!(self.log, "closing active connections", "num" => active);
             self.disconnect_all(ctx);
@@ -866,10 +868,11 @@ impl Node {
     fn disconnect_all(&self, ctx: &Context) {
         let closing = InFlight::default();
         // Counted before any is scheduled, so the wait below covers them all.
-        // The drain's sessions left are closed already: they are detached.
+        // The open sessions first, then the drain's sessions left, which are
+        // closed already: they are detached.
         let left = std::mem::take(&mut *lock(&self.drain_left));
-        let sessions: Vec<_> = (left.into_iter().map(|s| (s, true)))
-            .chain(self.hub.sessions().into_iter().map(|s| (s, false)))
+        let sessions: Vec<_> = (self.hub.sessions().into_iter().map(|s| (s, false)))
+            .chain(left.into_iter().map(|s| (s, true)))
             .map(|(s, closed)| (s, closed, closing.enter()))
             .collect();
         let pool = GoPool::new("disconnect", self.config.shutdown_disconnect_pool_size.max(1) as usize);
@@ -963,9 +966,10 @@ impl Node {
             left.len()
         };
 
-        let finished = ctx.until_done(tokio::time::timeout_at(end, pool.acquire_many(workers))).await;
-        // The permits taken are back once `finished` is a bool.
-        let finished = matches!(finished, Some(Ok(Ok(_))));
+        let acquired = ctx.until_done(tokio::time::timeout_at(end, pool.acquire_many(workers))).await;
+        let finished = matches!(acquired, Some(Ok(Ok(_))));
+        // The permits taken go back before the count of the detaching in progress.
+        drop(acquired);
         let detaching = workers as usize - pool.available_permits();
         if !finished || left > 0 {
             log_warn!(self.log, "drain window over with closed sessions left to detach",

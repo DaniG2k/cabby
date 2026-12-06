@@ -2025,17 +2025,19 @@ impl Session {
     /// message (`reconnect: true`) and its close frame, and takes its
     /// detaching from the node: no other thread (its writer or reader, on
     /// the close) detaches it, and the caller must, with
-    /// [`Session::detach_from_node`]. Whether it did; `false` for a session
-    /// closed already or not connected, which is left as it is.
+    /// [`Session::detach_from_node`]. A session closed already gets no
+    /// message, but its detaching is taken all the same when nobody has
+    /// taken it yet (one queued elsewhere is not lost at exit). Whether the
+    /// caller detaches it.
     pub(super) fn close_for_restart(&self) -> bool {
-        if self.is_closed() {
+        let closed = self.is_closed();
+        if !self.take_detaching() {
             return false;
         }
-        let was_connected = self.take_detaching();
-        if was_connected {
+        if !closed {
             self.close_with_message(&DisconnectMessage::new(SERVER_RESTART_REASON, true), SERVER_RESTART_REASON);
         }
-        was_connected
+        true
     }
 
     /// The session's part of [`Session::disconnect_with_message`]: closes,

@@ -722,6 +722,11 @@ call to the application, or a session restore, in progress) or an upgrade accept
 the listener closed joins later, and is closed with the sessions still open at the end of the
 window.
 
+A drained session's cache entry is released, so that another server can restore the session,
+when the session is detached, with its Disconnect call. With slow Disconnect calls the detaching
+lags behind the closing, and a client that reconnects to another server meanwhile waits about a
+second for the entry, then connects through the application's Connect call rather than a restore.
+
 The delay and the window together must leave at least 20 % of `--shutdown_timeout`, and at least
 5 s, for the last step: with `--shutdown_timeout=40` they may take 32 s. A longer total stops the
 server at startup with an error naming the three values. Without a window, the delay is not
