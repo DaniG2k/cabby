@@ -734,12 +734,14 @@ buffers), so a limit also cuts steady readers slower than about one step per lim
 
 | `--stream_stall_timeout` | Slowest steady reader kept, Linux | macOS | Stopped reader, 1 KiB/s of events | 64 KiB/s of events |
 |---|---:|---:|---:|---:|
-| `15` | 12 KiB/s | 32 KiB/s | 64-70 s | 16 s |
+| `15` | 12 KiB/s | 32 KiB/s | 53-70 s | 16 s |
 | `30` | 6-8 KiB/s | 20 KiB/s | 79-85 s | 31 s |
 | `60` | 3 KiB/s | 10 KiB/s | 109-115 s | 39 s |
 | `0` (default) | every rate | every rate | about 35 min | 39 s |
 
-At 64 KiB/s the session's 1 MiB fills within 39 s whatever the limit.
+At 64 KiB/s the session's 1 MiB fills within 39 s whatever the limit. With `--ws_max_pending_size=0`
+and no limit set, the stopped reader was disconnected after 53-70 s at 1 KiB/s and after 16 s at
+64 KiB/s, as with `15`.
 
 - **Behind a proxy**, the bytes the proxy accepts count as taken, and Cabby cannot see them: the
   time runs from when the proxy's buffer is full, and what the proxy holds does not count toward
