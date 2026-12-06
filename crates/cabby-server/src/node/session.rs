@@ -2028,7 +2028,10 @@ impl Session {
     /// [`Session::detach_from_node`]. A session closed already gets no
     /// message, but its detaching is taken all the same when nobody has
     /// taken it yet (one queued elsewhere is not lost at exit). Whether the
-    /// caller detaches it.
+    /// caller detaches it. When a remote disconnect of the session races the
+    /// shutdown, its cache entry can be written restorable rather than
+    /// deleted; the revocation the remote disconnect records first still
+    /// refuses its restore, so the client authenticates anew.
     pub(super) fn close_for_restart(&self) -> bool {
         let closed = self.is_closed();
         if !self.take_detaching() {

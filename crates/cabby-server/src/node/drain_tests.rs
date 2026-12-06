@@ -135,9 +135,16 @@ async fn disconnect_calls_skip_the_rate_limited_queue() {
     assert!(Instant::now() < start + WINDOW * 2, "within the budget");
 }
 
-/// A controller whose Disconnect calls take [`SLOW`], counted.
+/// A controller whose Disconnect calls take [`SLOW`]; the sessions it got
+/// them for, in the order the calls started.
 #[derive(Default)]
-struct SlowDisconnect(std::sync::atomic::AtomicUsize);
+struct SlowDisconnect(Mutex<Vec<String>>);
+
+impl SlowDisconnect {
+    fn calls(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
 
 const SLOW: Duration = Duration::from_millis(100);
 
@@ -160,9 +167,9 @@ impl cabby_core::common::Controller for SlowDisconnect {
     fn perform(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str, _: &str) -> Outcome<CommandResult> {
         Outcome { result: None, error: Some(ControllerError::new("not used")) }
     }
-    fn disconnect(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &[String]) -> Result<(), ControllerError> {
+    fn disconnect(&self, sid: &str, _: Option<&SessionEnv>, _: &str, _: &[String]) -> Result<(), ControllerError> {
+        self.0.lock().unwrap().push(sid.to_owned());
         std::thread::sleep(SLOW);
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 }
@@ -190,10 +197,55 @@ async fn sessions_close_on_schedule_whatever_disconnect_takes() {
     let late: Vec<_> = times.iter().filter(|t| t.is_none_or(|t| t > WINDOW + slack)).collect();
     assert!(late.is_empty(), "closed late or not at all: {late:?} of {times:?}");
     assert_eq!((N as u64, 0), restarts(&f));
-    assert!(controller.0.load(std::sync::atomic::Ordering::SeqCst) < N, "calls are left for the shutdown");
+    assert!(controller.calls().len() < N, "calls are left for the shutdown");
 
     f.node.shutdown(&Context::default().with_timeout(Duration::from_secs(10))).expect("the shutdown");
-    assert_eq!(N, controller.0.load(std::sync::atomic::Ordering::SeqCst), "every session got its call");
+    assert_eq!(N, controller.calls().len(), "every session got its call");
+}
+
+/// The shutdown makes the Disconnect calls of the sessions still open
+/// before those of the sessions the drain closed but had no time to detach.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_shutdown_detaches_open_sessions_before_the_drain_s_left() {
+    const N: usize = 8;
+    let mut config = super::Config::new();
+    config.shutdown_disconnect_pool_size = 1;
+    let controller = Arc::new(SlowDisconnect::default());
+    let f = Fixture::with_config_and_controller(config, controller.clone());
+    sessions(&f, N).iter().for_each(|s| s.mark_disconnectable(true));
+
+    f.node.drain(Duration::from_millis(300), &Context::default()).await;
+    let late = f.session("late");
+    late.mark_disconnectable(true);
+    let before = controller.calls().len();
+    f.node.shutdown(&Context::default().with_timeout(Duration::from_secs(10))).expect("the shutdown");
+
+    let calls = controller.calls();
+    assert_eq!(N + 1, calls.len(), "{calls:?}");
+    assert!(calls.len() - before > 1, "the drain left sessions to detach: {calls:?}");
+    assert_eq!("late", calls[before], "the open session first: {calls:?}");
+}
+
+/// Pins D-201: a session another thread closed but did not detach yet is
+/// detached by the shutdown, once: one Disconnect call, no `server_restart`
+/// message, and the closer's own detaching afterwards does nothing.
+#[test]
+fn a_closed_session_not_detached_yet_is_detached_once_by_the_shutdown() {
+    let f = Fixture::new();
+    let written = Arc::new(Written::default());
+    let s = f.session_over("closed", written.clone(), Vec::new());
+    s.mark_disconnectable(true);
+    s.close();
+    assert!(s.is_connected(), "its detaching is still to come");
+
+    f.node.shutdown(&Context::default().with_timeout(Duration::from_secs(10))).expect("the shutdown");
+    assert_eq!(1, f.disconnect_calls());
+    assert!(!s.is_connected());
+    s.disconnect_from_node();
+
+    assert_eq!(1, f.disconnect_calls(), "detached once");
+    assert!(written.0.lock().unwrap().is_empty(), "no message: {:?}", written.0.lock().unwrap());
+    assert_eq!((0, 0), restarts(&f));
 }
 
 /// A session that closed before its time counts nothing more.
