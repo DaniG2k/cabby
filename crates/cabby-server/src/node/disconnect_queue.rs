@@ -84,6 +84,14 @@ pub(super) fn context_done(ctx: &Context) -> bool {
 /// a shutdown longer.
 const NO_DEADLINE_WAIT: Duration = Duration::from_secs(30);
 
+/// `ctx`, with a deadline [`NO_DEADLINE_WAIT`] from now when it has none.
+fn bounded(ctx: &Context) -> std::borrow::Cow<'_, Context> {
+    match ctx.deadline {
+        Some(_) => std::borrow::Cow::Borrowed(ctx),
+        None => std::borrow::Cow::Owned(ctx.with_timeout(NO_DEADLINE_WAIT)),
+    }
+}
+
 /// `m`'s guard, also when a thread panicked holding it.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -116,16 +124,10 @@ impl InFlight {
     /// a short interval (only while calls are in progress).
     pub(super) fn wait(&self, ctx: &Context) -> bool {
         const CONTEXT_CHECK: Duration = Duration::from_millis(20);
-        let bounded;
-        let ctx = if ctx.deadline.is_some() {
-            ctx
-        } else {
-            bounded = ctx.with_timeout(NO_DEADLINE_WAIT);
-            &bounded
-        };
+        let ctx = bounded(ctx);
         let (count, idle) = &*self.0;
         let mut left = lock(count);
-        while *left > 0 && !context_done(ctx) {
+        while *left > 0 && !context_done(&ctx) {
             left = idle.wait_timeout(left, CONTEXT_CHECK).unwrap_or_else(PoisonError::into_inner).0;
         }
         *left == 0
@@ -754,23 +756,21 @@ mod tests {
 
     /// With a context without a deadline, the wait for calls in progress
     /// ends after 30 s: a call that never returns cannot hold a shutdown
-    /// longer.
+    /// longer. A context with a deadline keeps it; one cancelled stays so.
     #[tokio::test(start_paused = true)]
     async fn without_a_deadline_the_wait_for_calls_in_progress_is_bounded() {
-        let in_flight = InFlight::default();
-        let stuck = in_flight.enter();
-        let (done_tx, done) = mpsc::channel();
-        let waiting = in_flight.clone();
-        let wait = tokio::task::spawn_blocking(move || {
-            let _ = done_tx.send(waiting.wait(&Context::default()));
-        });
-        // The wait has computed its deadline (real time: the paused clock stands still).
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(done.try_recv().is_err(), "the wait waits");
+        let now = tokio::time::Instant::now();
+        assert_eq!(Some(now + NO_DEADLINE_WAIT), bounded(&Context::default()).deadline);
+        let soon = Context::default().with_timeout(Duration::from_secs(1));
+        assert_eq!(soon.deadline, bounded(&soon).deadline);
+        let cancelled = Context::default();
+        cancelled.cancel.cancel();
+        assert!(context_done(&bounded(&cancelled)));
 
+        let in_flight = InFlight::default();
+        let _stuck = in_flight.enter();
         tokio::time::advance(NO_DEADLINE_WAIT).await;
-        assert_eq!(Ok(false), done.recv_timeout(Duration::from_secs(5)), "the wait gave up");
-        wait.await.unwrap();
-        drop(stuck);
+        let expired = Context { deadline: Some(now + NO_DEADLINE_WAIT), ..Context::default() };
+        assert!(!in_flight.wait(&expired), "the wait gives up at the deadline");
     }
 }

@@ -46,10 +46,11 @@ Differences from the AnyCable Go server are listed by ID in
   `--shutdown_delay` the listener closes and each open session closes at a uniformly random time
   within the window (WebSocket and SSE clients get `server_restart` with `reconnect: true`,
   Durable Streams responses end), so clients reconnect to the other servers, and those servers
-  authenticate them, spread over the window instead of all at once. Each session's Disconnect
-  call is made when it closes, on at most `--shutdown_pool_size` (16 by default) sessions at a
-  time, rather than through the rate-limited disconnect queue; the calls left get the time left
-  of `--shutdown_timeout`. The default, 0, closes every session at once, as before.
+  authenticate them, spread over the window instead of all at once. Sessions close on
+  schedule, and are detached with their Disconnect calls on at most `--shutdown_pool_size` (16 by
+  default) sessions at a time. From the start of the window every Disconnect call is made at once
+  rather than through the rate-limited disconnect queue; the calls left get the time left of
+  `--shutdown_timeout`. The default, 0, closes every session at once, as before.
   With a window, the delay and the window must leave at least 20 % of `--shutdown_timeout` (and
   at least 5 s); a longer total stops the server at startup, naming the three values (D-201,
   [`docs/configuration.md`](docs/configuration.md#shutdown)).

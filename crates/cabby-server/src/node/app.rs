@@ -15,10 +15,9 @@ use cabby_core::common::{
     CommandResult, ConnectResult, ControllerError, DisconnectMessage, ERROR_TYPE, HISTORY_CONFIRMED_TYPE,
     HISTORY_REJECTED_TYPE, HistoryRequest, Message, MessageData, Outcome, PRESENCE_JOIN_TYPE, PRESENCE_LEAVE_TYPE,
     PRESENCE_SET_BY_APPLICATION, PRESENCE_SET_BY_APPLICATION_STATE, PRESENCE_STREAM_STATE, PRESENCE_TYPE,
-    PresenceEvent, PresenceInfo, PubSubMessage, RemoteCommandMessage, RemoteDisconnectMessage, Reply,
-    SERVER_RESTART_REASON, SessionEnv, Status, StreamMessage, StreamMessageMetadata, StringMap, UNAUTHORIZED_REASON,
-    WELCOME_TYPE, WHISPER_COMMAND, WHISPER_STREAM_STATE, disconnection_message, filtered_identifier,
-    pub_sub_message_from_json, rejection_message,
+    PresenceEvent, PresenceInfo, PubSubMessage, RemoteCommandMessage, RemoteDisconnectMessage, Reply, SessionEnv,
+    Status, StreamMessage, StreamMessageMetadata, StringMap, UNAUTHORIZED_REASON, WELCOME_TYPE, WHISPER_COMMAND,
+    WHISPER_STREAM_STATE, disconnection_message, filtered_identifier, pub_sub_message_from_json, rejection_message,
 };
 use cabby_core::encoders::{EncodedMessage, EncodedMessageJson};
 use cabby_core::logger::{LogValue, LogValuer, Logger, compact_value_bytes, error_value, filtered_map, filtered_url};
@@ -41,11 +40,11 @@ use crate::cli::SubscriberHandler;
 use crate::metrics::{Instrumenter, NoopMetrics};
 use crate::rpc::Context;
 
-/// Sends `s` a `server_restart` disconnect (`reconnect: true`), unless it
-/// is closed already.
+/// Sends `s` a `server_restart` disconnect (`reconnect: true`) and
+/// detaches it from the node, unless it is closed already.
 fn restart(s: &Arc<Session>) {
-    if s.is_connected() {
-        s.disconnect_with_message(&DisconnectMessage::new(SERVER_RESTART_REASON, true), SERVER_RESTART_REASON);
+    if s.close_for_restart() {
+        s.detach_from_node();
     }
 }
 
@@ -591,6 +590,8 @@ pub struct Node {
     /// The drain's disconnects still in progress when it ends; the shutdown
     /// waits for them.
     draining: InFlight,
+    /// Sessions the drain closed but had no time to detach, for the shutdown.
+    drain_left: Mutex<Vec<Arc<Session>>>,
     /// `$pusher` is routed to the Pusher controller: subscriptions to it are
     /// refused for sessions outside the Pusher endpoint.
     pusher_channel_reserved: AtomicBool,
@@ -672,6 +673,7 @@ impl Node {
             lifecycle: Mutex::new(Lifecycle::default()),
             lifecycle_changed: Condvar::new(),
             draining: InFlight::default(),
+            drain_left: Mutex::default(),
             pusher_channel_reserved: AtomicBool::new(false),
             activations: Arc::new(Activations::new()),
             revocations: Revocations::new(),
@@ -833,13 +835,10 @@ impl Node {
         }
         self.lifecycle_changed.notify_all();
 
-        let active = self.hub.size();
+        let active = self.hub.size() + lock(&self.drain_left).len();
         if active > 0 {
             log_info!(self.log, "closing active connections", "num" => active);
             self.disconnect_all(ctx);
-        }
-        if !self.draining.wait(ctx) {
-            log_warn!(self.log, "terminated while finishing the drain's disconnects");
         }
         self.hub.shutdown();
 
@@ -847,6 +846,10 @@ impl Node {
             && let Err(e) = d.shutdown(ctx)
         {
             log_warn!(self.log, "failed to shutdown disconnector gracefully", "error" => e.0);
+        }
+        // After the queue, which holds the oldest sessions.
+        if !self.draining.wait(ctx) {
+            log_warn!(self.log, "terminated while finishing the drain's disconnects");
         }
 
         if let Err(e) = self.controller().shutdown() {
@@ -858,22 +861,33 @@ impl Node {
 
     /// Sends every connected session a `server_restart` disconnect, in parallel
     /// on a pool of `shutdown_disconnect_pool_size` workers, until all are done or
-    /// `ctx` ends (upstream unexported `disconnectAll`).
+    /// `ctx` ends, and at most 30 s when it has no deadline (upstream
+    /// unexported `disconnectAll`).
     fn disconnect_all(&self, ctx: &Context) {
         let closing = InFlight::default();
         // Counted before any is scheduled, so the wait below covers them all.
-        let sessions: Vec<_> = self.hub.sessions().into_iter().map(|s| (s, closing.enter())).collect();
+        // The drain's sessions left are closed already: they are detached.
+        let left = std::mem::take(&mut *lock(&self.drain_left));
+        let sessions: Vec<_> = (left.into_iter().map(|s| (s, true)))
+            .chain(self.hub.sessions().into_iter().map(|s| (s, false)))
+            .map(|(s, closed)| (s, closed, closing.enter()))
+            .collect();
         let pool = GoPool::new("disconnect", self.config.shutdown_disconnect_pool_size.max(1) as usize);
 
         // Scheduled from a separate thread so a saturated pool never blocks the wait.
         {
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                for (s, entered) in sessions {
+                for (s, closed, entered) in sessions {
                     let ctx = ctx.clone();
                     pool.schedule(Box::new(move || {
                         let _entered = entered;
-                        if !context_done(&ctx) {
+                        if context_done(&ctx) {
+                            return;
+                        }
+                        if closed {
+                            s.detach_from_node();
+                        } else {
                             restart(&s);
                         }
                     }));
@@ -888,15 +902,18 @@ impl Node {
         }
     }
 
-    /// Sends every connected session a `server_restart` disconnect, each at
-    /// a uniformly random time within `window` from now (so in random order),
-    /// on at most `shutdown_disconnect_pool_size` threads at a time, and
-    /// returns when the window ends or `ctx` does. From the start of the drain,
-    /// Disconnect calls are made at once, as during the shutdown, rather than
+    /// Closes every connected session with a `server_restart` disconnect,
+    /// each at a uniformly random time within `window` from now (so in random
+    /// order), and detaches the closed sessions from the node on at most
+    /// `shutdown_disconnect_pool_size` threads at a time; returns when the
+    /// window ends or `ctx` does. A session closes on schedule whatever the
+    /// detaching takes (its Disconnect call, which may wait on the network),
+    /// as a slow client does. From the start of the drain, every Disconnect
+    /// call on the node is made at once, as during the shutdown, rather than
     /// through the rate-limited queue: the window spreads them. Sessions that
-    /// connect meanwhile, those the pool could not take in time and those
-    /// left when `ctx` ends are for [`Node::shutdown`], which also waits for
-    /// the drain's disconnects still in progress.
+    /// connect meanwhile, those not detached in time and those left when `ctx`
+    /// ends are for [`Node::shutdown`], which also waits for the drain's
+    /// detaching still in progress.
     pub async fn drain(&self, window: Duration, ctx: &Context) {
         let start = tokio::time::Instant::now();
         let end = start + window;
@@ -910,24 +927,49 @@ impl Node {
         log_info!(self.log, "draining active connections",
             "num" => schedule.len(), "window" => cabby_core::utils::go_duration(window));
 
+        let (closed, mut to_detach) = tokio::sync::mpsc::unbounded_channel::<Arc<Session>>();
+        let close = async move {
+            for (at, s) in schedule {
+                if ctx.until_done(tokio::time::sleep_until(start + at)).await.is_none() {
+                    return;
+                }
+                if let Some(s) = s.upgrade().filter(|s| s.close_for_restart()) {
+                    let _ = closed.send(s);
+                }
+            }
+        };
         let workers = u32::try_from(self.config.shutdown_disconnect_pool_size).unwrap_or(0).max(1);
         let pool = Arc::new(tokio::sync::Semaphore::new(workers as usize));
-        for (at, s) in schedule {
-            if ctx.until_done(tokio::time::sleep_until(start + at)).await.is_none() {
-                break;
+        let detach = async {
+            while let Some(s) = to_detach.recv().await {
+                let worker = ctx.until_done(tokio::time::timeout_at(end, pool.clone().acquire_owned())).await;
+                let Some(Ok(Ok(worker))) = worker else {
+                    lock(&self.drain_left).push(s);
+                    return;
+                };
+                let call = self.draining.enter();
+                drop(tokio::task::spawn_blocking(move || {
+                    let _done = (worker, call);
+                    s.detach_from_node();
+                }));
             }
-            let Some(s) = s.upgrade().filter(|s| s.is_connected()) else { continue };
-            let worker = ctx.until_done(tokio::time::timeout_at(end, pool.clone().acquire_owned())).await;
-            let Some(Ok(Ok(worker))) = worker else { break };
-            let call = self.draining.enter();
-            drop(tokio::task::spawn_blocking(move || {
-                let _done = (worker, call);
-                restart(&s);
-            }));
-        }
+        };
+        tokio::join!(close, detach);
+        let left = {
+            let mut left = lock(&self.drain_left);
+            while let Ok(s) = to_detach.try_recv() {
+                left.push(s);
+            }
+            left.len()
+        };
+
         let finished = ctx.until_done(tokio::time::timeout_at(end, pool.acquire_many(workers))).await;
-        if !matches!(finished, Some(Ok(_))) {
-            log_warn!(self.log, "drain window over with sessions left", "num" => self.hub.size());
+        // The permits taken are back once `finished` is a bool.
+        let finished = matches!(finished, Some(Ok(Ok(_))));
+        let detaching = workers as usize - pool.available_permits();
+        if !finished || left > 0 {
+            log_warn!(self.log, "drain window over with closed sessions left to detach",
+                "num" => left, "detaching" => detaching);
         }
     }
 

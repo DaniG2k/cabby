@@ -2021,6 +2021,23 @@ impl Session {
         self.disconnect_from_node();
     }
 
+    /// Closes a connected session with the `server_restart` disconnect
+    /// message (`reconnect: true`) and its close frame, and takes its
+    /// detaching from the node: no other thread (its writer or reader, on
+    /// the close) detaches it, and the caller must, with
+    /// [`Session::detach_from_node`]. Whether it did; `false` for a session
+    /// closed already or not connected, which is left as it is.
+    pub(super) fn close_for_restart(&self) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let was_connected = self.take_detaching();
+        if was_connected {
+            self.close_with_message(&DisconnectMessage::new(SERVER_RESTART_REASON, true), SERVER_RESTART_REASON);
+        }
+        was_connected
+    }
+
     /// The session's part of [`Session::disconnect_with_message`]: closes,
     /// then queues `msg` and the close frame for `code`.
     fn close_with_message(&self, msg: &dyn EncodedMessageJson, code: &str) {
@@ -2100,11 +2117,7 @@ impl Session {
     /// a broker that does not answer would hold back other sessions' timers
     /// and writes.
     pub(super) fn disconnect_from_node(self: &Arc<Self>) {
-        let was_connected = {
-            let _reg = self.registration();
-            self.connected.swap(false, Ordering::AcqRel)
-        };
-        if !was_connected {
+        if !self.take_detaching() {
             return;
         }
         if super::tasks::on_task_pool() {
@@ -2115,7 +2128,14 @@ impl Session {
         }
     }
 
-    fn detach_from_node(self: &Arc<Self>) {
+    /// Marks the session no longer connected; whether it was, in which case
+    /// the caller detaches it (once, whoever gets there first).
+    fn take_detaching(&self) -> bool {
+        let _reg = self.registration();
+        self.connected.swap(false, Ordering::AcqRel)
+    }
+
+    pub(super) fn detach_from_node(self: &Arc<Self>) {
         if let Some(executor) = self.executor() {
             let _ = executor.disconnect(self);
         }

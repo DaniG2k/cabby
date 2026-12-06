@@ -12,6 +12,8 @@ use super::{
     Connection, ConnectionError, DisconnectQueue, DisconnectQueueConfig, Disconnector, METRICS_DISCONNECT_DISCARDED,
     Session,
 };
+use cabby_core::common::{CommandResult, ConnectResult, ControllerError, Outcome, SessionEnv};
+
 use crate::node::DisconnectReason;
 use crate::rpc::Context;
 
@@ -131,6 +133,67 @@ async fn disconnect_calls_skip_the_rate_limited_queue() {
     assert_eq!(0, f.counter(METRICS_DISCONNECT_DISCARDED));
     assert_eq!(0, queue.size());
     assert!(Instant::now() < start + WINDOW * 2, "within the budget");
+}
+
+/// A controller whose Disconnect calls take [`SLOW`], counted.
+#[derive(Default)]
+struct SlowDisconnect(std::sync::atomic::AtomicUsize);
+
+const SLOW: Duration = Duration::from_millis(100);
+
+impl cabby_core::common::Controller for SlowDisconnect {
+    fn start(&self) -> Result<(), ControllerError> {
+        Ok(())
+    }
+    fn shutdown(&self) -> Result<(), ControllerError> {
+        Ok(())
+    }
+    fn authenticate(&self, _: &str, _: Option<&SessionEnv>) -> Outcome<ConnectResult> {
+        Outcome { result: None, error: Some(ControllerError::new("not used")) }
+    }
+    fn subscribe(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str) -> Outcome<CommandResult> {
+        Outcome { result: None, error: Some(ControllerError::new("not used")) }
+    }
+    fn unsubscribe(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str) -> Outcome<CommandResult> {
+        Outcome { result: None, error: Some(ControllerError::new("not used")) }
+    }
+    fn perform(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str, _: &str) -> Outcome<CommandResult> {
+        Outcome { result: None, error: Some(ControllerError::new("not used")) }
+    }
+    fn disconnect(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &[String]) -> Result<(), ControllerError> {
+        std::thread::sleep(SLOW);
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Pins D-201: sessions close on schedule however long their Disconnect calls
+/// take: with 2 detaching threads and calls of 100 ms (20 calls a second),
+/// all 40 sessions close within a window of 1 s (real time), and the
+/// shutdown then makes the calls the window left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_close_on_schedule_whatever_disconnect_takes() {
+    const N: usize = 40;
+    const WINDOW: Duration = Duration::from_secs(1);
+    let mut config = super::Config::new();
+    config.shutdown_disconnect_pool_size = 2;
+    let controller = Arc::new(SlowDisconnect::default());
+    let f = Fixture::with_config_and_controller(config, controller.clone());
+    let sessions = sessions(&f, N);
+    sessions.iter().for_each(|s| s.mark_disconnectable(true));
+    let start = Instant::now();
+
+    let times = close_times(&sessions, start, f.node.drain(WINDOW, &Context::default())).await;
+
+    let slack = Duration::from_millis(500);
+    assert!(start.elapsed() < WINDOW + slack, "the drain took {:?}", start.elapsed());
+    let late: Vec<_> = times.iter().filter(|t| t.is_none_or(|t| t > WINDOW + slack)).collect();
+    assert!(late.is_empty(), "closed late or not at all: {late:?} of {times:?}");
+    assert_eq!((N as u64, 0), restarts(&f));
+    assert!(controller.0.load(std::sync::atomic::Ordering::SeqCst) < N, "calls are left for the shutdown");
+
+    f.node.shutdown(&Context::default().with_timeout(Duration::from_secs(10))).expect("the shutdown");
+    assert_eq!(N, controller.0.load(std::sync::atomic::Ordering::SeqCst), "every session got its call");
 }
 
 /// A session that closed before its time counts nothing more.

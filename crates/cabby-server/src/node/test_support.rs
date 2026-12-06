@@ -265,6 +265,11 @@ impl Fixture {
         Self::build_with(Config::new(), false, controller)
     }
 
+    /// [`Fixture::new`] with `config` and `controller`.
+    pub fn with_config_and_controller(config: Config, controller: Arc<dyn Controller>) -> Self {
+        Self::build_with(config, false, controller)
+    }
+
     fn build(config: Config, history: bool) -> Self {
         let streams = Arc::new(StreamController::default());
         Self { streams: Some(streams.clone()), ..Self::build_with(config, history, streams) }
