@@ -29,12 +29,13 @@
 #      volume at /var/lib/cabby), then builds the multi-arch image (linux/amd64,
 #      linux/arm64) with the desktop-linux builder.
 # --publish first refuses unless the CHANGELOG section is dated, the tree is clean,
-# HEAD is origin/main, gh may push to DaniG2k/cabby-releases, and neither the
-# release v<version> nor the image ghcr.io/danig2k/cabby:<version> exists yet. Then
-# it runs the dry run, creates the draft release with the archives and SHA256SUMS,
-# and pushes the image as :<version> only.
-# --promote refuses unless the draft exists, then publishes it and points :latest at
-# the :<version> image (a pre-release keeps :latest where it is).
+# HEAD is origin/main, gh may push to cabbyhq/cabby-releases, and neither the
+# release v<version> nor the image <image>:<version> exists yet. Then it runs the
+# dry run, creates the draft release with the archives and SHA256SUMS, and pushes
+# the image as :<version> only, to each name in IMAGES.
+# --promote refuses unless the draft and every :<version> image exist, then publishes
+# the draft and points each :latest at its :<version> image (a pre-release keeps
+# :latest where it is).
 #
 # Output: target/release-dist/<version>/. Tools: zig and cargo-zigbuild, cargo-about
 # and cargo-deny through mise (pinned below), Docker with buildx, gh for publishing.
@@ -46,9 +47,11 @@ ZIG="zig@0.15.2"
 ZIGBUILD="cargo:cargo-zigbuild@0.24.1"
 CARGO_ABOUT="cargo:cargo-about[features=cli]@0.9.3"
 BUILDER="desktop-linux"
-IMAGE="ghcr.io/danig2k/cabby"
-RELEASES_REPO="DaniG2k/cabby-releases"
-SOURCE_REPO="DaniG2k/cabby"
+# Every release image is pushed to each name; the first is the one the docs name.
+# ghcr.io/danig2k/cabby keeps existing deployments updated during 0.7.x.
+IMAGES=(ghcr.io/cabbyhq/cabby ghcr.io/danig2k/cabby)
+RELEASES_REPO="cabbyhq/cabby-releases"
+SOURCE_REPO="cabbyhq/cabby"
 LINUX_TARGETS=(x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu)
 MAC_TARGET="aarch64-apple-darwin"
 GLIBC_MAX="2.28"
@@ -72,7 +75,7 @@ fail() { echo "release: $*" >&2; exit 1; }
 version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)"
 [ -n "$version" ] || fail "no [workspace.package] version in Cargo.toml"
 release_exists() { gh release view "v$version" --repo "$RELEASES_REPO" >/dev/null 2>&1; }
-image_exists() { docker buildx imagetools inspect "$IMAGE:$version" >/dev/null 2>&1; }
+image_exists() { docker buildx imagetools inspect "$1:$version" >/dev/null 2>&1; }
 
 if [ "$mode" = promote ]; then
   step "promote $version"
@@ -80,15 +83,17 @@ if [ "$mode" = promote ]; then
   release_exists || fail "there is no release v$version in $RELEASES_REPO: run --publish first"
   [ "$(gh release view "v$version" --repo "$RELEASES_REPO" --json isDraft --jq .isDraft)" = true ] ||
     fail "v$version in $RELEASES_REPO is already published"
-  image_exists || fail "$IMAGE:$version doesn't exist: run --publish first"
+  for img in "${IMAGES[@]}"; do image_exists "$img" || fail "$img:$version doesn't exist: run --publish first"; done
   prerelease="$(compat/scripts/release-meta.sh check "v$version" | sed -n 's/^prerelease=//p')"
   gh release edit "v$version" --repo "$RELEASES_REPO" --draft=false
   echo "published https://github.com/$RELEASES_REPO/releases/tag/v$version"
   if [ "$prerelease" = true ]; then
-    echo "a pre-release: $IMAGE:latest stays where it is"
+    echo "a pre-release: :latest stays where it is"
   else
-    docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$version"
-    echo "$IMAGE:latest now points at $IMAGE:$version"
+    for img in "${IMAGES[@]}"; do
+      docker buildx imagetools create -t "$img:latest" "$img:$version"
+      echo "$img:latest now points at $img:$version"
+    done
   fi
   exit 0
 fi
@@ -117,7 +122,7 @@ if [ "$mode" = publish ]; then
   [ "$(gh api "repos/$RELEASES_REPO" --jq .permissions.push 2>/dev/null)" = true ] ||
     fail "gh may not push to $RELEASES_REPO"
   ! release_exists || fail "the release v$version already exists in $RELEASES_REPO"
-  ! image_exists || fail "the image $IMAGE:$version already exists"
+  for img in "${IMAGES[@]}"; do ! image_exists "$img" || fail "the image $img:$version already exists"; done
   echo "publishing $version from $commit"
 elif [ "$dated" != true ]; then
   echo "note: the CHANGELOG section is not dated yet (fine for a dry run, required for --publish)"
@@ -189,7 +194,7 @@ sed "s/@VERSION@/$version/g" dist/README.md >"$out/README.md"
   echo
   echo "Download the archive for your platform and \`SHA256SUMS\`, then check it with"
   echo "\`shasum -a 256 -c SHA256SUMS --ignore-missing\` (or \`sha256sum -c --ignore-missing\`)."
-  echo "Docker: \`docker pull $IMAGE:$version\`. Guides: https://docs.cabbyhq.com/install"
+  echo "Docker: \`docker pull ${IMAGES[0]}:$version\`. Guides: https://docs.cabbyhq.com/install"
   echo
   echo "Built from $SOURCE_REPO commit [\`${commit:0:12}\`](https://github.com/$SOURCE_REPO/commit/$commit)."
 } >"$out/notes.md"
@@ -284,8 +289,8 @@ echo "$files"
 grep -qx '700 65532:65532 /data' <<<"$files" || fail "the volume is not nonroot's with mode 0700"
 echo "image: SQLite broker on a named volume; healthy; database and lock file created"
 
-multiarch=(docker buildx build --builder "$BUILDER" --platform linux/amd64,linux/arm64 --build-arg "VERSION=$version"
-  -t "$IMAGE:$version")
+multiarch=(docker buildx build --builder "$BUILDER" --platform linux/amd64,linux/arm64 --build-arg "VERSION=$version")
+for img in "${IMAGES[@]}"; do multiarch+=(-t "$img:$version"); done
 if [ "$mode" = dry-run ]; then
   # Build both platforms, keep nothing: no local image carries a release tag.
   "${multiarch[@]}" --output type=cacheonly "$ctx"
@@ -293,7 +298,7 @@ if [ "$mode" = dry-run ]; then
   ls -l "$out"
   echo
   echo "Not published. With --publish this would create a draft release v$version in $RELEASES_REPO"
-  echo "from commit $commit with the files below, and push $IMAGE:$version:"
+  echo "from commit $commit with the files below, and push :$version to ${IMAGES[*]}:"
   (cd "$out" && ls cabby-*.tar.gz SHA256SUMS)
   exit 0
 fi
@@ -304,5 +309,5 @@ flags=(--draft --title "Cabby $version" --notes-file "$out/notes.md")
 gh release create "v$version" --repo "$RELEASES_REPO" "${flags[@]}" "$out"/cabby-*.tar.gz "$out/SHA256SUMS"
 "${multiarch[@]}" --push "$ctx"
 echo
-echo "Created the draft v$version and pushed $IMAGE:$version. Review the draft, then run:"
+echo "Created the draft v$version and pushed :$version to ${IMAGES[*]}. Review the draft, then run:"
 echo "  compat/scripts/release.sh --promote"

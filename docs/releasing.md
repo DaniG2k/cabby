@@ -2,12 +2,14 @@
 
 A release is built on a Mac with `compat/scripts/release.sh` and published to two places:
 
-- **[`DaniG2k/cabby-releases`](https://github.com/DaniG2k/cabby-releases)**, which holds only
+- **[`cabbyhq/cabby-releases`](https://github.com/cabbyhq/cabby-releases)**, which holds only
   release artifacts: one archive per platform and `SHA256SUMS`, with the `CHANGELOG.md` section
   as the release notes. Its README has the install instructions; update it by hand when they
   change.
-- **`ghcr.io/danig2k/cabby`**, the multi-arch container image (`linux/amd64`, `linux/arm64`),
-  tagged `<version>` and, for a final release, `latest`.
+- **`ghcr.io/cabbyhq/cabby`**, the multi-arch container image (`linux/amd64`, `linux/arm64`),
+  tagged `<version>` and, for a final release, `latest`. The same image is also published as
+  `ghcr.io/danig2k/cabby`, its earlier name, so existing deployments keep getting updates during
+  0.7.x. Both names are listed in `IMAGES` in the script.
 
 Every release builds the same artifacts:
 
@@ -34,8 +36,9 @@ mruby (D-062), and no artifact contains `nats-server`.
   cargo-deny 0.20.2. Rust and `protoc` come from `mise.toml`.
 - Docker Desktop with the `desktop-linux` buildx builder and the containerd image store (for
   multi-platform images). The checks run in containers, so Docker must be running.
-- For publishing only: `gh` logged in with write access to `DaniG2k/cabby-releases`, and
-  `docker login ghcr.io` with a token that can write packages.
+- For publishing only: `gh` logged in with write access to `cabbyhq/cabby-releases`, and
+  `docker login ghcr.io` with a token that has `write:packages` for the `cabbyhq` organization
+  and for `ghcr.io/danig2k/cabby`.
 
 ## Cutting a release
 
@@ -84,20 +87,21 @@ mruby (D-062), and no artifact contains `nats-server`.
 
    Before it builds anything, it refuses to continue unless the changelog section is dated, the
    working tree is clean, `HEAD` is `origin/main` (after a `git fetch`), `gh` may push to
-   `DaniG2k/cabby-releases`, and neither the release `v<version>` nor the image
-   `ghcr.io/danig2k/cabby:<version>` exists yet. Then it runs the whole dry run, creates a
-   **draft** release `v<version>` with the archives and `SHA256SUMS`, and pushes the image as
-   `:<version>` only. `:latest` doesn't move yet.
+   `cabbyhq/cabby-releases`, and neither the release `v<version>` nor the `:<version>` image
+   under either name exists yet. Then it runs the whole dry run, creates a **draft** release
+   `v<version>` with the archives and `SHA256SUMS`, and pushes the image as `:<version>` only,
+   under both names. `:latest` doesn't move yet.
 
-5. **Review the draft** at https://github.com/DaniG2k/cabby-releases/releases (and try the
+5. **Review the draft** at https://github.com/cabbyhq/cabby-releases/releases (and try the
    `:<version>` image if you like), then **promote** it:
 
    ```sh
    compat/scripts/release.sh --promote
    ```
 
-   It refuses unless the draft and the `:<version>` image exist, publishes the release, and
-   points `:latest` at the same image digest (`docker buildx imagetools create`).
+   It refuses unless the draft and the `:<version>` image under both names exist, publishes the
+   release, and points each name's `:latest` at its `:<version>` digest
+   (`docker buildx imagetools create`).
 
 6. **Tag the source** at the commit you released:
 
@@ -135,8 +139,9 @@ marked as a pre-release, and `--promote` leaves `latest` where it is.
 
 - A failed dry run publishes nothing: fix the cause and run it again.
 - `--publish` creates the draft before it pushes the image. If the push fails, delete the draft
-  (`gh release delete "v$version" --repo DaniG2k/cabby-releases --yes`) and run `--publish`
-  again once the cause is fixed. If the push succeeded but something after it failed, the
-  existing `:<version>` image makes `--publish` refuse: promote the draft, or delete both the draft
-  and the image tag before trying again.
+  (`gh release delete "v$version" --repo cabbyhq/cabby-releases --yes`) and run `--publish`
+  again once the cause is fixed (a push that failed partway may have left `:<version>` under
+  one name: delete that tag too). If the push succeeded but something after it failed, the
+  existing `:<version>` images make `--publish` refuse: promote the draft, or delete the draft
+  and both image tags before trying again.
 - A published release is never changed. Fix forward with a new version.

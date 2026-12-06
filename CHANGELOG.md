@@ -86,7 +86,8 @@ Differences from the AnyCable Go server are listed by ID in
 - At shutdown, the Disconnect calls already in progress on the disconnect queue's workers are
   waited for (within `--shutdown_timeout`), as the queued ones were; before, the server could stop
   while one was in progress (D-201).
-
+- The project now lives at [github.com/cabbyhq](https://github.com/cabbyhq), and the image is now
+  `ghcr.io/cabbyhq/cabby`; `ghcr.io/danig2k/cabby` is still published for 0.7.x.
 - `rejected_clients_total` now counts the connections refused before a session started (a
   WebSocket handshake from an origin that is not allowed), and its description reads `The total
   number of client connections refused before a session started`. Before, it stayed at 0 (D-199).
