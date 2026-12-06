@@ -342,7 +342,7 @@ fn read_fills(s: &mut EventStream) -> (usize, bool) {
 }
 
 /// regression-for: sse/connection_test.go#TestConnection_Write
-/// note: Deviation D-141 (with D-031 and D-202): an SSE client that reads nothing while the server's writes to it wait is disconnected once it holds more refused events than --max_pending_size, as here (a live stream has no stall limit unless --stream_stall_timeout is set): the session closes (sse_clients_num 0), what is left of its response has one write timeout (5 s) from then, the client takes nothing of it, a write timeout is counted (timeout_server_msg_total 1), and the connection is closed, so the client gets what was already sent and then the end of the response, without the rest.
+/// note: Deviation D-141 (with D-031 and D-202): an SSE client that reads nothing while the server's writes to it wait is disconnected once it holds more refused events than --ws_max_pending_size, as here (a live stream has no stall limit unless --stream_stall_timeout is set): the session closes (sse_clients_num 0), what is left of its response has one write timeout (5 s) from then, the client takes nothing of it, a write timeout is counted (timeout_server_msg_total 1), and the connection is closed, so the client gets what was already sent and then the end of the response, without the rest.
 #[test]
 fn deviation_d141_a_stalled_client_is_disconnected_and_counted() {
     let sut = start(&["--noauth", "--public_streams", "--metrics_http=/metrics"]);

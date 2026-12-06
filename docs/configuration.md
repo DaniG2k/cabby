@@ -701,27 +701,36 @@ a rate over 1000000000 a second, or a burst without its rate.
 ### Clients that read slowly or stop reading (SSE, Durable Streams)
 
 Each SSE or Durable Streams response queues up to 1 MiB for its client, and its session keeps up
-to `--max_pending_size` (1 MiB) more. By default a live stream (an SSE read, a Durable Streams SSE
-read or long poll) has no time limit for a client that takes no bytes (deviation D-202):
+to `--ws_max_pending_size` (1 MiB) more. By default a live stream (an SSE read, a Durable Streams
+SSE read or long poll) has no time limit for a client that takes no bytes (deviation D-202):
 
-- **A client that reads steadily is never cut**, however slowly it reads.
+- **A client that keeps reading has no time limit.** One that reads more slowly than its stream
+  sends still falls behind, and is cut at the pending limit: a client reading 8 KiB/s of a stream
+  carrying 64 KiB/s, after about 40 s.
 - **A client that stops reading is disconnected as too slow** once what waits for it passes the
-  session's 1 MiB. Its stream's socket has a 64 KiB send buffer, so that takes about 35 minutes
-  for a stream carrying 1 KiB/s of events, about 39 s for 64 KiB/s.
+  session's 1 MiB. Once the stream is live (its history sent), its socket has a send buffer of at
+  most 64 KiB, so that takes about 35 minutes for a stream carrying 1 KiB/s of events, about 39 s
+  for 64 KiB/s. The next request on the connection (a catch-up read after a long poll) gets the
+  socket's size back; on Linux, where setting a send buffer ends its automatic sizing, it keeps
+  the size it had when capped (at most twice `net.core.wmem_max`).
+- **With `--ws_max_pending_size=0`** (no pending limit) and no `--stream_stall_timeout`, a live
+  stream is closed like a finished response, after 15 s with no bytes taken while data waits, so
+  what waits for a client that stops reading stays bounded. The server warns of this at start-up.
 
 A finished response (a catch-up read, the end of a long poll) is closed when the connection takes
-no bytes of it for 15 s (three write timeouts) while data waits. Once the session closes (a
-disconnect, `sse_ttl`, shutdown, more refused events than `--max_pending_size`), what is left of
-any response has 5 s from then. The session counts `timeout_server_msg_total`,
+no bytes of it for 15 s (three write timeouts) while data waits. Once an SSE stream's session
+closes (a disconnect, `sse_ttl`, more refused events than `--ws_max_pending_size`), what is left
+of its response has 5 s from then; at shutdown, so does what is left of every stream response,
+long polls and catch-up reads included. The session counts `timeout_server_msg_total`,
 `failed_server_msg_total` and a `too_slow` disconnect, and the connection is closed.
 
 `--stream_stall_timeout=<seconds>` (`CABBY_STREAM_STALL_TIMEOUT`, `stream_stall_timeout` under
 `[server]`) closes a live stream that takes no bytes for that long while data waits, as a slow
-client. `0`, the default, is no limit. A value below 5 is warned about at start-up. A client's
-system opens its receive window again only after the application has read a step of its buffer
-(up to about 240 KB on Linux and about 500 KiB on macOS with the default buffers), so a limit
-also cuts steady readers slower than about one step per limit. Measured with 300 s readers, and a
-client that stops reading with a 4 KiB receive buffer (Linux):
+client. `0`, the default, is no limit. A negative value (no limit) and a value below 5 are warned
+about at start-up. A client's system opens its receive window again only after the application has
+read a step of its buffer (up to about 240 KB on Linux and about 500 KiB on macOS with the default
+buffers), so a limit also cuts steady readers slower than about one step per limit. Measured with
+300 s readers, and a client that stops reading with a 4 KiB receive buffer (Linux):
 
 | `--stream_stall_timeout` | Slowest steady reader kept, Linux | macOS | Stopped reader, 1 KiB/s of events | 64 KiB/s of events |
 |---|---:|---:|---:|---:|

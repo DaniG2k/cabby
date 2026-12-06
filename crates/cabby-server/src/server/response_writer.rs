@@ -54,16 +54,19 @@
 //!
 //! A long-lived live stream (SSE, a long poll;
 //! [`ResponseWriter::live_stream`]) has no stall limit unless the server sets
-//! `stream_stall_timeout`: a client that reads slowly is never cut. Its
-//! socket's send buffer is capped, so a client that stops reading holds a
-//! bounded number of bytes (what the socket and its receive buffer take);
-//! the rest waits in this queue and then in its session, which disconnects
-//! it as too slow at its pending limit.
+//! `stream_stall_timeout`: no time limit applies to a client that keeps
+//! reading. Once what was written before it went live (its history) has
+//! left this queue, its socket's send buffer is capped until the request
+//! ends, so a client that stops reading holds a bounded number of bytes
+//! (what the socket and its receive buffer take); the rest waits in this
+//! queue and then in its session, which disconnects it as too slow at its
+//! pending limit. A session without a pending limit would keep the rest
+//! without bound, so its stream has the stall limit of a finished response.
 //!
 //! Once the response winds down (its session closes: a disconnect, a slow
-//! client, `sse_ttl`, shutdown), what is left of it has one write timeout
-//! from then, so a graceful shutdown does not wait for a client that stopped
-//! reading.
+//! client, `sse_ttl`; or the server shuts down, which winds down every
+//! stream response), what is left of it has one write timeout from then, so
+//! a graceful shutdown does not wait for a client that stopped reading.
 //!
 //! The response then fails: its queue is dropped, writes fail with `i/o
 //! timeout` ([`ResponseWriter::timed_out`]; the session disconnects and counts
@@ -126,11 +129,13 @@ pub trait ResponseWriter: Send {
     fn timed_out(&self) -> bool {
         false
     }
-    /// The response is a long-lived live stream (SSE, a long poll): it has no
-    /// stall limit unless the server sets one, and its socket's send buffer
-    /// is capped (see the module documentation). Called before the first
-    /// body bytes.
-    fn live_stream(&mut self) {}
+    /// The response is a long-lived live stream (SSE, a long poll), whose
+    /// session has a pending limit or not (`pending_limit`): it has no stall
+    /// limit unless the server sets one or the session has no pending limit,
+    /// and its socket's send buffer is capped once what was written before
+    /// (history) has left the queue (see the module documentation). Called
+    /// once the history is written.
+    fn live_stream(&mut self, _pending_limit: bool) {}
 }
 
 /// Called when a refused [`ResponseWriter::try_write`] may succeed.
@@ -204,8 +209,8 @@ impl<W: ResponseWriter + ?Sized> ResponseWriter for Box<W> {
         (**self).timed_out()
     }
 
-    fn live_stream(&mut self) {
-        (**self).live_stream();
+    fn live_stream(&mut self, pending_limit: bool) {
+        (**self).live_stream(pending_limit);
     }
 }
 
@@ -260,6 +265,9 @@ struct ChannelState {
     stalled_since: Option<Instant>,
     /// The response failed with a write stall.
     failed: bool,
+    /// The bytes written before the response became a live stream that are
+    /// still queued: the socket's send buffer is capped once they are out.
+    cap_after: Option<usize>,
 }
 
 impl ChannelState {
@@ -547,9 +555,13 @@ impl ResponseWriter for ChannelResponseWriter {
         self.shared.state().failed
     }
 
-    fn live_stream(&mut self) {
-        if let Some(stall) = &self.shared.stall {
-            stall.live_stream();
+    fn live_stream(&mut self, pending_limit: bool) {
+        let Some(stall) = &self.shared.stall else { return };
+        stall.live_stream(pending_limit);
+        let mut s = self.shared.state();
+        match s.buffered {
+            0 => stall.cap_send_buffer(),
+            queued => s.cap_after = Some(queued),
         }
     }
 
@@ -659,6 +671,15 @@ impl hyper::body::Body for ChannelBody {
         let mut s = shared.state();
         if let Some(chunk) = s.chunks.pop_front() {
             s.buffered -= chunk.len();
+            if let Some(left) = s.cap_after {
+                // Chunks are queued whole: the history ends at a chunk's end.
+                s.cap_after = left.checked_sub(chunk.len()).filter(|&left| left > 0);
+                if s.cap_after.is_none()
+                    && let Some(stall) = &shared.stall
+                {
+                    stall.cap_send_buffer();
+                }
+            }
             let mut handler = None;
             if s.buffered < shared.max_buffered {
                 s.stalled_since = None;
@@ -980,7 +1001,7 @@ mod tests {
             let respond = respond.clone();
             async move {
                 let (mut w, _gone, response) = channel_response_for(&req, STALL_TEST_WRITE_TIMEOUT);
-                w.live_stream();
+                w.live_stream(true);
                 std::thread::spawn(move || respond(w));
                 response.await
             }
@@ -1073,10 +1094,12 @@ mod tests {
         let (stalled, late) = rx.recv_timeout(Duration::from_secs(15)).expect("the response ends");
         let stalled = stalled.expect("the response fails within 10 s");
         // Timed from when the last write was queued, a little after the
-        // socket stopped taking bytes.
+        // socket stopped taking bytes; before the stall limit of a finished
+        // response (the exact timing is pinned with a paused clock in
+        // `http_server`).
         assert!(
             STALL_TEST_STREAM_STALL_TIMEOUT - STALL_TEST_WRITE_TIMEOUT / 2 <= stalled
-                && stalled < STALL_TEST_STREAM_STALL_TIMEOUT + STALL_TEST_WRITE_TIMEOUT / 2,
+                && stalled < STALL_TEST_WRITE_TIMEOUT * STALL_WRITE_TIMEOUTS,
             "failed after {stalled:?}"
         );
         assert_eq!(Err((std::io::ErrorKind::TimedOut, "i/o timeout".to_owned())), late);
@@ -1093,13 +1116,71 @@ mod tests {
             write_below_the_bound(&mut w, 768 * 1024, 1024);
             let kept = wait_for_the_stall(&w, STALL_TEST_WRITE_TIMEOUT * (STALL_WRITE_TIMEOUTS + 2));
             w.stop_waits_handle().expect("a channel writer").wind_down();
-            let _ = tx.send((kept, wait_for_the_stall(&w, STALL_TEST_WRITE_TIMEOUT * 3)));
+            let _ = tx.send((kept, wait_for_the_stall(&w, Duration::from_secs(10))));
         });
         let _client = stopped_client(addr);
-        let (kept, wound_down) = rx.recv_timeout(Duration::from_secs(15)).expect("the response ends");
+        let (kept, wound_down) = rx.recv_timeout(Duration::from_secs(25)).expect("the response ends");
         assert_eq!(None, kept, "no stall limit");
         let wound_down = wound_down.expect("the response fails once it winds down");
-        assert!(wound_down < STALL_TEST_WRITE_TIMEOUT + STALL_TEST_WRITE_TIMEOUT / 2, "failed after {wound_down:?}");
+        // One write timeout (pinned with a paused clock in `http_server`),
+        // less than the stall limit of a finished response.
+        assert!(wound_down < STALL_TEST_WRITE_TIMEOUT * STALL_WRITE_TIMEOUTS, "failed after {wound_down:?}");
+    }
+
+    /// Pins D-202: at the server's shutdown a stream response winds down,
+    /// whatever its kind (a long poll, a catch-up read): here a live stream
+    /// with no stall limit, whose client stopped reading, is kept past the
+    /// stall limit of a finished response, then fails within a write timeout
+    /// of the shutdown.
+    #[test]
+    fn deviation_d202_a_stream_response_winds_down_at_shutdown() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (server, addr) = stream_server(None, move |mut w| {
+            write_below_the_bound(&mut w, 768 * 1024, 1024);
+            let _ = tx.send(wait_for_the_stall(&w, Duration::from_secs(20)).map(|_| Instant::now()));
+        });
+        let _client = stopped_client(addr);
+        std::thread::sleep(STALL_TEST_WRITE_TIMEOUT * (STALL_WRITE_TIMEOUTS + 1));
+        let shutdown = Instant::now();
+        server.shutdown();
+        let failed = rx.recv_timeout(Duration::from_secs(25)).expect("the handler waits for the stall");
+        let after = failed.expect("the response fails within 20 s").duration_since(shutdown);
+        assert!(after < STALL_TEST_WRITE_TIMEOUT * STALL_WRITE_TIMEOUTS, "failed {after:?} after the shutdown");
+    }
+
+    /// D-202: bytes written before a response becomes a live stream (its
+    /// history) go out with the socket's own send buffer: the cap applies
+    /// once they have left the queue.
+    #[test]
+    fn a_live_stream_caps_the_send_buffer_once_its_history_is_out() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+        server.setup_handler("/stream", move |req: Request| {
+            let tx = tx.clone();
+            async move {
+                let conn = crate::server::TestConn::of(&req);
+                let (mut w, _gone, response) = channel_response_for(&req, STALL_TEST_WRITE_TIMEOUT);
+                std::thread::spawn(move || {
+                    // Kept before the head (not flushed): the body takes
+                    // none of it yet.
+                    w.write_header(200);
+                    w.write(b"history").unwrap();
+                    w.live_stream(true);
+                    let queued = conn.caps_send_buffer();
+                    w.flush();
+                    let started = Instant::now();
+                    while !conn.caps_send_buffer() && started.elapsed() < Duration::from_secs(10) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let _ = tx.send((queued, conn.caps_send_buffer()));
+                    drop(w);
+                });
+                response.await
+            }
+        });
+        let _client = stream_request(start(&server), "/stream", None);
+        let (queued, out) = rx.recv_timeout(Duration::from_secs(15)).expect("the handler reports");
+        assert_eq!((false, true), (queued, out), "capped while the history is queued, once it is out");
     }
 
     /// D-141 with D-202's definition: a finished response whose client takes
@@ -1129,7 +1210,7 @@ mod tests {
     }
 
     /// Pins D-202: a finished response keeps its stall limit to its end. Its
-    /// client reads in steps, pausing twice the write timeout between them,
+    /// client reads in steps, pausing one and a half write timeouts between them,
     /// so the socket takes nothing for longer than one write timeout while
     /// most of the body waits; the client gets the whole body.
     #[test]
@@ -1144,7 +1225,7 @@ mod tests {
         let mut client = stream_request(addr, "/stream", Some(16 * 1024));
         let (mut received, mut buf) = (Vec::new(), vec![0u8; 16 * 1024]);
         while !received.ends_with(b"0\r\n\r\n") {
-            std::thread::sleep(STALL_TEST_WRITE_TIMEOUT * 2);
+            std::thread::sleep(STALL_TEST_WRITE_TIMEOUT * 3 / 2);
             let step = received.len() + STEP;
             while received.len() < step && !received.ends_with(b"0\r\n\r\n") {
                 match client.read(&mut buf) {

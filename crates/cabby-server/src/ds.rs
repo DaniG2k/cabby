@@ -1688,7 +1688,7 @@ impl Handler {
         }
 
         self.count_history(&s.params, Some(0));
-        lock_writer(w).live_stream();
+        lock_writer(w).live_stream(self.config.max_pending_size > 0);
         poll.release(mark);
         Some(Live::LongPoll(poll.clone()))
     }
@@ -1807,7 +1807,6 @@ impl Handler {
             set_header(h, "cache-control", "private, no-cache, no-store, must-revalidate, max-age=0");
             set_header(h, "x-content-type-options", "nosniff");
             set_header(h, "x-accel-buffering", "no");
-            w.live_stream();
         }
 
         if let Some(m) = &self.metrics {
@@ -1857,6 +1856,8 @@ impl Handler {
         }
 
         conn.established();
+        // After the history and what waited for it.
+        lock_writer(w).live_stream(self.config.max_pending_size > 0);
 
         if !subscribed {
             return None;
@@ -2363,14 +2364,20 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
     /// [`StreamEndpoint`](server::tests::support::StreamEndpoint) of SSE reads.
     fn with_stall_test_endpoint(
         stream_stall_timeout: Option<Duration>,
+        max_pending_size: u64,
         test: impl FnOnce(&server::tests::support::StreamEndpoint),
     ) {
-        let served =
-            Served::with_timeouts(None, |_| {}, server::tests::support::STALL_TEST_WRITE_TIMEOUT, stream_stall_timeout);
+        let served = Served::with_timeouts(
+            None,
+            |conf| conf.max_pending_size = max_pending_size,
+            server::tests::support::STALL_TEST_WRITE_TIMEOUT,
+            stream_stall_timeout,
+        );
         test(&server::tests::support::StreamEndpoint {
             addr: served.addr,
             target: "/ds/s?offset=now&live=sse",
             sessions: &|| served.node.size(),
+            connections: &|| served._server.open_connections(),
             publish: &|data: &str| served.memory.handle_broadcast(&message(&format!(r#"{{"p":"{data}"}}"#))).unwrap(),
             metrics: &served.metrics,
         });
@@ -2379,7 +2386,7 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
     /// Pins D-202 on Durable Streams SSE reads.
     #[test]
     fn deviation_d202_a_stopped_sse_reader_is_disconnected_at_the_pending_limit() {
-        with_stall_test_endpoint(None, |endpoint| {
+        with_stall_test_endpoint(None, crate::ws::DEFAULT_MAX_PENDING_SIZE, |endpoint| {
             endpoint.assert_a_stopped_reader_is_disconnected_at_the_pending_limit()
         });
     }
@@ -2387,15 +2394,30 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
     /// Pins D-202 on Durable Streams SSE reads.
     #[test]
     fn deviation_d202_a_stopped_sse_reader_is_disconnected_at_the_stream_stall_timeout() {
-        with_stall_test_endpoint(Some(server::tests::support::STALL_TEST_STREAM_STALL_TIMEOUT), |endpoint| {
-            endpoint.assert_a_stopped_reader_is_disconnected_at_the_stream_stall_timeout()
+        let timeout = server::tests::support::STALL_TEST_STREAM_STALL_TIMEOUT;
+        with_stall_test_endpoint(Some(timeout), crate::ws::DEFAULT_MAX_PENDING_SIZE, |endpoint| {
+            endpoint.assert_a_stopped_reader_is_disconnected_at(timeout)
+        });
+    }
+
+    /// Pins D-202 on Durable Streams SSE reads: with no pending limit and no
+    /// `stream_stall_timeout`, a stream has the stall limit of a finished
+    /// response.
+    #[test]
+    fn deviation_d202_without_a_pending_limit_a_stopped_sse_reader_is_disconnected_at_the_stall_limit() {
+        with_stall_test_endpoint(None, 0, |endpoint| {
+            endpoint.assert_a_stopped_reader_is_disconnected_at(
+                server::tests::support::STALL_TEST_WRITE_TIMEOUT * server::STALL_WRITE_TIMEOUTS,
+            )
         });
     }
 
     /// Pins D-202 on Durable Streams SSE reads.
     #[test]
     fn deviation_d202_a_slow_sse_reader_is_kept() {
-        with_stall_test_endpoint(None, |endpoint| endpoint.assert_a_slow_reader_is_kept());
+        with_stall_test_endpoint(None, crate::ws::DEFAULT_MAX_PENDING_SIZE, |endpoint| {
+            endpoint.assert_a_slow_reader_is_kept()
+        });
     }
 
     /// The endpoint with streams routed through `routed` only (other channels

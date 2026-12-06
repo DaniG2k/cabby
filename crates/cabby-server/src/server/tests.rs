@@ -308,6 +308,8 @@ pub(crate) mod support {
         pub target: &'a str,
         /// The number of sessions of the node.
         pub sessions: &'a dyn Fn() -> usize,
+        /// The number of HTTP connections the server has open.
+        pub connections: &'a dyn Fn() -> usize,
         /// Publishes a message carrying `data`.
         pub publish: &'a (dyn Fn(&str) + Sync),
         /// The node's metrics.
@@ -321,11 +323,10 @@ pub(crate) mod support {
     /// receive window again, in steps of up to about half its receive buffer.
     pub(crate) const STALL_TEST_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
-    /// The `stream_stall_timeout` of the D-202 tests that set one: two write
-    /// timeouts, so a failure at it is not one at the stall limit of a
-    /// finished response.
-    pub(crate) const STALL_TEST_STREAM_STALL_TIMEOUT: Duration =
-        Duration::from_secs(2 * STALL_TEST_WRITE_TIMEOUT.as_secs());
+    /// The `stream_stall_timeout` of the D-202 tests that set one: one write
+    /// timeout, two below the stall limit of a finished response, so a
+    /// failure at it is told from one at that limit with room to spare.
+    pub(crate) const STALL_TEST_STREAM_STALL_TIMEOUT: Duration = STALL_TEST_WRITE_TIMEOUT;
 
     /// The end of every message of [`StreamEndpoint::publish`] in these tests.
     const MESSAGE_END: &str = "@@";
@@ -354,30 +355,60 @@ pub(crate) mod support {
             }
         }
 
+        /// A client of the stream with a receive buffer of `rcvbuf`, once the
+        /// stream is live: it has read a first message, so what was written
+        /// before (the stream's history) has left the server, and the
+        /// socket's send buffer is capped. The message is published again
+        /// until it comes (one published before the subscription is lost).
+        fn live_client(&self, rcvbuf: usize) -> std::net::TcpStream {
+            use std::io::Read as _;
+            const LIVE: &str = "live";
+            let mut client = stream_request(self.addr, self.target, Some(rcvbuf));
+            self.wait_for_sessions(1, IO_DEADLINE);
+            client.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            let (started, mut read, mut buf) = (std::time::Instant::now(), Vec::new(), [0u8; 4096]);
+            while !read.windows(LIVE.len()).any(|w| w == LIVE.as_bytes()) {
+                assert!(started.elapsed() < IO_DEADLINE, "the stream is not live");
+                (self.publish)(LIVE);
+                match client.read(&mut buf) {
+                    Ok(0) => panic!("the server ended the stream"),
+                    Ok(n) => read.extend_from_slice(&buf[..n]),
+                    Err(e) => assert!(
+                        matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+                        "{e}"
+                    ),
+                }
+            }
+            client.set_read_timeout(Some(IO_DEADLINE)).unwrap();
+            client
+        }
+
         /// Publishes 800 KiB to a client that reads nothing, below the
         /// response queue's bound (nothing is refused) and more than the
         /// client's receive buffer and the socket's send buffer hold; returns
         /// the client and when publishing ended.
         fn publish_to_a_stopped_reader(&self) -> (std::net::TcpStream, std::time::Instant) {
-            let client = stream_request(self.addr, self.target, Some(4096));
-            self.wait_for_sessions(1, IO_DEADLINE);
+            let client = self.live_client(4096);
             Self::publish_8_kib(self.publish, 100, Duration::ZERO);
             (client, std::time::Instant::now())
         }
 
-        /// Pins D-202 with a server's `stream_stall_timeout` of
-        /// [`STALL_TEST_STREAM_STALL_TIMEOUT`]: a client that stops reading is
+        /// Pins D-202 for a stream with the stall limit `limit` (a server's
+        /// `stream_stall_timeout`, or the limit of a finished response when
+        /// the session has no pending limit): a client that stops reading is
         /// disconnected once data has waited in the server that long with the
         /// connection taking nothing, and its session counts a write timeout
-        /// and one `too_slow` disconnect.
-        pub(crate) fn assert_a_stopped_reader_is_disconnected_at_the_stream_stall_timeout(&self) {
+        /// and one `too_slow` disconnect. (The limit's exact timing is pinned
+        /// with a paused clock in `http_server`.)
+        pub(crate) fn assert_a_stopped_reader_is_disconnected_at(&self, limit: Duration) {
             let (client, published) = self.publish_to_a_stopped_reader();
-            self.wait_for_sessions(0, Duration::from_secs(10));
+            self.wait_for_sessions(0, limit + Duration::from_secs(10));
             let gone = published.elapsed();
-            // From a little after the socket stopped taking bytes.
-            let limit = STALL_TEST_STREAM_STALL_TIMEOUT;
+            // From a little after the socket stopped taking bytes; with
+            // [`STALL_TEST_STREAM_STALL_TIMEOUT`], before the stall limit of
+            // a finished response.
             assert!(
-                limit - STALL_TEST_WRITE_TIMEOUT / 2 <= gone && gone < limit + STALL_TEST_WRITE_TIMEOUT,
+                limit - STALL_TEST_WRITE_TIMEOUT / 2 <= gone && gone < limit + 2 * STALL_TEST_WRITE_TIMEOUT,
                 "disconnected after {gone:?}"
             );
             assert_eq!(1, self.write_timeouts());
@@ -390,23 +421,24 @@ pub(crate) mod support {
         /// of a finished response, and disconnected as too slow when what
         /// waits passes the session's pending limit (2.4 MiB more fill the
         /// response queue and the session's 1 MiB). What is left of its
-        /// response then has one write timeout, which it waits out (counted).
+        /// response then has one write timeout, which it waits out: the
+        /// connection ends (and the session counts a write timeout if it
+        /// still had a frame waiting).
         pub(crate) fn assert_a_stopped_reader_is_disconnected_at_the_pending_limit(&self) {
             let (client, _) = self.publish_to_a_stopped_reader();
             std::thread::sleep(STALL_TEST_WRITE_TIMEOUT * (crate::server::STALL_WRITE_TIMEOUTS + 1));
-            assert_eq!(1, (self.sessions)(), "no stall limit");
+            assert_eq!((1, 0), ((self.sessions)(), self.write_timeouts()), "no stall limit");
             Self::publish_8_kib(self.publish, 300, Duration::ZERO);
             self.wait_for_sessions(0, Duration::from_secs(10));
-            assert_eq!(0, self.write_timeouts(), "disconnected before any write timeout");
             crate::node::test_support::assert_counted(self.metrics, Some(crate::node::DisconnectReason::TooSlow));
             // What is left of the response has one write timeout from then
             // (its timing is pinned with a paused clock in `http_server`).
             let wound_down = std::time::Instant::now();
-            while self.write_timeouts() == 0 {
-                assert!(wound_down.elapsed() < Duration::from_secs(10), "no write timeout after the wind-down");
+            while (self.connections)() != 0 {
+                assert!(wound_down.elapsed() < Duration::from_secs(10), "the connection stays after the wind-down");
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert_eq!(1, self.write_timeouts());
+            assert!(self.write_timeouts() <= 1);
             drop(client);
         }
 
@@ -425,8 +457,7 @@ pub(crate) mod support {
             /// At least what the client's receive buffer holds: Linux gives
             /// twice the 64 KiB asked, macOS about 320 KiB whatever is asked.
             const CLIENT_BUFFER: usize = 512 * 1024;
-            let mut client = stream_request(self.addr, self.target, Some(64 * 1024));
-            self.wait_for_sessions(1, IO_DEADLINE);
+            let mut client = self.live_client(64 * 1024);
             let published = std::time::Instant::now();
             let (mut seen, mut scanned, mut last_read) = (0, 0usize, Duration::ZERO);
             std::thread::scope(|scope| {

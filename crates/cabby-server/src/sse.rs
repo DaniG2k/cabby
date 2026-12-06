@@ -1236,12 +1236,13 @@ impl Handler {
 
         {
             let mut w = lock_writer(w);
-            w.live_stream();
             w.write_header(200);
             w.flush();
         }
 
         conn.established();
+        // After what waited for the response (history included).
+        lock_writer(w).live_stream(self.config.max_pending_size > 0);
         log(Level::Debug, "session established", &ids, &[]);
 
         if let Some(m) = &self.metrics {
@@ -2124,11 +2125,13 @@ mod tests {
         (node, metrics)
     }
 
-    /// The endpoint with the D-202 tests' write timeout over a node with
-    /// metrics, on a server with `stream_stall_timeout`, run by `test` as a
+    /// The endpoint with the D-202 tests' write timeout and
+    /// `max_pending_size` over a node with metrics, on a server with
+    /// `stream_stall_timeout`, run by `test` as a
     /// [`StreamEndpoint`](server::tests::support::StreamEndpoint) for stream `s1`.
     fn with_stall_test_endpoint(
         stream_stall_timeout: Option<Duration>,
+        max_pending_size: u64,
         test: impl FnOnce(&server::tests::support::StreamEndpoint),
     ) {
         let (node, metrics) = node_with_metrics();
@@ -2136,13 +2139,15 @@ mod tests {
         if let Some(timeout) = stream_stall_timeout {
             srv.set_stream_stall_timeout(timeout);
         }
-        let mut h = sse_handler(node.clone(), None, srv.shutdown_token(), None, &Config::new());
+        let config = Config { max_pending_size, ..Config::new() };
+        let mut h = sse_handler(node.clone(), None, srv.shutdown_token(), None, &config);
         h.write_timeout = server::tests::support::STALL_TEST_WRITE_TIMEOUT;
         srv.setup_handler("/events", Endpoint(Arc::new(h)));
         test(&server::tests::support::StreamEndpoint {
             addr: server::tests::support::start(&srv),
             target: "/events?stream=s1",
             sessions: &|| node.size(),
+            connections: &|| srv.open_connections(),
             publish: &|data: &str| {
                 node.broadcast(&cabby_core::common::StreamMessage {
                     stream: "s1".into(),
@@ -2158,7 +2163,7 @@ mod tests {
     /// Pins D-202 on SSE.
     #[test]
     fn deviation_d202_a_stopped_reader_is_disconnected_at_the_pending_limit() {
-        with_stall_test_endpoint(None, |endpoint| {
+        with_stall_test_endpoint(None, crate::ws::DEFAULT_MAX_PENDING_SIZE, |endpoint| {
             endpoint.assert_a_stopped_reader_is_disconnected_at_the_pending_limit()
         });
     }
@@ -2166,15 +2171,30 @@ mod tests {
     /// Pins D-202 on SSE.
     #[test]
     fn deviation_d202_a_stopped_reader_is_disconnected_at_the_stream_stall_timeout() {
-        with_stall_test_endpoint(Some(server::tests::support::STALL_TEST_STREAM_STALL_TIMEOUT), |endpoint| {
-            endpoint.assert_a_stopped_reader_is_disconnected_at_the_stream_stall_timeout()
+        let timeout = server::tests::support::STALL_TEST_STREAM_STALL_TIMEOUT;
+        with_stall_test_endpoint(Some(timeout), crate::ws::DEFAULT_MAX_PENDING_SIZE, |endpoint| {
+            endpoint.assert_a_stopped_reader_is_disconnected_at(timeout)
+        });
+    }
+
+    /// Pins D-202 on SSE: with no pending limit and no
+    /// `stream_stall_timeout`, a stream has the stall limit of a finished
+    /// response.
+    #[test]
+    fn deviation_d202_without_a_pending_limit_a_stopped_reader_is_disconnected_at_the_stall_limit() {
+        with_stall_test_endpoint(None, 0, |endpoint| {
+            endpoint.assert_a_stopped_reader_is_disconnected_at(
+                server::tests::support::STALL_TEST_WRITE_TIMEOUT * server::STALL_WRITE_TIMEOUTS,
+            )
         });
     }
 
     /// Pins D-202 on SSE.
     #[test]
     fn deviation_d202_a_slow_reader_is_kept() {
-        with_stall_test_endpoint(None, |endpoint| endpoint.assert_a_slow_reader_is_kept());
+        with_stall_test_endpoint(None, crate::ws::DEFAULT_MAX_PENDING_SIZE, |endpoint| {
+            endpoint.assert_a_slow_reader_is_kept()
+        });
     }
 
     /// Before the response starts (the subscriptions of the request are still
