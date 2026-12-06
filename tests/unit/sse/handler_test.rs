@@ -399,13 +399,18 @@ mod test_sse_handler {
 
         let req = TestRequest::new("GET", "/?identifier=chat_1&raw=t").header("X-Request-ID", "sid-gut-raw-ping");
 
+        // The request context covers both waits below.
+        let sw = ping_handler.serve_streaming(&req, 2 * REQUEST_TIMEOUT);
+
+        // The first ping comes 0.5-1.5s after the session starts. Upstream's 2s count
+        // starts with the request, so authentication and the subscription share the last
+        // 0.5s with the ping's delivery. The session starts before the status line is
+        // written: wait for that, then count the 2s.
+        assert_eq!(Some(200), sw.wait_status(REQUEST_TIMEOUT), "response not started");
+
         // The node's ping interval is 3s, so the first ping would arrive in 1.5-4.5s if
         // the custom interval wasn't applied.
-        let deadline = Deadline::after(REQUEST_TIMEOUT);
-
-        let sw = ping_handler.serve_streaming(&req, REQUEST_TIMEOUT);
-
-        let msg = sw.read_event(deadline.left()).expect("no error");
+        let msg = sw.read_event(REQUEST_TIMEOUT).expect("no error");
         assert_eq!(": ping", msg);
 
         assert_eq!(200, sw.original_code());
