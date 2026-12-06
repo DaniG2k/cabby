@@ -10,7 +10,7 @@ server written in Rust: the same client protocols, the same RPC contract with yo
 flags and `anycable.toml`. Swap the binary, keep your channels. It also speaks the Pusher protocol
 (pusher-js, Laravel Echo).
 
-**[Website](https://cabbyhq.com)** · **[Documentation](https://docs.cabbyhq.com/install)** · [Releases](https://github.com/DaniG2k/cabby-releases/releases) · [Changelog](CHANGELOG.md)
+**[Website](https://cabbyhq.com)** · **[Documentation](https://docs.cabbyhq.com/install)** · [Releases](https://github.com/cabbyhq/cabby-releases/releases) · [Changelog](CHANGELOG.md)
 
 ## Benchmarks
 
@@ -54,22 +54,22 @@ streams, Cabby can skip step 2.
 ## Quick start
 
 ```sh
-docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:8090:8090 ghcr.io/danig2k/cabby:0.6.2 --norpc --public
+docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:8090:8090 ghcr.io/cabbyhq/cabby:0.6.2 --norpc --public
 
 curl -X POST localhost:8090/_broadcast -H 'Content-Type: application/json' \
   -d '{"stream":"demo","data":"{\"text\":\"hello\"}"}'
 ```
 
 Clients connect to `ws://localhost:8080/cable`. `--public` skips authentication and makes every
-stream readable by anyone who can name it, so use it only locally. For a Rails app, add the [`cabby-rails`](https://github.com/DaniG2k/cabby-rails) gem
+stream readable by anyone who can name it, so use it only locally. For a Rails app, add the [`cabby-rails`](https://github.com/cabbyhq/cabby-rails) gem
 (`bundle add cabby-rails`, then `bin/rails g cabby:setup`) and start
 `cabby --rpc_host=http://localhost:3000/_cabby --secret=…`; apps on `anycable-rails` keep working
 unchanged. In the browser, `@rails/actioncable` works as it is, and
-[`@cabby/web`](https://github.com/DaniG2k/cabby-web) adds missed messages after a reconnect,
+[`@cabby/web`](https://github.com/cabbyhq/cabby-web) adds missed messages after a reconnect,
 presence and whispers.
 
 Prebuilt binaries for Linux and macOS are on the
-[releases page](https://github.com/DaniG2k/cabby-releases/releases); there are guides for
+[releases page](https://github.com/cabbyhq/cabby-releases/releases); there are guides for
 [Kamal](docs/deploy-kamal.md), [Rails, Hotwire, Laravel, Node.js and Django](https://docs.cabbyhq.com/rails),
 and [building from source](docs/development.md#build-from-source).
 

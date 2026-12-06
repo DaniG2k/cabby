@@ -354,7 +354,7 @@ and its limits are the same, and `--i-know` raises them to fit the VM. For examp
 CPUs and 32 GB:
 
 ```sh
-git clone https://github.com/DaniG2k/cabby && cd cabby
+git clone https://github.com/cabbyhq/cabby && cd cabby
 cargo xtask stress idle --connections 50000 --i-know --memory-mb 16384 --max-rss-mb 12288 \
   --pids-limit 16384 --max-threads 8000 --nofile 262144 --cpus 12
 ```

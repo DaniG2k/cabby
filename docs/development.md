@@ -12,7 +12,7 @@ You need:
   TLS library compiles some C, and so does mruby if you enable it.
 
 ```sh
-cargo install --locked --git https://github.com/DaniG2k/cabby cabby-server
+cargo install --locked --git https://github.com/cabbyhq/cabby cabby-server
 ```
 
 This puts the `cabby` binary in `~/.cargo/bin`. mruby scripting for custom metrics output is off

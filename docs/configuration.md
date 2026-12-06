@@ -825,7 +825,7 @@ those names.
 
 ## The Docker image's defaults
 
-The image (`ghcr.io/danig2k/cabby`) sets two defaults with the `ANYCABLE_*` names:
+The image (`ghcr.io/cabbyhq/cabby`) sets two defaults with the `ANYCABLE_*` names:
 `ANYCABLE_HOST=0.0.0.0` (so it can be reached from outside the container, over IPv4 and, where
 the container has an IPv6 address, IPv6; see [Listening on all interfaces](#listening-on-all-interfaces)) and
 `ANYCABLE_BROADCAST_ADAPTER=http` (so it runs without Redis). Override either with `-e` and

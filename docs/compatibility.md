@@ -23,7 +23,7 @@ regression test.
 
 Swap the `anycable-go` binary for `cabby`; your `anycable.toml`, `ANYCABLE_*` variables and
 flags keep working, and `anycable-rails` and your channels need no changes. The image
-(`ghcr.io/danig2k/cabby`) differs from a plain binary in two defaults: it listens on `0.0.0.0` and
+(`ghcr.io/cabbyhq/cabby`) differs from a plain binary in two defaults: it listens on `0.0.0.0` and
 takes broadcasts over HTTP only. If your app broadcasts through Redis, set
 `CABBY_BROADCAST_ADAPTER` or `ANYCABLE_BROADCAST_ADAPTER` (for example `http,redisx,redis`);
 Cabby warns at startup when a Redis URL is set but no broadcast adapter uses it (with

@@ -12,7 +12,7 @@ Documentation: https://docs.cabbyhq.com/install
 
 Builds are available for Linux (x86_64 and arm64, glibc 2.28 or newer) and macOS (Apple
 silicon). Download a tarball and `SHA256SUMS` from
-https://github.com/DaniG2k/cabby-releases/releases, then:
+https://github.com/cabbyhq/cabby-releases/releases, then:
 
 ```sh
 shasum -a 256 -c SHA256SUMS --ignore-missing
@@ -27,7 +27,7 @@ The default broadcast adapters are `http,redis`, so a standalone binary needs
 ### Docker
 
 ```sh
-docker run --rm -p 8080:8080 -p 8090:8090 ghcr.io/danig2k/cabby:@VERSION@ --norpc --public
+docker run --rm -p 8080:8080 -p 8090:8090 ghcr.io/cabbyhq/cabby:@VERSION@ --norpc --public
 ```
 
 The image listens on `0.0.0.0` and takes broadcasts over HTTP only, so it runs without Redis. It
@@ -53,7 +53,7 @@ curl -X POST localhost:8090/_broadcast -H 'Content-Type: application/json' \
 `cabby --help` lists every flag and its `CABBY_*` environment variable. Cabby reads `cabby.toml`
 from the working directory or `/etc/cabby/`. An AnyCable deployment keeps working as it is:
 `anycable.toml` and the `ANYCABLE_*` variables are read too, after the Cabby names. See
-https://github.com/DaniG2k/cabby/blob/main/docs/configuration.md.
+https://github.com/cabbyhq/cabby/blob/main/docs/configuration.md.
 
 ## License
 
@@ -64,4 +64,4 @@ release.
 
 ## Source code
 
-https://github.com/DaniG2k/cabby
+https://github.com/cabbyhq/cabby

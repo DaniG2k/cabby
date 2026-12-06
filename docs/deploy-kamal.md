@@ -1,7 +1,7 @@
 # Deploying Cabby with Kamal
 
 Cabby runs as a [Kamal](https://kamal-deploy.org) accessory next to your Rails app. This guide
-assumes HTTP RPC through the [`cabby-rails`](https://github.com/DaniG2k/cabby-rails) gem (the app
+assumes HTTP RPC through the [`cabby-rails`](https://github.com/cabbyhq/cabby-rails) gem (the app
 mounts `/_cabby`, as in the README's quick start) and a Kamal service called `myapp`. An app on
 `anycable-rails` works the same way: see [With anycable-rails](#with-anycable-rails).
 
@@ -14,7 +14,7 @@ env:
 
 accessories:
   cabby:
-    image: ghcr.io/danig2k/cabby:0.6.2
+    image: ghcr.io/cabbyhq/cabby:0.6.2
     host: 203.0.113.10                 # a host of your web role, or a dedicated one
     port: "8080:8080"                  # WebSocket /cable; terminate TLS in front of it
     env:
@@ -113,7 +113,7 @@ network with TLS. The app broadcasts over HTTP or by inserting rows into Cabby's
 ```yaml
 accessories:
   cabby:
-    image: ghcr.io/danig2k/cabby:0.6.2
+    image: ghcr.io/cabbyhq/cabby:0.6.2
     hosts:
       - 203.0.113.10
       - 203.0.113.11

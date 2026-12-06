@@ -261,7 +261,7 @@ GRANT USAGE ON SEQUENCE public.cabby_broadcasts_id_seq TO app;
 
 ### From Rails (ActiveRecord)
 
-With the [`cabby-rails`](https://github.com/DaniG2k/cabby-rails) gem, set
+With the [`cabby-rails`](https://github.com/cabbyhq/cabby-rails) gem, set
 `broadcast_adapter: postgres` in `config/cabby.yml`: `ActionCable.server.broadcast`, `broadcast_to`
 and Turbo's broadcasts then insert the rows for you, and one made in a transaction goes out only
 if it commits. Without the gem, a small model does the same:
