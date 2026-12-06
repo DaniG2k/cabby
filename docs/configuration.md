@@ -701,28 +701,30 @@ a rate over 1000000000 a second, or a burst without its rate.
 ### Clients that read slowly or stop reading (SSE, Durable Streams)
 
 Each SSE or Durable Streams response queues up to 1 MiB for its client, and its session keeps up
-to `--ws_max_pending_size` (1 MiB) more. By default a live stream (an SSE read, a Durable Streams
-SSE read or long poll) has no time limit for a client that takes no bytes (deviation D-202):
+to `--ws_max_pending_size` (1 MiB) more. By default a live stream (an SSE read or a Durable
+Streams SSE read) has no time limit for a client that takes no bytes (deviation D-202):
 
 - **A client that keeps reading has no time limit.** One that reads more slowly than its stream
   sends still falls behind, and is cut at the pending limit: a client reading 8 KiB/s of a stream
   carrying 64 KiB/s, after about 40 s.
 - **A client that stops reading is disconnected as too slow** once what waits for it passes the
-  session's 1 MiB. Once the stream is live (its history sent), its socket has a send buffer of at
-  most 64 KiB, so that takes about 35 minutes for a stream carrying 1 KiB/s of events, about 39 s
-  for 64 KiB/s. The next request on the connection (a catch-up read after a long poll) gets the
-  socket's size back; on Linux, where setting a send buffer ends its automatic sizing, it keeps
-  the size it had when capped (at most twice `net.core.wmem_max`).
+  session's 1 MiB. Once the stream is live (its history sent), its socket has a 64 KiB send
+  buffer, so that takes about 35 minutes for a stream carrying 1 KiB/s of events, about 39 s for
+  64 KiB/s. The cap also means a live stream sends at most 64 KiB per network round trip (about
+  640 KiB/s at 100 ms). The next request on the connection gets the socket's size back if it was
+  larger; on Linux, where setting a send buffer ends its automatic sizing, it keeps the size it had
+  when capped (at most twice `net.core.wmem_max`).
 - **With `--ws_max_pending_size=0`** (no pending limit) and no `--stream_stall_timeout`, a live
   stream is closed like a finished response, after 15 s with no bytes taken while data waits, so
   what waits for a client that stops reading stays bounded. The server warns of this at start-up.
 
-A finished response (a catch-up read, the end of a long poll) is closed when the connection takes
-no bytes of it for 15 s (three write timeouts) while data waits. Once an SSE stream's session
-closes (a disconnect, `sse_ttl`, more refused events than `--ws_max_pending_size`), what is left
-of its response has 5 s from then; at shutdown, so does what is left of every stream response,
-long polls and catch-up reads included. The session counts `timeout_server_msg_total`,
-`failed_server_msg_total` and a `too_slow` disconnect, and the connection is closed.
+Durable Streams long polls and catch-up reads, and streams their handler finished, are closed when
+the connection takes no bytes of them for 15 s (three write timeouts) while data waits. Once an SSE
+stream's session closes (a disconnect, `sse_ttl`, more refused events than
+`--ws_max_pending_size`), what is left of its response has 5 s from then; at shutdown, so does what
+is left of every stream response, long polls and catch-up reads included. The session counts
+`timeout_server_msg_total`, `failed_server_msg_total` and a `too_slow` disconnect, and the
+connection is closed.
 
 `--stream_stall_timeout=<seconds>` (`CABBY_STREAM_STALL_TIMEOUT`, `stream_stall_timeout` under
 `[server]`) closes a live stream that takes no bytes for that long while data waits, as a slow
@@ -740,8 +742,8 @@ buffers), so a limit also cuts steady readers slower than about one step per lim
 | `0` (default) | every rate | every rate | about 35 min | 39 s |
 
 At 64 KiB/s the session's 1 MiB fills within 39 s whatever the limit. With `--ws_max_pending_size=0`
-and no limit set, the stopped reader was disconnected after 53-70 s at 1 KiB/s and after 16 s at
-64 KiB/s, as with `15`.
+and no limit set, the stopped reader (Linux, as above) was disconnected after 53-70 s at 1 KiB/s and
+after 16 s at 64 KiB/s, as with `15`.
 
 - **Behind a proxy**, the bytes the proxy accepts count as taken, and Cabby cannot see them: the
   time runs from when the proxy's buffer is full, and what the proxy holds does not count toward

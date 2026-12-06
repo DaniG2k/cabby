@@ -1688,7 +1688,6 @@ impl Handler {
         }
 
         self.count_history(&s.params, Some(0));
-        lock_writer(w).live_stream(self.config.max_pending_size > 0);
         poll.release(mark);
         Some(Live::LongPoll(poll.clone()))
     }

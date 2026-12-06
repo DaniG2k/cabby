@@ -1146,8 +1146,9 @@ fn redis_channel_prefix_warning(c: &Config) -> Option<&'static str> {
 
 /// D-202: the warnings for `stream_stall_timeout` at start-up: a negative
 /// value (no limit), a value under the write timeout, and no value while the
-/// sessions have no pending limit (`ws_max_pending_size` 0), when live
-/// streams keep the stall limit of a finished response.
+/// sessions have no pending limit (`ws_max_pending_size` 0) and SSE or
+/// Durable Streams are on, when live streams keep the stall limit of a
+/// finished response.
 fn stream_stall_timeout_warnings(c: &Config) -> Vec<String> {
     let seconds = c.server.stream_stall_timeout;
     let write_timeout = server::WRITE_TIMEOUT.as_secs();
@@ -1159,7 +1160,7 @@ fn stream_stall_timeout_warnings(c: &Config) -> Vec<String> {
             "stream_stall_timeout is {seconds}s: SSE and Durable Streams clients that take no bytes for {seconds}s, as clients that read slowly do between reads, are closed as slow clients; use {write_timeout} seconds or more"
         ));
     }
-    if seconds <= 0 && c.ws.max_pending_size == 0 {
+    if seconds <= 0 && c.ws.max_pending_size == 0 && (c.sse.enabled || c.ds.enabled) {
         let limit = write_timeout * u64::from(server::STALL_WRITE_TIMEOUTS);
         warnings.push(format!(
             "ws_max_pending_size is 0 and stream_stall_timeout is no limit: SSE and Durable Streams clients that take no bytes for {limit}s while data waits for them are closed as slow clients, so that what waits stays bounded"
@@ -2111,16 +2112,18 @@ authorization"
 
     /// Pins D-202: a `stream_stall_timeout` from 1 to 4 seconds and a
     /// negative one are warned about at start-up; 0 (no limit) and 5 or more
-    /// are not, unless the sessions have no pending limit and there is no
-    /// `stream_stall_timeout`.
+    /// are not, unless the sessions have no pending limit, there is no
+    /// `stream_stall_timeout` and SSE or Durable Streams are on.
     #[test]
     fn deviation_d202_stream_stall_timeout_warnings() {
-        let warnings = |seconds: i64, max_pending_size: u64| {
+        let with = |seconds: i64, max_pending_size: u64, (sse, ds): (bool, bool)| {
             let mut c = Config::new();
             c.server.stream_stall_timeout = seconds;
             c.ws.max_pending_size = max_pending_size;
+            (c.sse.enabled, c.ds.enabled) = (sse, ds);
             stream_stall_timeout_warnings(&c)
         };
+        let warnings = |seconds: i64, max_pending_size: u64| with(seconds, max_pending_size, (true, false));
         let pending = crate::ws::DEFAULT_MAX_PENDING_SIZE;
         assert_eq!(
             warnings(2, pending),
@@ -2137,6 +2140,8 @@ authorization"
         assert_eq!(warnings(0, 0), [unbounded]);
         assert_eq!(warnings(-1, 0), ["stream_stall_timeout is -1: a negative value is no limit", unbounded]);
         assert!(warnings(30, 0).is_empty());
+        assert_eq!(with(0, 0, (false, true)), [unbounded], "Durable Streams on");
+        assert!(with(0, 0, (false, false)).is_empty(), "neither SSE nor Durable Streams on");
     }
 
     /// Pins D-069: with a broker that keeps history, broadcasts through the

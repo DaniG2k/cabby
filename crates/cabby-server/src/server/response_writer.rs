@@ -52,7 +52,7 @@
 //! its receive window opens again, so the slowest reader kept is about one
 //! window step per stall limit.
 //!
-//! A long-lived live stream (SSE, a long poll;
+//! A long-lived live stream (an SSE stream;
 //! [`ResponseWriter::live_stream`]) has no stall limit unless the server sets
 //! `stream_stall_timeout`: no time limit applies to a client that keeps
 //! reading. Once what was written before it went live (its history) has
@@ -129,7 +129,7 @@ pub trait ResponseWriter: Send {
     fn timed_out(&self) -> bool {
         false
     }
-    /// The response is a long-lived live stream (SSE, a long poll), whose
+    /// The response is a long-lived live stream (an SSE stream), whose
     /// session has a pending limit or not (`pending_limit`): it has no stall
     /// limit unless the server sets one or the session has no pending limit,
     /// and its socket's send buffer is capped once what was written before
@@ -1086,20 +1086,19 @@ mod tests {
     fn deviation_d202_with_a_stream_stall_timeout_a_stall_below_the_queues_bound_fails_the_response() {
         let (tx, rx) = std::sync::mpsc::channel();
         let (_server, addr) = stream_server(Some(STALL_TEST_STREAM_STALL_TIMEOUT), move |mut w| {
+            let started = Instant::now();
             write_below_the_bound(&mut w, 768 * 1024, 1024);
-            let stalled = wait_for_the_stall(&w, Duration::from_secs(10));
+            let stalled = wait_for_the_stall(&w, Duration::from_secs(10)).map(|_| started.elapsed());
             let _ = tx.send((stalled, kind(w.try_write(&[Bytes::from_static(b"late")]))));
         });
         let _client = stopped_client(addr);
         let (stalled, late) = rx.recv_timeout(Duration::from_secs(15)).expect("the response ends");
         let stalled = stalled.expect("the response fails within 10 s");
-        // Timed from when the last write was queued, a little after the
-        // socket stopped taking bytes; before the stall limit of a finished
-        // response (the exact timing is pinned with a paused clock in
-        // `http_server`).
+        // Timed from before the first write; before the stall limit of a
+        // finished response (the exact timing is pinned with a paused clock
+        // in `http_server`).
         assert!(
-            STALL_TEST_STREAM_STALL_TIMEOUT - STALL_TEST_WRITE_TIMEOUT / 2 <= stalled
-                && stalled < STALL_TEST_WRITE_TIMEOUT * STALL_WRITE_TIMEOUTS,
+            STALL_TEST_STREAM_STALL_TIMEOUT <= stalled && stalled < STALL_TEST_WRITE_TIMEOUT * STALL_WRITE_TIMEOUTS,
             "failed after {stalled:?}"
         );
         assert_eq!(Err((std::io::ErrorKind::TimedOut, "i/o timeout".to_owned())), late);

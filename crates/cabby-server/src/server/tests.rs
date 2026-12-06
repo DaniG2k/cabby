@@ -386,11 +386,12 @@ pub(crate) mod support {
         /// Publishes 800 KiB to a client that reads nothing, below the
         /// response queue's bound (nothing is refused) and more than the
         /// client's receive buffer and the socket's send buffer hold; returns
-        /// the client and when publishing ended.
+        /// the client and when publishing started (no write waited before).
         fn publish_to_a_stopped_reader(&self) -> (std::net::TcpStream, std::time::Instant) {
             let client = self.live_client(4096);
+            let started = std::time::Instant::now();
             Self::publish_8_kib(self.publish, 100, Duration::ZERO);
-            (client, std::time::Instant::now())
+            (client, started)
         }
 
         /// Pins D-202 for a stream with the stall limit `limit` (a server's
@@ -404,13 +405,10 @@ pub(crate) mod support {
             let (client, published) = self.publish_to_a_stopped_reader();
             self.wait_for_sessions(0, limit + Duration::from_secs(10));
             let gone = published.elapsed();
-            // From a little after the socket stopped taking bytes; with
+            // From before a write waited; with
             // [`STALL_TEST_STREAM_STALL_TIMEOUT`], before the stall limit of
             // a finished response.
-            assert!(
-                limit - STALL_TEST_WRITE_TIMEOUT / 2 <= gone && gone < limit + 2 * STALL_TEST_WRITE_TIMEOUT,
-                "disconnected after {gone:?}"
-            );
+            assert!(limit <= gone && gone < limit + 2 * STALL_TEST_WRITE_TIMEOUT, "disconnected after {gone:?}");
             assert_eq!(1, self.write_timeouts());
             crate::node::test_support::assert_counted(self.metrics, Some(crate::node::DisconnectReason::TooSlow));
             drop(client);

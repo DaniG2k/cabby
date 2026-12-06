@@ -301,15 +301,14 @@ impl<I: AsyncWrite + SendBuffer + Unpin> WatchedSocket<I> {
         cx: &mut Context<'_>,
         write: impl FnOnce(Pin<&mut I>, &mut Context<'_>) -> Poll<io::Result<usize>>,
     ) -> Poll<io::Result<usize>> {
-        // A buffer at or below the cap is left as it is (on Linux, setting
-        // one ends its automatic sizing).
+        // The cap is set whatever the size (a smaller buffer would grow on
+        // Linux, where setting one ends its automatic sizing); the size is
+        // given back only if it was larger.
         if self.state.watch().caps_send_buffer() {
             if self.uncapped.is_none()
                 && let Some(bytes) = self.io.send_buffer()
             {
-                if bytes > STREAM_SEND_BUFFER {
-                    self.io.set_send_buffer(STREAM_SEND_BUFFER);
-                }
+                self.io.set_send_buffer(STREAM_SEND_BUFFER);
                 self.uncapped = Some(bytes);
             }
         } else if let Some(bytes) = self.uncapped.take()
@@ -482,16 +481,17 @@ impl WriteStall {
         self.update(|watch| watch.with(flags));
     }
 
-    /// The socket's send buffer is at most [`STREAM_SEND_BUFFER`] from the
-    /// next write until the request ends, so the session of a live stream
-    /// sees a client that stops reading after a bounded number of bytes. The
-    /// next request gets the size back; on Linux, setting the send buffer
-    /// ends its automatic sizing, so it keeps the size it had when capped.
+    /// The socket's send buffer is [`STREAM_SEND_BUFFER`] from the next write
+    /// until the request ends, so the session of a live stream sees a client
+    /// that stops reading after a bounded number of bytes (and the stream
+    /// sends at most that much per round trip). The next request gets the
+    /// size back if it was larger; on Linux, setting the send buffer ends its
+    /// automatic sizing, so it keeps the size it had when capped.
     pub(crate) fn cap_send_buffer(&self) {
         self.update(|watch| watch.with(Watch::CAP_SEND_BUFFER));
     }
 
-    /// The handler finished the response (the end of a long poll): what is
+    /// The handler finished the response (an SSE stream that ends): what is
     /// left of it has the stall limit of a finished response, live stream or
     /// not. A capped send buffer stays so, even if the handler finishes
     /// before the next write, so what a client does not take waits in the
@@ -1396,7 +1396,7 @@ async fn serve_conn<I>(
     tokio::select! {
         _ = conn.as_mut() => return,
         () = abort.cancelled() => return,
-        () = shutdown.cancelled() => watched.wind_down(),
+        () = shutdown.cancelled() => watched.shut_down(),
     }
     tokio::select! {
         _ = conn => {}
@@ -1462,6 +1462,9 @@ struct ConnState {
     /// The stall limit of a live stream response; `None`: none, unless its
     /// session has no pending limit.
     stream_stall_timeout: Option<Duration>,
+    /// The server shut down: every stream response winds down, also one
+    /// whose request comes after.
+    shut_down: AtomicBool,
 }
 
 impl Default for ConnState {
@@ -1480,6 +1483,7 @@ impl Default for ConnState {
             write_stalled: AtomicBool::new(false),
             stall_waker: futures_util::task::AtomicWaker::new(),
             stream_stall_timeout: None,
+            shut_down: AtomicBool::new(false),
         }
     }
 }
@@ -1514,13 +1518,15 @@ impl ConnState {
         } else {
             Some(finished)
         };
-        (limit, watch.winding_down().then_some(write_timeout))
+        let winding_down = watch.winding_down() || self.shut_down.load(Ordering::Acquire);
+        (limit, winding_down.then_some(write_timeout))
     }
 
-    /// The server shuts down: the response served winds down (see
-    /// [`WriteStall::wind_down`]), whichever its kind.
-    fn wind_down(&self) {
-        self.watch.update(Ordering::AcqRel, Ordering::Acquire, |word| Watch(word).with(Watch::WINDING_DOWN).0);
+    /// The server shuts down: every stream response of the connection winds
+    /// down (see [`WriteStall::wind_down`]), whichever its kind, the one
+    /// served and any after it.
+    fn shut_down(&self) {
+        self.shut_down.store(true, Ordering::Release);
         self.stall_waker.wake();
     }
 
@@ -2652,6 +2658,24 @@ mod tests {
         }
     }
 
+    /// D-202: once the server shut down, a stream response of a request the
+    /// connection serves after that winds down too: a write the socket takes
+    /// nothing of has one write timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_after_the_shutdown_winds_down() {
+        use tokio::io::AsyncWriteExt as _;
+        let state = Arc::new(ConnState::default());
+        let (_client, server) = tokio::io::duplex(64);
+        state.shut_down();
+        let _ = state.next_request(true);
+        stall_of(&state).start(WRITE_TIMEOUT);
+        let mut socket = WatchedSocket::new(server, state);
+        socket.write_all(&[b'a'; 64]).await.expect("the socket takes 64 bytes");
+        let waits = tokio::time::Instant::now();
+        socket.write_all(b"b").await.expect_err("the socket takes nothing more");
+        assert_eq!(WRITE_TIMEOUT, waits.elapsed());
+    }
+
     /// D-202: once the response winds down (its session closes), a write
     /// has one write timeout from then: a write already waiting is woken for
     /// it, and a write that starts to wait later has it from then.
@@ -2740,21 +2764,34 @@ mod tests {
         assert!(socket.stall.is_none());
     }
 
-    /// D-202: the send buffer of a socket whose response capped it is at
-    /// most [`STREAM_SEND_BUFFER`] from the next write on, also when the
-    /// handler finished the response before that write, and the next request
-    /// gets the size back (on Linux, at most what a size set may be); other
-    /// sockets, those of stream responses not capped included, keep theirs.
+    /// D-202: the send buffer of a socket whose response capped it is
+    /// [`STREAM_SEND_BUFFER`] from the next write on, also when the handler
+    /// finished the response before that write, and also when it was smaller
+    /// (it does not grow while the client takes a bulk of data); the next
+    /// request gets a larger size back (on Linux, at most what a size set may
+    /// be). Other sockets, those of stream responses not capped included,
+    /// keep theirs.
     #[tokio::test]
     async fn a_live_stream_caps_the_socket_send_buffer_until_the_request_ends() {
-        use tokio::io::AsyncWriteExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        const SMALL: usize = 16 * 1024;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        for (capped, finished) in [(false, false), (true, false), (true, true)] {
-            let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        for (small, capped, finished) in
+            [(false, false, false), (false, true, false), (false, true, true), (true, true, false)]
+        {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let reader = tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                while client.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+            });
             let (tcp, _) = listener.accept().await.unwrap();
+            if small {
+                tcp.set_send_buffer(SMALL);
+            }
+            // Smaller than the cap also with a normal MSS on Linux.
             let before = tcp.send_buffer().unwrap();
-            assert!(before > STREAM_SEND_BUFFER, "a socket's own send buffer is larger: {before}");
+            assert!(!small || before < STREAM_SEND_BUFFER, "send buffer before: {before}");
             let state = Arc::new(ConnState::default());
             let stall = stall_of(&state);
             stall.start(WRITE_TIMEOUT);
@@ -2765,17 +2802,28 @@ mod tests {
                 stall.finished();
             }
             let mut socket = WatchedSocket::new(tcp, state.clone());
-            socket.write_all(b"x").await.unwrap();
+            socket.write_all(&vec![b'x'; 1024 * 1024]).await.unwrap();
             let after = socket.io.send_buffer().unwrap();
-            assert_eq!(if capped { STREAM_SEND_BUFFER } else { before }, after, "capped: {capped}");
+            if capped {
+                assert_eq!(STREAM_SEND_BUFFER, after, "small: {small}");
+            } else {
+                // Linux may have grown it.
+                assert!(after >= before, "{after} of {before}");
+            }
             let _ = state.next_request(true);
             socket.write_all(b"y").await.unwrap();
             let next = socket.io.send_buffer().unwrap();
-            if cfg!(target_os = "linux") {
+            if !capped {
+                assert!(next >= before, "{next} of {before}");
+            } else if before <= STREAM_SEND_BUFFER {
+                assert_eq!(STREAM_SEND_BUFFER, next, "a smaller size is not given back");
+            } else if cfg!(target_os = "linux") {
                 assert!(next > STREAM_SEND_BUFFER && next <= before, "{next} of {before}");
             } else {
                 assert_eq!(before, next);
             }
+            drop(socket);
+            reader.await.unwrap();
         }
     }
 }
