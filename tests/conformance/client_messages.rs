@@ -58,17 +58,22 @@ fn messages_nested_up_to_go_limit_are_processed() {
 /// procfs). An exiting thread stays listed until the kernel reaps it, and
 /// `pthread_join` returns early in its exit: when the kernel clears the thread's
 /// id, after it set `PF_EXITING` and before the thread is a zombie (`Z`) or dead
-/// (`X`). Threads without either are those whose join has not returned yet. Each
-/// one counted was listed and had not begun to exit when its `stat` was read, so
-/// all of them were running at once when the directory was listed.
+/// (`X`). Threads without either are those whose join has not returned yet.
+///
+/// The whole directory is listed before any `stat` is read: a listing can take
+/// several reads of the directory, and a `stat` read between two of them could
+/// count a thread that exited before a later-listed one started. Each one
+/// counted was listed and had not begun to exit when its `stat` was read, after
+/// the listing ended, so all of them were running at once when it ended.
 #[cfg(target_os = "linux")]
 fn running_threads_named(pid: u32, name: &str) -> usize {
     const PF_EXITING: u64 = 0x4;
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return 0 };
+    let tasks: Vec<_> = tasks.filter_map(Result::ok).map(|t| t.path()).collect();
     tasks
-        .filter_map(Result::ok)
+        .iter()
         .filter(|t| {
-            let Ok(stat) = std::fs::read_to_string(t.path().join("stat")) else { return false };
+            let Ok(stat) = std::fs::read_to_string(t.join("stat")) else { return false };
             // `<tid> (<comm>) <state> <ppid> <pgrp> <session> <tty_nr> <tpgid> <flags> ...`
             let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else { return false };
             let mut fields = stat[close + 1..].split_whitespace();

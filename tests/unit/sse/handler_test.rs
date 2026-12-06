@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 
 use cabby_core::common::{CommandResult, ConnectResult, Status, StreamMessage};
 use cabby_server::sse::Config;
-use cabby_testkit::reference::sse::{Handler, MockController, Node, TestRequest, build_node, new_config, sse_handler};
+use cabby_testkit::reference::sse::{
+    Handler, MockController, Node, Streaming, TestRequest, build_node, new_config, sse_handler,
+};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -66,6 +68,18 @@ impl Deadline {
     fn left(&self) -> Duration {
         self.0.saturating_duration_since(Instant::now())
     }
+}
+
+/// Starts a streaming request whose first ping is due 0.5-1.5s after its session
+/// starts (a 1s ping interval), and waits for the status line, which the handler
+/// writes once the session has started. Upstream's 2s count starts with the
+/// request, which leaves authentication and the subscription 0.5s before the
+/// latest first ping; the returned deadline counts the 2s from the status line
+/// instead, and the request context covers both waits.
+fn start_pinging(handler: &Handler, req: &TestRequest) -> (Streaming, Deadline) {
+    let sw = handler.serve_streaming(req, 2 * REQUEST_TIMEOUT);
+    assert_eq!(Some(200), sw.wait_status(REQUEST_TIMEOUT), "response not started");
+    (sw, Deadline::after(REQUEST_TIMEOUT))
 }
 
 fn welcome(identifier: &str) -> ConnectResult {
@@ -380,6 +394,7 @@ mod test_sse_handler {
     }
 
     /// upstream: sse/handler_test.go#TestSSEHandler/GET_request_with_?raw=t_sends_comment_pings
+    /// note: the 2s for the first ping count from the status line, which the handler writes once the session has started, instead of from the request (its context gets 4s for both waits): upstream's count leaves authentication and the subscription 0.5s before the latest first ping.
     #[test]
     fn get_request_with_raw_t_sends_comment_pings() {
         let f = setup();
@@ -401,9 +416,7 @@ mod test_sse_handler {
 
         // The node's ping interval is 3s, so the first ping would arrive in 1.5-4.5s if
         // the custom interval wasn't applied.
-        let deadline = Deadline::after(REQUEST_TIMEOUT);
-
-        let sw = ping_handler.serve_streaming(&req, REQUEST_TIMEOUT);
+        let (sw, deadline) = start_pinging(&ping_handler, &req);
 
         let msg = sw.read_event(deadline.left()).expect("no error");
         assert_eq!(": ping", msg);
@@ -415,6 +428,7 @@ mod test_sse_handler {
     }
 
     /// upstream: sse/handler_test.go#TestSSEHandler/GET_request_with_comment_pings
+    /// note: the 2s for the protocol events and the first ping count from the status line, which the handler writes once the session has started, instead of from the request (its context gets 4s for both waits): upstream's count leaves authentication and the subscription 0.5s before the latest first ping.
     #[test]
     fn get_request_with_comment_pings() {
         let f = setup();
@@ -437,9 +451,7 @@ mod test_sse_handler {
 
         // The node's ping interval is 3s, so the first ping would arrive in 1.5-4.5s if
         // the custom interval wasn't applied.
-        let deadline = Deadline::after(REQUEST_TIMEOUT);
-
-        let sw = ping_handler.serve_streaming(&req, REQUEST_TIMEOUT);
+        let (sw, deadline) = start_pinging(&ping_handler, &req);
 
         // Protocol events are still sent
         let msg = sw.read_event(deadline.left()).expect("no error");
